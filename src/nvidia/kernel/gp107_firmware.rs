@@ -336,7 +336,7 @@ fn gm200_readouts(guard: &mut LockedGpuRegisters) {
 /// IMEM/DMEM scrubbing, hand it the chip id. The PMU arrives with the stale state of the previous
 /// driver (CPUCTL, SCTL and MAILBOX0 left by its ACR unload).
 #[inline(never)]
-fn gm200_reset_pmu(guard: &mut LockedGpuRegisters) -> Result<(), i32> {
+pub(crate) fn gm200_reset_pmu(guard: &mut LockedGpuRegisters) -> Result<(), i32> {
     masked_write(guard, PMU + 0x048, 3, 0)?;
     guard.write(PMU + 0x014, u32::MAX)?;
     masked_write(guard, PMC_ENABLE, PMC_ENABLE_PMU, 0)?;

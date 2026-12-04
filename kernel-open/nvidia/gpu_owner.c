@@ -909,3 +909,8 @@ static bool gp107_pmu_runtime_clock_control = true;
 module_param(gp107_pmu_runtime_clock_control, bool, 0400);
 MODULE_PARM_DESC(gp107_pmu_runtime_clock_control, "Enable GP107 PMU clock changes on CUDA boost acquire and release");
 bool nv_rs_gp107_pmu_runtime_clock_control(void) { return gp107_pmu_runtime_clock_control; }
+
+static bool gp100_cold_post;
+module_param(gp100_cold_post, bool, 0400);
+MODULE_PARM_DESC(gp100_cold_post, "Opt-in: POST a never-started Tesla P100 (GP100) from its own VBIOS DEVINIT on the PMU before the runtime starts (Nouveau gm200_devinit_post order; refuses anything not exactly cold; one attempt per device per module load; default: 0)");
+bool nv_rs_gp100_cold_post(void) { return gp100_cold_post; }

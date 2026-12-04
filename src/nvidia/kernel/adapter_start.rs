@@ -36,6 +36,7 @@ unsafe extern "C" {
     fn nv_rs_os_busy_us(microseconds: u32);
     fn nv_rs_vram_limit_mb() -> u32;
     fn nv_rs_force_pcie_gen() -> u32;
+    fn nv_rs_gp100_cold_post() -> bool;
     fn nv_rs_pci_bar2_map(pci: *mut core::ffi::c_void, bytes: u64) -> i32;
     fn nv_rs_pci_bar2_unmap(pci: *mut core::ffi::c_void);
     fn nv_rs_pci_bar2_read32(pci: *mut core::ffi::c_void, offset: u64, value: *mut u32) -> i32;
@@ -1854,6 +1855,11 @@ fn boot_maxwell_pascal_pre_gsp(
     #[cfg(not(nv_rs_edu_guest))]
     if runtime && matches!(profile.id, nv_rs_core::gpu::legacy_hal::chip::ChipId::Gp100 | nv_rs_core::gpu::legacy_hal::chip::ChipId::Gp102 | nv_rs_core::gpu::legacy_hal::chip::ChipId::Gp104 | nv_rs_core::gpu::legacy_hal::chip::ChipId::Gp106 | nv_rs_core::gpu::legacy_hal::chip::ChipId::Gp107) {
         crate::gp107_firmware::set_chip_dir(profile.id);
+        // Opt-in cold POST of an un-POSTed P100 from its own VBIOS (module parameter
+        // gp100_cold_post, default off). Off: no call, no register access.
+        if profile.id == nv_rs_core::gpu::legacy_hal::chip::ChipId::Gp100 && unsafe { nv_rs_gp100_cold_post() } {
+            crate::gp100_devinit::post_if_cold(&mut guard)?;
+        }
         let fb_bytes = nv_rs_core::mmu::vram::read_usable_bytes(|reg| guard.read(reg))?;
         if fb_bytes <= 512 << 20 {
             return Err(-19);
