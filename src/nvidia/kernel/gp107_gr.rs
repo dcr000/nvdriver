@@ -187,6 +187,11 @@ impl GoldenInit {
     #[inline(never)]
     fn program(&self, guard: &mut LockedGpuRegisters, buffer_base: u64) -> Result<(), i32> {
         let topology = Topology::read(guard)?;
+        // Starting FECS/GPCCS clears PGRAPH_FIFO access; Nouveau writes it again after the ctxsw boot,
+        // before sw_ctx (mmiotrace on GP106; gf100_gr_intr ends every GR interrupt with this write,
+        // engine/gr/gf100.c). Without it FE never drains the first GO_IDLE bundle: 0x40060c stays busy
+        // and the golden context times out (-110).
+        guard.write(FIFO_ACCESS, FIFO_ACCESS_ENABLE)?;
         let (records, _) = self.context.bytes().as_chunks::<12>();
         for record in records {
             guard.write(word(&record[..4]), word(&record[8..]))?;
@@ -436,7 +441,8 @@ impl Topology {
         let tile = self.tiles()?;
         let zcull_limit = 0x0080_0000u32.div_ceil(total);
         let mut bank = [0u32; MAX_GPCS];
-        for reg in 0..8u32 { // gf117_gr_init_zcull: ALIGN(tpc_total, 64) / 8 registers
+        // ZCULL_SM_IN_GPC_NUMBER_MAP0..3: Pascal has four (<= 32 TPCs); 0x418990.. raise GPC priv errors.
+        for reg in 0..4u32 {
             let mut data = 0;
             for j in 0..8u32 {
                 let i = (reg * 8 + j) as usize;
