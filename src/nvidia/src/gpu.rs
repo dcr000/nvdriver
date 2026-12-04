@@ -67,6 +67,7 @@ pub mod gm200_wpr;
 pub mod gmmu_fault_buffer_size;
 pub mod gp100_cold_devinit;
 pub mod gp100_cold_devinit_pio;
+pub mod gp100_cold_post;
 pub mod gp100_vbios_devinit;
 pub mod gp106_acr;
 pub mod gp106_acr_verify;

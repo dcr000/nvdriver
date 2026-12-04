@@ -1,8 +1,10 @@
 //! Data-only GP100 BIT `p`/`I` parser matching Nouveau v6.8 `nvbios_pmuRm`.
 //! It borrows bytes from a complete PROM and creates no MMIO, DMA or Falcon work.
-
-pub const GP100_PCIR_CHAIN_BYTES: usize = 0x1fc00;
-pub const GP100_AUTHENTICATED_BYTES: usize = 0x2d46c;
+//!
+//! Imported from upstream PR 453 (Selten23). The digest-pinned entry point
+//! (`parse_authenticated_into`, `GP100_AUTHENTICATED_BYTES`) is dropped: our two
+//! P100s carry different VBIOS versions, so the cold POST validates the image
+//! structurally (`parse_into`) and bound-checks it against the PMU instead.
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Error {
@@ -15,7 +17,13 @@ pub enum Error {
     MissingApplication,
     BadApplication,
     BadInitData,
-    WrongAuthenticatedSpan,
+}
+
+impl Error {
+    /// Stable number for bring-up notes (1-based, declaration order).
+    pub const fn code(self) -> u32 {
+        self as u32 + 1
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -389,17 +397,6 @@ pub fn parse(rom: &[u8]) -> Result<LoadPlan<'_>, Error> {
     Ok(out)
 }
 
-pub fn parse_authenticated_into<'a>(rom: &'a [u8], out: &mut LoadPlan<'a>) -> Result<(), Error> {
-    if rom.len() != GP100_AUTHENTICATED_BYTES {
-        return Err(Error::WrongAuthenticatedSpan);
-    }
-    parse_into(rom, out)?;
-    if out.declared_end != GP100_PCIR_CHAIN_BYTES || out.source_end() > GP100_AUTHENTICATED_BYTES {
-        return Err(Error::WrongAuthenticatedSpan);
-    }
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     extern crate std;
@@ -493,5 +490,21 @@ mod tests {
         let mut b = fixture();
         put32(&mut b, 0x780, 0x50);
         assert_eq!(parse(&b), Err(Error::BadApplication));
+    }
+
+    #[test]
+    fn rejects_short_or_duplicate_tokens() {
+        let mut b = fixture();
+        put16(&mut b, 0x114, 0x1b); // 'I' length below Nouveau's 0x1c
+        assert_eq!(parse(&b), Err(Error::BadBit));
+        let mut b = fixture();
+        b[0x200..0x206].copy_from_slice(b"\xff\xb8BIT\x00"); // second BIT header
+        assert_eq!(parse(&b), Err(Error::BadBit));
+    }
+
+    #[test]
+    fn error_codes_are_one_based() {
+        assert_eq!(Error::Truncated.code(), 1);
+        assert_eq!(Error::BadInitData.code(), 9);
     }
 }
