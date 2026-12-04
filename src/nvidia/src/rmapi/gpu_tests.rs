@@ -1578,6 +1578,25 @@ fn ce_all_caps_maxwell_and_pascal_match_stock_580_recordings() {
     assert_eq!(params[0x80], 0x3f);
     assert_eq!(u16::from_le_bytes([params[8], params[9]]), 0x03f0);
     assert_eq!(u16::from_le_bytes([params[10], params[11]]), 0x03f0);
+
+    // GP100 PCIe (Tesla P100-PCIE-16GB, no NVLink, #286 live 580.178.04 recording):
+    // CE0=0x0364, CE1=0x0368, CE2=0x0361, present=0x07, no BL_SIZE_GT_64K (0x80) bit.
+    let mut p100_pcie_regs = [0x0fu32; 11];
+    p100_pcie_regs[0] = 0;
+    p100_pcie_regs[1] = 1;
+    p100_pcie_regs[2] = 2;
+    p100_pcie_regs[9] = 0;
+    p100_pcie_regs[10] = 0;
+    let p100_pcie = CeMapping::from_registers_for_arch([0x130, 0, 0xa1], &p100_pcie_regs).unwrap();
+    assert_eq!(
+        ce_all_caps_for_arch([0x130, 0, 0xa1], 0, &p100_pcie, &mut params),
+        status::OK
+    );
+    assert_eq!(params[0x80], 0x07);
+    assert_eq!(u16::from_le_bytes([params[0], params[1]]), 0x0364);
+    assert_eq!(u16::from_le_bytes([params[2], params[3]]), 0x0368);
+    assert_eq!(u16::from_le_bytes([params[4], params[5]]), 0x0361);
+    assert_eq!(u16::from_le_bytes([params[6], params[7]]), 0x0000);
 }
 
 #[test]

@@ -3743,21 +3743,40 @@ pub fn ce_all_caps_for_arch(
                 if (present >> lce) & 1 == 0 {
                     continue;
                 }
-                let cap: u16 = match lce {
-                    0 | 1 => {
-                        if mapping.grce_shared(lce) {
-                            0x01e3
-                        } else {
-                            0x01e1
+                let cap: u16 = if arch[1] == 0 && active_nvlink_mask == 0 {
+                    // GP100 PCIe (verified on 2x Tesla P100-PCIE-16GB stock 580.178.04, #286; ported
+                    // from master): CE0=0x0364 (SYSMEM_READ), CE1=0x0368 (SYSMEM_WRITE),
+                    // CE2=0x0361 (GRCE), no BL_SIZE_GT_64K (0x80) bit. libcuda pairs the graphics
+                    // channel with the GRCE, which PTOP puts on the graphics runlist (LCE 2).
+                    match lce {
+                        0 => 0x0364,
+                        1 => 0x0368,
+                        2 => {
+                            if mapping.grce_shared(2) {
+                                0x0363
+                            } else {
+                                0x0361
+                            }
                         }
+                        _ => 0x0360,
                     }
-                    2 => 0x03e4,
-                    3 => 0x03e8,
-                    _ => {
-                        if active_nvlink_mask != 0 {
-                            0x03f0
-                        } else {
-                            0x03e0
+                } else {
+                    match lce {
+                        0 | 1 => {
+                            if mapping.grce_shared(lce) {
+                                0x01e3
+                            } else {
+                                0x01e1
+                            }
+                        }
+                        2 => 0x03e4,
+                        3 => 0x03e8,
+                        _ => {
+                            if active_nvlink_mask != 0 {
+                                0x03f0
+                            } else {
+                                0x03e0
+                            }
                         }
                     }
                 };
