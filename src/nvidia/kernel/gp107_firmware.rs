@@ -1852,10 +1852,10 @@ fn verify_context_reuse(
     if aperture.read(output)? != 0 {
         return Err(-5);
     }
-    // C1C0 on compute subchannel 1. Set the object, write one pitched DMA
+    // C1C0 (C0C0 on GP100) on compute subchannel 1. Set the object, write one pitched DMA
     // line from inline data, then wait for the engine to go idle.
     let push = [
-        0x2001_2000, 0xc1c0, 0x2001_2040, 0,
+        0x2001_2000, crate::gp107_gr::compute_class(), 0x2001_2040, 0,
         0x2005_2060, 4, 1, 0, (GRAPHICS_VA + OUTPUT_OFFSET) as u32, 4,
         0x2002_206c, 0x11, MARKER, 0x2001_2044, 0,
     ];

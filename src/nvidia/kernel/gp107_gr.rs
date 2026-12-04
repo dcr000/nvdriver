@@ -108,32 +108,27 @@ impl NonContextInit {
 // GP102 = ctxgp102.c:98-125 + gp102.c:123-125 (Linux v6.8): the GP104 numbers, and the one chip here
 // with the r408840 hook (ctxgp102.c:32-37), which gf100_grctx_generate_main runs right after r419a3c
 // (ctxgf100.c:1423-1426).
-#[derive(Clone, Copy)]
-struct ChipGr {
-    gpc_nr: u32,      // func->gpc_nr (max GPCs; layout stride of 0x405ba0 table)
-    tpc_nr: u32,      // func->tpc_nr (max TPCs per GPC; stride of 0x4041c4 mask)
-    ppc_nr: usize,    // func->ppc_nr (max PPCs per GPC)
-    alpha: u32,       // grctx->alpha_nr
-    alpha_max: u32,   // grctx->alpha_nr_max
-    beta: u32,        // grctx->attrib_nr
-    gfxp: u32,        // grctx->gfxp_nr
-    token_limit: u32, // grctx->bundle_token_limit
-    r408840: bool,    // grctx->r408840 present
-}
-
-const GP107_GR: ChipGr = ChipGr { gpc_nr: 2, tpc_nr: 3, ppc_nr: 1, alpha: 0x800, alpha_max: 0xc00, beta: 0x540, gfxp: 0xe94, token_limit: 0x300, r408840: false };
-const GP104_GR: ChipGr = ChipGr { gpc_nr: 6, tpc_nr: 5, ppc_nr: 3, alpha: 0x800, alpha_max: 0xc00, beta: 0x320, gfxp: 0xba8, token_limit: 0x900, r408840: false };
-const GP102_GR: ChipGr = ChipGr { r408840: true, ..GP104_GR };
+use nv_rs_core::gpu::pascal_grctx::{ChipGr, GP100_GR, GP102_GR, GP104_GR, GP107_GR};
 
 fn chip_gr() -> ChipGr {
-    match crate::gp107_firmware::chip_dir() { 2 => GP102_GR, 4 | 6 => GP104_GR, _ => GP107_GR }
+    match crate::gp107_firmware::chip_dir() { 0 => GP100_GR, 2 => GP102_GR, 4 | 6 => GP104_GR, _ => GP107_GR }
+}
+
+/// Classes the sw_method_init records may address: FERMI_TWOD_A plus the chip's 3D and compute
+/// classes (GP100: PASCAL_A 0xc097 / PASCAL_COMPUTE_A 0xc0c0; GP10x: PASCAL_B 0xc197 / PASCAL_COMPUTE_B 0xc1c0).
+fn method_class_allowed(class: u16) -> bool {
+    chip_gr().method_class_allowed(class)
+}
+
+/// The compute class the context self-test binds (PASCAL_COMPUTE_A on GP100, PASCAL_COMPUTE_B on GP10x).
+pub(crate) fn compute_class() -> u32 {
+    chip_gr().compute_class()
 }
 
 const MAX_GPCS: usize = 6;
 const MAX_PPCS: usize = 3;
 const MAX_TPCS_PER_GPC: u32 = 5;
 const MAX_TPCS: usize = MAX_GPCS * MAX_TPCS_PER_GPC as usize;
-const ATTR_RECORD_BYTES: u32 = 32;
 pub(crate) const BUNDLE_BYTES: u32 = 0x3000;
 pub(crate) const PAGEPOOL_BYTES: u32 = 0x20000;
 /// Bundle + pagepool + attribute buffer, measured: GP107 0x162000; 10-TPC GP106 0x22ac00; 15-TPC GP104
@@ -175,7 +170,7 @@ impl GoldenInit {
             if method_rows.is_empty() || method_rows.len() > 4096 || !remainder.is_empty()
                 || method_rows.iter().any(|record| {
                     let address = word(&record[..4]);
-                    address & 0xf000_0000 != 0 || !matches!(address as u16, 0x902d | 0xc197 | 0xc1c0)
+                    address & 0xf000_0000 != 0 || !method_class_allowed(address as u16)
                 })
             {
                 return Err(-22);
@@ -471,17 +466,18 @@ impl Topology {
             let value = guard.read(register)?;
             guard.write(register, (value & !0xf) | u32::from(self.rops & 0xf))?;
         }
-        guard.write(0x4181d0, pes)?;
+        if !chip_gr().gp100 {
+            guard.write(0x4181d0, pes)?;
+        }
         unsafe { nv_rs_bringup_note(guard.pci_token(), 0x4c47_006d, u32::from(self.gpcs) | total << 8) };
         Ok(())
     }
 
-    /// gp102_grctx_generate_attrib_cb_size
+    /// gp102_grctx_generate_attrib_cb_size; gp100_grctx_generate_attrib_cb_size (attrib_nr_max,
+    /// rounded with `+ 128) & ~127`).
     fn attr_bytes(&self) -> u32 {
         let c = chip_gr();
-        let size = c.alpha_max * u32::from(self.tpc_total)
-            + u32::from(self.gpcs) * c.gfxp * c.ppc_nr as u32 * u32::from(self.ppc_tpc_max);
-        (size * ATTR_RECORD_BYTES).next_multiple_of(128)
+        c.attr_cb_bytes(u32::from(self.tpc_total), u32::from(self.gpcs), u32::from(self.ppc_tpc_max))
     }
 
     /// pagepool + bundle (gm107) + attrib_cb (gp100) + attrib (gp102) + unkn (gk104).
@@ -523,9 +519,14 @@ impl Topology {
                     continue;
                 }
                 let o = gpc_register(gpc, 0x3000 + ppc as u32 * 0x200);
-                let p = gpc_register(gpc, 0xc44 + ppc as u32 * 4);
-                guard.write(o + 0xc0, gs)?;
-                guard.write(p, bs)?;
+                if c.gp100 {
+                    // gp100_grctx_generate_attrib
+                    guard.write(o + 0xc0, bs)?;
+                } else {
+                    let p = gpc_register(gpc, 0xc44 + ppc as u32 * 4);
+                    guard.write(o + 0xc0, gs)?;
+                    guard.write(p, bs)?;
+                }
                 guard.write(o + 0xf4, bo)?;
                 guard.write(o + 0xf0, bs)?;
                 bo += gs;
@@ -535,8 +536,13 @@ impl Topology {
                 guard.write(0x418ea0 + slot * 4, bs)?;
             }
         }
-        guard.write(0x4181e4, 0x100)?;
-        guard.write(0x41befc, 0x100)?;
+        if c.gp100 {
+            guard.write(0x418eec, 0)?;
+            guard.write(0x41befc, 0)?;
+        } else {
+            guard.write(0x4181e4, 0x100)?;
+            guard.write(0x41befc, 0x100)?;
+        }
         for (register, bits) in [
             (0x418c6c, 1), (0x41980c, 0x10), (0x41be08, 4), (0x4064c0, 0x8000_0000),
             (0x405800, 0x0800_0000), (0x419c00, 8),
@@ -663,6 +669,11 @@ impl Topology {
                 guard.write(gpc_register(gpc, 0x448c + tpc * 0x800), 0xc000_0000)?;
             }
         }
+        if chip_gr().gp100 {
+            // gp100_gr_init_419c9c
+            set_bits(guard, 0x419c9c, 0x0001_0000)?;
+            set_bits(guard, 0x419c9c, 0x0002_0000)?;
+        }
         // gk104 init_ppc_exceptions: every present PPC
         for gpc in 0..self.gpcs as usize {
             for ppc in 0..chip_gr().ppc_nr {
@@ -701,3 +712,4 @@ impl Topology {
         Ok(())
     }
 }
+
