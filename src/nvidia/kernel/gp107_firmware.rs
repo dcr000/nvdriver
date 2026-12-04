@@ -65,11 +65,19 @@ impl Drop for ImageBuffer {
 
 /// Linux-firmware directory of the Pascal chip being brought up
 /// (GP102 = nvidia/gp102, GP104 = nvidia/gp104, GP106 = nvidia/gp106, GP107 = nvidia/gp107; same file names).
+/// GP100 = nvidia/gp100 has a different set: the gm200-style ACR (acr/bl, acr/ucode_load,
+/// acr/ucode_unload, no acr/unload_bl), no sec2/ and no nvdec/ (linux-firmware WHENCE).
 static CHIP_DIR: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(7);
 
 pub(crate) fn set_chip_dir(id: nv_rs_core::gpu::legacy_hal::chip::ChipId) {
     use nv_rs_core::gpu::legacy_hal::chip::ChipId;
-    let dir = match id { ChipId::Gp102 => 2, ChipId::Gp104 => 4, ChipId::Gp106 => 6, _ => 7 };
+    let dir = match id {
+        ChipId::Gp100 => 0,
+        ChipId::Gp102 => 2,
+        ChipId::Gp104 => 4,
+        ChipId::Gp106 => 6,
+        _ => 7,
+    };
     CHIP_DIR.store(dir, core::sync::atomic::Ordering::Relaxed);
 }
 
@@ -77,9 +85,16 @@ pub(crate) fn chip_dir() -> u32 {
     CHIP_DIR.load(core::sync::atomic::Ordering::Relaxed)
 }
 
+/// GP100: secure boot runs the gm200 ACR on the PMU (Nouveau nv130_chipset: gm200_acr, gm200_pmu,
+/// no SEC2), and the ACR itself loads FECS/GPCCS.
+pub(crate) fn is_gm200_acr() -> bool {
+    chip_dir() == 0
+}
+
 macro_rules! gp107_file {
     ($name:literal) => {
         match crate::gp107_firmware::chip_dir() {
+            0 => concat!("nvidia/gp100/", $name, ".bin\0").as_bytes(),
             2 => concat!("nvidia/gp102/", $name, ".bin\0").as_bytes(),
             4 => concat!("nvidia/gp104/", $name, ".bin\0").as_bytes(),
             6 => concat!("nvidia/gp106/", $name, ".bin\0").as_bytes(),
@@ -241,6 +256,66 @@ pub(crate) unsafe fn prepare(
         let unload_boot = FirmwareBytes::request(pci, gp107_file!("acr/unload_bl"))?;
         AcrFirmware::parse(unload.bytes(), unload_boot.bytes()).map_err(|_| -22)?;
         Ok(PreparedFirmware { load_ucode: ucode, load_boot: boot, shadow, load, unload, unload_boot })
+    }
+}
+
+/// Bring-up notes of the GP100 (gm200-style ACR on the PMU) path.
+pub(crate) mod gm200_note {
+    /// PMU debug fuse word (PMU + 0xc08); bit 20 selects the debug ACR signature.
+    pub const PMU_DEBUG: u32 = 0x4c47_0300;
+    /// The firmware request or parse step that failed (see `prepare_gm200`), then the errno.
+    pub const PREPARE_STEP: u32 = 0x4c47_0301;
+    pub const PREPARE_ERROR: u32 = 0x4c47_0302;
+}
+
+/// Reads the PMU debug fuse without touching the PMU. The PMU must already be out of reset in
+/// NV_PMC_ENABLE (bit 13, Nouveau gk104_mc_reset); a warm card that NVIDIA's driver released has it set.
+pub(crate) unsafe fn gm200_pmu_debug_fuse(guard: &mut LockedGpuRegisters) -> Result<bool, i32> {
+    let pci = guard.pci_token();
+    let enabled = guard.read(PMC_ENABLE)?;
+    if enabled & PMC_ENABLE_PMU == 0 {
+        unsafe { nv_rs_bringup_note(pci, gm200_note::PMU_DEBUG, enabled) };
+        return Err(-19);
+    }
+    let fuse = guard.read(PMU + 0xc08)?;
+    unsafe { nv_rs_bringup_note(pci, gm200_note::PMU_DEBUG, fuse) };
+    if fuse == u32::MAX || fuse & 0xfff0_0000 == 0xbad0_0000 {
+        return Err(-5);
+    }
+    Ok(fuse & 0x0010_0000 != 0)
+}
+
+/// GP100 firmware preparation: FECS/GPCCS and the gm200 ACR load/unload pair from nvidia/gp100
+/// (Nouveau gm200_acr_load: acr/bl + acr/ucode_load, acr/bl + acr/ucode_unload; gm200_gr_load).
+/// No SEC2 image and no separate unload boot loader exist for this chip.
+#[inline(never)]
+pub(crate) unsafe fn prepare_gm200(
+    pci: *mut c_void,
+    wpr_address: u64,
+    debug_device: bool,
+) -> Result<PreparedFirmware, i32> {
+    let step = |step: u32, error: i32| {
+        unsafe {
+            nv_rs_bringup_note(pci, gm200_note::PREPARE_STEP, step);
+            nv_rs_bringup_note(pci, gm200_note::PREPARE_ERROR, error as u32);
+        }
+        error
+    };
+    unsafe {
+        let fecs = Graphics::request(pci, [
+            gp107_file!("gr/fecs_bl"), gp107_file!("gr/fecs_inst"),
+            gp107_file!("gr/fecs_data"), gp107_file!("gr/fecs_sig"),
+        ]).map_err(|e| step(1, e))?;
+        let gpccs = Graphics::request(pci, [
+            gp107_file!("gr/gpccs_bl"), gp107_file!("gr/gpccs_inst"),
+            gp107_file!("gr/gpccs_data"), gp107_file!("gr/gpccs_sig"),
+        ]).map_err(|e| step(2, e))?;
+        let boot = FirmwareBytes::request(pci, gp107_file!("acr/bl")).map_err(|e| step(3, e))?;
+        let ucode = FirmwareBytes::request(pci, gp107_file!("acr/ucode_load")).map_err(|e| step(4, e))?;
+        let unload = FirmwareBytes::request(pci, gp107_file!("acr/ucode_unload")).map_err(|e| step(5, e))?;
+        let unload_boot = FirmwareBytes::request(pci, gp107_file!("acr/bl")).map_err(|e| step(6, e))?;
+        let _ = (fecs, gpccs, boot, ucode, unload, unload_boot, wpr_address, debug_device);
+        Err(step(7, -95))
     }
 }
 
@@ -549,6 +624,8 @@ fn check_image(aperture: &mut Aperture<'_>, address: u64, bytes: &[u8]) -> Resul
 const PMU: u32 = 0x10_a000;
 const PMC_ENABLE: u32 = 0x200;
 const PMC_ENABLE_FIFO: u32 = 1 << 8;
+/// NV_PMC_ENABLE bit of the PMU (Nouveau gk104_mc_reset, used by gp100_mc).
+const PMC_ENABLE_PMU: u32 = 1 << 13;
 const FECS: u32 = 0x40_9000;
 const GPCCS: u32 = 0x41_a000;
 
