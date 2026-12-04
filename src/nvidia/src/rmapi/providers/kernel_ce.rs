@@ -50,6 +50,10 @@ pub const REGISTERS: [u32; PCE_COUNT + GRCE_COUNT] = [
     0x10_4060, 0x10_4034, 0x10_4038,
 ];
 const GRCE_SHARED: u32 = 1 << 30;
+/// Logical copy engines a GP100 PCIe board exposes without active NVLink: async CE0/CE1 and the
+/// GRCE CE2 (stock 580.178.04 CE_GET_ALL_CAPS present = 0x07). PTOP also lists LCE 3..5, but they
+/// have no physical copy engine behind them on this board: a channel there never completes.
+pub const GP100_PCIE_PRESENT: u32 = 0x07;
 const PCE_ASSIGNED_LCE_NONE: u32 = 0xf;
 /// Size of 0x20800170 `NV2080_CTRL_GPU_GET_ENGINES_V2_PARAMS`: a count and 84 types.
 pub const ENGINES_BYTES: usize = 340;
@@ -117,10 +121,13 @@ impl CeMapping {
                 let mask = if arch[1] == 6 { 0x05 } else { 0x07 };
                 Some(Self::from_present_mask(mask, 0))
             }
-            // Pascal: GP100/GP102/GP104/GP106 default to 2 shared GRCEs + 2 async CEs (0x0f);
-            // GP107/GP108 expose GRCE0 + async CE2 (0x05).
+            // Pascal: GP100 PCIe exposes async CE0/CE1 + GRCE CE2 (present 0x07, stock 580.178.04
+            // on Tesla P100-PCIE-16GB, #286); GP102/GP104/GP106 default to 2 shared GRCEs + 2 async
+            // CEs (0x0f); GP107/GP108 expose GRCE0 + async CE2 (0x05).
             0x130 => {
-                if arch[1] >= 7 {
+                if arch[1] == 0 {
+                    Some(Self::from_present_mask(GP100_PCIE_PRESENT, 0))
+                } else if arch[1] >= 7 {
                     Some(Self::from_present_mask(0x05, 0x01))
                 } else {
                     Some(Self::from_present_mask(0x0f, 0x03))

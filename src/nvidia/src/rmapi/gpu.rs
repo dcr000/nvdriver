@@ -2773,6 +2773,17 @@ impl GpuFacts {
             return Some(Stage::Constructed);
         }
         let fuse = self.display_fuse?;
+        let arch = self.arch();
+        if arch[0] == 0x130 && arch[1] == 0 && self.active_nvlink_mask == 0 {
+            // GP100 PCIe: only CE0..CE2 exist for clients (stock present 0x07); LCE 3..5 are
+            // stubbed in the class database and the engine list whatever the PCE words said.
+            let mapping = match self.ce {
+                CeState::Loaded(mapping) => mapping,
+                _ => CeMapping::default_for_arch(arch)?,
+            };
+            let absent = !kernel_ce::GP100_PCIE_PRESENT & ((1 << kernel_ce::LCE_COUNT) - 1);
+            return Some(Stage::Loaded(fuse, mapping.stubbed() | absent));
+        }
         Some(match self.ce {
             CeState::Loaded(mapping) => kernel_ce::stage(fuse, &mapping),
             // With the mapping unknown the class list is taken as unaffected, which holds
@@ -3734,10 +3745,21 @@ pub fn ce_all_caps_for_arch(
             } else {
                 3
             };
-            let max_mask: u32 = (1u32 << max_lce) - 1;
+            let gp100_pcie = arch[1] == 0 && active_nvlink_mask == 0;
+            let max_mask: u32 = if gp100_pcie {
+                kernel_ce::GP100_PCIE_PRESENT
+            } else {
+                (1u32 << max_lce) - 1
+            };
             let mut present = (!mapping.stubbed()) & max_mask;
             if present == 0 {
-                present = if arch[1] >= 7 { 0x05 } else { 0x0f };
+                present = if gp100_pcie {
+                    kernel_ce::GP100_PCIE_PRESENT
+                } else if arch[1] >= 7 {
+                    0x05
+                } else {
+                    0x0f
+                };
             }
             for lce in 0..max_lce {
                 if (present >> lce) & 1 == 0 {

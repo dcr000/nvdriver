@@ -1752,7 +1752,37 @@ fn gr_runlists(guard: &mut LockedGpuRegisters) -> Result<(u32, u32, [u8; 6]), i3
             instance = 0;
         }
     }
+    if is_gm200_acr() {
+        gp100_hide_absent_copies(guard, &mut copies)?;
+    }
     Ok((graphics.ok_or(-19)?, runlists, copies))
+}
+
+/// GP100 PCIe: PTOP lists LCE 0..5, but only the engines the PCE crossbar feeds exist for clients
+/// (stock: CE0, CE1 and the GRCE CE2). A channel on LCE 3 never completes its first method, so the
+/// runtime hands out only present copy engines. Notes: 0x4c470340 present mask, 0x4c470341 the
+/// runlists of LCE 0..3 and 0x4c470342 of LCE 4..5 (one byte each, 0xff = not handed out).
+fn gp100_hide_absent_copies(guard: &mut LockedGpuRegisters, copies: &mut [u8; 6]) -> Result<(), i32> {
+    use nv_rs_core::rmapi::providers::kernel_ce::{self, CeMapping};
+    let mut words = [0u32; kernel_ce::REGISTERS.len()];
+    for (word, register) in words.iter_mut().zip(kernel_ce::REGISTERS) {
+        *word = guard.read(register)?;
+    }
+    let present = CeMapping::from_registers_for_arch([0x130, 0, 0], &words)
+        .map_or(kernel_ce::GP100_PCIE_PRESENT, |mapping| !mapping.stubbed())
+        & kernel_ce::GP100_PCIE_PRESENT;
+    for (index, runlist) in copies.iter_mut().enumerate() {
+        if (present >> index) & 1 == 0 {
+            *runlist = u8::MAX;
+        }
+    }
+    let pci = guard.pci_token();
+    unsafe {
+        nv_rs_bringup_note(pci, 0x4c47_0340, present);
+        nv_rs_bringup_note(pci, 0x4c47_0341, u32::from_le_bytes([copies[0], copies[1], copies[2], copies[3]]));
+        nv_rs_bringup_note(pci, 0x4c47_0342, u32::from(copies[4]) | u32::from(copies[5]) << 8);
+    }
+    Ok(())
 }
 
 /// GP107 uses the gf100 FECS reset sequence under the GR front-end power

@@ -1548,14 +1548,41 @@ fn ce_all_caps_maxwell_and_pascal_match_stock_580_recordings() {
     assert_eq!(u16::from_le_bytes([params[4], params[5]]), 0x03e4);
     assert_eq!(u16::from_le_bytes([params[6], params[7]]), 0x03e8);
 
-    // GP100 default fallback stubs CE4/CE5: even with active_nvlink_mask != 0,
-    // CE_GET_ALL_CAPS must not advertise unallocatable stubbed engines.
+    // GP100 default fallback is the PCIe board (CE0/CE1 async + GRCE CE2, present 0x07) and stubs
+    // CE3..CE5: even with active_nvlink_mask != 0, CE_GET_ALL_CAPS must not advertise
+    // unallocatable stubbed engines.
     let p100_default = CeMapping::from_registers_for_arch([0x130, 0, 0xa1], &bad).unwrap();
     assert_eq!(
         ce_all_caps_for_arch([0x130, 0, 0xa1], 0x0f, &p100_default, &mut params),
         status::OK
     );
-    assert_eq!(params[0x80], 0x0f);
+    assert_eq!(params[0x80], 0x07);
+    assert_eq!(u16::from_le_bytes([params[6], params[7]]), 0x0000);
+    // Without NVLink the default gives the stock PCIe answer.
+    assert_eq!(
+        ce_all_caps_for_arch([0x130, 0, 0xa1], 0, &p100_default, &mut params),
+        status::OK
+    );
+    assert_eq!(params[0x80], 0x07);
+    assert_eq!(u16::from_le_bytes([params[0], params[1]]), 0x0364);
+    assert_eq!(u16::from_le_bytes([params[2], params[3]]), 0x0368);
+    assert_eq!(u16::from_le_bytes([params[4], params[5]]), 0x0361);
+    assert_eq!(u16::from_le_bytes([params[6], params[7]]), 0x0000);
+    // A PCE word naming LCE 3 does not expose CE3 on a PCIe board.
+    let mut p100_lce3_regs = [0x0fu32; 11];
+    p100_lce3_regs[0] = 0;
+    p100_lce3_regs[1] = 1;
+    p100_lce3_regs[2] = 2;
+    p100_lce3_regs[3] = 3;
+    p100_lce3_regs[9] = 0;
+    p100_lce3_regs[10] = 0;
+    let p100_lce3 = CeMapping::from_registers_for_arch([0x130, 0, 0xa1], &p100_lce3_regs).unwrap();
+    assert_eq!(
+        ce_all_caps_for_arch([0x130, 0, 0xa1], 0, &p100_lce3, &mut params),
+        status::OK
+    );
+    assert_eq!(params[0x80], 0x07);
+    assert_eq!(u16::from_le_bytes([params[6], params[7]]), 0x0000);
     assert_eq!(u16::from_le_bytes([params[8], params[9]]), 0x0000);
     assert_eq!(u16::from_le_bytes([params[10], params[11]]), 0x0000);
 

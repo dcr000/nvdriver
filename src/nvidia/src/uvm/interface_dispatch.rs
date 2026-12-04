@@ -1084,6 +1084,24 @@ impl UvmInterfaceRegistry {
             Ok(g) => *g,
             Err(st) => return st,
         };
+        if g.family == ArchFamily::Pascal && g.gpu_arch == 0x130 && g.gpu_implementation == 0 {
+            // GP100 PCIe: the stock CE_GET_ALL_CAPS answer (CE0 0x0364 SYSMEM_READ, CE1 0x0368
+            // SYSMEM_WRITE, CE2 0x0361 GRCE, present 0x07); nothing for LCE 3..5.
+            let common = ce_cap_bits::SUPPORTED | ce_cap_bits::SYSMEM | ce_cap_bits::P2P;
+            for (idx, slot) in caps.copy_engine_caps.iter_mut().enumerate() {
+                let flags = match idx {
+                    0 => common | ce_cap_bits::SYSMEM_READ,
+                    1 => common | ce_cap_bits::SYSMEM_WRITE,
+                    2 => common | ce_cap_bits::GRCE,
+                    _ => 0,
+                };
+                *slot = UvmGpuCopyEngineCaps {
+                    flags,
+                    ce_pce_mask: if flags != 0 { 1u32 << idx } else { 0 },
+                };
+            }
+            return NvStatus::OK;
+        }
         let num_ces = match g.family {
             ArchFamily::Maxwell1 | ArchFamily::Maxwell2 => 3,
             ArchFamily::Pascal => 6,
@@ -2613,6 +2631,32 @@ mod tests {
         assert_eq!(reg.query_caps(d0), Err(NV_ERR_INVALID_OBJECT_HANDLE));
         reg.deregister_uvm_ops();
         assert!(!reg.uvm_callbacks_registered());
+    }
+
+    #[test]
+    fn gp100_copy_engine_caps_match_stock_pcie_answer() {
+        let mut reg = UvmInterfaceRegistry::new(false, false);
+        let mut gp100 = UvmGpuDescriptor::tesla_v100_32gb([0x31u8; 16]);
+        gp100.family = ArchFamily::Pascal;
+        gp100.gpu_arch = 0x130;
+        gp100.gpu_implementation = 0x0;
+        reg.add_probed_gpu(gp100).unwrap();
+        let (sess, _) = reg.session_create().unwrap();
+        let dev = reg.device_create(sess, &gp100.uuid).unwrap();
+        let caps = reg.query_copy_engines_caps(dev).unwrap();
+        let common = ce_cap_bits::SUPPORTED | ce_cap_bits::SYSMEM | ce_cap_bits::P2P;
+        assert_eq!(
+            caps.copy_engine_caps[0].flags,
+            common | ce_cap_bits::SYSMEM_READ
+        );
+        assert_eq!(
+            caps.copy_engine_caps[1].flags,
+            common | ce_cap_bits::SYSMEM_WRITE
+        );
+        assert_eq!(caps.copy_engine_caps[2].flags, common | ce_cap_bits::GRCE);
+        for cap in &caps.copy_engine_caps[3..] {
+            assert_eq!((cap.flags, cap.ce_pce_mask), (0, 0));
+        }
     }
 
     #[test]
