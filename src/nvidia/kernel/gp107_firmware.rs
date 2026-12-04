@@ -270,6 +270,8 @@ pub(crate) mod gm200_note {
     /// The firmware request or parse step that failed (see `prepare_gm200`), then the errno.
     pub const PREPARE_STEP: u32 = 0x4c47_0301;
     pub const PREPARE_ERROR: u32 = 0x4c47_0302;
+    /// The VBIOS left the video protected region locked; there is no GP100 scrubber, so first open stops.
+    pub const VPR_LOCKED: u32 = 0x4c47_0303;
     /// Highest PMU ACR-load stage reached: 1 PMU reset, 2 instance bound, 3 boot loader staged,
     /// 4 HS ACR halted with MAILBOX0 0, 5 WPR1 matches the requested region.
     pub const LOAD_STAGE: u32 = 0x4c47_0310;
@@ -1039,6 +1041,11 @@ pub(crate) unsafe fn scrub_protected_video(lease: &GpuLease) -> Result<(), i32> 
     let required = scrub::scrub_required(&mut io);
     if !required.map_err(|_| io.error)? {
         return Ok(());
+    }
+    if is_gm200_acr() {
+        // Nouveau's gp100_fb has no VPR scrub and linux-firmware ships no nvidia/gp100/nvdec/scrubber.
+        unsafe { nv_rs_bringup_note(pci, gm200_note::VPR_LOCKED, 1) };
+        return Err(-16);
     }
     drop(guard);
     let blob = unsafe { FirmwareBytes::request(pci, gp107_file!("nvdec/scrubber"))? };

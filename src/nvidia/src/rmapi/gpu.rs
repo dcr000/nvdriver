@@ -5178,8 +5178,13 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
                 .gpus
                 .facts_mut(device.gpu_id)
                 .is_some_and(|facts| facts.arch()[0] == 0x130 && facts.arch()[1] == 0);
-        let compute_class = if gp100 { channel::CLASS_GP100_COMPUTE } else { channel::CLASS_GP107_COMPUTE };
-        let pascal_class = object.class == compute_class || object.class == channel::CLASS_GP107_COPY;
+        let compute_class = if gp100 {
+            channel::CLASS_GP100_COMPUTE
+        } else {
+            channel::CLASS_GP107_COMPUTE
+        };
+        let pascal_class =
+            object.class == compute_class || object.class == channel::CLASS_GP107_COPY;
         if gp107 && !pascal_class {
             return status::NOT_SUPPORTED;
         }

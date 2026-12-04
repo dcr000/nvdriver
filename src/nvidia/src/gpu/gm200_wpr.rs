@@ -191,19 +191,35 @@ pub fn inspect(input: GraphicsFirmware<'_>, id: u32) -> Result<LsImage, Error> {
     let data = word(input.bootloader, 16)? as usize;
     // struct nvfw_bl_desc: start_tag at 0, code_size at 12.
     let start_tag = word(input.bootloader, header)?;
-    let code_size = word(input.bootloader, header.checked_add(12).ok_or(Error::Firmware)?)?;
+    let code_size = word(
+        input.bootloader,
+        header.checked_add(12).ok_or(Error::Firmware)?,
+    )?;
     let bootloader_size = align(code_size, 256)?;
     // memcpy(img.data, bldata, bootloader_size): the bytes must exist in the file.
     if bootloader_size == 0
-        || data.checked_add(bootloader_size as usize).ok_or(Error::Firmware)? > input.bootloader.len()
+        || data
+            .checked_add(bootloader_size as usize)
+            .ok_or(Error::Firmware)?
+            > input.bootloader.len()
     {
         return Err(Error::Firmware);
     }
-    let code = align(u32::try_from(input.instructions.len()).map_err(|_| Error::Firmware)?, 256)?;
-    let data_size = align(u32::try_from(input.data.len()).map_err(|_| Error::Firmware)?, 256)?;
+    let code = align(
+        u32::try_from(input.instructions.len()).map_err(|_| Error::Firmware)?,
+        256,
+    )?;
+    let data_size = align(
+        u32::try_from(input.data.len()).map_err(|_| Error::Firmware)?,
+        256,
+    )?;
     let app_size = code.checked_add(data_size).ok_or(Error::Firmware)?;
-    let image_size = bootloader_size.checked_add(app_size).ok_or(Error::Firmware)?;
-    let ucode_size = align(code, 256)?.checked_add(bootloader_size).ok_or(Error::Firmware)?;
+    let image_size = bootloader_size
+        .checked_add(app_size)
+        .ok_or(Error::Firmware)?;
+    let ucode_size = align(code, 256)?
+        .checked_add(bootloader_size)
+        .ok_or(Error::Firmware)?;
     Ok(LsImage {
         bootloader_size,
         bootloader_imem_offset: start_tag.checked_mul(256).ok_or(Error::Firmware)?,
@@ -222,7 +238,12 @@ pub fn inspect(input: GraphicsFirmware<'_>, id: u32) -> Result<LsImage, Error> {
 /// Returns both placements and the unaligned WPR size.
 pub fn layout(fecs: &LsImage, gpccs: &LsImage) -> Result<([Placement; 2], u32), Error> {
     let mut wpr = MAX_LSF * WPR_HEADER_BYTES;
-    let mut out = [Placement { lsb: 0, image: 0, bld: 0, bld_size: 0 }; 2];
+    let mut out = [Placement {
+        lsb: 0,
+        image: 0,
+        bld: 0,
+        bld_size: 0,
+    }; 2];
     for (slot, image) in out.iter_mut().zip([fecs, gpccs]) {
         wpr = align(wpr, 256)?;
         slot.lsb = wpr;
@@ -258,13 +279,20 @@ fn write_falcon(
     // struct wpr_header: falcon_id, lsb_offset, bootstrap_owner = PMU, lazy_bootstrap = 0
     // (no LS RTOS on this chip), status = COPY.
     let header = index * WPR_HEADER_BYTES as usize;
-    for (field, value) in [id, place.lsb, FALCON_PMU, 0, STATUS_COPY].into_iter().enumerate() {
+    for (field, value) in [id, place.lsb, FALCON_PMU, 0, STATUS_COPY]
+        .into_iter()
+        .enumerate()
+    {
         put(output, header + field * 4, value)?;
     }
     // struct lsb_header: the signature file verbatim, then the tail.
     let lsb = place.lsb as usize;
     copy(output, lsb, input.signature)?;
-    let flags = if id == FALCON_GPCCS { LSF_FORCE_PRIV_LOAD } else { 0 };
+    let flags = if id == FALCON_GPCCS {
+        LSF_FORCE_PRIV_LOAD
+    } else {
+        0
+    };
     for (offset, value) in [
         (tail::UCODE_OFF, place.image),
         (tail::UCODE_SIZE, image.ucode_size),
@@ -284,9 +312,17 @@ fn write_falcon(
     // The image: boot loader, then inst at app_start, then data at app_start + data_offset.
     let base = place.image as usize;
     let source = image.bootloader_source;
-    copy(output, base, &input.bootloader[source..source + image.bootloader_size as usize])?;
+    copy(
+        output,
+        base,
+        &input.bootloader[source..source + image.bootloader_size as usize],
+    )?;
     copy(output, base + image.app_start as usize, input.instructions)?;
-    copy(output, base + (image.app_start + image.data_offset) as usize, input.data)?;
+    copy(
+        output,
+        base + (image.app_start + image.data_offset) as usize,
+        input.data,
+    )?;
     // gm200_gr_acr_bld_write, then gm200_acr_wpr_patch adds the WPR start (wpr_prev = 0).
     let code = wpr_address + u64::from(place.image) + u64::from(image.app_start);
     let data = code + u64::from(image.data_offset);
@@ -318,13 +354,31 @@ pub fn compose(
     let gpccs_image = inspect(gpccs, FALCON_GPCCS)?;
     let (places, size) = layout(&fecs_image, &gpccs_image)?;
     let region = align(size, WPR_ALIGNMENT)?;
-    wpr_address.checked_add(u64::from(region)).ok_or(Error::Placement)?;
+    wpr_address
+        .checked_add(u64::from(region))
+        .ok_or(Error::Placement)?;
     let output = output.get_mut(..region as usize).ok_or(Error::Output)?;
     for byte in output.iter_mut() {
         *byte = core::hint::black_box(0);
     }
-    write_falcon(fecs, &fecs_image, &places[0], FALCON_FECS, 0, wpr_address, output)?;
-    write_falcon(gpccs, &gpccs_image, &places[1], FALCON_GPCCS, 1, wpr_address, output)?;
+    write_falcon(
+        fecs,
+        &fecs_image,
+        &places[0],
+        FALCON_FECS,
+        0,
+        wpr_address,
+        output,
+    )?;
+    write_falcon(
+        gpccs,
+        &gpccs_image,
+        &places[1],
+        FALCON_GPCCS,
+        1,
+        wpr_address,
+        output,
+    )?;
     // Finalise WPR: nvkm_wo32(acr->wpr, offset, WPR_HEADER_V0_FALCON_ID_INVALID).
     put(output, 2 * WPR_HEADER_BYTES as usize, FALCON_ID_INVALID)?;
     Ok(region)
@@ -340,7 +394,14 @@ mod tests {
     /// A bl file: nvfw_bin_hdr (header at 0x18, data at 0x40), nvfw_bl_desc, code bytes.
     fn bootloader(start_tag: u32, code_size: u32) -> Vec<u8> {
         let mut file = vec![0u8; 0x40 + 0x200];
-        for (offset, value) in [(0usize, 0x10de), (4, 1), (8, 0x240), (12, 0x18), (16, 0x40), (20, 0x200)] {
+        for (offset, value) in [
+            (0usize, 0x10de),
+            (4, 1),
+            (8, 0x240),
+            (12, 0x18),
+            (16, 0x40),
+            (20, 0x200),
+        ] {
             file[offset..offset + 4].copy_from_slice(&(value as u32).to_le_bytes());
         }
         file[0x18..0x1c].copy_from_slice(&start_tag.to_le_bytes());
@@ -383,22 +444,39 @@ mod tests {
         let (gpccs_inst, gpccs_data) = (vec![3u8; 0x30aa], vec![4u8; 0x820]);
         let (fecs_sig, gpccs_sig) = (signature(2), signature(3));
         let fecs = GraphicsFirmware {
-            bootloader: &fecs_bl, instructions: &fecs_inst, data: &fecs_data, signature: &fecs_sig,
+            bootloader: &fecs_bl,
+            instructions: &fecs_inst,
+            data: &fecs_data,
+            signature: &fecs_sig,
         };
         let gpccs = GraphicsFirmware {
-            bootloader: &gpccs_bl, instructions: &gpccs_inst, data: &gpccs_data, signature: &gpccs_sig,
+            bootloader: &gpccs_bl,
+            instructions: &gpccs_inst,
+            data: &gpccs_data,
+            signature: &gpccs_sig,
         };
         let f = inspect(fecs, FALCON_FECS).unwrap();
         assert_eq!(f.bootloader_size, 0x200);
         assert_eq!(f.bootloader_imem_offset, 0xfd00);
-        assert_eq!((f.code_size, f.data_offset, f.data_size), (0x5200, 0x5200, 0x800));
+        assert_eq!(
+            (f.code_size, f.data_offset, f.data_size),
+            (0x5200, 0x5200, 0x800)
+        );
         assert_eq!(f.image_size, 0x200 + 0x5a00);
         assert_eq!(f.ucode_size, 0x5200 + 0x200);
         assert_eq!(f.lsb_data_size, 0x800);
         let g = inspect(gpccs, FALCON_GPCCS).unwrap();
         let (places, size) = layout(&f, &g).unwrap();
         // 11 * 20 = 220 -> ALIGN 256 = 0x100; + 124 -> ALIGN 4096 = 0x1000.
-        assert_eq!(places[0], Placement { lsb: 0x100, image: 0x1000, bld: 0x6c00, bld_size: 0x100 });
+        assert_eq!(
+            places[0],
+            Placement {
+                lsb: 0x100,
+                image: 0x1000,
+                bld: 0x6c00,
+                bld_size: 0x100
+            }
+        );
         // 0x6d00 + 124 -> ALIGN 4096 = 0x7000; image 0x100 + 0x3100 + 0x900.
         assert_eq!(places[1].lsb, 0x6d00);
         assert_eq!(places[1].image, 0x7000);
@@ -458,10 +536,18 @@ mod tests {
     fn rejects_foreign_signature_and_misaligned_wpr() {
         let bl = bootloader(0, 0x100);
         let (inst, data, sig) = (vec![1u8; 0x100], vec![2u8; 0x100], signature(3));
-        let fw = GraphicsFirmware { bootloader: &bl, instructions: &inst, data: &data, signature: &sig };
+        let fw = GraphicsFirmware {
+            bootloader: &bl,
+            instructions: &inst,
+            data: &data,
+            signature: &sig,
+        };
         assert_eq!(inspect(fw, FALCON_FECS), Err(Error::Firmware));
         let short = vec![0u8; 192];
-        let v1 = GraphicsFirmware { signature: &short, ..fw };
+        let v1 = GraphicsFirmware {
+            signature: &short,
+            ..fw
+        };
         assert_eq!(inspect(v1, FALCON_GPCCS), Err(Error::Firmware));
         let mut out = vec![0u8; 0x40000];
         assert_eq!(compose(fw, fw, 0x1000, &mut out), Err(Error::Placement));

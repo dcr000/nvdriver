@@ -119,7 +119,11 @@ impl<'a> AcrFirmware<'a> {
         let dmem = segment(u32_at(load, 8)?, u32_at(load, 12)?, code.image.len())?;
         let indirect = |field| {
             let value = u32_at(code.header, field)?;
-            if code.direct { Ok(value) } else { u32_at(ucode, value as usize) }
+            if code.direct {
+                Ok(value)
+            } else {
+                u32_at(ucode, value as usize)
+            }
         };
         let signature = |offset| {
             let index = indirect(20)?;
@@ -452,8 +456,14 @@ mod tests {
         assert_eq!(
             fields,
             [
-                (0x200, 1), (0x20c, 2), (0x210, 0x03f8_0000), (0x214, 0x03f8_0400),
-                (0x218, 1), (0x21c, 0xf), (0x220, 0xc), (0x224, 0x2),
+                (0x200, 1),
+                (0x20c, 2),
+                (0x210, 0x03f8_0000),
+                (0x214, 0x03f8_0400),
+                (0x218, 1),
+                (0x21c, 0xf),
+                (0x220, 0xc),
+                (0x224, 0x2),
             ]
         );
     }
@@ -464,32 +474,60 @@ mod tests {
         use std::vec;
         // bin header (magic 0x3b1d14f0), HS header at 0x20, load header at 0x40, image at 0x100.
         let mut file = vec![0u8; 0x100 + 0x600];
-        let put = |file: &mut [u8], at: usize, v: u32| file[at..at + 4].copy_from_slice(&v.to_le_bytes());
-        for (at, v) in [(0, 0x3b1d_14f0), (4, 7), (8, 0), (12, 0x20), (16, 0x100), (20, 0x600)] {
+        let put =
+            |file: &mut [u8], at: usize, v: u32| file[at..at + 4].copy_from_slice(&v.to_le_bytes());
+        for (at, v) in [
+            (0, 0x3b1d_14f0),
+            (4, 7),
+            (8, 0),
+            (12, 0x20),
+            (16, 0x100),
+            (20, 0x600),
+        ] {
             put(&mut file, at, v);
         }
         // nvfw_hs_header: sig_dbg_offset, sig_dbg_size, sig_prod_offset, sig_prod_size,
         // patch_loc, patch_sig, hdr_offset, hdr_size.
-        for (i, v) in [0x60, 16, 0x70, 16, 0x300, 0, 0x40, 0x24].into_iter().enumerate() {
+        for (i, v) in [0x60, 16, 0x70, 16, 0x300, 0, 0x40, 0x24]
+            .into_iter()
+            .enumerate()
+        {
             put(&mut file, 0x20 + 4 * i, v);
         }
         // nvfw_hs_load_header: non_sec_code_off/size, data_dma_base/size, num_apps, apps[0], apps[1].
-        for (i, v) in [0, 0x100, 0x200, 0x400, 1, 0x100, 0x100].into_iter().enumerate() {
+        for (i, v) in [0, 0x100, 0x200, 0x400, 1, 0x100, 0x100]
+            .into_iter()
+            .enumerate()
+        {
             put(&mut file, 0x40 + 4 * i, v);
         }
         file[0x70..0x80].fill(0xa5);
         let mut boot = vec![0u8; 0x40 + 0x100];
-        for (at, v) in [(0, 0x3b1d_14f0), (12, 0x18), (16, 0x40), (20, 0x100), (0x18, 0xfd), (0x24, 0x100)] {
+        for (at, v) in [
+            (0, 0x3b1d_14f0),
+            (12, 0x18),
+            (16, 0x40),
+            (20, 0x100),
+            (0x18, 0xfd),
+            (0x24, 0x100),
+        ] {
             put(&mut boot, at, v);
         }
         let acr = AcrFirmware::parse(&file, &boot).expect("early-release container");
         assert_eq!(acr.signature_offset, 0x300);
         assert_eq!(acr.boot_address, 0xfd00);
         let mut out = vec![0u8; acr.image_size()];
-        acr.prepare_load_gm200(0x3_f800_0000, 0x40000, false, &mut out).unwrap();
+        acr.prepare_load_gm200(0x3_f800_0000, 0x40000, false, &mut out)
+            .unwrap();
         assert_eq!(&out[0x300..0x310], &[0xa5; 16]);
-        assert_eq!(u32::from_le_bytes(out[0x200 + 0x210..0x200 + 0x214].try_into().unwrap()), 0x03f8_0000);
-        assert_eq!(u32::from_le_bytes(out[0x200 + 0x224..0x200 + 0x228].try_into().unwrap()), 2);
+        assert_eq!(
+            u32::from_le_bytes(out[0x200 + 0x210..0x200 + 0x214].try_into().unwrap()),
+            0x03f8_0000
+        );
+        assert_eq!(
+            u32::from_le_bytes(out[0x200 + 0x224..0x200 + 0x228].try_into().unwrap()),
+            2
+        );
     }
 
     #[test]

@@ -30,12 +30,48 @@ pub struct ChipGr {
     pub gp100: bool,
 }
 
-pub const GP107_GR: ChipGr = ChipGr { gpc_nr: 2, tpc_nr: 3, ppc_nr: 1, alpha: 0x800, alpha_max: 0xc00, beta: 0x540, gfxp: 0xe94, token_limit: 0x300, r408840: false, gp100: false };
-pub const GP104_GR: ChipGr = ChipGr { gpc_nr: 6, tpc_nr: 5, ppc_nr: 3, alpha: 0x800, alpha_max: 0xc00, beta: 0x320, gfxp: 0xba8, token_limit: 0x900, r408840: false, gp100: false };
-pub const GP102_GR: ChipGr = ChipGr { r408840: true, ..GP104_GR };
+pub const GP107_GR: ChipGr = ChipGr {
+    gpc_nr: 2,
+    tpc_nr: 3,
+    ppc_nr: 1,
+    alpha: 0x800,
+    alpha_max: 0xc00,
+    beta: 0x540,
+    gfxp: 0xe94,
+    token_limit: 0x300,
+    r408840: false,
+    gp100: false,
+};
+pub const GP104_GR: ChipGr = ChipGr {
+    gpc_nr: 6,
+    tpc_nr: 5,
+    ppc_nr: 3,
+    alpha: 0x800,
+    alpha_max: 0xc00,
+    beta: 0x320,
+    gfxp: 0xba8,
+    token_limit: 0x900,
+    r408840: false,
+    gp100: false,
+};
+pub const GP102_GR: ChipGr = ChipGr {
+    r408840: true,
+    ..GP104_GR
+};
 /// gp100.c: gpc_nr 6, tpc_nr 5, ppc_nr 2. ctxgp100.c: bundle_token_limit 0x1080, attrib_nr_max 0x660,
 /// attrib_nr 0x440, alpha_nr_max 0xc00, alpha_nr 0x800, no r408840.
-pub const GP100_GR: ChipGr = ChipGr { gpc_nr: 6, tpc_nr: 5, ppc_nr: 2, alpha: 0x800, alpha_max: 0xc00, beta: 0x440, gfxp: 0x660, token_limit: 0x1080, r408840: false, gp100: true };
+pub const GP100_GR: ChipGr = ChipGr {
+    gpc_nr: 6,
+    tpc_nr: 5,
+    ppc_nr: 2,
+    alpha: 0x800,
+    alpha_max: 0xc00,
+    beta: 0x440,
+    gfxp: 0x660,
+    token_limit: 0x1080,
+    r408840: false,
+    gp100: true,
+};
 
 /// Bytes of one attribute record.
 pub const ATTR_RECORD_BYTES: u32 = 32;
@@ -65,7 +101,11 @@ impl ChipGr {
 
     /// The compute class of the chip (gp100.c / gp102.c sclass).
     pub const fn compute_class(&self) -> u32 {
-        if self.gp100 { 0xc0c0 } else { 0xc1c0 }
+        if self.gp100 {
+            0xc0c0
+        } else {
+            0xc1c0
+        }
     }
 }
 
@@ -77,13 +117,16 @@ mod tests {
     fn gp100_constants_follow_nouveau_gp100() {
         let c = GP100_GR;
         assert_eq!((c.gpc_nr, c.tpc_nr, c.ppc_nr), (6, 5, 2));
-        assert_eq!((c.alpha, c.alpha_max, c.beta, c.gfxp), (0x800, 0xc00, 0x440, 0x660));
+        assert_eq!(
+            (c.alpha, c.alpha_max, c.beta, c.gfxp),
+            (0x800, 0xc00, 0x440, 0x660)
+        );
         assert_eq!(c.token_limit, 0x1080);
-        assert!(c.gp100 && !c.r408840);
+        assert_eq!((c.gp100, c.r408840), (true, false));
         assert_eq!(c.compute_class(), 0xc0c0);
-        assert!(c.method_class_allowed(0xc097) && c.method_class_allowed(0xc0c0));
-        assert!(!c.method_class_allowed(0xc1c0));
-        assert!(!GP102_GR.gp100 && !GP104_GR.gp100 && !GP107_GR.gp100);
+        let allowed = [0xc097, 0xc0c0, 0xc1c0].map(|class| c.method_class_allowed(class));
+        assert_eq!(allowed, [true, true, false]);
+        assert_eq!([GP102_GR.gp100, GP104_GR.gp100, GP107_GR.gp100], [false; 3]);
         assert_eq!(GP104_GR.compute_class(), 0xc1c0);
     }
 
@@ -93,8 +136,12 @@ mod tests {
         let size = 0xc00 * 28 + 6 * 0x660 * 2 * 3;
         assert_eq!(GP100_GR.attr_cb_bytes(28, 6, 3), size * 0x20 + 128);
         // Bundle 0x3000 + pagepool 0x20000 + attributes within the runtime's 0x610000 golden buffer.
-        assert!(0x3000 + 0x20000 + GP100_GR.attr_cb_bytes(30, 6, 3) <= 0x61_0000);
+        let used = 0x3000 + 0x20000 + GP100_GR.attr_cb_bytes(30, 6, 3);
+        assert_eq!(used.max(0x61_0000), 0x61_0000);
         // The GP10x rounding is unchanged.
-        assert_eq!(GP104_GR.attr_cb_bytes(15, 3, 2), (0xc00 * 15 + 3 * 0xba8 * 3 * 2) * 0x20);
+        assert_eq!(
+            GP104_GR.attr_cb_bytes(15, 3, 2),
+            (0xc00 * 15 + 3 * 0xba8 * 3 * 2) * 0x20
+        );
     }
 }
