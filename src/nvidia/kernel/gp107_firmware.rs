@@ -9,6 +9,7 @@ use nv_rs_core::gpu::{
     firmware_pack::Pack,
     firmware_unpack::{Limits, Role},
     gp107_wpr::{self, AuxiliaryWprClients, GraphicsFirmware, PmuFirmware, PmuWprClients, Sec2Firmware},
+    gm200_wpr,
 };
 
 use crate::firmware::Firmware;
@@ -140,6 +141,9 @@ pub(crate) struct PreparedFirmware {
     load: ImageBuffer,
     unload: FirmwareBytes,
     unload_boot: FirmwareBytes,
+    /// GP100: the gm200 ACR runs on the PMU, `shadow` holds the protected image itself (written in
+    /// place, no shadow copy) and the ACR loads FECS/GPCCS directly.
+    gm200: bool,
 }
 
 const STOCK_ACR_RECORDS: [(u32, usize); 6] = [
@@ -255,7 +259,7 @@ pub(crate) unsafe fn prepare(
         let unload = FirmwareBytes::request(pci, gp107_file!("acr/ucode_unload"))?;
         let unload_boot = FirmwareBytes::request(pci, gp107_file!("acr/unload_bl"))?;
         AcrFirmware::parse(unload.bytes(), unload_boot.bytes()).map_err(|_| -22)?;
-        Ok(PreparedFirmware { load_ucode: ucode, load_boot: boot, shadow, load, unload, unload_boot })
+        Ok(PreparedFirmware { load_ucode: ucode, load_boot: boot, shadow, load, unload, unload_boot, gm200: false })
     }
 }
 
@@ -266,6 +270,187 @@ pub(crate) mod gm200_note {
     /// The firmware request or parse step that failed (see `prepare_gm200`), then the errno.
     pub const PREPARE_STEP: u32 = 0x4c47_0301;
     pub const PREPARE_ERROR: u32 = 0x4c47_0302;
+    /// Highest PMU ACR-load stage reached: 1 PMU reset, 2 instance bound, 3 boot loader staged,
+    /// 4 HS ACR halted with MAILBOX0 0, 5 WPR1 matches the requested region.
+    pub const LOAD_STAGE: u32 = 0x4c47_0310;
+    /// On failure: the stage that failed, then the errno.
+    pub const LOAD_FAILED_STAGE: u32 = 0x4c47_0311;
+    pub const LOAD_ERROR: u32 = 0x4c47_0312;
+    /// The requested WPR region, start and end >> 16.
+    pub const WPR_START: u32 = 0x4c47_0313;
+    pub const WPR_END: u32 = 0x4c47_0314;
+    /// WPR1 as read back after the load: start >> 16, limit >> 16 (limit + 0x20000 = end).
+    pub const WPR_READ_START: u32 = 0x4c47_0315;
+    pub const WPR_READ_LIMIT: u32 = 0x4c47_0316;
+    /// Teardown: result of the PMU ACR unload (0 or errno).
+    pub const UNLOAD_RESULT: u32 = 0x4c47_0317;
+    /// FECS/GPCCS start after the ACR: 1 = started (FECS MB0 bit 0 follows in 0x4c470046).
+    pub const FALCONS_STARTED: u32 = 0x4c47_0318;
+    /// Failure readouts (`gm200_readouts`).
+    pub const READOUT_BASE: u32 = 0x4c47_0320;
+}
+
+/// One snapshot of the registers that tell how far a GP100 secure boot got. Codes:
+/// 0x320 PMU CPUCTL, 0x321 PMU MAILBOX0, 0x322 PMU MAILBOX1, 0x323 PMU SCTL, 0x324 WPR1 start raw,
+/// 0x325 WPR1 limit raw, 0x326 GR GPC config 0x409604, 0x327 FECS CPUCTL, 0x328 FECS SCTL,
+/// 0x329 GPCCS CPUCTL, 0x32a GPCCS SCTL, 0x32b FECS MAILBOX0, 0x32c NV_PMC_ENABLE, 0x32d PMU DMACTL.
+#[inline(never)]
+fn gm200_readouts(guard: &mut LockedGpuRegisters) {
+    let pci = guard.pci_token();
+    let mut note = |index: u32, value: u32| unsafe {
+        nv_rs_bringup_note(pci, gm200_note::READOUT_BASE + index, value)
+    };
+    for (index, register) in [
+        (0, PMU + 0x100), (1, PMU + 0x040), (2, PMU + 0x044), (3, PMU + 0x240),
+    ] {
+        note(index, guard.read(register).unwrap_or(u32::MAX));
+    }
+    let selector = guard.read(WPR_INDEX).unwrap_or(0) & 0xf;
+    for (index, select) in [(4, 2), (5, 3)] {
+        let value = guard.write(WPR_INDEX, select).and_then(|()| guard.read(WPR_INDEX));
+        note(index, value.unwrap_or(u32::MAX));
+    }
+    let _ = guard.write(WPR_INDEX, selector);
+    for (index, register) in [
+        (6, 0x409604), (7, FECS + 0x100), (8, FECS + 0x240), (9, GPCCS + 0x100),
+        (10, GPCCS + 0x240), (11, FECS + 0x800), (12, PMC_ENABLE), (13, PMU + 0x10c),
+    ] {
+        note(index, guard.read(register).unwrap_or(u32::MAX));
+    }
+}
+
+/// Nouveau gm200_flcn_disable + gm200_flcn_enable for the GP100 PMU (gm200_pmu_flcn: reset_pmc,
+/// no reset_eng): stop the falcon, clear its interrupts, cycle its NV_PMC_ENABLE bit, wait for
+/// IMEM/DMEM scrubbing, hand it the chip id. The PMU arrives with the stale state of the previous
+/// driver (CPUCTL, SCTL and MAILBOX0 left by its ACR unload).
+#[inline(never)]
+fn gm200_reset_pmu(guard: &mut LockedGpuRegisters) -> Result<(), i32> {
+    masked_write(guard, PMU + 0x048, 3, 0)?;
+    guard.write(PMU + 0x014, u32::MAX)?;
+    masked_write(guard, PMC_ENABLE, PMC_ENABLE_PMU, 0)?;
+    let _ = guard.read(PMC_ENABLE)?;
+    masked_write(guard, PMC_ENABLE, PMC_ENABLE_PMU, PMC_ENABLE_PMU)?;
+    let _ = guard.read(PMC_ENABLE)?;
+    // gm200_flcn_reset_wait_mem_scrubbing: a no-op mask of MAILBOX0, then 10 ms for DMACTL[2:1].
+    masked_write(guard, PMU + 0x040, 0, 0)?;
+    let mut scrubbed = false;
+    for _ in 0..1000 {
+        if guard.read(PMU + 0x10c)? & 6 == 0 {
+            scrubbed = true;
+            break;
+        }
+        unsafe { nv_rs_os_busy_us(10) };
+    }
+    if !scrubbed {
+        return Err(-110);
+    }
+    let boot0 = guard.read(0)?;
+    guard.write(PMU + 0x084, boot0)
+}
+
+/// gm200_pmu_flcn_bind_stat: the PMU reports its context-bind state through ICD register 0x30e
+/// (write 0x200, read 0x20c), not through 0x0dc as the GP102 PMU does.
+fn gm200_pmu_bind_state(guard: &mut LockedGpuRegisters) -> Result<u32, i32> {
+    guard.write(PMU + 0x200, 0x0000_030e)?;
+    Ok((guard.read(PMU + 0x20c)? >> 12) & 7)
+}
+
+fn gm200_wait_pmu_bind(guard: &mut LockedGpuRegisters, state: u32) -> Result<(), i32> {
+    for _ in 0..1000 {
+        if gm200_pmu_bind_state(guard)? == state {
+            return Ok(());
+        }
+        unsafe { nv_rs_os_busy_us(10) };
+    }
+    Err(-110)
+}
+
+/// gm200_flcn_fw_load's bind part with gm200_pmu_flcn_bind_inst / gm200_pmu_flcn_bind_stat.
+#[inline(never)]
+fn gm200_bind_pmu_instance(guard: &mut LockedGpuRegisters, instance: u64) -> Result<(), i32> {
+    masked_write(guard, PMU + 0x048, 1, 1)?;
+    for (offset, value) in [(0xe00, 4), (0xe04, 0), (0xe08, 4), (0xe0c, 5), (0xe10, 6)] {
+        guard.write(PMU + offset, value)?;
+    }
+    masked_write(guard, PMU + 0x090, 1 << 16, 1 << 16)?;
+    guard.write(PMU + 0x480, (1 << 30) | (instance >> 12) as u32)?;
+    gm200_wait_pmu_bind(guard, 5)?;
+    masked_write(guard, PMU + 0x004, 8, 8)?;
+    masked_write(guard, PMU + 0x058, 2, 2)?;
+    gm200_wait_pmu_bind(guard, 0)
+}
+
+/// What the GP100 ACR load needs once GR has been reset and initialised: the parsed HS image
+/// (already written at the code address, mapped at CODE_VA by `instance`) and the WPR region.
+struct Gm200Load<'a> {
+    acr: &'a AcrFirmware<'a>,
+    instance: u64,
+    wpr_start: u64,
+    wpr_end: u64,
+}
+
+/// Nouveau nvkm_acr_load for gm200_acr: boot the HS ACR on the PMU (gm200_acr_load_fwif:
+/// NVKM_ACR_HSF_PMU, MAILBOX0 0 expected, interrupt clear 0x10), then gm200_acr_wpr_check. With no
+/// LS RTOS the ACR itself has copied FECS and GPCCS out of the WPR (nvkm_acr_bootstrap_falcons ->
+/// nvkm_acr_reload). Marks `state.started` before the falcon runs so rollback always unloads.
+#[inline(never)]
+fn gm200_load_acr(
+    guard: &mut LockedGpuRegisters, load: &Gm200Load<'_>, state: &mut AcrState,
+) -> Result<(), i32> {
+    let pci = guard.pci_token();
+    let stage = |value: u32| unsafe { nv_rs_bringup_note(pci, gm200_note::LOAD_STAGE, value) };
+    unsafe {
+        nv_rs_bringup_note(pci, gm200_note::WPR_START, (load.wpr_start >> 16) as u32);
+        nv_rs_bringup_note(pci, gm200_note::WPR_END, (load.wpr_end >> 16) as u32);
+    }
+    let mut reached = 0;
+    let result = (|| {
+        gm200_reset_pmu(guard)?;
+        reached = 1;
+        stage(1);
+        gm200_bind_pmu_instance(guard, load.instance)?;
+        reached = 2;
+        stage(2);
+        stage_falcon_bootloader(guard, PMU, load.acr)?;
+        reached = 3;
+        stage(3);
+        state.started = true;
+        run_falcon_bootloader(guard, PMU, load.acr.boot_address, 0)?;
+        reached = 4;
+        stage(4);
+        let [(lo, hi), _] = wpr_bounds(guard)?;
+        unsafe {
+            nv_rs_bringup_note(pci, gm200_note::WPR_READ_START, (lo >> 16) as u32);
+            nv_rs_bringup_note(pci, gm200_note::WPR_READ_LIMIT, (hi >> 16) as u32);
+        }
+        // gm200_acr_wpr_check: start = WPR1 lo, limit = WPR1 hi + 0x20000.
+        if lo != load.wpr_start || hi.checked_add(0x20000) != Some(load.wpr_end) {
+            return Err(-5);
+        }
+        reached = 5;
+        stage(5);
+        unsafe { nv_rs_bringup_note(pci, 0x4c47_0034, (lo >> 16) as u32) };
+        Ok(())
+    })();
+    if let Err(error) = result {
+        unsafe {
+            nv_rs_bringup_note(pci, gm200_note::LOAD_FAILED_STAGE, reached + 1);
+            nv_rs_bringup_note(pci, gm200_note::LOAD_ERROR, error as u32);
+        }
+        gm200_readouts(guard);
+    }
+    result
+}
+
+/// GP100 FECS/GPCCS start after the ACR (gf100_gr_init_ctxctl_ext), with the GP100 readouts on failure.
+#[inline(never)]
+fn gm200_start_graphics_falcons(guard: &mut LockedGpuRegisters) -> Result<usize, i32> {
+    unsafe { nv_rs_bringup_note(guard.pci_token(), gm200_note::FALCONS_STARTED, 1) };
+    let result = start_graphics_falcons(guard);
+    if result.is_err() {
+        gm200_readouts(guard);
+    }
+    result
 }
 
 /// Reads the PMU debug fuse without touching the PMU. The PMU must already be out of reset in
@@ -314,10 +499,31 @@ pub(crate) unsafe fn prepare_gm200(
         let ucode = FirmwareBytes::request(pci, gp107_file!("acr/ucode_load")).map_err(|e| step(4, e))?;
         let unload = FirmwareBytes::request(pci, gp107_file!("acr/ucode_unload")).map_err(|e| step(5, e))?;
         let unload_boot = FirmwareBytes::request(pci, gp107_file!("acr/bl")).map_err(|e| step(6, e))?;
-        let _ = (fecs, gpccs, boot, ucode, unload, unload_boot, wpr_address, debug_device);
-        Err(step(7, -95))
+        let region = gm200_wpr::region_bytes(fecs.borrow(), gpccs.borrow()).map_err(|_| step(7, -22))?;
+        if region != GRAPHICS_REGION_BYTES {
+            return Err(step(7, -27));
+        }
+        let mut image = ImageBuffer::allocate(region as usize).map_err(|e| step(8, e))?;
+        gm200_wpr::compose(fecs.borrow(), gpccs.borrow(), wpr_address, image.bytes_mut())
+            .map_err(|_| step(8, -22))?;
+        let ucode = LoadUcode::Linux(ucode);
+        let acr = ucode.parse(&boot).map_err(|e| step(9, e))?;
+        let mut load = ImageBuffer::allocate(acr.image_size()).map_err(|e| step(10, e))?;
+        acr.prepare_load_gm200(wpr_address, region, debug_device, load.bytes_mut())
+            .map_err(|_| step(10, -22))?;
+        let unload_image = AcrFirmware::parse(unload.bytes(), unload_boot.bytes()).map_err(|_| step(11, -22))?;
+        // The code window below the instance block is 64 KiB (`with_acr_cycle`).
+        if acr.image_size() > GM200_CODE_BYTES || unload_image.image_size() > GM200_CODE_BYTES {
+            return Err(step(12, -27));
+        }
+        Ok(PreparedFirmware {
+            load_ucode: ucode, load_boot: boot, shadow: image, load, unload, unload_boot, gm200: true,
+        })
     }
 }
+
+/// Bytes between the ACR code address and its instance block.
+const GM200_CODE_BYTES: usize = 0x10000;
 
 #[inline(never)]
 unsafe fn request_stock_acr(pci: *mut c_void) -> Result<LoadUcode, i32> {
@@ -913,8 +1119,21 @@ fn wpr_bounds(guard: &mut LockedGpuRegisters) -> Result<[(u64, u64); 2], i32> {
 #[inline(never)]
 fn unload_protection(
     aperture: &mut Aperture<'_>, code: u64, instance: u64, unload: &AcrFirmware<'_>,
-    image: &[u8],
+    image: &[u8], gm200: bool,
 ) -> Result<(), i32> {
+    if gm200 {
+        // gm200_acr_unload_fwif: PMU, MAILBOX0 0 expected (GP102 expects 0x1d), the PMU reset is a
+        // NV_PMC_ENABLE cycle (gm200_pmu_flcn has reset_pmc and no reset_eng).
+        let status = (|| {
+            write_image(aperture, code, image)?;
+            check_image(aperture, code, image)?;
+            gm200_reset_pmu(aperture.guard)?;
+            gm200_bind_pmu_instance(aperture.guard, instance)?;
+            stage_falcon_bootloader(aperture.guard, PMU, unload)?;
+            run_falcon_bootloader(aperture.guard, PMU, unload.boot_address, 0)
+        })();
+        return gm200_reset_pmu(aperture.guard).and(status);
+    }
     let status = (|| {
         write_image(aperture, code, image)?;
         check_image(aperture, code, image)?;
@@ -1745,10 +1964,14 @@ impl PreparedFirmware {
     ) -> Result<(), i32> {
         let mut guard = unsafe { lease.lock_register_io()? };
         let region = self.shadow.size as u64;
-        let protected = shadow.checked_add(region).ok_or(-22)?;
+        // GP100 writes the protected image in place: there is no separate shadow copy.
+        let protected = if self.gm200 { shadow } else { shadow.checked_add(region).ok_or(-22)? };
         let code = protected.checked_add(region).ok_or(-22)?;
         let instance = code.checked_add(0x10000).ok_or(-22)?;
         let firmware_end = instance.checked_add(INSTANCE_BYTES as u64).ok_or(-22)?;
+        if self.gm200 && board.is_some() {
+            return Err(-22);
+        }
         let pmu_end = if board.is_some() {
             if region != u64::from(FULL_PMU_REGION_BYTES) {
                 return Err(-22);
@@ -1780,7 +2003,8 @@ impl PreparedFirmware {
         }
         avoid_protected(&mut guard, shadow, end)?;
 
-        let sec2_mask = engine_pmc_mask(&mut guard, 0x0d)?;
+        // GP100 lists a SEC falcon in PTOP but its ACR runs on the PMU (Nouveau gm200_acr): leave SEC2 alone.
+        let sec2_mask = if self.gm200 { 0 } else { engine_pmc_mask(&mut guard, 0x0d)? };
         let sec2_pmc = guard.read(PMC_ENABLE)?;
         // The firmware's own fuse chooses the unload signature independently
         // of which SEC2 signature was selected for ACR load.
@@ -1802,8 +2026,13 @@ impl PreparedFirmware {
             sec2_mask, sec2_pmc, scratch: scratch.is_some(),
             state: AcrState::default(),
             flush,
+            gm200: self.gm200,
         };
-        let started = self.load_acr(&mut aperture, &mut cycle);
+        let started = if self.gm200 {
+            self.stage_gm200(&mut aperture, &mut cycle)
+        } else {
+            self.load_acr(&mut aperture, &mut cycle)
+        };
         if let Err(error) = started {
             let restore = cycle.restore(&mut aperture);
             return aperture.close().and(restore).and(Err(error));
@@ -1817,7 +2046,11 @@ impl PreparedFirmware {
             drop(guard);
             return cycle.run_pmu(lease, framebuffer, graphics, scratch, board, operation);
         }
-        let started = start_graphics(&mut aperture, graphics, scratch, &mut cycle.state, None);
+        let started = if self.gm200 {
+            self.start_gm200_graphics(&mut aperture, graphics, scratch, &mut cycle.state, cycle.instance, shadow, region)
+        } else {
+            start_graphics(&mut aperture, graphics, scratch, &mut cycle.state, None, None)
+        };
         if let Err(error) = started {
             let restore = cycle.restore(&mut aperture);
             return aperture.close().and(restore).and(Err(error));
@@ -1829,6 +2062,51 @@ impl PreparedFirmware {
         let result = operation(&mut cycle, None);
         let mut guard = unsafe { lease.lock_register_io()? };
         cycle.stop(&mut guard).and(result)
+    }
+
+    /// GP100 graphics bring-up with the PMU ACR load placed after the GR reset and non-context init.
+    #[allow(clippy::too_many_arguments)]
+    #[inline(never)]
+    fn start_gm200_graphics(
+        &self, aperture: &mut Aperture<'_>, graphics: &NonContextInit, scratch: Option<u64>,
+        state: &mut AcrState, instance: u64, wpr: u64, region: u64,
+    ) -> Result<(), i32> {
+        let acr = self.load_ucode.parse(&self.load_boot)?;
+        let load = Gm200Load { acr: &acr, instance, wpr_start: wpr, wpr_end: wpr + region };
+        start_graphics(aperture, graphics, scratch, state, None, Some(&load))
+    }
+
+    /// GP100: write the in-place WPR image, the ACR load image and its page tables, and prove that the
+    /// PMU can bind and stage the unload boot loader before anything changes protection state. The
+    /// ACR itself runs later, after GR has been reset and initialised (`start_graphics`), because it
+    /// loads FECS/GPCCS and a GR reset would wipe them (Nouveau runs it from gf100_gr_init_ctxctl_ext).
+    #[inline(never)]
+    fn stage_gm200(
+        &self, aperture: &mut Aperture<'_>, cycle: &mut ActiveAcrCycle<'_>,
+    ) -> Result<(), i32> {
+        let pci = aperture.guard.pci_token();
+        let mut page_tables = ImageBuffer::allocate(INSTANCE_BYTES)?;
+        let mapped = self.load.size.max(cycle.unload_image.size);
+        instance_image(cycle.instance, cycle.code, CODE_VA, mapped, 0, page_tables.bytes_mut())?;
+        for (address, image) in [
+            (cycle.shadow, self.shadow.bytes()), (cycle.code, self.load.bytes()),
+            (cycle.instance, page_tables.bytes()),
+        ] {
+            write_image(aperture, address, image)?;
+            check_image(aperture, address, image)?;
+        }
+        let staged = (|| {
+            gm200_reset_pmu(aperture.guard)?;
+            gm200_bind_pmu_instance(aperture.guard, cycle.instance)?;
+            stage_falcon_bootloader(aperture.guard, PMU, cycle.unload)
+        })();
+        let reset = gm200_reset_pmu(aperture.guard);
+        if staged.is_err() || reset.is_err() {
+            gm200_readouts(aperture.guard);
+        }
+        reset.and(staged)?;
+        unsafe { nv_rs_bringup_note(pci, 0x4c47_0031, 1) };
+        Ok(())
     }
 
     #[inline(never)]
@@ -1858,6 +2136,7 @@ struct ActiveAcrCycle<'firmware> {
     scratch: bool,
     state: AcrState,
     flush: Option<ContextFlushPage>,
+    gm200: bool,
 }
 
 impl ActiveAcrCycle<'_> {
@@ -1889,7 +2168,7 @@ impl ActiveAcrCycle<'_> {
         }
         let clock = session.start_runtime_clock(&mut aperture, board);
         let (mut clock, graphics) = match clock {
-            Ok(clock) => (clock, start_graphics(&mut aperture, graphics, scratch, &mut self.state, Some(&mut session))),
+            Ok(clock) => (clock, start_graphics(&mut aperture, graphics, scratch, &mut self.state, Some(&mut session), None)),
             Err(error) => (None, Err(error)),
         };
         let result = graphics.and(aperture.close());
@@ -1925,7 +2204,7 @@ impl ActiveAcrCycle<'_> {
         let restored = restore_acr_transaction(
             aperture, self.shadow, self.code, self.instance, self.unload,
             &self.unload_image, &self.original, self.before, self.sec2_mask,
-            self.sec2_pmc, self.scratch, &self.state,
+            self.sec2_pmc, self.scratch, &self.state, self.gm200,
         );
         let flushed = self.flush.take().map(|page| page.restore(aperture.guard)).transpose();
         flushed.and(restored)
@@ -2122,7 +2401,7 @@ fn start_acr_transaction(
 #[inline(never)]
 fn start_graphics(
     aperture: &mut Aperture<'_>, non_context: &NonContextInit, scratch: Option<u64>,
-    state: &mut AcrState, pmu: Option<&mut pmu::Session>,
+    state: &mut AcrState, pmu: Option<&mut pmu::Session>, gm200: Option<&Gm200Load<'_>>,
 ) -> Result<(), i32> {
     let pci = aperture.guard.pci_token();
     let channel = scratch.map(|instance| ScratchChannel::locate(aperture.guard, instance))
@@ -2153,6 +2432,9 @@ fn start_graphics(
     let main_bytes = if let Some(pmu) = pmu {
         pmu.start_graphics(aperture)?;
         start_graphics_falcons(aperture.guard)?
+    } else if let Some(load) = gm200 {
+        gm200_load_acr(aperture.guard, load, state)?;
+        gm200_start_graphics_falcons(aperture.guard)?
     } else {
         verify_graphics_falcons(aperture.guard)?
     };
@@ -2196,6 +2478,7 @@ fn restore_acr_transaction(
     aperture: &mut Aperture<'_>, shadow: u64, code: u64, instance: u64,
     unload: &AcrFirmware<'_>, unload_image: &ImageBuffer, original: &ImageBuffer,
     before: [(u64, u64); 2], sec2_mask: u32, sec2_pmc: u32, scratch: bool, state: &AcrState,
+    gm200: bool,
 ) -> Result<(), i32> {
     let pci = aperture.guard.pci_token();
     let sec2_reset = if state.touched_sec2 {
@@ -2224,7 +2507,15 @@ fn restore_acr_transaction(
         Ok(())
     });
     let unload_result = if state.started {
-        unload_protection(aperture, code, instance, unload, unload_image.bytes())
+        let result = unload_protection(aperture, code, instance, unload, unload_image.bytes(), gm200);
+        if gm200 {
+            let code = match result { Ok(()) => 0, Err(error) => error as u32 };
+            unsafe { nv_rs_bringup_note(pci, gm200_note::UNLOAD_RESULT, code) };
+            if result.is_err() {
+                gm200_readouts(aperture.guard);
+            }
+        }
+        result
     } else {
         Ok(())
     };

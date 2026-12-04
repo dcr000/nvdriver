@@ -74,6 +74,7 @@ pub mod gp106_sec2_run;
 pub mod gp106_sec2_tlb;
 pub mod gp106_upload;
 pub mod gp106_wpr;
+pub mod gm200_wpr;
 pub mod gp107_acr;
 pub mod gp107_boost;
 pub mod gp107_clock_control;
