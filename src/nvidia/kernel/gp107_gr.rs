@@ -310,8 +310,20 @@ impl Topology {
             nv_rs_bringup_note(pci, 0x4c47_00b0, gpc_config);
             nv_rs_bringup_note(pci, 0x4c47_00b1, rop_config);
         }
-        if !(1..=(chip.gpc_nr as usize).min(MAX_GPCS)).contains(&gpcs) || !(1..=15).contains(&rops) {
-            return Err(-19);
+        // GP100 (HBM2) reports 16 ROP/FBP units in 0x12006c (0x10 on a P100). Nouveau takes
+        // gm200_gr_rops as is and loops init_rop_exceptions over all of them; gp100's
+        // init_rop_active_fbps writes only the low 4 bits. GP10x keep the 1..=15 bound.
+        let rop_max = if chip.gp100 { 16 } else { 15 };
+        // GP100 only: which topology check refused (1 GPC/ROP count, 2 TPC count, 3 PPC masks vs
+        // TPCs, 4 TPC total), plus every PPC mask and the TPC total.
+        let refuse = |check: u32| {
+            if chip.gp100 {
+                unsafe { nv_rs_bringup_note(pci, 0x4c47_0335, check) };
+            }
+            -19
+        };
+        if !(1..=(chip.gpc_nr as usize).min(MAX_GPCS)).contains(&gpcs) || !(1..=rop_max).contains(&rops) {
+            return Err(refuse(1));
         }
         let mut t = Self {
             gpcs: gpcs as u8, tpcs: [0; MAX_GPCS], ppc_masks: [[0; MAX_PPCS]; MAX_GPCS], rops: rops as u8,
@@ -322,7 +334,7 @@ impl Topology {
             unsafe { nv_rs_bringup_note(pci, 0x4c47_00b2 + gpc as u32, tpc_config) };
             let tpcs = tpc_config & 0xff;
             if !(1..=chip.tpc_nr.min(MAX_TPCS_PER_GPC)).contains(&tpcs) {
-                return Err(-19);
+                return Err(refuse(2));
             }
             t.tpcs[gpc] = tpcs as u8;
             t.tpc_total += tpcs as u8;
@@ -339,12 +351,20 @@ impl Topology {
                 }
                 t.ppc_tpc_max = t.ppc_tpc_max.max(n);
             }
+            if chip.gp100 {
+                let [a, b, c] = t.ppc_masks[gpc];
+                let packed = u32::from(a) | u32::from(b) << 8 | u32::from(c) << 16;
+                unsafe { nv_rs_bringup_note(pci, 0x4c47_0336 + gpc as u32, packed) };
+            }
             if t.tpc_mask(gpc).count_ones() != tpcs {
-                return Err(-19);
+                return Err(refuse(3));
             }
         }
+        if chip.gp100 {
+            unsafe { nv_rs_bringup_note(pci, 0x4c47_033c, u32::from(t.tpc_total)) };
+        }
         if t.tpc_total as usize > MAX_TPCS || t.tpc_total > 30 {
-            return Err(-19);
+            return Err(refuse(4));
         }
         t.row_offset = match t.tpc_total {
             15 => 6, 14 => 5, 13 => 2, 11 => 7, 10 => 6, 7 | 5 => 1, 3 => 2, 2 | 1 => 1,
