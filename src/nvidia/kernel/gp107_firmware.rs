@@ -290,6 +290,16 @@ pub(crate) mod gm200_note {
     pub const FALCONS_STARTED: u32 = 0x4c47_0318;
     /// Failure readouts (`gm200_readouts`).
     pub const READOUT_BASE: u32 = 0x4c47_0320;
+    /// Graphics bring-up stage about to run: 0 parse ACR image, 1 locate scratch channel,
+    /// 2 GR/FIFO reset pulse, 3 enable engines, 4 stage channel memory, 5 MMU fault buffers,
+    /// 6 BAR1/USERD bind + verify, 7 publish runlist, 8 non-context GR init, 9 PMU ACR load
+    /// (0x4c470310 sub-stages), 10 start GPCCS/FECS. On failure: stage, then errno.
+    pub const GRAPHICS_STAGE: u32 = 0x4c47_0330;
+    pub const GRAPHICS_FAILED_STAGE: u32 = 0x4c47_0331;
+    pub const GRAPHICS_ERROR: u32 = 0x4c47_0332;
+    /// PCI BAR1 size in MiB and the aperture the scratch channel uses (MiB).
+    pub const BAR1_MIB: u32 = 0x4c47_0333;
+    pub const BAR1_USED_MIB: u32 = 0x4c47_0334;
 }
 
 /// One snapshot of the registers that tell how far a GP100 secure boot got. Codes:
@@ -1345,6 +1355,20 @@ impl ScratchChannel {
         // NVIDIA's FIFO post-load routine places the USERD array downwards at 64 KiB
         // alignment below the reserved final page of the BAR1 aperture.
         // The current BAR1 table builder owns one 512 MiB directory.
+        // A Tesla P100 exposes a 16 GiB BAR1; NVIDIA's own driver keeps its BAR1 use (the USERD
+        // doorbells) in the low 256 MiB there. Apertures above the one 512 MiB directory used to be
+        // refused (-95); on GP100 use only their low 512 MiB. Other chips are unchanged.
+        let total_bytes = aperture_bytes;
+        if is_gm200_acr() && aperture_bytes.is_power_of_two() && aperture_bytes > 0x20000000 {
+            aperture_bytes = 0x20000000;
+        }
+        if is_gm200_acr() {
+            let pci = guard.pci_token();
+            unsafe {
+                nv_rs_bringup_note(pci, gm200_note::BAR1_MIB, (total_bytes >> 20) as u32);
+                nv_rs_bringup_note(pci, gm200_note::BAR1_USED_MIB, (aperture_bytes >> 20) as u32);
+            }
+        }
         if !aperture_bytes.is_power_of_two() || !(0x400000..=0x20000000).contains(&aperture_bytes) {
             return Err(-95);
         }
@@ -2079,7 +2103,15 @@ impl PreparedFirmware {
         &self, aperture: &mut Aperture<'_>, graphics: &NonContextInit, scratch: Option<u64>,
         state: &mut AcrState, instance: u64, wpr: u64, region: u64,
     ) -> Result<(), i32> {
-        let acr = self.load_ucode.parse(&self.load_boot)?;
+        let pci = aperture.guard.pci_token();
+        unsafe { nv_rs_bringup_note(pci, gm200_note::GRAPHICS_STAGE, 0) };
+        let acr = self.load_ucode.parse(&self.load_boot).map_err(|error| {
+            unsafe {
+                nv_rs_bringup_note(pci, gm200_note::GRAPHICS_FAILED_STAGE, 0);
+                nv_rs_bringup_note(pci, gm200_note::GRAPHICS_ERROR, error as u32);
+            }
+            error
+        })?;
         let load = Gm200Load { acr: &acr, instance, wpr_start: wpr, wpr_end: wpr + region };
         start_graphics(aperture, graphics, scratch, state, None, Some(&load))
     }
@@ -2412,14 +2444,35 @@ fn start_graphics(
     state: &mut AcrState, pmu: Option<&mut pmu::Session>, gm200: Option<&Gm200Load<'_>>,
 ) -> Result<(), i32> {
     let pci = aperture.guard.pci_token();
+    // GP100 only: a stage note before each step and the failing stage + errno after it, so a hardware
+    // run cannot stop between the ACR staging (0x4c470031) and FECS ready without saying where.
+    let traced = gm200.is_some();
+    let step = |stage: u32| {
+        if traced {
+            unsafe { nv_rs_bringup_note(pci, gm200_note::GRAPHICS_STAGE, stage) };
+        }
+    };
+    let fail = |stage: u32| {
+        move |error: i32| {
+            if traced {
+                unsafe {
+                    nv_rs_bringup_note(pci, gm200_note::GRAPHICS_FAILED_STAGE, stage);
+                    nv_rs_bringup_note(pci, gm200_note::GRAPHICS_ERROR, error as u32);
+                }
+            }
+            error
+        }
+    };
+    step(1);
     let channel = scratch.map(|instance| ScratchChannel::locate(aperture.guard, instance))
-        .transpose()?;
-    let graphics_mask = engine_pmc_mask(aperture.guard, 0)?;
+        .transpose().map_err(fail(1))?;
+    step(2);
+    let graphics_mask = engine_pmc_mask(aperture.guard, 0).map_err(fail(2))?;
     // NVIDIA's Pascal routine _nv043609rm pulses GR and FIFO together before using
     // a runlist. The idle check in locate precedes the FIFO reset.
     let mask = if channel.is_some() { graphics_mask | PMC_ENABLE_FIFO } else { graphics_mask };
-    state.graphics_state = Some((mask, aperture.guard.read(PMC_ENABLE)?));
-    masked_write(aperture.guard, PMC_ENABLE, mask, 0)?;
+    state.graphics_state = Some((mask, aperture.guard.read(PMC_ENABLE).map_err(fail(2))?));
+    masked_write(aperture.guard, PMC_ENABLE, mask, 0).map_err(fail(2))?;
     let _ = aperture.guard.read(PMC_ENABLE)?;
     unsafe { nv_rs_os_busy_us(2) };
     masked_write(aperture.guard, PMC_ENABLE, mask, mask)?;
@@ -2428,21 +2481,29 @@ fn start_graphics(
     if let Some(prepared) = channel {
         // On GP107, NVIDIA's _nv043609rm enables the MC engines after the
         // FIFO/GR reset, before publishing graphics runlists.
-        state.enable_controller_engines(aperture.guard)?;
-        prepared.stage(aperture)?;
+        step(3);
+        state.enable_controller_engines(aperture.guard).map_err(fail(3))?;
+        step(4);
+        prepared.stage(aperture).map_err(fail(4))?;
         state.channel = Some(prepared);
         let prepared = state.channel.as_ref().ok_or(-5)?;
-        prepared.configure_mmu(aperture.guard)?;
-        prepared.bind_userd_bar(aperture)?;
-        prepared.publish(aperture.guard)?;
+        step(5);
+        prepared.configure_mmu(aperture.guard).map_err(fail(5))?;
+        step(6);
+        prepared.bind_userd_bar(aperture).map_err(fail(6))?;
+        step(7);
+        prepared.publish(aperture.guard).map_err(fail(7))?;
     }
-    state.floorsweeping = Some(non_context.initialize(aperture.guard)?);
+    step(8);
+    state.floorsweeping = Some(non_context.initialize(aperture.guard).map_err(fail(8))?);
     let main_bytes = if let Some(pmu) = pmu {
         pmu.start_graphics(aperture)?;
         start_graphics_falcons(aperture.guard)?
     } else if let Some(load) = gm200 {
-        gm200_load_acr(aperture.guard, load, state)?;
-        gm200_start_graphics_falcons(aperture.guard)?
+        step(9);
+        gm200_load_acr(aperture.guard, load, state).map_err(fail(9))?;
+        step(10);
+        gm200_start_graphics_falcons(aperture.guard).map_err(fail(10))?
     } else {
         verify_graphics_falcons(aperture.guard)?
     };
