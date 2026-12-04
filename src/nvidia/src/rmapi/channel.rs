@@ -49,6 +49,14 @@ pub const CLASS_COMPUTE_MAXWELL_B: u32 = 0xb1c0;
 pub const CLASS_COMPUTE_PASCAL_A: u32 = 0xc0c0;
 pub const CLASS_COMPUTE_PASCAL_B: u32 = 0xc1c0;
 pub const CLASS_GP107_COMPUTE: u32 = CLASS_COMPUTE_PASCAL_B;
+/// GP100's compute class in the Pascal CUDA runtime (gp100.c sclass PASCAL_COMPUTE_A).
+pub const CLASS_GP100_COMPUTE: u32 = CLASS_COMPUTE_PASCAL_A;
+
+/// A compute object of the Pascal CUDA runtime: PASCAL_COMPUTE_B (GP102..GP107) or
+/// PASCAL_COMPUTE_A (GP100). The constructor admits only the chip's own class.
+pub const fn is_runtime_compute(class: u32) -> bool {
+    class == CLASS_GP107_COMPUTE || class == CLASS_GP100_COMPUTE
+}
 pub const CLASS_COPY: u32 = 0xc3b5;
 pub const CLASS_COPY_MAXWELL: u32 = 0xb0b5;
 pub const CLASS_COPY_PASCAL_A: u32 = 0xc0b5;
@@ -2550,7 +2558,7 @@ impl<A: RmAlloc> Table<A> {
         }
         let compute = self.objects.iter().flatten().any(|object| {
             object.client == client
-                && object.class == CLASS_GP107_COMPUTE
+                && is_runtime_compute(object.class)
                 && self
                     .channel_ref(client, object.channel)
                     .is_some_and(|channel| channel.group == group.handle)

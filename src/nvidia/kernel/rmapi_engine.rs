@@ -3364,7 +3364,7 @@ impl Engine for LiveEngine {
 
     fn is_gp107(&self, gpu: u32) -> bool {
         self.present(gpu)
-            && matches!(self.arch_mode, EngineArchMode::Pascal(ChipId::Gp102 | ChipId::Gp104 | ChipId::Gp106 | ChipId::Gp107))
+            && matches!(self.arch_mode, EngineArchMode::Pascal(ChipId::Gp100 | ChipId::Gp102 | ChipId::Gp104 | ChipId::Gp106 | ChipId::Gp107))
     }
 
     fn gp107_cuda_boost(
@@ -3702,7 +3702,7 @@ impl Engine for LiveEngine {
         let rl = self.runlist_active as usize;
         let buf = self.runlist_bufs[rl][usize::from(self.runlist_flip[rl])];
         let base = buf + u64::from(self.runlist_write_pos);
-        if matches!(self.arch_mode, EngineArchMode::Pascal(ChipId::Gp102 | ChipId::Gp104 | ChipId::Gp106 | ChipId::Gp107)) {
+        if matches!(self.arch_mode, EngineArchMode::Pascal(ChipId::Gp100 | ChipId::Gp102 | ChipId::Gp104 | ChipId::Gp106 | ChipId::Gp107)) {
             let Some(words) = legacy_fifo::encode_gp107_runlist_group(
                 tsg_id, header[1], (header[0] >> 16) & 0xf, header[0] >> 24,
             ) else {
@@ -3737,7 +3737,7 @@ impl Engine for LiveEngine {
         let rl = self.runlist_active as usize;
         let buf = self.runlist_bufs[rl][usize::from(self.runlist_flip[rl])];
         let base = buf + u64::from(self.runlist_write_pos);
-        if matches!(self.arch_mode, EngineArchMode::Pascal(ChipId::Gp102 | ChipId::Gp104 | ChipId::Gp106 | ChipId::Gp107)) {
+        if matches!(self.arch_mode, EngineArchMode::Pascal(ChipId::Gp100 | ChipId::Gp102 | ChipId::Gp104 | ChipId::Gp106 | ChipId::Gp107)) {
             let instance = u64::from(entry[3]) << 32 | u64::from(entry[2] & !0xfff);
             let chid = entry[2] & 0xfff;
             let runqueue = (entry[0] >> 1) & 1;

@@ -5172,10 +5172,14 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
             Err(status) => return status,
         };
         let gp107 = self.engine.is_gp107(device.gpu_id);
-        let pascal_class = matches!(
-            object.class,
-            channel::CLASS_GP107_COMPUTE | channel::CLASS_GP107_COPY
-        );
+        // GP100 in the same runtime uses PASCAL_COMPUTE_A (gp100.c sclass); GP102..GP107 PASCAL_COMPUTE_B.
+        let gp100 = gp107
+            && self
+                .gpus
+                .facts_mut(device.gpu_id)
+                .is_some_and(|facts| facts.arch()[0] == 0x130 && facts.arch()[1] == 0);
+        let compute_class = if gp100 { channel::CLASS_GP100_COMPUTE } else { channel::CLASS_GP107_COMPUTE };
+        let pascal_class = object.class == compute_class || object.class == channel::CLASS_GP107_COPY;
         if gp107 && !pascal_class {
             return status::NOT_SUPPORTED;
         }
@@ -5191,10 +5195,12 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
         // startup. The constructor checks that the chosen engine is present.
         let class_on = |class: u32, descriptor: u32| {
             if gp107 {
-                return match class {
-                    channel::CLASS_GP107_COMPUTE => descriptor == channel::ENGDESC_GR0,
-                    channel::CLASS_GP107_COPY => descriptor & !0xff == channel::ENGDESC_COPY,
-                    _ => false,
+                return if class == compute_class {
+                    descriptor == channel::ENGDESC_GR0
+                } else if class == channel::CLASS_GP107_COPY {
+                    descriptor & !0xff == channel::ENGDESC_COPY
+                } else {
+                    false
                 };
             }
             class_stage.is_some_and(|(arch, stage)| {
@@ -5358,7 +5364,7 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
         let Some(graphics) = self.classes.channels.object(object.client, graphics_object) else {
             return status::INVALID_OBJECT;
         };
-        if graphics.class != channel::CLASS_GP107_COMPUTE {
+        if !channel::is_runtime_compute(graphics.class) {
             return status::INVALID_OBJECT;
         }
         let Some(device) = self.classes.find(object.client, object.parent) else {
@@ -6052,8 +6058,9 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 let gpc_id = get(params, 0x10);
                 // CUDA 580.178.04 on a GTX 1070 (GP104, 3 active GPCs) queries a gpcId past the active count
                 // and fails device discovery on INVALID_ARGUMENT. Answer tpcMask 0 + OK on GP104/GP106.
-                // Not yet checked against the original handler in REA.
-                let gp10x_live = gpu.arch()[0] == 0x130 && matches!(gpu.arch()[1], 2 | 4 | 6);
+                // Not yet checked against the original handler in REA. GP100 gets the same answer in
+                // the Pascal runtime (6 GPC slots in gp100.c, fewer active on a P100).
+                let gp10x_live = gpu.arch()[0] == 0x130 && matches!(gpu.arch()[1], 0 | 2 | 4 | 6);
                 if gpc_id >= fs.gpc_mask.count_ones() || gpc_id as usize >= fs.tpc_masks.len() {
                     if gp10x_live {
                         put(params, 0x14, 0);

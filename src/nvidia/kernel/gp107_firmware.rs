@@ -1318,7 +1318,7 @@ struct ScratchChannel {
     chid: u32,
     userd_bar_va: u64,
     runlist: u32,
-    copy_runlists: [u8; 4],
+    copy_runlists: [u8; 6],
     runlist_address: u64,
     previous_runlist_base: u32,
     previous_runlist_block: u32,
@@ -1690,13 +1690,14 @@ impl ScratchChannel {
 
 /// Parse the GP107 TOP engine records the same way as Nouveau's gk104 TOP
 /// reader. The copy engine's DATA instance selects its logical index.
-fn gr_runlists(guard: &mut LockedGpuRegisters) -> Result<(u32, u32, [u8; 4]), i32> {
+fn gr_runlists(guard: &mut LockedGpuRegisters) -> Result<(u32, u32, [u8; 6]), i32> {
     let mut runlist = None;
     let mut engine = None;
     let mut instance = 0;
     let mut graphics = None;
     let mut runlists = 0;
-    let mut copies = [u8::MAX; 4];
+    // Up to six copy-engine instances (GP100: LCE 0..5, Nouveau nv130 ce = 0x3f; GP10x use 0..3).
+    let mut copies = [u8::MAX; 6];
     for index in 0..64 {
         let entry = guard.read(0x22700 + index * 4)?;
         match entry & 3 {
@@ -2323,7 +2324,7 @@ pub(crate) struct Gp107RuntimeResources {
     userd_pool: u64,
     userd_bar_va: u64,
     pub(crate) graphics_runlist: u32,
-    copy_runlists: [u8; 4],
+    copy_runlists: [u8; 6],
     pub(crate) floorsweeping: nv_rs_core::rmapi::gpu::GrFloorsweeping,
 }
 
