@@ -32,6 +32,7 @@ unsafe extern "C" {
     fn nv_rs_uvm_fault_poll_start();
     fn nv_rs_uvm_schedule_deferred_drain();
     fn nv_rs_uvm_write64(cpu_ptr: *mut c_void, offset: u32, val: u64);
+    fn nv_rs_uvm_read64(cpu_ptr: *mut c_void, offset: u32) -> u64;
     fn nv_rs_uvm_write32(cpu_ptr: *mut c_void, offset: u32, val: u32);
     fn nv_rs_uvm_insert_page(vma: *mut c_void, addr: u64, cpu_ptr: *mut c_void) -> i32;
     fn nv_rs_uvm_kvzalloc(size: usize) -> *mut c_void;
@@ -99,6 +100,7 @@ struct SysmemPageTree {
     active: bool,
     v3: bool,
     globals_mapped: bool,
+    has_cached_sysmem: bool,
     /// What unconfirmed channel stops made of it: from `hold_gpu_va_space` on, the file's semaphore pools stay
     /// allocated; once kept (`keep_gpu_va_space`) it has token 0, is never destroyed before module unload, and gets or
     /// loses no file-wide mapping (`TreeHold`).
@@ -128,6 +130,7 @@ impl SysmemPageTree {
             active: false,
             v3: false,
             globals_mapped: false,
+            has_cached_sysmem: false,
             hold: TreeHold::Normal,
             token: 0,
             owner: 0,
@@ -465,6 +468,7 @@ impl SysmemPageTree {
         self.dirty = false;
         self.active = false;
         self.globals_mapped = false;
+        self.has_cached_sysmem = false;
         self.hold = TreeHold::Normal;
     }
 
@@ -556,6 +560,9 @@ impl SysmemPageTree {
         let slot_off = u32::from(i0) * 16;
         #[cfg(not(nv_rs_edu_guest))]
         let pte = crate::gsp_route::ga10x_kind(self.gpu_id, pte);
+        if nv_rs_core::mmu::l2_flush::is_cached_sysmem_pte(pte) {
+            self.has_cached_sysmem = true;
+        }
         self.store(p0, slot_off, pte);
         self.store(p0, slot_off + 8, 0);
         HugeMapResult::Mapped
@@ -583,6 +590,9 @@ impl SysmemPageTree {
         };
         #[cfg(not(nv_rs_edu_guest))]
         let pte = crate::gsp_route::ga10x_kind(self.gpu_id, pte);
+        if nv_rs_core::mmu::l2_flush::is_cached_sysmem_pte(pte) {
+            self.has_cached_sysmem = true;
+        }
         self.store(pt, u32::from(ip) * 8, pte);
         true
     }
@@ -617,26 +627,32 @@ impl SysmemPageTree {
         self.write_pte_4k(va, mmu_v2::make_sked_reflected_pte())
     }
 
-    fn unmap_page_4k(&mut self, va: u64) {
+    fn unmap_page_4k(&mut self, va: u64) -> bool {
         if !self.active {
-            return;
+            return false;
         }
         let (i3, i2, i1, i0, ip) = self.indices(va);
         if let Some(p2) = self.pde3(va).and_then(|p3| self.find_child(p3, i3)) {
             if let Some(p1) = self.find_child(p2, i2) {
                 if let Some(p0) = self.find_child(p1, i1) {
                     if let Some(pt) = self.find_child(p0, i0) {
-                        self.store(pt, u32::from(ip) * 8, 0);
+                        let pt_cpu = self.pages.as_slice()[pt].cpu;
+                        let off = u32::from(ip) * 8;
+                        let old = unsafe { nv_rs_uvm_read64(pt_cpu, off) };
+                        self.store(pt, off, 0);
+                        return nv_rs_core::mmu::l2_flush::is_cached_sysmem_pte(old);
                     }
                 }
             }
         }
+        false
     }
 
-    fn unmap_range(&mut self, base: u64, length: u64) {
+    fn unmap_range(&mut self, base: u64, length: u64) -> bool {
         if !self.active {
-            return;
+            return false;
         }
+        let mut had_cached_sysmem = false;
         let mut cur = 0u64;
         while cur < length {
             let va = base + cur;
@@ -647,10 +663,21 @@ impl SysmemPageTree {
                         if let Some(p0) = self.find_child(p1, i1) {
                             if let Some(pt) = self.find_child(p0, i0) {
                                 for ip in 0..512u32 {
-                                    self.store(pt, ip * 8, 0);
+                                    let off = ip * 8;
+                                    let pt_cpu = self.pages.as_slice()[pt].cpu;
+                                    let old = unsafe { nv_rs_uvm_read64(pt_cpu, off) };
+                                    if nv_rs_core::mmu::l2_flush::is_cached_sysmem_pte(old) {
+                                        had_cached_sysmem = true;
+                                    }
+                                    self.store(pt, off, 0);
                                 }
                             } else {
                                 let slot_off = u32::from(i0) * 16;
+                                let p0_cpu = self.pages.as_slice()[p0].cpu;
+                                let old = unsafe { nv_rs_uvm_read64(p0_cpu, slot_off) };
+                                if nv_rs_core::mmu::l2_flush::is_cached_sysmem_pte(old) {
+                                    had_cached_sysmem = true;
+                                }
                                 self.store(p0, slot_off, 0);
                                 self.store(p0, slot_off + 8, 0);
                             }
@@ -659,10 +686,11 @@ impl SysmemPageTree {
                 }
                 cur += PAGE_2M;
             } else {
-                self.unmap_page_4k(va);
+                had_cached_sysmem |= self.unmap_page_4k(va);
                 cur += PAGE_4K;
             }
         }
+        had_cached_sysmem
     }
 }
 
@@ -1142,10 +1170,12 @@ impl SemaphorePoolTable {
         }
     }
 
-    fn destroy_all(&mut self) {
-        for slot in self.pages.iter() {
-            if !slot.cpu.is_null() {
-                unsafe { nv_rs_uvm_free_pt_page(slot.cpu) };
+    fn destroy_all(&mut self, free_pages: bool) {
+        if free_pages {
+            for slot in self.pages.iter() {
+                if !slot.cpu.is_null() {
+                    unsafe { nv_rs_uvm_free_pt_page(slot.cpu) };
+                }
             }
         }
         self.pages.clear_and_free();
@@ -1251,7 +1281,18 @@ impl Backend for KernelUvmBackend {
             return Ok(());
         }
         if let Some(tree) = find_tree_mut(gpu_va_space) {
+            let had_cached_sysmem = tree.has_cached_sysmem;
+            let gpu_id = tree.gpu_id;
             let _ = tree.flush();
+            if had_cached_sysmem {
+                let st = unsafe { rmapi_node::flush_gpu_l2_sysmem(gpu_id) };
+                if st != status::OK {
+                    if tree.hold == TreeHold::Normal {
+                        tree.hold = TreeHold::Unstopped;
+                    }
+                    return Err(Unavailable("GPU L2 sysmem eviction failed"));
+                }
+            }
             tree.destroy();
         }
         Ok(())
@@ -1303,7 +1344,7 @@ impl Backend for KernelUvmBackend {
         if st != status::OK {
             return Ok(st);
         }
-        let Some((is_video, mem_gpu_id, token_or_vram, size, obj_pte_kind)) =
+        let Some((is_video, mem_gpu_id, token_or_vram, size, obj_pte_kind, gpu_cacheable)) =
             (unsafe { rmapi_node::lookup_memory(memory.client, memory.object) })
         else {
             return Ok(status::INVALID_ARGUMENT);
@@ -1315,11 +1356,11 @@ impl Backend for KernelUvmBackend {
             return Ok(status::INVALID_STATE);
         };
         let is_peer_vram = is_video && tree.gpu_id != 0 && mem_gpu_id != tree.gpu_id;
-        let pte_is_video = is_video && !is_peer_vram;
+        let default_cached = gpu_cacheable && !is_peer_vram;
         let (mut prot, mut cached) = mmu_v2::decode_external_attrs(
             attributes.mapping_type,
             attributes.caching_type,
-            pte_is_video,
+            default_cached,
         );
         if is_peer_vram {
             // Peer VRAM (`NV_MMU_VER2_PTE_APERTURE_PEER_MEMORY`): uncached in local L2 (`VOL=1`).
@@ -1499,19 +1540,33 @@ impl Backend for KernelUvmBackend {
         // a flush that fails after every PTE was written is rolled back here too
         let result = finish_external_host_map(result, length, || tree.flush());
         if let Err(failure) = result {
-            if failure.mapped_bytes > 0 {
-                tree.unmap_range(base, failure.mapped_bytes);
-                // `flush` (not a bare `flush_gpu_tlb` on `root_phys`): with `uvm_pt_vidmem` the
-                // cleared entries must reach the video-memory copy of the tree first
-                let _ = tree.flush();
-            }
             self.diagnostic = ExternalMapDiagnostic {
                 stage: failure.stage.as_ptr(),
                 gpu_minor: unsafe { rmapi_node::lookup_gpu_by_uuid(&attributes.gpu_uuid) }
                     .map_or(-1, |(minor, _)| i32::from(minor)),
                 mapped_bytes: failure.mapped_bytes,
             };
+            if failure.mapped_bytes > 0 {
+                let had_cached_sysmem = tree.unmap_range(base, failure.mapped_bytes);
+                // `flush` (not a bare `flush_gpu_tlb` on `root_phys`): with `uvm_pt_vidmem` the
+                // cleared entries must reach the video-memory copy of the tree first
+                let _ = tree.flush();
+                if had_cached_sysmem {
+                    let st = unsafe { rmapi_node::flush_gpu_l2_sysmem(tree.gpu_id) };
+                    if st != status::OK {
+                        return Ok(st);
+                    }
+                }
+            }
             return Ok(failure.status);
+        }
+        if cached {
+            let st = unsafe { rmapi_node::flush_gpu_l2_sysmem(tree.gpu_id) };
+            if st != status::OK {
+                tree.unmap_range(base, length);
+                let _ = tree.flush();
+                return Ok(st);
+            }
         }
         Ok(status::OK)
     }
@@ -1523,8 +1578,14 @@ impl Backend for KernelUvmBackend {
         length: u64,
     ) -> Result<(), Unavailable> {
         if let Some(tree) = find_tree_mut(gpu_va_space) {
-            tree.unmap_range(base, length);
+            let had_cached_sysmem = tree.unmap_range(base, length);
             let _ = tree.flush();
+            if had_cached_sysmem {
+                let st = unsafe { rmapi_node::flush_gpu_l2_sysmem(tree.gpu_id) };
+                if st != status::OK {
+                    return Err(Unavailable("GPU L2 sysmem eviction failed"));
+                }
+            }
         }
         Ok(())
     }
@@ -1715,7 +1776,27 @@ impl Backend for KernelUvmBackend {
                 }
             }
         }
-        Ok(tree.flush_status())
+        let st = tree.flush_status();
+        if st != status::OK {
+            return Ok(st);
+        }
+        if cached {
+            let st = unsafe { rmapi_node::flush_gpu_l2_sysmem(tree.gpu_id) };
+            if st != status::OK {
+                for slot in table.pages.iter() {
+                    if slot.pool == pool_idx as u32 {
+                        let va = base + u64::from(slot.index) * PAGE_4K;
+                        tree.unmap_page_4k(va);
+                    }
+                }
+                let _ = tree.flush();
+                if tree.hold == TreeHold::Normal {
+                    tree.hold = TreeHold::Unstopped;
+                }
+                return Ok(st);
+            }
+        }
+        Ok(status::OK)
     }
 
     fn semaphore_pool_unmap_user(
@@ -1728,10 +1809,20 @@ impl Backend for KernelUvmBackend {
         if let Some(pool_idx) = table.find_pool(owner, base) {
             let length = table.pools.as_slice()[pool_idx].length;
             if let Some(tree) = find_tree_mut(gpu_va_space) {
+                let mut had_cached_sysmem = false;
                 for i in 0..(length / PAGE_4K) {
-                    tree.unmap_page_4k(base + i * PAGE_4K);
+                    had_cached_sysmem |= tree.unmap_page_4k(base + i * PAGE_4K);
                 }
                 let _ = tree.flush();
+                if had_cached_sysmem {
+                    let st = unsafe { rmapi_node::flush_gpu_l2_sysmem(tree.gpu_id) };
+                    if st != status::OK {
+                        if tree.hold == TreeHold::Normal {
+                            tree.hold = TreeHold::Unstopped;
+                        }
+                        return Err(Unavailable("GPU L2 sysmem eviction failed"));
+                    }
+                }
             }
         }
         Ok(())
@@ -2611,9 +2702,20 @@ pub unsafe extern "C" fn nv_rs_uvm_node_cleanup() {
         drain_deferred_tlb_and_frees(true);
         ranges.clear_and_free();
 
-        (&mut *ptr::addr_of_mut!(SEM_POOLS)).destroy_all();
-
         let trees = &mut *ptr::addr_of_mut!(PAGE_TREES);
+        let mut l2_evict_ok = true;
+        for tree in trees.iter_mut() {
+            if tree.active && tree.has_cached_sysmem {
+                if rmapi_node::flush_gpu_l2_sysmem(tree.gpu_id) != status::OK {
+                    l2_evict_ok = false;
+                }
+            }
+        }
+
+        // Evict cached sysmem from GPU L2 before freeing semaphore pool pages; if any
+        // eviction failed, retain (leak) the backing pages rather than returning them to Linux.
+        (&mut *ptr::addr_of_mut!(SEM_POOLS)).destroy_all(l2_evict_ok);
+
         for tree in trees.iter_mut() {
             if tree.active {
                 tree.destroy();

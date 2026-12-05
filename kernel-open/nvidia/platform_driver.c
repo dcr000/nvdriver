@@ -243,12 +243,23 @@ int nv_rs_rmapi_node_gpu_reader_by_bdf(u32 domain, u8 bus, u8 slot,
     nv_rs_mock_rmapi_cookie = cookie;
     return 0;
 }
+static int (*nv_rs_mock_rmapi_write32)(void *cookie, u64 offset, u32 value);
+int nv_rs_rmapi_node_gpu_writer_by_bdf(u32 domain, u8 bus, u8 slot,
+                                       int (*write32)(void *cookie, u64 offset, u32 value))
+{
+    if (!nv_rs_mock_rmapi_registered || domain != NV_RS_PLAT_DOMAIN ||
+        bus != NV_RS_PLAT_BUS || slot != NV_RS_PLAT_SLOT)
+        return -ENOENT;
+    nv_rs_mock_rmapi_write32 = write32;
+    return 0;
+}
 void nv_rs_rmapi_node_gpu_remove_by_bdf(u32 domain, u8 bus, u8 slot)
 {
     void (*rel)(void *) = nv_rs_mock_rmapi_release;
     void *cookie = nv_rs_mock_rmapi_cookie;
     if (domain != NV_RS_PLAT_DOMAIN || bus != NV_RS_PLAT_BUS || slot != NV_RS_PLAT_SLOT)
         return;
+    nv_rs_mock_rmapi_write32 = NULL;
     nv_rs_mock_rmapi_read32 = NULL;
     nv_rs_mock_rmapi_release = NULL;
     nv_rs_mock_rmapi_cookie = NULL;
@@ -347,6 +358,11 @@ static void nv_rs_platform_free(struct kref *ref)
 static int nv_rs_platform_rmapi_read32(void *cookie, u64 offset, u32 *value)
 {
     return nv_rs_platform_read32((struct nv_rs_platform_gpu *)cookie, offset, value);
+}
+
+static int nv_rs_platform_rmapi_write32(void *cookie, u64 offset, u32 value)
+{
+    return nv_rs_platform_write32((struct nv_rs_platform_gpu *)cookie, offset, value);
 }
 
 static void nv_rs_platform_rmapi_release(void *cookie)
@@ -646,6 +662,11 @@ static int nv_rs_platform_probe(struct platform_device *pdev)
                      rmapi_err);
         } else {
             g->rmapi_registered = true;
+            /* BAR0 writer for L2 cache eviction (NV_UFLUSH_*), as the PCI path attaches. */
+            if (nv_rs_rmapi_node_gpu_writer_by_bdf(NV_RS_PLAT_DOMAIN, NV_RS_PLAT_BUS,
+                                                   NV_RS_PLAT_SLOT,
+                                                   nv_rs_platform_rmapi_write32) < 0)
+                dev_warn(dev, "nvidia_rs: GV11B BAR0 writer not attached; L2 eviction will fail\n");
         }
     }
     dev_info(dev,

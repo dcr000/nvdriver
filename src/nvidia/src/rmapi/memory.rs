@@ -1778,7 +1778,21 @@ pub trait OsMemory {
     fn reserve_page_tables(&mut self, gpu: u32, base: u64, size: u64) -> NvStatus;
     /// Hardware: the three cache operations the original issues when GPU-cacheable system
     /// memory is released (BAR0 0x70000, 0x70010 and 0x70004 each written 1 and polled).
-    fn flush_gpu_cache(&mut self, gpu: u32);
+    /// Returns [`status::OK`] only when eviction completed.
+    fn flush_gpu_cache(&mut self, gpu: u32) -> NvStatus;
+    /// Retains (leaks) backing pages when GPU L2 eviction fails during teardown so pages
+    /// that may still have dirty GPU cache lines are never pooled or returned to the allocator.
+    fn retain_unevicted_pages(&mut self, _gpu: u32, _pages: OsToken, _count: u64) {}
+    /// Hardware: explicit GPU L2 cache flush/invalidate (`NV2080_CTRL_CMD_FB_FLUSH_GPU_CACHE`,
+    /// `op_mask` from [`crate::mmu::l2_flush`]). Propagates timeout or lost-GPU errors.
+    /// Providers without an op-aware hardware flush cannot perform nonzero masks.
+    fn flush_gpu_cache_op(&mut self, _gpu: u32, op_mask: u32) -> NvStatus {
+        if op_mask == 0 {
+            status::OK
+        } else {
+            status::NOT_SUPPORTED
+        }
+    }
     /// Resolves a POSIX file descriptor in the calling process to the `owner` token of the
     /// `/dev/nvidiactl` file it refers to, or `None` if invalid or not a control node file.
     fn ctl_fd_owner(&self, _fd: i32) -> Option<u64> {
@@ -1961,7 +1975,9 @@ impl OsMemory for NoOs {
     fn reserve_page_tables(&mut self, _: u32, _: u64, _: u64) -> NvStatus {
         status::NOT_SUPPORTED
     }
-    fn flush_gpu_cache(&mut self, _: u32) {}
+    fn flush_gpu_cache(&mut self, _: u32) -> NvStatus {
+        status::OK
+    }
     fn map_video(&mut self, _: u32, _: u64, _: u64, _: i32) -> Result<u64, NvStatus> {
         Err(status::NOT_SUPPORTED)
     }
@@ -3575,8 +3591,11 @@ pub fn release(object: &Object, os: &mut dyn OsMemory) {
             if kernel_mapped {
                 os.kernel_unmap(object.gpu, pages);
             }
-            if gpu_cacheable {
-                os.flush_gpu_cache(object.gpu);
+            if gpu_cacheable && os.flush_gpu_cache(object.gpu) != status::OK {
+                // GPU L2 may still hold dirty lines for these pages: retain (leak) the backing
+                // pages rather than returning them to the allocator.
+                os.retain_unevicted_pages(object.gpu, pages, object.size / PAGE_4K);
+                return;
             }
             os.free_pages(object.gpu, pages, object.size / PAGE_4K, contiguous, cache);
         }

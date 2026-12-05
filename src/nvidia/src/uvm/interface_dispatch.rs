@@ -175,6 +175,7 @@ struct AddressSpaceSlot {
     hw_pde0: u64,
     user_client: u32,
     user_va_space: u32,
+    has_cached_sysmem: bool,
 }
 
 #[allow(dead_code)]
@@ -250,6 +251,7 @@ struct DupedHandleSlot {
     device_handle: u64,
     user_client: u32,
     user_object: u32,
+    cached_sysmem_gpu: Option<u32>,
 }
 
 #[allow(dead_code)]
@@ -737,6 +739,7 @@ impl UvmInterfaceRegistry {
                     hw_pde0: 0,
                     user_client: 0,
                     user_va_space: 0,
+                    has_cached_sysmem: false,
                 });
                 let (time0_offset, time1_offset) = if g.bar0_vaddr != 0 {
                     // Exact Maxwell–Blackwell NV_USERMODE_TIME_0 / TIME_1 (REA _nv029315rm).
@@ -1425,6 +1428,57 @@ impl UvmInterfaceRegistry {
             .map(|h| (h.device_handle, h.user_client, h.user_object))
     }
 
+    /// Records that `va_space` / `duped_handle` mapped GPU-cacheable system memory on `gpu_id`
+    /// so unmap (`free_duped_handle`) and teardown (`unset_page_directory` /
+    /// `address_space_destroy`) evict that GPU's L2 before the backing pages are released.
+    pub fn mark_cached_sysmem_mapping(&mut self, va_space: u64, duped_handle: u32, gpu_id: u32) {
+        for slot in self.address_spaces.iter_mut().flatten() {
+            if slot.handle == va_space {
+                slot.has_cached_sysmem = true;
+                break;
+            }
+        }
+        for slot in self.duped_handles.iter_mut().flatten() {
+            if slot.handle == duped_handle {
+                slot.cached_sysmem_gpu = Some(gpu_id);
+                break;
+            }
+        }
+    }
+
+    /// Returns the GPU ID whose L2 must be evicted when `duped_handle` is freed, if any.
+    pub fn duped_handle_cached_sysmem_gpu(&self, device: u64, duped_handle: u32) -> Option<u32> {
+        self.duped_handles
+            .iter()
+            .flatten()
+            .find(|h| h.device_handle == device && h.handle == duped_handle)
+            .and_then(|h| h.cached_sysmem_gpu)
+    }
+
+    /// Returns the GPU ID whose L2 must be evicted when `va_space` is torn down, if it ever
+    /// built cached system-memory PTEs.
+    pub fn vas_cached_sysmem_gpu(&self, va_space: u64) -> Option<u32> {
+        let vas = self
+            .address_spaces
+            .iter()
+            .flatten()
+            .find(|s| s.handle == va_space && s.has_cached_sysmem)?;
+        Some(
+            self.device_hw_ids(vas.device_handle)
+                .map_or(0, |(gid, _)| gid),
+        )
+    }
+
+    /// Clears `has_cached_sysmem` on `va_space` once its GPU L2 eviction has completed.
+    pub fn clear_vas_cached_sysmem(&mut self, va_space: u64) {
+        for slot in self.address_spaces.iter_mut().flatten() {
+            if slot.handle == va_space {
+                slot.has_cached_sysmem = false;
+                return;
+            }
+        }
+    }
+
     /// Returns `(va_space_handle, user_client, user_channel)` for a retained user channel.
     pub fn retained_channel_info(&self, retained_channel: u64) -> Option<(u64, u32, u32)> {
         self.retained_channels
@@ -1495,6 +1549,7 @@ impl UvmInterfaceRegistry {
                     device_handle: device,
                     user_client,
                     user_object: user_memory,
+                    cached_sysmem_gpu: None,
                 });
                 return Ok(handle);
             }
@@ -3093,5 +3148,45 @@ mod tests {
             NvStatus::OK
         );
         assert!(ok_pages[1] > ok_pages[0]);
+    }
+
+    #[test]
+    fn bridge_tracks_cached_sysmem_mapping_gpu_for_unmap_and_teardown() {
+        let mut reg = UvmInterfaceRegistry::new(false, false);
+        let mut gpu_a = UvmGpuDescriptor::tesla_v100_32gb([0xa1; 16]);
+        gpu_a.gpu_id = 0x1100;
+        let mut gpu_b = UvmGpuDescriptor::tesla_v100_32gb([0xb2; 16]);
+        gpu_b.gpu_id = 0x2200;
+        reg.add_probed_gpu(gpu_a).unwrap();
+        reg.add_probed_gpu(gpu_b).unwrap();
+
+        let (sess, _) = reg.session_create().unwrap();
+        let dev_a = reg.device_create(sess, &[0xa1; 16]).unwrap();
+        let dev_b = reg.device_create(sess, &[0xb2; 16]).unwrap();
+        let (vas_a, _) = reg
+            .address_space_create(dev_a, 0x1000_0000, 0x1000_0000, false)
+            .unwrap();
+        let (vas_b, _) = reg
+            .address_space_create(dev_b, 0x1000_0000, 0x1000_0000, false)
+            .unwrap();
+        let dup_b = reg.dup_memory(dev_b, 0xc1d0_0001, 0x4001).unwrap();
+
+        assert_eq!(reg.duped_handle_cached_sysmem_gpu(dev_b, dup_b), None);
+        assert_eq!(reg.vas_cached_sysmem_gpu(vas_b), None);
+        assert_eq!(reg.vas_cached_sysmem_gpu(vas_a), None);
+
+        reg.mark_cached_sysmem_mapping(vas_b, dup_b, 0x2200);
+        assert_eq!(
+            reg.duped_handle_cached_sysmem_gpu(dev_b, dup_b),
+            Some(0x2200)
+        );
+        assert_eq!(reg.vas_cached_sysmem_gpu(vas_b), Some(0x2200));
+        assert_eq!(reg.vas_cached_sysmem_gpu(vas_a), None);
+
+        assert_eq!(reg.free_duped_handle(dev_b, dup_b), NvStatus::OK);
+        assert_eq!(reg.duped_handle_cached_sysmem_gpu(dev_b, dup_b), None);
+
+        reg.clear_vas_cached_sysmem(vas_b);
+        assert_eq!(reg.vas_cached_sysmem_gpu(vas_b), None);
     }
 }

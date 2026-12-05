@@ -627,9 +627,12 @@ pub(crate) unsafe fn uvm_may_use_rm_object(
 }
 
 /// Cross-node lookup of a `0x3e` sysmem or `0x40` video memory object for `/dev/nvidia-rs-uvm`.
-/// Returns `(is_video, mem_gpu_id, token_or_vram_offset, size, pte_kind)`.
+/// Returns `(is_video, mem_gpu_id, token_or_vram_offset, size, pte_kind, gpu_cacheable)`.
 #[cfg(not(nv_rs_edu_guest))]
-pub(crate) unsafe fn lookup_memory(client: u32, handle: u32) -> Option<(bool, u32, u64, u64, u8)> {
+pub(crate) unsafe fn lookup_memory(
+    client: u32,
+    handle: u32,
+) -> Option<(bool, u32, u64, u64, u8, bool)> {
     unsafe {
         let ptr = RMAPI_NODE_PTR;
         if ptr.is_null() {
@@ -637,13 +640,17 @@ pub(crate) unsafe fn lookup_memory(client: u32, handle: u32) -> Option<(bool, u3
         }
         let obj = (&*ptr).classes.memory.find(client, handle)?;
         match obj.backing {
-            nv_rs_core::rmapi::memory::Backing::System { pages, .. }
-            | nv_rs_core::rmapi::memory::Backing::UserPages { pages, .. } => {
-                Some((false, obj.gpu, pages, obj.size, 0))
+            nv_rs_core::rmapi::memory::Backing::System {
+                pages,
+                gpu_cacheable,
+                ..
+            } => Some((false, obj.gpu, pages, obj.size, 0, gpu_cacheable)),
+            nv_rs_core::rmapi::memory::Backing::UserPages { pages, .. } => {
+                Some((false, obj.gpu, pages, obj.size, 0, false))
             }
             nv_rs_core::rmapi::memory::Backing::Video {
                 offset, pte_kind, ..
-            } => Some((true, obj.gpu, offset, obj.size, pte_kind)),
+            } => Some((true, obj.gpu, offset, obj.size, pte_kind, true)),
             _ => None,
         }
     }
@@ -2553,6 +2560,29 @@ pub(crate) unsafe fn flush_gpu_tlb(gpu_id: u32, pdb_phys: u64) {
         }
         (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).flush_gpu_tlb(gpu_id, pdb_phys);
     }
+}
+
+/// Evicts GPU-cacheable system memory lines from the L2 cache on `gpu_id` (or all live GPUs
+/// when `gpu_id == 0`): `0x70000` (`FB_FLUSH`) -> `0x70010` (`L2_FLUSH_DIRTY`) -> `0x70004`
+/// (`L2_SYSMEM_INVALIDATE`), bounded poll per register. Caller must hold `nv_rs_rmapi_lock`.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn flush_gpu_l2_sysmem(gpu_id: u32) -> nv_rs_abi::NvStatus {
+    unsafe extern "C" {
+        fn nv_rs_rmapi_os_flush_gpu_cache(gpu_id: u32, op_mask: u32) -> i32;
+    }
+    match unsafe {
+        nv_rs_rmapi_os_flush_gpu_cache(gpu_id, nv_rs_core::mmu::l2_flush::OP_EVICT_SYSMEM)
+    } {
+        0 => nv_rs_core::rmapi::status::OK,
+        -19 => nv_rs_core::rmapi::status::GPU_IS_LOST,
+        -110 => nv_rs_core::rmapi::status::TIMEOUT,
+        _ => nv_rs_core::rmapi::status::INVALID_STATE,
+    }
+}
+
+#[cfg(nv_rs_edu_guest)]
+pub(crate) unsafe fn flush_gpu_l2_sysmem(_gpu_id: u32) -> nv_rs_abi::NvStatus {
+    nv_rs_core::rmapi::status::OK
 }
 
 /// Non-blocking variant of [`flush_gpu_tlb`] for `.mmap` / `vm_ops->close` paths that hold
