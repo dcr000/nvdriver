@@ -9178,7 +9178,8 @@ fn fb_flush_gpu_cache_control_and_cacheable_sysmem_teardown_flush() {
         control_node: true,
     };
     let mut flush_p = std::vec![0u8; 4024];
-    let evict_flags: u32 = 1 | (1 << 3) | (1 << 4) | (1 << 5);
+    // 580 layout: SYSTEM_MEMORY | WRITE_BACK | INVALIDATE | FULL_CACHE = 0x1d.
+    let evict_flags: u32 = 1 | (1 << 2) | (1 << 3) | (1 << 4);
     flush_p[4016..4020].copy_from_slice(&evict_flags.to_le_bytes());
     let mut top = ctrl_req;
     assert_eq!(

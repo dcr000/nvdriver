@@ -37,8 +37,6 @@ const FLUSH_PARAMS_MIN_LEN: usize = 4020;
 const APERTURE_VIDEO_MEMORY: u32 = 0;
 const APERTURE_SYSTEM_MEMORY: u32 = 1;
 const APERTURE_PEER_MEMORY: u32 = 2;
-const APERTURE_DIRTY_MEMORY: u32 = 3;
-const APERTURE_COMPTAG_MEMORY: u32 = 4;
 
 const STATUS_INVALID_ARGUMENT: NvStatus = NvStatus(0x1f);
 
@@ -113,13 +111,15 @@ pub fn decode_fb_flush_gpu_cache(params: &[u8]) -> Result<u32, NvStatus> {
         params[FLUSH_PARAMS_FLAGS_OFF + 2],
         params[FLUSH_PARAMS_FLAGS_OFF + 3],
     ]);
-    let aperture = flags & 0x7;
-    let write_back = ((flags >> 3) & 1) != 0;
-    let invalidate = ((flags >> 4) & 1) != 0;
-    let full_cache = ((flags >> 5) & 1) != 0;
-    let fb_flush = ((flags >> 6) & 1) != 0;
+    // 580.x ctrl2080fb.h NV2080_CTRL_FB_FLUSH_GPU_CACHE_FLAGS: APERTURE 1:0,
+    // WRITE_BACK 2:2, INVALIDATE 3:3, FLUSH_MODE 4:4, FB_FLUSH 5:5.
+    let aperture = flags & 0x3;
+    let write_back = ((flags >> 2) & 1) != 0;
+    let invalidate = ((flags >> 3) & 1) != 0;
+    let full_cache = ((flags >> 4) & 1) != 0;
+    let fb_flush = ((flags >> 5) & 1) != 0;
 
-    if aperture > APERTURE_COMPTAG_MEMORY {
+    if aperture > APERTURE_PEER_MEMORY {
         return Err(STATUS_INVALID_ARGUMENT);
     }
     if !full_cache && addr_count > NV2080_CTRL_FB_FLUSH_GPU_CACHE_MAX_ADDRESSES {
@@ -151,12 +151,6 @@ pub fn decode_fb_flush_gpu_cache(params: &[u8]) -> Result<u32, NvStatus> {
             if invalidate {
                 op |= OP_FB_FLUSH | OP_L2_PEERMEM_INVALIDATE;
             }
-        }
-        APERTURE_DIRTY_MEMORY => {
-            op |= OP_FB_FLUSH | OP_L2_FLUSH_DIRTY;
-        }
-        APERTURE_COMPTAG_MEMORY => {
-            op |= OP_FB_FLUSH | OP_L2_CLEAN_COMPTAGS;
         }
         _ => return Err(STATUS_INVALID_ARGUMENT),
     }
@@ -280,13 +274,14 @@ mod tests {
         assert_eq!(decode_fb_flush_gpu_cache(&buf), Ok(0));
 
         // Sysmem full-cache write-back + invalidate -> OP_EVICT_SYSMEM.
-        let flags = APERTURE_SYSTEM_MEMORY | (1 << 3) | (1 << 4) | (1 << 5);
+        let flags = APERTURE_SYSTEM_MEMORY | (1 << 2) | (1 << 3) | (1 << 4);
+        assert_eq!(flags, 0x1d, "580 full-cache sysmem write-back + invalidate");
         buf[FLUSH_PARAMS_FLAGS_OFF..FLUSH_PARAMS_FLAGS_OFF + 4]
             .copy_from_slice(&flags.to_le_bytes());
         assert_eq!(decode_fb_flush_gpu_cache(&buf), Ok(OP_EVICT_SYSMEM));
 
         // Peermem invalidate only -> FB_FLUSH + L2_PEERMEM_INVALIDATE.
-        let flags_peer = APERTURE_PEER_MEMORY | (1 << 4) | (1 << 5);
+        let flags_peer = APERTURE_PEER_MEMORY | (1 << 3) | (1 << 4);
         buf[FLUSH_PARAMS_FLAGS_OFF..FLUSH_PARAMS_FLAGS_OFF + 4]
             .copy_from_slice(&flags_peer.to_le_bytes());
         assert_eq!(
@@ -294,17 +289,17 @@ mod tests {
             Ok(OP_FB_FLUSH | OP_L2_PEERMEM_INVALIDATE)
         );
 
-        // Comptag aperture -> FB_FLUSH + L2_CLEAN_COMPTAGS.
-        let flags_ctag = APERTURE_COMPTAG_MEMORY | (1 << 5);
+        // Video-memory write-back with FB_FLUSH -> FB_FLUSH + L2_FLUSH_DIRTY.
+        let flags_vid = APERTURE_VIDEO_MEMORY | (1 << 2) | (1 << 4) | (1 << 5);
         buf[FLUSH_PARAMS_FLAGS_OFF..FLUSH_PARAMS_FLAGS_OFF + 4]
-            .copy_from_slice(&flags_ctag.to_le_bytes());
+            .copy_from_slice(&flags_vid.to_le_bytes());
         assert_eq!(
             decode_fb_flush_gpu_cache(&buf),
-            Ok(OP_FB_FLUSH | OP_L2_CLEAN_COMPTAGS)
+            Ok(OP_FB_FLUSH | OP_L2_FLUSH_DIRTY)
         );
 
-        // Invalid aperture (5) -> INVALID_ARGUMENT.
-        let flags_bad = 5u32 | (1 << 5);
+        // Aperture 3 is undefined in 580 -> INVALID_ARGUMENT.
+        let flags_bad = 3u32 | (1 << 4);
         buf[FLUSH_PARAMS_FLAGS_OFF..FLUSH_PARAMS_FLAGS_OFF + 4]
             .copy_from_slice(&flags_bad.to_le_bytes());
         assert_eq!(
@@ -314,7 +309,7 @@ mod tests {
 
         // Address-array mode with count > 500 -> INVALID_ARGUMENT.
         buf[FLUSH_PARAMS_FLAGS_OFF..FLUSH_PARAMS_FLAGS_OFF + 4]
-            .copy_from_slice(&(APERTURE_SYSTEM_MEMORY | (1 << 3)).to_le_bytes());
+            .copy_from_slice(&(APERTURE_SYSTEM_MEMORY | (1 << 3)).to_le_bytes()); // invalidate, address-array mode
         buf[FLUSH_PARAMS_ADDR_COUNT_OFF..FLUSH_PARAMS_ADDR_COUNT_OFF + 4]
             .copy_from_slice(&501u32.to_le_bytes());
         assert_eq!(
