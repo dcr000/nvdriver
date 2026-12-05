@@ -32,6 +32,7 @@ unsafe extern "C" {
         token: *mut u64,
     ) -> u32;
     fn nv_rs_rmapi_os_free_pages(token: u64);
+    fn nv_rs_rmapi_os_retain_unevicted_pages(token: u64);
     fn nv_rs_rmapi_os_lock_user_pages(
         address: u64,
         count: u64,
@@ -248,8 +249,13 @@ impl OsMemory for KernelOs {
         status::OK
     }
     /// Executes the hardware BAR0 L2 write-back + sysmem eviction (`0x70000` -> `0x70010` -> `0x70004`).
-    fn flush_gpu_cache(&mut self, gpu: u32) {
-        let _ = self.flush_gpu_cache_op(gpu, nv_rs_core::mmu::l2_flush::OP_EVICT_SYSMEM);
+    fn flush_gpu_cache(&mut self, gpu: u32) -> NvStatus {
+        self.flush_gpu_cache_op(gpu, nv_rs_core::mmu::l2_flush::OP_EVICT_SYSMEM)
+    }
+    /// Releases the OS record while leaking its backing pages because GPU L2 eviction failed.
+    fn retain_unevicted_pages(&mut self, _gpu: u32, pages: OsToken, _count: u64) {
+        // SAFETY: tokens are looked up, not dereferenced; node mutex held.
+        unsafe { nv_rs_rmapi_os_retain_unevicted_pages(pages) }
     }
     /// Executes the requested BAR0 `NV_UFLUSH_*` operations (`op_mask`) with bounded polling.
     fn flush_gpu_cache_op(&mut self, gpu: u32, op_mask: u32) -> NvStatus {
