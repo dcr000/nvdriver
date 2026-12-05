@@ -744,7 +744,7 @@ static unsigned long nv_rs_rmapi_gpu_cache_flush_skips;
 module_param_named(gpu_cache_flushes, nv_rs_rmapi_gpu_cache_flushes, ulong, 0444);
 MODULE_PARM_DESC(gpu_cache_flushes, "Count of completed GPU L2 cache flush/evict requests (every requested register polled clear on at least one GPU, none failed)");
 module_param_named(gpu_cache_flush_skips, nv_rs_rmapi_gpu_cache_flush_skips, ulong, 0444);
-MODULE_PARM_DESC(gpu_cache_flush_skips, "Count of GPU L2 cache flush/evict requests that touched no register (empty mask, or no matching GPU with BAR0 access)");
+MODULE_PARM_DESC(gpu_cache_flush_skips, "Count of GPU L2 cache flush/evict requests that touched no register (empty mask, or no matching live GPU)");
 module_param_named(gpu_cache_flush_errors, nv_rs_rmapi_gpu_cache_flush_errors, ulong, 0444);
 MODULE_PARM_DESC(gpu_cache_flush_errors, "Count of failed or timed-out GPU L2 cache flush/evict requests");
 static atomic64_t nv_rs_rmapi_kvalloc_live = ATOMIC64_INIT(0);
@@ -3747,9 +3747,9 @@ void nv_rs_current_comm(u8 *out, size_t len)
  * (0x70000 FB_FLUSH, 0x70010 L2_FLUSH_DIRTY, 0x70004 L2_SYSMEM_INVALIDATE,
  * 0x70008 L2_PEERMEM_INVALIDATE, 0x7000c L2_CLEAN_COMPTAGS).
  * Caller holds nv_rs_rmapi_lock. Returns 1 when every requested register was
- * written and polled clear, 0 if no BAR0 accessor is attached (nothing done),
- * -ENODEV on bus/I/O loss (0xffffffff or error), -ETIMEDOUT on bounded poll
- * timeout (~100 ms per register). */
+ * written and polled clear, 0 if the node is not live (nothing done),
+ * -ENODEV on bus/I/O loss (0xffffffff or error) or a live node without BAR0
+ * accessors, -ETIMEDOUT on bounded poll timeout (~100 ms per register). */
 static int nv_rs_rmapi_flush_one_gpu(struct nv_rs_rmapi_gpu_node *node, u32 op_mask)
 {
     static const struct {
@@ -3764,8 +3764,14 @@ static int nv_rs_rmapi_flush_one_gpu(struct nv_rs_rmapi_gpu_node *node, u32 op_m
     };
     size_t s;
 
-    if (!node->live || !node->read32 || !node->write32)
+    if (!node->live)
         return 0;
+    /* A live GPU we cannot reach cannot be evicted: report it, never success. */
+    if (!node->read32 || !node->write32) {
+        pr_err_ratelimited("nvidia_rs: GPU 0x%x L2 flush requested but BAR0 access is not attached\n",
+                           node->gpu_id);
+        return -ENODEV;
+    }
 
     for (s = 0; s < ARRAY_SIZE(steps); s++) {
         u32 val = 1;
@@ -3777,7 +3783,6 @@ static int nv_rs_rmapi_flush_one_gpu(struct nv_rs_rmapi_gpu_node *node, u32 op_m
             continue;
         err = node->write32(node->cookie, steps[s].reg, 1u);
         if (err) {
-            nv_rs_rmapi_gpu_cache_flush_errors++;
             pr_err_ratelimited("nvidia_rs: GPU 0x%x L2 flush write BAR0 0x%x failed (%d)\n",
                                node->gpu_id, steps[s].reg, err);
             return -ENODEV;
@@ -3786,7 +3791,6 @@ static int nv_rs_rmapi_flush_one_gpu(struct nv_rs_rmapi_gpu_node *node, u32 op_m
         for (poll = 0; poll < 101000u; poll++) {
             err = node->read32(node->cookie, steps[s].reg, &val);
             if (err || val == U32_MAX) {
-                nv_rs_rmapi_gpu_cache_flush_errors++;
                 pr_err_ratelimited("nvidia_rs: GPU 0x%x L2 flush lost on BAR0 0x%x (err=%d val=0x%x)\n",
                                    node->gpu_id, steps[s].reg, err, val);
                 return -ENODEV;
@@ -3801,7 +3805,6 @@ static int nv_rs_rmapi_flush_one_gpu(struct nv_rs_rmapi_gpu_node *node, u32 op_m
                 udelay(1);
         }
         if (!done) {
-            nv_rs_rmapi_gpu_cache_flush_errors++;
             pr_err_ratelimited("nvidia_rs: GPU 0x%x L2 flush timed out on BAR0 0x%x (last=0x%x)\n",
                                node->gpu_id, steps[s].reg, val);
             return -ETIMEDOUT;
@@ -3835,8 +3838,11 @@ int nv_rs_rmapi_os_flush_gpu_cache(u32 gpu_id, u32 op_mask)
         if (gpu_id != 0)
             break;
     }
-    if (first_err)
+    if (first_err) {
+        /* One failed request counts once, however many GPUs it failed on. */
+        nv_rs_rmapi_gpu_cache_flush_errors++;
         return first_err;
+    }
     if (completed)
         nv_rs_rmapi_gpu_cache_flushes++;
     else
