@@ -685,6 +685,249 @@ fn gv100_last<'a>(
     )
 }
 
+/// Descriptor addresses of the GP100 records in `gp100.fw`: the direct records PR #332's P100
+/// diagnostic patch lists for the stock GP100 WPR builder
+/// (docs/pascal-validation-2026-12-03/p100-runtime-diagnostic.patch), matched to their role by
+/// the GV100 record set of the same driver build: netlist, FECS/GPCCS bootloader, metadata and
+/// signature at the same relative places, the PMU image, layout and signature next to GP107's
+/// (`0x114f698`/`0x114f680`/`0x114b120`). The signatures name their Falcon (checked on use).
+pub mod gp100 {
+    pub const NETLIST: u32 = 0x1147e20;
+    pub const FECS_BOOTLOADER: u32 = 0x11492f0;
+    pub const FECS_METADATA: u32 = 0x11493f8;
+    pub const FECS_SIGNATURE: u32 = 0x11486c0;
+    pub const GPCCS_BOOTLOADER: u32 = 0x114a478;
+    pub const GPCCS_METADATA: u32 = 0x114a568;
+    pub const GPCCS_SIGNATURE: u32 = 0x1149878;
+    pub const PMU_IMAGE: u32 = 0x114f6c8;
+    pub const PMU_LOADER: u32 = 0x114f6b0;
+    pub const PMU_SIGNATURE: u32 = 0x114b108;
+    /// The PMU argument block, as on GV100 and GP107 (`gv100::PMU_ARGUMENT_BYTES`).
+    pub const PMU_ARGUMENT_BYTES: u32 = 0x30;
+    /// IMEM of the GP100 PMU (HWCFG 0x400d40c0: 48 KiB); the bootloader must load below it.
+    pub const PMU_IMEM_BYTES: u32 = 0xc000;
+}
+
+/// Values the GP100 build takes from the device.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Gp100Inputs {
+    /// Address of the protected region in framebuffer memory, as the Falcons see it.
+    pub region_base: u64,
+    /// Register 0x10ac08 (PMU + 0xc08); bit 20 is the debug mode.
+    pub pmu_debug_word: u32,
+    /// Register 0x10a108, the PMU configuration word.
+    pub pmu_hwcfg: u32,
+    /// Mark GPCCS and FECS for lazy bootstrap (`GP100_LAZY_GRAPHICS`): the PMU RTOS then
+    /// bootstraps them on request instead of the HS ACR, as Nouveau does whenever an LS RTOS
+    /// owns the WPR (gm200_acr_wpr_build: `lazy_bootstrap = rtos && id != rtos`).
+    pub lazy_graphics: bool,
+}
+
+/// Scratch bytes `compose_gp100_into` needs for this container.
+pub fn gp100_scratch_bytes(pack: &Pack<'_>) -> Result<usize, Error> {
+    let mut total = 0usize;
+    for descriptor in [
+        gp100::NETLIST,
+        gp100::FECS_BOOTLOADER,
+        gp100::GPCCS_BOOTLOADER,
+    ] {
+        total += record(pack, descriptor)?.header.decoded_size as usize;
+    }
+    Ok(total + record(pack, gp100::PMU_LOADER)?.header.decoded_size as usize)
+}
+
+/// The GP100 PMU layout record as `Loader::parse` reads it, with the bounds the image must meet:
+/// a bootloader, an application inside the image, code and data inside the application, and a
+/// bootloader IMEM offset below the PMU's IMEM.
+pub fn gp100_pmu_loader(record: &[u8], image_bytes: u32) -> Result<Loader, Error> {
+    let loader = Loader::parse(record)?;
+    let app_end = loader.app_start.checked_add(loader.app_size);
+    let code_end = loader.code_offset.checked_add(loader.code_size);
+    let data_end = loader.data_offset.checked_add(loader.data_size);
+    let fits = loader.bootloader_size != 0
+        && loader.app_size != 0
+        && app_end.is_some_and(|end| end <= image_bytes)
+        && code_end.is_some_and(|end| end <= loader.app_size)
+        && data_end.is_some_and(|end| end <= loader.app_size)
+        && loader.bootloader_imem_offset < gp100::PMU_IMEM_BYTES;
+    if !fits {
+        return Err(Error::RecordSize(gp100::PMU_LOADER));
+    }
+    Ok(loader)
+}
+
+/// No client lazily bootstrapped, bootstrap owner 0 (the PMU). This is the stage-1 form
+/// (`gp100_pmu_rtos=1`, no RTOS command): the HS ACR boots the PMU RTOS, but card run 2 showed
+/// it does not load non-lazy FECS/GPCCS when the RTOS is in the WPR. Nouveau never builds that
+/// mix: with an LS RTOS every other falcon is lazy (gm200_acr_wpr_build:
+/// `lazy_bootstrap = rtos && id != rtos`), see `GP100_LAZY_GRAPHICS`.
+pub const GP100_POLICY: Policy = Policy {
+    bootstrap_owner: BootstrapOwner::None,
+    falcon_3a2: false,
+    owner_513: false,
+};
+
+/// GPCCS and FECS when the PMU RTOS bootstraps them: owner 0 (the PMU), lazy bootstrap set.
+/// The 580 GP100 ACR leaves non-lazy graphics falcons alone when the WPR also holds the PMU
+/// RTOS (card run 2: FECS/GPCCS SCTL 0x3000 after the ACR, not light-secure).
+pub const GP100_LAZY_GRAPHICS: Policy = Policy {
+    falcon_3a2: true,
+    ..GP100_POLICY
+};
+
+/// The GP100 image with the three clients GPCCS, FECS and the PMU, all owned by the PMU and none
+/// lazy, from the 580 records of `gp100.fw`: FECS and GPCCS assembled from the GP100 netlist as
+/// GV100 does it, the PMU from its layout and packed image. NVDEC and SEC2 are left out: no
+/// signature has a dependency (depmap count 0) and the WPR header table is terminated after the
+/// last client. `pmu_loader` receives the PMU layout fields (bootloader IMEM offset for BOOTVEC).
+#[inline(never)]
+pub fn compose_gp100_into(
+    pack: &Pack<'_>,
+    inputs: &Gp100Inputs,
+    workspace: &mut Workspace,
+    scratch: &mut [u8],
+    output: &mut [u8],
+    composed: &mut Composed,
+    pmu_loader: &mut Option<Loader>,
+) -> Result<(), Error> {
+    if scratch.len() < gp100_scratch_bytes(pack)? {
+        return Err(Error::Scratch);
+    }
+    let pmu_image = record(pack, gp100::PMU_IMAGE)?;
+    let loader = gp100_pmu_loader(
+        small(pack, gp100::PMU_LOADER, scratch, workspace)?,
+        pmu_image.header.decoded_size,
+    )?;
+    *pmu_loader = Some(loader);
+
+    let netlist_record = record(pack, gp100::NETLIST)?;
+    let fecs_record = record(pack, gp100::FECS_BOOTLOADER)?;
+    let gpccs_record = record(pack, gp100::GPCCS_BOOTLOADER)?;
+    let (netlist_bytes, rest) = scratch.split_at_mut(netlist_record.header.decoded_size as usize);
+    let (fecs_bootloader, rest) = rest.split_at_mut(fecs_record.header.decoded_size as usize);
+    let gpccs_bootloader = rest
+        .get_mut(..gpccs_record.header.decoded_size as usize)
+        .ok_or(Error::Scratch)?;
+    decode(&netlist_record, netlist_bytes, workspace)?;
+    decode(&fecs_record, fecs_bootloader, workspace)?;
+    decode(&gpccs_record, gpccs_bootloader, workspace)?;
+    let mut fecs = None;
+    let mut gpccs = None;
+    gp100_fecs_gpccs_into(
+        pack,
+        netlist_bytes,
+        fecs_bootloader,
+        gpccs_bootloader,
+        &mut fecs,
+        &mut gpccs,
+    )?;
+    let fecs = fecs.ok_or(Error::Clients)?;
+    let gpccs = gpccs.ok_or(Error::Clients)?;
+    gp100_clients(
+        pack, inputs, loader, &fecs, &gpccs, workspace, output, composed,
+    )
+}
+
+#[inline(never)]
+fn gp100_fecs_gpccs_into<'a>(
+    pack: &'a Pack<'a>,
+    netlist_bytes: &'a [u8],
+    fecs_bootloader: &'a [u8],
+    gpccs_bootloader: &'a [u8],
+    fecs_out: &mut Option<Plan<'a>>,
+    gpccs_out: &mut Option<Plan<'a>>,
+) -> Result<(), Error> {
+    let netlist = Netlist::parse(
+        netlist_bytes,
+        gr_netlist::Limits {
+            max_bytes: netlist_bytes.len(),
+            max_regions: 4096,
+        },
+    )
+    .map_err(Error::Netlist)?;
+    // The slot number only labels the selection; GP100 has one netlist in this container.
+    let images = Images::from_selected(&netlist, 0, Architecture::Falcon).map_err(Error::Images)?;
+    *fecs_out = Some(
+        Plan::from_netlist(
+            &images,
+            Kind::Fecs,
+            Assets {
+                bootloader: fecs_bootloader,
+                metadata: stored(pack, gp100::FECS_METADATA, 24)?,
+                signature: stored(pack, gp100::FECS_SIGNATURE, 192)?,
+            },
+        )
+        .map_err(Error::Image)?,
+    );
+    *gpccs_out = Some(
+        Plan::from_netlist(
+            &images,
+            Kind::Gpccs,
+            Assets {
+                bootloader: gpccs_bootloader,
+                metadata: stored(pack, gp100::GPCCS_METADATA, 24)?,
+                signature: stored(pack, gp100::GPCCS_SIGNATURE, 192)?,
+            },
+        )
+        .map_err(Error::Image)?,
+    );
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline(never)]
+fn gp100_clients<'a>(
+    pack: &Pack<'a>,
+    inputs: &Gp100Inputs,
+    loader: Loader,
+    fecs: &Plan<'_>,
+    gpccs: &Plan<'_>,
+    workspace: &mut Workspace,
+    output: &mut [u8],
+    composed: &mut Composed,
+) -> Result<(), Error> {
+    let pmu_image = record(pack, gp100::PMU_IMAGE)?;
+    let graphics = if inputs.lazy_graphics {
+        GP100_LAZY_GRAPHICS
+    } else {
+        GP100_POLICY
+    };
+    let mut gpccs = Client {
+        entry: Entry::from_plan(gpccs, graphics),
+        image: Image::Assembled(gpccs),
+        dma_context: 0,
+        arguments: None,
+        required: true,
+    };
+    let mut fecs = Client {
+        entry: Entry::from_plan(fecs, graphics),
+        image: Image::Assembled(fecs),
+        dma_context: 0,
+        arguments: None,
+        required: true,
+    };
+    let mut pmu = Client {
+        entry: Entry::from_loader(
+            signature(pack, gp100::PMU_SIGNATURE, FALCON_PMU)?,
+            loader,
+            pmu_image.header.decoded_size,
+            GP100_POLICY,
+        ),
+        image: Image::Packed(pmu_image),
+        dma_context: 0,
+        arguments: Some(dmem_bytes(inputs.pmu_hwcfg).wrapping_sub(gp100::PMU_ARGUMENT_BYTES)),
+        required: true,
+    };
+    compose_into(
+        &mut [&mut gpccs, &mut fecs, &mut pmu],
+        inputs.region_base,
+        inputs.pmu_debug_word & 0x10_0000 != 0,
+        workspace,
+        output,
+        composed,
+    )
+}
+
 #[cfg(test)]
 #[path = "wpr_blob_tests.rs"]
 pub(crate) mod tests;

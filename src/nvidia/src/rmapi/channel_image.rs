@@ -323,6 +323,27 @@ pub fn context_buffer_total(buffers: &[ContextBuffer]) -> u64 {
     total
 }
 
+/// The context buffers a GP100 channel has under this driver, for 0x20801218: MAIN, one per
+/// TSG (`gr_context_buffer_for_group`, page aligned, the only resource UVM's channel retain
+/// gets), then the three global buffers the bind maps once per VA space (bundle, pagepool,
+/// attribute; `global_mappings`). There is no patch, PM, privileged access map, FECS event or
+/// preemption buffer to count. All are 4 KiB aligned, so NVIDIA's descending-alignment sort
+/// keeps this order.
+pub fn gp100_context_buffers(
+    main_size: u64,
+    globals: [u64; 3],
+    buffers: &mut [ContextBuffer],
+) -> usize {
+    let sizes = [main_size, globals[0], globals[1], globals[2]];
+    for (buffer, size) in buffers.iter_mut().zip(sizes) {
+        *buffer = ContextBuffer {
+            size,
+            alignment: 0x1000,
+        };
+    }
+    buffers.len().min(sizes.len())
+}
+
 /// GP107 allocation descriptors returned by NVIDIA's _nv041112rm.
 /// FECS determines the size of the MAIN allocation.
 pub fn gp107_context_buffers(main_size: u64, buffers: &mut [ContextBuffer]) -> usize {

@@ -244,6 +244,28 @@ pub fn map_external_host_pages(
     Ok(())
 }
 
+/// The end of a [`map_external_host_pages`] that wrote every PTE: `flush` makes them visible
+/// and is false when it could not (`uvm_pt_vidmem`: the video-memory copy of the tree was not
+/// written). That is reported as a failure of the whole `length`, so the caller rolls it
+/// back like a failed write: the mapping is not recorded, and nothing else would unmap it.
+/// An earlier failure is returned as it is, without a flush (the rollback flushes).
+#[inline]
+pub fn finish_external_host_map(
+    result: Result<(), ExternalHostMapFailure>,
+    length: u64,
+    flush: impl FnOnce() -> bool,
+) -> Result<(), ExternalHostMapFailure> {
+    result?;
+    if flush() {
+        return Ok(());
+    }
+    Err(ExternalHostMapFailure {
+        status: status::INVALID_STATE,
+        stage: c"host-flush",
+        mapped_bytes: length,
+    })
+}
+
 /// The GPU- and RM-facing half of the module. Method comments name the calls of the stock
 /// module each one stands for; see `analysis/closed-driver-580/uvm.md` for their effects.
 pub trait Backend {

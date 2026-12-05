@@ -364,6 +364,13 @@ pub struct Transport {
     /// When set, a wait pass that sees the PMU interrupt runs the class's
     /// interrupt service with this gate.
     pub interrupt_entry: Option<pmu_irq_service::Gate>,
+    /// Set only by `execute_short_reply` for its request: control flag 2
+    /// is accepted.
+    short_allowed: bool,
+    /// The 16-byte reply header of the last reply that carried flag 2
+    /// (`short_received` set by `receive`; cleared at each request).
+    pub short_reply: [u8; 0x10],
+    short_received: bool,
 }
 
 impl Default for Transport {
@@ -396,6 +403,9 @@ impl Transport {
             rejected_messages: 0,
             detach_pending: false,
             interrupt_entry: None,
+            short_allowed: false,
+            short_reply: [0; 0x10],
+            short_received: false,
         }
     }
 
@@ -564,9 +574,10 @@ impl Transport {
             // With flags bit 1 the original copies 0x10 bytes into a buffer
             // of its own: the caller's request keeps what was posted.
             let source = pending.queue.offset() + pending.index * COMMAND_ELEMENT + REQUEST_OFFSET;
+            // The 16 bytes are kept (`short_reply`) for `execute_short_reply`.
             if flags & 2 != 0 {
-                let mut short = [0u8; 0x10];
-                io.surface_read(source, &mut short)?;
+                io.surface_read(source, &mut self.short_reply)?;
+                self.short_received = true;
             } else {
                 // A caller's buffer shorter than the pending request is a
                 // refusal, never an index past its end.
@@ -668,9 +679,11 @@ impl Transport {
         request[4] = STATUS_PRESET;
         match request[0] & 3 {
             0 => {}
+            2 if self.short_allowed => {}
             1 => return Ok(NO_CALLBACK),
             _ => return Err(NOT_SUPPORTED),
         }
+        self.short_received = false;
         let mut timeout = io.timeout_start()?;
         let sequence = (self.last_sequence + 1) % SEQUENCES;
         let heap_bytes = (request.len().saturating_add(scratch_bytes) + 0x17) & !3;
@@ -733,10 +746,41 @@ impl Transport {
             self.failed = true;
             return Ok(status);
         }
-        Ok(match firmware_status(request[5]) {
+        // A flag-2 request keeps what was posted; its status is in the
+        // short reply.
+        let byte = if request[0] & 3 == 2 && self.short_received {
+            self.short_reply[5]
+        } else {
+            request[5]
+        };
+        Ok(match firmware_status(byte) {
             NvStatus(0x2a) => NOT_SUPPORTED,
             status => status,
         })
+    }
+
+    /// A request with control flag 2 (`request[0] & 3 == 2`), which
+    /// `execute_with_scratch` refuses: the same posting and wait, but the
+    /// firmware answers with its 16-byte reply header only (the reply
+    /// message carries flag 2, `receive` reads 0x10 bytes). The request
+    /// keeps what was posted; the header is in `short_reply` and its status
+    /// byte is the returned status. Seen in NVIDIA's GP100 recording for
+    /// unit 0x06 function 1 and unit 0x11 function 0 (report 18d). No
+    /// public source names the flag.
+    pub fn execute_short_reply<S: Io>(
+        &mut self,
+        io: &mut S,
+        queue: Queue,
+        request: &mut [u8],
+        scratch_bytes: usize,
+    ) -> Result<NvStatus, NvStatus> {
+        if request.len() < 0x10 || request[0] & 3 != 2 {
+            return Err(NvStatus::INVALID_ARGUMENT);
+        }
+        self.short_allowed = true;
+        let result = self.execute_with_scratch(io, queue, request, scratch_bytes);
+        self.short_allowed = false;
+        result
     }
 
     /// The wait of `execute_on` for the reply of the pending request.

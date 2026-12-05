@@ -41,7 +41,14 @@ pub struct StockLoad<'a> {
 struct Container<'a> {
     header: &'a [u8],
     image: &'a [u8],
+    /// Nouveau's early-release format (bin_magic 0x3b1d14f0): the HS header holds the patch
+    /// location and signature index themselves instead of their file offsets
+    /// (nvkm/falcon/fw.c nvkm_falcon_fw_ctor_hs).
+    direct: bool,
 }
+
+/// nvfw_bin_hdr.bin_magic of the early firmware releases NVIDIA made for Nouveau.
+const EARLY_RELEASE_MAGIC: u32 = 0x3b1d_14f0;
 
 fn u32_at(data: &[u8], offset: usize) -> Result<u32, Error> {
     let bytes = slice(data, offset, 4)?;
@@ -56,15 +63,20 @@ fn slice(data: &[u8], at: usize, size: usize) -> Result<&[u8], Error> {
 }
 
 fn container(data: &[u8], header_len: usize) -> Result<Container<'_>, Error> {
-    if u32_at(data, 0)? != 0x10de
-        || u32_at(data, 4)? != 1
-        || u32_at(data, 8)? as usize != data.len()
+    // Nouveau accepts both bin_magic values and checks neither bin_ver nor bin_size for the early
+    // format; the 0x10de checks below are unchanged for the chips that already use them.
+    let direct = u32_at(data, 0)? == EARLY_RELEASE_MAGIC;
+    if !direct
+        && (u32_at(data, 0)? != 0x10de
+            || u32_at(data, 4)? != 1
+            || u32_at(data, 8)? as usize != data.len())
     {
         return Err(Error::Firmware);
     }
     Ok(Container {
         header: slice(data, u32_at(data, 12)? as usize, header_len)?,
         image: slice(data, u32_at(data, 16)? as usize, u32_at(data, 20)? as usize)?,
+        direct,
     })
 }
 
@@ -105,14 +117,22 @@ impl<'a> AcrFirmware<'a> {
         let non_secure_code = segment(u32_at(load, 0)?, u32_at(load, 4)?, code.image.len())?;
         let secure_code = segment(u32_at(load, 20)?, u32_at(load, 24)?, code.image.len())?;
         let dmem = segment(u32_at(load, 8)?, u32_at(load, 12)?, code.image.len())?;
+        let indirect = |field| {
+            let value = u32_at(code.header, field)?;
+            if code.direct {
+                Ok(value)
+            } else {
+                u32_at(ucode, value as usize)
+            }
+        };
         let signature = |offset| {
-            let index = u32_at(ucode, u32_at(code.header, 20)? as usize)?;
+            let index = indirect(20)?;
             let base = u32_at(code.header, offset)?
                 .checked_add(index)
                 .ok_or(Error::Firmware)?;
             slice(ucode, base as usize, 16)
         };
-        let signature_offset = u32_at(ucode, u32_at(code.header, 16)? as usize)? as usize;
+        let signature_offset = indirect(16)? as usize;
         if signature_offset < dmem.start as usize
             || signature_offset.checked_add(16).ok_or(Error::Firmware)? > dmem.end as usize
         {
@@ -194,6 +214,11 @@ impl<'a> AcrFirmware<'a> {
         self.image.len()
     }
 
+    /// Image offset where the selected 16-byte HS signature is installed (the patch location).
+    pub fn signature_offset(&self) -> usize {
+        self.signature_offset
+    }
+
     /// Prepares the ACR *load* image with the actual GPU addresses. The region
     /// descriptor belongs to writable firmware data. No payload is executed
     /// until a hardware backend binds and starts the bootloader.
@@ -246,6 +271,46 @@ impl<'a> AcrFirmware<'a> {
         }
         Ok(())
     }
+    /// Prepares a gm200-style (GP100) ACR *load* image: the version-0 `struct flcn_acr_desc`
+    /// region fields that Nouveau's gm200_acr_load_setup writes (nvkm/subdev/acr/gm200.c,
+    /// include/nvfw/acr.h). There is one protected region and no shadow copy.
+    pub fn prepare_load_gm200(
+        &self,
+        wpr: u64,
+        size: u32,
+        debug_device: bool,
+        output: &mut [u8],
+    ) -> Result<(), Error> {
+        const ALIGNMENT: u64 = 0x40000;
+        let end = wpr.checked_add(u64::from(size)).ok_or(Error::Region)?;
+        if size == 0
+            || (wpr | u64::from(size)) & (ALIGNMENT - 1) != 0
+            || end >> 8 > u64::from(u32::MAX)
+            || self.stock_load
+        {
+            return Err(Error::Region);
+        }
+        let offset = self.dmem.start as usize;
+        let descriptor_end = offset.checked_add(GM200_DESC_END).ok_or(Error::Firmware)?;
+        if descriptor_end > self.dmem.end as usize {
+            return Err(Error::Firmware);
+        }
+        let fields = gm200_load_fields(wpr, end);
+        let signature_end = self.signature_offset + self.production.len();
+        if fields.iter().any(|&(field, _)| {
+            let start = offset + field;
+            self.signature_offset < start + 4 && start < signature_end
+        }) {
+            return Err(Error::Firmware);
+        }
+        let output = self.copy_signed_image(debug_device, output)?;
+        let descriptor = &mut output[offset..descriptor_end];
+        for (offset, value) in fields {
+            descriptor[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+        }
+        Ok(())
+    }
+
     /// Copies an unmodified ACR unload payload and installs its selected signature.
     pub fn prepare_unload(&self, debug_device: bool, output: &mut [u8]) -> Result<(), Error> {
         self.copy_signed_image(debug_device, output).map(|_| ())
@@ -320,6 +385,40 @@ impl<'a> AcrFirmware<'a> {
     }
 }
 
+/// Offsets in the version-0 `struct flcn_acr_desc` (include/nvfw/acr.h): a 0x200-byte reserved
+/// union, then wpr_region_id, wpr_offset, mmu_mem_range, regions.no_regions and region_props[0]
+/// (start_addr, end_addr, region_id, read_mask, write_mask, client_mask).
+pub mod gm200_desc {
+    pub const WPR_REGION_ID: usize = 0x200;
+    pub const WPR_OFFSET: usize = 0x204;
+    pub const MMU_MEM_RANGE: usize = 0x208;
+    pub const NO_REGIONS: usize = 0x20c;
+    pub const REGION0_START: usize = 0x210;
+    pub const REGION0_END: usize = 0x214;
+    pub const REGION0_ID: usize = 0x218;
+    pub const REGION0_READ_MASK: usize = 0x21c;
+    pub const REGION0_WRITE_MASK: usize = 0x220;
+    pub const REGION0_CLIENT_MASK: usize = 0x224;
+}
+
+const GM200_DESC_END: usize = gm200_desc::REGION0_CLIENT_MASK + 4;
+
+/// gm200_acr_load_setup: wpr_region_id 1, two regions, region 0 = [start, end) >> 8 with id 1,
+/// read mask 0xf, write mask 0xc, client mask 0x2.
+pub const fn gm200_load_fields(wpr: u64, end: u64) -> [(usize, u32); 8] {
+    use gm200_desc::*;
+    [
+        (WPR_REGION_ID, 1),
+        (NO_REGIONS, 2),
+        (REGION0_START, (wpr >> 8) as u32),
+        (REGION0_END, (end >> 8) as u32),
+        (REGION0_ID, 1),
+        (REGION0_READ_MASK, 0xf),
+        (REGION0_WRITE_MASK, 0xc),
+        (REGION0_CLIENT_MASK, 0x2),
+    ]
+}
+
 /// The two graphics processors GP107 asks SEC2 to bootstrap.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum GraphicsFalcon {
@@ -377,6 +476,92 @@ pub fn check_bootstrap_reply(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn gm200_descriptor_matches_flcn_acr_desc_v0() {
+        // struct flcn_acr_desc: union { u8 reserved_dmem[0x200]; u32 signatures[4]; }, then u32
+        // wpr_region_id, wpr_offset, mmu_mem_range, regions { u32 no_regions; props[2] of six u32 }.
+        assert_eq!(gm200_desc::WPR_REGION_ID, 0x200);
+        assert_eq!(gm200_desc::NO_REGIONS, 0x200 + 3 * 4);
+        assert_eq!(gm200_desc::REGION0_START, 0x200 + 4 * 4);
+        assert_eq!(gm200_desc::REGION0_CLIENT_MASK, 0x200 + 9 * 4);
+        let fields = gm200_load_fields(0x3_f800_0000, 0x3_f804_0000);
+        assert_eq!(
+            fields,
+            [
+                (0x200, 1),
+                (0x20c, 2),
+                (0x210, 0x03f8_0000),
+                (0x214, 0x03f8_0400),
+                (0x218, 1),
+                (0x21c, 0xf),
+                (0x220, 0xc),
+                (0x224, 0x2),
+            ]
+        );
+    }
+
+    #[test]
+    fn early_release_container_uses_direct_patch_fields() {
+        extern crate std;
+        use std::vec;
+        // bin header (magic 0x3b1d14f0), HS header at 0x20, load header at 0x40, image at 0x100.
+        let mut file = vec![0u8; 0x100 + 0x600];
+        let put =
+            |file: &mut [u8], at: usize, v: u32| file[at..at + 4].copy_from_slice(&v.to_le_bytes());
+        for (at, v) in [
+            (0, 0x3b1d_14f0),
+            (4, 7),
+            (8, 0),
+            (12, 0x20),
+            (16, 0x100),
+            (20, 0x600),
+        ] {
+            put(&mut file, at, v);
+        }
+        // nvfw_hs_header: sig_dbg_offset, sig_dbg_size, sig_prod_offset, sig_prod_size,
+        // patch_loc, patch_sig, hdr_offset, hdr_size.
+        for (i, v) in [0x60, 16, 0x70, 16, 0x300, 0, 0x40, 0x24]
+            .into_iter()
+            .enumerate()
+        {
+            put(&mut file, 0x20 + 4 * i, v);
+        }
+        // nvfw_hs_load_header: non_sec_code_off/size, data_dma_base/size, num_apps, apps[0], apps[1].
+        for (i, v) in [0, 0x100, 0x200, 0x400, 1, 0x100, 0x100]
+            .into_iter()
+            .enumerate()
+        {
+            put(&mut file, 0x40 + 4 * i, v);
+        }
+        file[0x70..0x80].fill(0xa5);
+        let mut boot = vec![0u8; 0x40 + 0x100];
+        for (at, v) in [
+            (0, 0x3b1d_14f0),
+            (12, 0x18),
+            (16, 0x40),
+            (20, 0x100),
+            (0x18, 0xfd),
+            (0x24, 0x100),
+        ] {
+            put(&mut boot, at, v);
+        }
+        let acr = AcrFirmware::parse(&file, &boot).expect("early-release container");
+        assert_eq!(acr.signature_offset, 0x300);
+        assert_eq!(acr.boot_address, 0xfd00);
+        let mut out = vec![0u8; acr.image_size()];
+        acr.prepare_load_gm200(0x3_f800_0000, 0x40000, false, &mut out)
+            .unwrap();
+        assert_eq!(&out[0x300..0x310], &[0xa5; 16]);
+        assert_eq!(
+            u32::from_le_bytes(out[0x200 + 0x210..0x200 + 0x214].try_into().unwrap()),
+            0x03f8_0000
+        );
+        assert_eq!(
+            u32::from_le_bytes(out[0x200 + 0x224..0x200 + 0x228].try_into().unwrap()),
+            2
+        );
+    }
 
     #[test]
     fn gp107_sec2_checks_falcon_sequence_and_status() {

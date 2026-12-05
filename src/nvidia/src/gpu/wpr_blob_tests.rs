@@ -1065,3 +1065,26 @@ fn compare_original_wpr_blob() {
     );
     assert!(composed_rows > 100);
 }
+
+#[test]
+fn gp100_graphics_policies_set_owner_pmu_and_lazy_only_when_asked() {
+    let segments = Segments {
+        ucode_size: 0x100,
+        data_size: 0x100,
+        bootloader_code_size: 0x100,
+        bootloader_data_offset: 0x100,
+        bootloader_data_size: 0x100,
+    };
+    for (policy, lazy) in [(GP100_POLICY, 0), (GP100_LAZY_GRAPHICS, 1)] {
+        let bytes = synthetic_signature(2, Some(2));
+        let signature = Signature::parse(&bytes).unwrap();
+        let entry = Entry::from_segments(signature, segments, 0x300, policy);
+        let mut wpr = [0u8; 24];
+        let mut lsb = [0u8; 240];
+        entry.write_headers(&mut wpr, &mut lsb, false).unwrap();
+        // WPR header v1: falcon id, LSB offset, bootstrap owner (0 = PMU), lazy bootstrap.
+        assert_eq!(word(&wpr, 0), 2);
+        assert_eq!(word(&wpr, 8), 0);
+        assert_eq!(word(&wpr, 12), lazy);
+    }
+}

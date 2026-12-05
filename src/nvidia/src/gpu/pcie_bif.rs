@@ -280,6 +280,89 @@ impl PcieBifState {
     }
 }
 
+/// The PCIe link words the GP100 bus-info answers come from, read from PCI config space
+/// (`PCI_EXP_LNKCAP` and the `PCI_EXP_LNKCTL` dword, which carries Link Status in its high
+/// half) of the GPU and of the root port above it. A root-port word is 0 when the port or the
+/// read is missing, as in RM's `kbifControlGetPCIEInfo`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PcieLinkWords {
+    pub gpu_link_cap: u32,
+    pub gpu_link_ctrl_status: u32,
+    pub root_link_cap: u32,
+    pub root_link_ctrl_status: u32,
+}
+
+/// `NV2080_CTRL_BUS_INFO_INDEX_*` (open-gpu-kernel-modules `ctrl2080bus.h`).
+pub mod bus_info_index {
+    pub const PCIE_GPU_LINK_CAPS: u32 = 0x03;
+    pub const PCIE_ROOT_LINK_CAPS: u32 = 0x04;
+    pub const PCIE_UPSTREAM_LINK_CAPS: u32 = 0x05;
+    pub const PCIE_DOWNSTREAM_LINK_CAPS: u32 = 0x06;
+    pub const PCIE_GPU_LINK_CTRL_STATUS: u32 = 0x07;
+    pub const PCIE_ROOT_LINK_CTRL_STATUS: u32 = 0x08;
+    pub const PCIE_UPSTREAM_LINK_CTRL_STATUS: u32 = 0x09;
+    pub const PCIE_DOWNSTREAM_LINK_CTRL_STATUS: u32 = 0x0a;
+    pub const PCIE_BOARD_LINK_CAPS: u32 = 0x16;
+    pub const PCIE_BOARD_LINK_CTRL_STATUS: u32 = 0x17;
+    pub const PCIE_GEN_INFO: u32 = 0x2d;
+    pub const PCIE_UPSTREAM_GEN_INFO: u32 = 0x2f;
+    pub const PCIE_BOARD_GEN_INFO: u32 = 0x30;
+}
+
+impl PcieLinkWords {
+    /// Max link speed of the GPU (`LNKCAP[3:0]`), if it is a known generation.
+    pub const fn gpu_max_speed(&self) -> Option<PcieSpeed> {
+        PcieSpeed::from_u32(self.gpu_link_cap & 0xf)
+    }
+
+    /// Current link speed (`LNKSTA[3:0]`, bits 19:16 of the dword), if it is a known generation.
+    pub const fn current_speed(&self) -> Option<PcieSpeed> {
+        PcieSpeed::from_u32((self.gpu_link_ctrl_status >> 16) & 0xf)
+    }
+
+    /// Negotiated link width (`LNKSTA[9:4]`, bits 25:20 of the dword).
+    pub const fn current_width(&self) -> u32 {
+        (self.gpu_link_ctrl_status >> 20) & 0x3f
+    }
+
+    /// `NV2080_CTRL_BUS_INFO_INDEX_PCIE_GEN_INFO`: `_GEN` (15:12) and `_GPU_GEN` (23:20) from the
+    /// GPU's max link speed, `_CURR_LEVEL` (19:16) from the current link speed, each encoded as
+    /// generation - 1 (`NV2080_CTRL_BUS_INFO_PCIE_LINK_CAP_GEN_GEN1` = 0). None if either
+    /// speed field holds no known generation.
+    pub const fn gen_info(&self) -> Option<u32> {
+        let (Some(max), Some(cur)) = (self.gpu_max_speed(), self.current_speed()) else {
+            return None;
+        };
+        let max = max as u32 - 1;
+        let cur = cur as u32 - 1;
+        Some((max << 12) | (cur << 16) | (max << 20))
+    }
+
+    /// The answer of one `NV2080_CTRL_BUS_INFO` index from these words, as RM's
+    /// `kbifControlGetPCIEInfo` builds it for a single-GPU board with no bridge chip: the GPU
+    /// words for GPU/UPSTREAM/BOARD, the root port's for ROOT/DOWNSTREAM, 0 for the
+    /// UPSTREAM/BOARD gen info (RM fills those only behind a board switch or under GSP).
+    /// None for every other index, and for GEN_INFO when the speed fields are not known.
+    pub const fn bus_info(&self, index: u32) -> Option<u32> {
+        use bus_info_index as i;
+        match index {
+            i::PCIE_GPU_LINK_CAPS | i::PCIE_UPSTREAM_LINK_CAPS | i::PCIE_BOARD_LINK_CAPS => {
+                Some(self.gpu_link_cap)
+            }
+            i::PCIE_ROOT_LINK_CAPS | i::PCIE_DOWNSTREAM_LINK_CAPS => Some(self.root_link_cap),
+            i::PCIE_GPU_LINK_CTRL_STATUS
+            | i::PCIE_UPSTREAM_LINK_CTRL_STATUS
+            | i::PCIE_BOARD_LINK_CTRL_STATUS => Some(self.gpu_link_ctrl_status),
+            i::PCIE_ROOT_LINK_CTRL_STATUS | i::PCIE_DOWNSTREAM_LINK_CTRL_STATUS => {
+                Some(self.root_link_ctrl_status)
+            }
+            i::PCIE_GEN_INFO => self.gen_info(),
+            i::PCIE_UPSTREAM_GEN_INFO | i::PCIE_BOARD_GEN_INFO => Some(0),
+            _ => None,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -491,5 +574,77 @@ mod tests {
         assert!(res.is_some());
         assert_eq!(ok_bridge_tls, 3);
         assert_eq!(ok_regs.lcs2 & 0xf, 3);
+    }
+
+    /// Card 0a's case: a Gen3 x16 GPU trained at Gen3 x4 in a slot wired x4, under a Gen3 x4
+    /// root port. The words are the standard PCIe layout, not values of one card.
+    fn x4_words() -> PcieLinkWords {
+        PcieLinkWords {
+            gpu_link_cap: (3 << 10) | (16 << 4) | 3,
+            gpu_link_ctrl_status: (0x1043 << 16) | 0x0040,
+            root_link_cap: 0x0100_0000 | (4 << 4) | 3,
+            root_link_ctrl_status: (0x3043 << 16) | 0x0040,
+        }
+    }
+
+    #[test]
+    fn gp100_link_words_decode_width_speed_and_gen_info() {
+        let w = x4_words();
+        assert_eq!(w.gpu_max_speed(), Some(PcieSpeed::Gen3));
+        assert_eq!(w.current_speed(), Some(PcieSpeed::Gen3));
+        assert_eq!(w.current_width(), 4);
+        // Same encoding as the Gen3/Gen3/Gen3 constant other chips answer.
+        assert_eq!(w.gen_info(), Some(0x0022_2000));
+        let gen1 = PcieLinkWords {
+            gpu_link_ctrl_status: (0x1041 << 16) | 0x0040,
+            ..w
+        };
+        assert_eq!(gen1.gen_info(), Some(0x0020_2000));
+        let unknown = PcieLinkWords {
+            gpu_link_ctrl_status: 0,
+            ..w
+        };
+        assert_eq!(unknown.gen_info(), None);
+    }
+
+    #[test]
+    fn gp100_link_words_answer_bus_info_indices() {
+        use bus_info_index as i;
+        let w = x4_words();
+        for idx in [
+            i::PCIE_GPU_LINK_CAPS,
+            i::PCIE_UPSTREAM_LINK_CAPS,
+            i::PCIE_BOARD_LINK_CAPS,
+        ] {
+            assert_eq!(w.bus_info(idx), Some(w.gpu_link_cap), "{idx:#x}");
+        }
+        for idx in [i::PCIE_ROOT_LINK_CAPS, i::PCIE_DOWNSTREAM_LINK_CAPS] {
+            assert_eq!(w.bus_info(idx), Some(w.root_link_cap), "{idx:#x}");
+        }
+        for idx in [
+            i::PCIE_GPU_LINK_CTRL_STATUS,
+            i::PCIE_UPSTREAM_LINK_CTRL_STATUS,
+            i::PCIE_BOARD_LINK_CTRL_STATUS,
+        ] {
+            assert_eq!(w.bus_info(idx), Some(w.gpu_link_ctrl_status), "{idx:#x}");
+        }
+        for idx in [
+            i::PCIE_ROOT_LINK_CTRL_STATUS,
+            i::PCIE_DOWNSTREAM_LINK_CTRL_STATUS,
+        ] {
+            assert_eq!(w.bus_info(idx), Some(w.root_link_ctrl_status), "{idx:#x}");
+        }
+        assert_eq!(w.bus_info(i::PCIE_GEN_INFO), Some(0x0022_2000));
+        assert_eq!(w.bus_info(i::PCIE_UPSTREAM_GEN_INFO), Some(0));
+        assert_eq!(w.bus_info(i::PCIE_BOARD_GEN_INFO), Some(0));
+        // RM's decode of the answers: width 25:20 of CTRL_STATUS, max speed 3:0 of LINK_CAP.
+        assert_eq!(
+            (w.bus_info(i::PCIE_GPU_LINK_CTRL_STATUS).unwrap() >> 20) & 0x3f,
+            4
+        );
+        assert_eq!((w.bus_info(i::PCIE_GPU_LINK_CAPS).unwrap() >> 4) & 0x3f, 16);
+        assert_eq!(w.bus_info(i::PCIE_ROOT_LINK_CAPS).unwrap() & 0xf, 3);
+        assert_eq!(w.bus_info(0x00), None);
+        assert_eq!(w.bus_info(0x0f), None);
     }
 }

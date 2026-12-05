@@ -4129,6 +4129,35 @@ fn context_buffer_total_rule() {
 }
 
 #[test]
+fn gp100_context_buffer_size_counts_what_the_channel_has() {
+    let zero = ContextBuffer {
+        size: 0,
+        alignment: 0,
+    };
+    // The GP100 golden area: bundle 0x3000, pagepool 0x20000, the rest of 0x610000 attribute.
+    let globals = [0x3000, 0x2_0000, 0x610000 - 0x3000 - 0x2_0000];
+    let mut buffers = [zero; 16];
+    let count = image::gp100_context_buffers(0xb_0c00, globals, &mut buffers);
+    assert_eq!(count, 4);
+    assert!(buffers[..count].iter().all(|b| b.alignment == 0x1000));
+    assert_eq!(buffers[0].size, 0xb_0c00);
+    // One page of alignment, MAIN rounded up to a page, the 0x610000 golden area.
+    assert_eq!(
+        image::context_buffer_total(&buffers[..count]),
+        0x1000 + 0xb_1000 + 0x61_0000
+    );
+    // The GP107 list it replaces on GP100 gave 0x348000 for the same MAIN: five global
+    // buffers of GP107 sizes and a patch, PM and third buffer GP100 does not allocate.
+    let mut old = [zero; 16];
+    let n = image::gp107_context_buffers(0xb_0c00, &mut old);
+    assert_eq!(image::context_buffer_total(&old[..n]), 0x34_8000);
+    // A short slice gets what fits.
+    let mut two = [zero; 2];
+    assert_eq!(image::gp100_context_buffers(0x1000, globals, &mut two), 2);
+    assert_eq!(two[1].size, 0x3000);
+}
+
+#[test]
 fn nonstall_indexes() {
     for index in [12, 23, 25, 30, 32, 35, 146, 153, 166, 175, 180, 183] {
         assert!(event::nonstall_engine_exists(index), "{index}");

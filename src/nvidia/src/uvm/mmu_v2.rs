@@ -109,6 +109,19 @@ pub const fn make_single_pde(phys: u64, is_video: bool) -> u64 {
     addr_bits | aperture | PDE_VOL_TRUE
 }
 
+/// A version-2 PDE (PDE3..PDE1, or the small half of PDE0) to a table in video memory with
+/// VOL as given: [`make_single_pde`] with the video aperture, VOL cleared unless `volatile`.
+/// Used by nvidia_rs's `uvm_pt_vidmem` mode, which keeps client page tables in video memory.
+#[inline]
+pub const fn make_video_pde(phys: u64, volatile: bool) -> u64 {
+    let pde = make_single_pde(phys, true);
+    if volatile {
+        pde
+    } else {
+        pde & !PDE_VOL_TRUE
+    }
+}
+
 /// Exact `small_half_pde_pascal` (upper 64 bits of the 128-bit PDE0 dual entry, pointing to 4K PTEs).
 #[inline]
 pub const fn make_dual_pde_small(phys: u64, is_video: bool) -> u64 {
@@ -268,11 +281,43 @@ pub const fn decode_external_attrs(
     (prot, cached)
 }
 
+/// The `cached` half of [`decode_external_attrs`] with the module parameter
+/// `uvm_sysmem_gpu_cache` (`option_on`): with caching type Default (0), local system memory
+/// allocated GPU-cacheable (`NVOS32_ATTR2_GPU_CACHEABLE_YES`) is cached, as
+/// `nvGpuOpsGetExternalAllocVolatility` decides Default from the allocation's own attribute.
+/// ForceUncached (1) and ForceCached (2) are unchanged; with the option off this is exactly
+/// `decode_external_attrs(_, caching_type, is_video).1`.
+#[inline]
+pub const fn external_cached(
+    caching_type: u32,
+    is_video: bool,
+    gpu_cacheable: bool,
+    option_on: bool,
+) -> bool {
+    match caching_type {
+        1 => false,
+        2 => true,
+        _ => is_video || (option_on && gpu_cacheable),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     extern crate std;
     use super::*;
     use std::{vec, vec::Vec};
+
+    #[test]
+    fn video_pde_encodings() {
+        // video aperture (2:1 = 1), address 0x201000 >> 12 at bits 8.., VOL bit 3 as asked
+        assert_eq!(make_video_pde(0x20_1000, false), 0x2_0102);
+        assert_eq!(make_video_pde(0x20_1000, true), 0x2_010a);
+        assert_eq!(make_video_pde(0x3_fdb8_6000, false), (0x3f_db86 << 8) | 2);
+        assert_eq!(
+            make_video_pde(0x20_1000, true),
+            make_single_pde(0x20_1000, true)
+        );
+    }
 
     #[test]
     fn exact_pascal_volta_pte_encodings() {
@@ -344,6 +389,33 @@ mod tests {
             peer_protection(Protection::ReadOnly, true),
             Protection::ReadOnly
         );
+    }
+
+    #[test]
+    fn external_cached_follows_the_allocation_only_with_the_option() {
+        for caching_type in 0..4u32 {
+            for is_video in [false, true] {
+                for gpu_cacheable in [false, true] {
+                    // option off: bit-for-bit what the mapping path decided before
+                    assert_eq!(
+                        external_cached(caching_type, is_video, gpu_cacheable, false),
+                        decode_external_attrs(0, caching_type, is_video).1
+                    );
+                }
+            }
+        }
+        // option on: Default system memory follows GPU_CACHEABLE
+        assert!(external_cached(0, false, true, true));
+        assert!(!external_cached(0, false, false, true));
+        // video memory with Default stays cached either way
+        assert!(external_cached(0, true, false, true));
+        // ForceUncached and ForceCached are not touched
+        assert!(!external_cached(1, false, true, true));
+        assert!(!external_cached(1, true, true, true));
+        assert!(external_cached(2, false, false, true));
+        // an unknown caching type is taken as Default, as decode_external_attrs does
+        assert!(external_cached(3, false, true, true));
+        assert!(!external_cached(3, false, true, false));
     }
 
     #[test]

@@ -23,6 +23,8 @@ pub const ESC_ATTACH_GPUS_TO_FD: u32 = 0xd4;
 pub const ESC_SYS_PARAMS: u32 = 0xd6;
 pub const ESC_NUMA_INFO: u32 = 0xd7;
 pub const ESC_WAIT_OPEN_COMPLETE: u32 = 0xda;
+/// `NV0000_CTRL_SLI_STATUS_GPU_NOT_SUPPORTED` (`ctrl0000gpu.h`).
+pub const SLI_STATUS_GPU_NOT_SUPPORTED: u32 = 0x40;
 
 /// One GPU bound to this driver. `card` is what `NV_ESC_CARD_INFO` reports for it and
 /// carries the GPU id of the probed table; `attached` is present while its device node is
@@ -146,12 +148,21 @@ impl GpuTable {
     /// This is where this driver departs from the original, whose device-node open runs
     /// the whole adapter initialization and fails without it: here the GPU becomes visible
     /// to the attached-GPU controls and to the device classes with its engines absent.
+    ///
+    /// GP100 (Tesla P100): `sliStatus` is `NV0000_CTRL_SLI_STATUS_GPU_NOT_SUPPORTED` (0x40),
+    /// as NVIDIA's 580.178.04 answers 0x202 and 0x205 on both P100s from the first call on.
+    /// Other chips keep 0 (`NV0000_CTRL_SLI_STATUS_OK`).
     pub fn open(&mut self, minor: u32) -> Result<(), i32> {
         let free_instance = self.lowest_free(|attached| attached.gpu_instance);
         let free_device = self.lowest_free(|attached| attached.device_instance);
         let gpu = self.by_minor(minor).ok_or(ENOENT)?;
         let next_opens = gpu.opens.checked_add(1).ok_or(EBUSY)?;
         if gpu.attached.is_none() {
+            let sli_status = if gpu.facts.as_ref().is_some_and(GpuFacts::is_gp100) {
+                SLI_STATUS_GPU_NOT_SUPPORTED
+            } else {
+                0
+            };
             gpu.attached = Some(AttachedGpu {
                 gpu_id: gpu.card.gpu_id,
                 gpu_instance: free_instance.ok_or(ENOSPC)?,
@@ -159,7 +170,7 @@ impl GpuTable {
                 subdevice_instance: 0,
                 board_id: gpu.card.gpu_id,
                 numa_id: INVALID_ID,
-                sli_status: 0,
+                sli_status,
                 flags: IdFlags::default(),
             });
         }
@@ -179,6 +190,17 @@ impl GpuTable {
         }
         gpu.attached = None;
         Some(gpu.card.gpu_id)
+    }
+    /// `NV0000_CTRL_GPU_ID_INFO_IN_USE` (bit 0 of `gpuFlags` in 0x202 and 0x205): set while
+    /// a device object exists on the GPU. The public `gpuIsInUse` (`gpu_rmapi.c`) is true
+    /// when a client holds an `NV01_DEVICE` of the GPU or an external kernel client (UVM)
+    /// uses it; `in_use` answers that question for one GPU id.
+    pub fn set_in_use(&mut self, in_use: impl Fn(u32) -> bool) {
+        for gpu in self.gpus.iter_mut().flatten() {
+            if let Some(attached) = gpu.attached.as_mut() {
+                attached.flags.in_use = in_use(attached.gpu_id);
+            }
+        }
     }
     /// GPU id of the attached GPU with this device instance.
     pub fn attached_device(&self, instance: u32) -> Option<u32> {
@@ -523,5 +545,36 @@ mod tests {
         assert_eq!(table.open(0), Ok(()));
         assert_eq!(table.release(0), Some(0xb300));
         assert_eq!(table.release(0), None);
+    }
+
+    /// NVIDIA's 580.178.04 on both Tesla P100 PCIe cards: `sliStatus` 0x40 (GPU not
+    /// supported) in 0x205 (+0x10) and 0x202 (+0x18). GV100 keeps 0.
+    #[test]
+    fn gp100_sli_status_is_gpu_not_supported() {
+        use crate::rmapi::client::{id_info, id_info_v2};
+        use crate::rmapi::status;
+        let sli = |boot0: u32, pci: u32| {
+            let mut table = GpuTable::new();
+            let gpu = Gpu {
+                card: card(0xb3, 0),
+                extra: 0,
+                excluded: false,
+                attached: None,
+                facts: Some(GpuFacts::new(boot0, pci, 0x118f_10de, 0xa1)),
+                opens: 0,
+            };
+            assert_eq!(table.add(gpu), Ok(0));
+            assert_eq!(table.open(0), Ok(()));
+            let mut v2 = [0u8; 32];
+            v2[0..4].copy_from_slice(&0xb300u32.to_le_bytes());
+            assert_eq!(id_info_v2(&table, &mut v2), status::OK);
+            let mut v1 = [0u8; 40];
+            v1[0..4].copy_from_slice(&0xb300u32.to_le_bytes());
+            assert_eq!(id_info(&table, &mut v1), status::OK);
+            let word = |b: &[u8], o: usize| u32::from_le_bytes(b[o..o + 4].try_into().unwrap());
+            (word(&v2, 0x10), word(&v1, 0x18))
+        };
+        assert_eq!(sli(0x1300_00a1, 0x15f8_10de), (0x40, 0x40));
+        assert_eq!(sli(0x1400_00a1, 0x1db5_10de), (0, 0));
     }
 }

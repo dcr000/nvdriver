@@ -1,0 +1,259 @@
+extern crate std;
+use super::*;
+use std::vec::Vec;
+
+const FLOOR: usize = 10;
+const TOP: usize = 30;
+const CAP: u32 = 150_000;
+
+fn input(reading: u32, held: usize) -> Input {
+    Input {
+        cap_mw: Some(CAP),
+        reading_mw: Some(reading),
+        held,
+        free: TOP,
+        floor: FLOOR,
+        settled: true,
+    }
+}
+
+/// Ticks `seconds` with `input`, returning every decision that was not `None`.
+fn run(governor: &mut Governor, seconds: u32, input: Input) -> Vec<Decision> {
+    (0..seconds)
+        .map(|_| governor.tick(input))
+        .filter(|decision| *decision != Decision::None)
+        .collect()
+}
+
+#[test]
+fn the_cap_is_active_only_below_the_default() {
+    assert_eq!(active_cap(150_000, 250_000), Some(150_000));
+    assert_eq!(active_cap(250_000, 250_000), None);
+    assert_eq!(active_cap(260_000, 250_000), None);
+    assert_eq!(active_cap(0, 250_000), None);
+}
+
+#[test]
+fn over_the_cap_steps_down_one_rung_per_full_window() {
+    let mut governor = Governor::NEW;
+    // Four readings: no decision before the window is full.
+    assert!(run(&mut governor, 4, input(160_000, TOP)).is_empty());
+    assert_eq!(
+        governor.tick(input(160_000, TOP)),
+        Decision::Down {
+            from: TOP,
+            to: TOP - 1,
+            mean_mw: 160_000
+        }
+    );
+    assert_eq!(governor.ceiling(), Some(TOP - 1));
+    assert_eq!(governor.apply(TOP), TOP - 1);
+    // Until the card is at the new rung nothing more happens (the window restarts there).
+    assert!(run(&mut governor, 3, input(160_000, TOP)).is_empty());
+    assert!(run(&mut governor, 4, input(158_000, TOP - 1)).is_empty());
+    assert_eq!(
+        governor.tick(input(158_000, TOP - 1)),
+        Decision::Down {
+            from: TOP - 1,
+            to: TOP - 2,
+            mean_mw: 158_000
+        }
+    );
+}
+
+#[test]
+fn a_mean_not_a_single_reading_decides() {
+    let mut governor = Governor::NEW;
+    for reading in [140_000, 140_000, 140_000, 140_000, 170_000] {
+        assert_eq!(governor.tick(input(reading, TOP)), Decision::None);
+    }
+    // Mean 146 W: under the cap, and no ceiling to raise.
+    assert_eq!(governor.ceiling(), None);
+}
+
+#[test]
+fn below_the_cap_by_the_margin_steps_up_after_the_hold() {
+    let mut governor = Governor::NEW;
+    run(&mut governor, 5, input(160_000, TOP));
+    run(&mut governor, 5, input(152_000, TOP - 1));
+    assert_eq!(governor.ceiling(), Some(TOP - 2));
+    // Load drops: 135 W at TOP - 2. The window refills (5 s), then the hold. TOP - 1 is the
+    // rung the last step down left for being over, so the long hold applies, not the short.
+    let quiet = input(135_000, TOP - 2);
+    let decisions = run(&mut governor, 4 + UP_HOLD_S - 1, quiet);
+    assert!(decisions.is_empty(), "{decisions:?}");
+    let decisions = run(&mut governor, UP_HOLD_BACK_S - UP_HOLD_S + 1, quiet);
+    assert_eq!(
+        decisions,
+        [Decision::Up {
+            from: TOP - 2,
+            to: TOP - 1,
+            mean_mw: 135_000
+        }]
+    );
+}
+
+#[test]
+fn inside_the_margin_nothing_moves_so_two_rungs_do_not_hunt() {
+    let mut governor = Governor::NEW;
+    run(&mut governor, 5, input(155_000, TOP));
+    assert_eq!(governor.ceiling(), Some(TOP - 1));
+    // 145 W at TOP - 1: below the cap but inside the margin: held for good.
+    assert!(run(&mut governor, 600, input(145_000, TOP - 1)).is_empty());
+    assert_eq!(governor.ceiling(), Some(TOP - 1));
+}
+
+#[test]
+fn stepping_up_to_the_free_rung_releases() {
+    let mut governor = Governor::NEW;
+    run(&mut governor, 5, input(160_000, TOP));
+    // The application clock limit was lowered meanwhile: free is TOP - 1 = the ceiling.
+    let low = Input {
+        free: TOP - 1,
+        ..input(100_000, TOP - 1)
+    };
+    let decisions = run(&mut governor, 4 + UP_HOLD_BACK_S, low);
+    assert_eq!(decisions, [Decision::Released { mean_mw: 100_000 }]);
+    assert_eq!(governor.ceiling(), None);
+    assert_eq!(governor.apply(TOP), TOP);
+}
+
+#[test]
+fn the_floor_holds_and_warns_once() {
+    let mut governor = Governor::NEW;
+    let at_floor = Input {
+        free: FLOOR,
+        ..input(200_000, FLOOR)
+    };
+    let decisions = run(&mut governor, 60, at_floor);
+    assert_eq!(
+        decisions,
+        [Decision::Floor {
+            rung: FLOOR,
+            mean_mw: 200_000
+        }]
+    );
+    assert_eq!(governor.ceiling(), None);
+    // Stepping down onto the floor, then over again: one warning there too.
+    let mut governor = Governor::NEW;
+    run(&mut governor, 5, input(200_000, FLOOR + 1));
+    assert_eq!(governor.ceiling(), Some(FLOOR));
+    let decisions = run(&mut governor, 60, input(200_000, FLOOR));
+    assert_eq!(
+        decisions,
+        [Decision::Floor {
+            rung: FLOOR,
+            mean_mw: 200_000
+        }]
+    );
+    assert_eq!(governor.ceiling(), Some(FLOOR));
+}
+
+#[test]
+fn a_lost_reading_holds_never_raises_and_warns_once() {
+    let mut governor = Governor::NEW;
+    run(&mut governor, 5, input(160_000, TOP));
+    let lost = Input {
+        reading_mw: None,
+        ..input(0, TOP - 1)
+    };
+    let decisions = run(&mut governor, 300, lost);
+    assert_eq!(
+        decisions,
+        [Decision::Lost {
+            ceiling: Some(TOP - 1)
+        }]
+    );
+    assert_eq!(governor.ceiling(), Some(TOP - 1));
+    // Back: the window starts again, and a second loss warns again.
+    assert!(run(&mut governor, 4, input(140_000, TOP - 1)).is_empty());
+    let decisions = run(&mut governor, LOST_S, lost);
+    assert_eq!(decisions.len(), 1);
+}
+
+#[test]
+fn clearing_the_cap_releases_at_once() {
+    let mut governor = Governor::NEW;
+    run(&mut governor, 5, input(160_000, TOP));
+    let cleared = Input {
+        cap_mw: None,
+        ..input(160_000, TOP - 1)
+    };
+    assert_eq!(governor.tick(cleared), Decision::Released { mean_mw: 0 });
+    assert_eq!(governor.ceiling(), None);
+    assert_eq!(governor.tick(cleared), Decision::None);
+    // Without a cap a reading over anything moves nothing.
+    assert!(run(&mut governor, 30, cleared).is_empty());
+}
+
+#[test]
+fn the_application_clock_limit_below_the_ceiling_wins() {
+    let mut governor = Governor::NEW;
+    run(&mut governor, 5, input(160_000, TOP));
+    assert_eq!(governor.ceiling(), Some(TOP - 1));
+    // -ac lowers the limit to TOP - 5: the effective ceiling is the lower of the two.
+    assert_eq!(governor.apply(TOP - 5), TOP - 5);
+    // Over the cap there: the next step goes one below the rung held.
+    let low = Input {
+        free: TOP - 5,
+        ..input(155_000, TOP - 5)
+    };
+    let decisions = run(&mut governor, 5, low);
+    assert_eq!(
+        decisions,
+        [Decision::Down {
+            from: TOP - 5,
+            to: TOP - 6,
+            mean_mw: 155_000
+        }]
+    );
+}
+
+#[test]
+fn a_failed_moves_lowered_ceiling_counts_as_free() {
+    // A failed move up lowered the plan's ceiling to TOP - 3 (`UpFailures`): `free` is then
+    // TOP - 3 and the governor works below it; a step up never passes it.
+    let mut governor = Governor::NEW;
+    let lowered = |reading, held| Input {
+        free: TOP - 3,
+        ..input(reading, held)
+    };
+    run(&mut governor, 5, lowered(160_000, TOP - 3));
+    assert_eq!(governor.ceiling(), Some(TOP - 4));
+    let decisions = run(&mut governor, 4 + UP_HOLD_BACK_S, lowered(120_000, TOP - 4));
+    assert_eq!(decisions, [Decision::Released { mean_mw: 120_000 }]);
+}
+
+#[test]
+fn idle_and_moves_under_way_are_not_counted() {
+    let mut governor = Governor::NEW;
+    run(&mut governor, 5, input(160_000, TOP));
+    // Idle drop to rung 0 (below the floor): low readings never raise the ceiling.
+    assert!(run(&mut governor, 600, input(40_000, 0)).is_empty());
+    assert_eq!(governor.ceiling(), Some(TOP - 1));
+    // A move in its watch: nothing counted either.
+    let moving = Input {
+        settled: false,
+        ..input(300_000, TOP - 1)
+    };
+    assert!(run(&mut governor, 30, moving).is_empty());
+    // A wake returns to the ceiling (the limit moves use `apply`), then the window refills.
+    assert_eq!(governor.apply(TOP), TOP - 1);
+    assert!(run(&mut governor, 4, input(160_000, TOP - 1)).is_empty());
+    assert!(matches!(
+        governor.tick(input(160_000, TOP - 1)),
+        Decision::Down { .. }
+    ));
+}
+
+#[test]
+fn a_new_cap_starts_the_window_again() {
+    let mut governor = Governor::NEW;
+    run(&mut governor, 4, input(160_000, TOP));
+    let higher = Input {
+        cap_mw: Some(175_000),
+        ..input(160_000, TOP)
+    };
+    assert!(run(&mut governor, 30, higher).is_empty());
+    assert_eq!(governor.ceiling(), None);
+}

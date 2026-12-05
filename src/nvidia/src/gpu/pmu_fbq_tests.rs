@@ -332,6 +332,48 @@ fn ready() -> (Model, Transport) {
 }
 
 #[test]
+fn flag_two_requests_take_the_short_reply() {
+    let (mut model, mut transport) = ready();
+    let mut request = [0u8; 0x38];
+    request[0] = 2;
+    request[1] = 0x06;
+    request[2] = 0x01;
+    request[0x10] = 0xaa;
+    // The faithful entry point still refuses the flag, before posting anything.
+    assert_eq!(
+        transport.execute_with_scratch(&mut model, Queue::Low, &mut request, 0),
+        Err(NOT_SUPPORTED)
+    );
+    assert!(model.trace.is_empty());
+    // The reply message carries flag 2 and status 1: the header is kept, the request is not
+    // overwritten, the status is the short reply's.
+    model.replies.push((1, 1, 1, 2, 1, 0, 4));
+    assert_eq!(
+        transport.execute_short_reply(&mut model, Queue::Low, &mut request, 0),
+        Ok(NvStatus(0x56))
+    );
+    assert_eq!(request[0x10], 0xaa);
+    assert_eq!(transport.short_reply[5], 1);
+    assert_eq!(model.registers[&MSGQ_TAIL], 2);
+    // Without the flag the short entry point refuses; a plain request afterwards is unchanged.
+    let mut plain = region_request(1, 0);
+    assert_eq!(
+        transport.execute_short_reply(&mut model, Queue::Low, &mut plain, 0),
+        Err(NvStatus::INVALID_ARGUMENT)
+    );
+    model.passes = 0;
+    model.registers.insert(MSGQ_HEAD, 2);
+    model.replies = vec![(1, 2, 2, 0, 0, 0, 4)];
+    assert_eq!(transport.execute(&mut model, &mut plain), Ok(NvStatus::OK));
+    assert_eq!(plain[0x10], 0x77);
+    // Flag 2 is again refused by the faithful entry point.
+    assert_eq!(
+        transport.execute_with_scratch(&mut model, Queue::Low, &mut request, 0),
+        Err(NOT_SUPPORTED)
+    );
+}
+
+#[test]
 fn acr_region_registration_reuses_an_acknowledged_region() {
     let (mut model, mut transport) = ready();
     model.replies.push((1, 1, 1, 0, 0, 0, 4));

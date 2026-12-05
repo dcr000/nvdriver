@@ -499,6 +499,101 @@ impl<'a, const N: usize> Heap<'a, N> {
         self.records.iter().all(|slot| slot.record.is_none())
     }
 }
+/// Use of a top-down internal VRAM arena (`LiveEngine::alloc_vram` on the legacy Pascal path):
+/// a bump allocator with no free, so its use only grows for the life of an activation. Keeps
+/// what the bring-up notes report: bytes used and left at each new [`ArenaWatch::STEP`]
+/// boundary of use, failed allocations, and whether the one "arena full" warning was given.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ArenaWatch {
+    /// The cursor when the arena was set up (its top); 0 = not watching.
+    top: u64,
+    floor: u64,
+    /// The highest use already reported, in whole steps.
+    steps: u64,
+    failures: u32,
+    /// The arena-full warning was given (once per engine for the life of the module).
+    warned: bool,
+}
+
+impl Default for ArenaWatch {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ArenaWatch {
+    /// Use is reported each time it crosses a new multiple of 8 MiB.
+    pub const STEP: u64 = 8 * 1024 * 1024;
+
+    pub const fn new() -> Self {
+        Self {
+            top: 0,
+            floor: 0,
+            steps: 0,
+            failures: 0,
+            warned: false,
+        }
+    }
+
+    /// Starts watching an arena `[floor, top)` (a new activation). The warning stays given.
+    pub fn start(&mut self, top: u64, floor: u64) {
+        self.top = top;
+        self.floor = floor;
+        self.steps = 0;
+        self.failures = 0;
+    }
+
+    pub const fn watching(&self) -> bool {
+        self.top != 0
+    }
+
+    /// `(used, left)` bytes for cursor `cursor`.
+    pub const fn usage(&self, cursor: u64) -> (u64, u64) {
+        (
+            self.top.saturating_sub(cursor),
+            cursor.saturating_sub(self.floor),
+        )
+    }
+
+    /// After a successful allocation that left the cursor at `cursor`: `(used, left)` when the
+    /// use crossed a multiple of [`Self::STEP`] not reported before, else `None`.
+    pub fn allocated(&mut self, cursor: u64) -> Option<(u64, u64)> {
+        if !self.watching() {
+            return None;
+        }
+        let (used, left) = self.usage(cursor);
+        let steps = used / Self::STEP;
+        if steps > self.steps {
+            self.steps = steps;
+            Some((used, left))
+        } else {
+            None
+        }
+    }
+
+    /// After a failed allocation: true the first time (give the warning), false after.
+    pub fn failed(&mut self) -> bool {
+        if !self.watching() {
+            return false;
+        }
+        self.failures = self.failures.saturating_add(1);
+        !core::mem::replace(&mut self.warned, true)
+    }
+
+    pub const fn failures(&self) -> u32 {
+        self.failures
+    }
+}
+
+/// A byte count for a 32-bit bring-up note (saturated).
+pub const fn note_bytes(bytes: u64) -> u32 {
+    if bytes > u32::MAX as u64 {
+        u32::MAX
+    } else {
+        bytes as u32
+    }
+}
+
 #[cfg(test)]
 mod tests {
     extern crate std;
@@ -776,5 +871,35 @@ mod tests {
             assert!(floor < cursor, "legacy mb={mb}");
             assert!(cursor < limit, "legacy mb={mb}");
         }
+    }
+
+    #[test]
+    fn arena_watch_reports_each_new_8_mib_step_once() {
+        let mib = 1024 * 1024u64;
+        let top = 16 * 1024 * mib - 128 * mib;
+        let floor = 16 * 1024 * mib - 512 * mib;
+        let mut watch = ArenaWatch::new();
+        // Not started: nothing reported, a failure gives no warning.
+        assert_eq!(watch.allocated(top - 9 * mib), None);
+        assert!(!watch.failed());
+        watch.start(top, floor);
+        assert_eq!(watch.allocated(top - 4 * mib), None);
+        assert_eq!(watch.allocated(top - 8 * mib), Some((8 * mib, 376 * mib)));
+        assert_eq!(watch.allocated(top - 12 * mib), None);
+        // A jump over two boundaries is one report.
+        assert_eq!(watch.allocated(top - 25 * mib), Some((25 * mib, 359 * mib)));
+        assert_eq!(watch.allocated(top - 31 * mib), None);
+        assert_eq!(watch.usage(top - 31 * mib), (31 * mib, 353 * mib));
+        // The first failure warns, later ones only count.
+        assert!(watch.failed());
+        assert!(!watch.failed());
+        assert_eq!(watch.failures(), 2);
+        // A new activation restarts the steps and the count, not the warning.
+        watch.start(top, floor);
+        assert_eq!(watch.failures(), 0);
+        assert_eq!(watch.allocated(top - 8 * mib), Some((8 * mib, 376 * mib)));
+        assert!(!watch.failed());
+        assert_eq!(note_bytes(384 * mib), 0x1800_0000);
+        assert_eq!(note_bytes(u64::MAX), u32::MAX);
     }
 }

@@ -123,6 +123,186 @@ pub fn read_prom_bios_version(mut rd32: impl FnMut(u64) -> u32) -> Option<(u32, 
     None
 }
 
+/// The chip SKU in the VBIOS: the first three characters of the 12-byte string at BIT `i`
+/// (v2) + 0x30 (envytools `envy_bios_parse_bit_i`, field `unk30`). On a Tesla P100 the string
+/// reads `<chip SKU 3><SKU mod 1><project 4><project SKU 4>` (chip SKU, then the project that
+/// also names the InfoROM image, e.g. "H400"), the field order of
+/// `NV2080_CTRL_BIOS_GET_SKU_INFO_PARAMS`, and the chip SKU is what
+/// `NV2080_CTRL_CMD_GPU_GET_CHIP_DETAILS` puts between the device id and the revision. Returns
+/// the SKU NUL-terminated (`NV2080_MAX_CHIP_SKU_LENGTH` = 4), or None unless the three
+/// characters are ASCII alphanumerics.
+pub fn chip_sku_from_bit_i(info: &[u8]) -> Option<[u8; 4]> {
+    let sku = info.get(0x30..0x33)?;
+    if !sku.iter().all(u8::is_ascii_alphanumeric) {
+        return None;
+    }
+    Some([sku[0], sku[1], sku[2], 0])
+}
+
+/// Reads the chip SKU (`chip_sku_from_bit_i`) through the BAR0 PROM window (`0x300000`): BIT
+/// in the first 4 KiB, token `i` version 2 of at least 0x33 bytes.
+pub fn read_prom_chip_sku(mut rd32: impl FnMut(u64) -> u32) -> Option<[u8; 4]> {
+    let mut rd_u8 = |off: u32| prom_byte(&mut rd32, off);
+    let (data, size) = prom_bit_token(&mut rd_u8, b'i', 2)?;
+    if size < 0x33 || data == 0 {
+        return None;
+    }
+    let mut info = [0u8; 0x33];
+    for (j, byte) in info.iter_mut().enumerate().skip(0x30) {
+        *byte = rd_u8(data + j as u32)?;
+    }
+    chip_sku_from_bit_i(&info)
+}
+
+/// One byte of the VBIOS through the PROM window (BAR0 0x300000); `None` on a PRI error.
+fn prom_byte(rd32: &mut impl FnMut(u64) -> u32, off: u32) -> Option<u8> {
+    const PROM_BASE: u64 = 0x30_0000;
+    let w = rd32(PROM_BASE + u64::from(off & !3));
+    if (w >> 20) == 0xbad {
+        return None;
+    }
+    Some(((w >> ((off & 3) * 8)) & 0xff) as u8)
+}
+
+/// The data pointer and size of BIT token `id` with data version `version`, found by scanning
+/// the first 4 KiB of the image for the BIT header. `None` when absent or unreadable.
+fn prom_bit_token(
+    rd_u8: &mut impl FnMut(u32) -> Option<u8>,
+    id: u8,
+    version: u8,
+) -> Option<(u32, u16)> {
+    let mut bit = None;
+    let mut off = 0u32;
+    while off + 12 <= 0x1000 {
+        if rd_u8(off)? == 0xff
+            && rd_u8(off + 1)? == 0xb8
+            && rd_u8(off + 2)? == b'B'
+            && rd_u8(off + 3)? == b'I'
+            && rd_u8(off + 4)? == b'T'
+            && rd_u8(off + 5)? == 0
+        {
+            bit = Some(off);
+            break;
+        }
+        off += 1;
+    }
+    let bit = bit?;
+    let header = u32::from(rd_u8(bit + 8)?);
+    let token = u32::from(rd_u8(bit + 9)?);
+    let count = u32::from(rd_u8(bit + 10)?);
+    if header < 12 || token < 6 || count == 0 || count > 64 {
+        return None;
+    }
+    for i in 0..count {
+        let p = bit + header + i * token;
+        if rd_u8(p)? != id || rd_u8(p + 1)? != version {
+            continue;
+        }
+        let size = u16::from_le_bytes([rd_u8(p + 2)?, rd_u8(p + 3)?]);
+        let data = u32::from(u16::from_le_bytes([rd_u8(p + 4)?, rd_u8(p + 5)?]));
+        return Some((data, size));
+    }
+    None
+}
+
+/// GP100: the top GPC clock of P0 in the VBIOS, in kHz.
+///
+/// BIT `P` v2, pointer +0x00, is the P-state 5.x table (`gp100_perf_tables::Pstates`): header
+/// `50 0a 03 count 06 clocks ..`, then `count` records of 3 + 6 * clocks bytes. The P0 record
+/// has level 15; its domain-0 bounds sit at +3 (u16 nominal) and +5 (u32: min bits 13:0, max
+/// bits 27:14), in MHz. Domain 0 is the GPC domain (the frequency controllers name GPC0..5
+/// on it) and counts GPC2CLK, twice the GPC clock: NVIDIA's driver asks the PMU for 2379000
+/// kHz to run the GPC at 1189.5 MHz, and its idle request of 810000 kHz is this domain's P0
+/// nominal 810 (report 18). So the GPC maximum is max / 2.
+///
+/// Both P100 cards store 2657, which gives 1328.5 MHz; NVIDIA's driver prints "Max Clocks:
+/// Graphics 1328 MHz" on both.
+pub fn read_prom_gp100_gpc_max_khz(rd32: impl FnMut(u64) -> u32) -> Option<u32> {
+    read_prom_gp100_p0_max_khz(rd32, GP100_GPC_DOMAIN)
+}
+
+/// GP100 VBIOS clock domain of the GPC clock (see [`read_prom_gp100_gpc_max_khz`]).
+pub const GP100_GPC_DOMAIN: u32 = 0;
+/// GP100 VBIOS clock domain of the video clock.
+///
+/// Tied down from the recordings of NVIDIA's driver on both cards (report 18):
+/// - `nvidia-smi -q` reads the PMU clock counter for PMU domain 0x1000 twice and 0x8000 once,
+///   and prints Graphics, SM and Video (Memory is not a PMU counter). So Video is 0x8000.
+/// - The operating points name 0x1000, 0x4000, 0x2000, 0x8000. Their idle point,
+///   810/1544/1544/1670 MHz (GPC2CLK-style, twice the clock), is the P0 nominal of VBIOS
+///   domains 0, 1, 2 and 4; 1670 is domain 4's alone. So 0x8000 is domain 4.
+/// - Check: the top operating point asks 2379000 kHz of 0x8000, and NVIDIA's driver printed
+///   "Clocks: Video 1189 MHz" under load. Domain 4's P0 maximum, 2657, gives the 1328 MHz
+///   NVIDIA prints for "Max Clocks: Video".
+pub const GP100_VIDEO_DOMAIN: u32 = 4;
+
+/// GP100: the P0 maximum of VBIOS clock domain `domain` in kHz, for the domains that count
+/// twice the clock (0, 1, 2 and 4; see [`read_prom_gp100_gpc_max_khz`] for the table).
+pub fn read_prom_gp100_p0_max_khz(mut rd32: impl FnMut(u64) -> u32, domain: u32) -> Option<u32> {
+    let mut rd_u8 = |off: u32| prom_byte(&mut rd32, off);
+    let (data, size) = prom_bit_token(&mut rd_u8, b'P', 2)?;
+    if size < 4 || data == 0 {
+        return None;
+    }
+    let mut u32_at = |off: u32| -> Option<u32> {
+        let mut b = [0u8; 4];
+        for (i, byte) in b.iter_mut().enumerate() {
+            *byte = rd_u8(off + i as u32)?;
+        }
+        Some(u32::from_le_bytes(b))
+    };
+    let table = u32_at(data)?;
+    if table == 0 || table >= 0x10_0000 {
+        return None;
+    }
+    let head = u32_at(table)?.to_le_bytes();
+    let per_clock = u32_at(table + 4)? & 0xff;
+    let clocks = (u32_at(table + 4)? >> 8) & 0xff;
+    if head[0] != 0x50 || head[1] != 10 || head[2] != 3 || per_clock != 6 {
+        return None;
+    }
+    let count = u32::from(head[3]);
+    if count == 0 || count > 16 || clocks == 0 || clocks > 16 || domain >= clocks {
+        return None;
+    }
+    let record = 3 + 6 * clocks;
+    for i in 0..count {
+        let at = table + 10 + i * record;
+        let level = u32_at(at)? & 0xff;
+        if level != 15 {
+            continue;
+        }
+        let param1 = u32_at(at + 5 + 6 * domain)?;
+        let max_mhz = (param1 >> 14) & 0x3fff;
+        if param1 >> 28 != 0 || max_mhz == 0 {
+            return None;
+        }
+        return Some(max_mhz * 500);
+    }
+    None
+}
+
+/// 0x208001a4 `NV2080_CTRL_CMD_GPU_GET_CHIP_DETAILS` from known parts: PCI device id, the
+/// VBIOS chip SKU and the chip major/minor revision (`GPU_PART_NUMBER_FMT` "%04X-%s-%X%X").
+#[inline(never)]
+pub fn gpu_chip_details(
+    device_id: u16,
+    chip_sku: [u8; 4],
+    major: u32,
+    minor: u32,
+    params: &mut [u8],
+) -> NvStatus {
+    if params.len() < 16 {
+        return status::INVALID_PARAM_STRUCT;
+    }
+    zero_slice(params);
+    put(params, 0x00, u32::from(device_id));
+    params[0x04..0x08].copy_from_slice(&chip_sku);
+    put(params, 0x08, major);
+    put(params, 0x0c, minor);
+    status::OK
+}
+
 /// The VBIOS ECC gate of 580.178.04, read from the PROM BIT `'i'` (`0x69`) tokens: bit 0 of
 /// data byte `0x43`, as `Some(bit)`, or `None` where stock leaves the gate unset.
 ///
@@ -346,6 +526,82 @@ pub fn gpu_inforom_object_version(params: &mut [u8]) -> NvStatus {
     status::OK
 }
 
+/// 0x2080013f `NV2080_CTRL_CMD_GPU_GET_OEM_BOARD_INFO` on GP100, from the InfoROM OBD
+/// object read out of the flash file system (`gp100_inforom`). The fields of
+/// `NV2080_CTRL_GPU_GET_OEM_BOARD_INFO_PARAMS` (`ctrl2080gpu.h`) up to
+/// `board699PartNumber` are, in order and size, the fields of `INFOROM_OBD_OBJECT_V1_XX`
+/// after its 8-byte header (`ifrstruct.h`), so they are copied as they are:
+/// buildDate 0x00, marketingName 0x04, serialNumber 0x1c, memory fields 0x2c..0x47,
+/// productPartNumber 0x47 ("Board Part Number"), boardRevision 0x5b, boardType 0x5e,
+/// board699PartNumber 0x5f. board965PartNumber (0x73) is not in a v1 OBD and stays 0.
+/// `NOT_SUPPORTED` without an intact OBD.
+#[inline(never)]
+pub fn gp100_oem_board_info(
+    inforom: Option<&crate::gpu::gp100_inforom::Gp100InfoRom>,
+    params: &mut [u8],
+) -> NvStatus {
+    if params.len() < 136 {
+        return status::INVALID_PARAM_STRUCT;
+    }
+    zero_slice(params);
+    let Some(obd) = inforom.and_then(|ir| ir.obd()) else {
+        return status::NOT_SUPPORTED;
+    };
+    let mut i = 0usize;
+    while i < 0x73 {
+        params[i] = core::hint::black_box(obd[8 + i]);
+        i += 1;
+    }
+    status::OK
+}
+
+/// 0x20800156 `NV2080_CTRL_CMD_GPU_GET_INFOROM_IMAGE_VERSION` on GP100: the IMG version
+/// string of the flash file system (`"H400.0201.00.06"`); `NOT_SUPPORTED` without it.
+#[inline(never)]
+pub fn gp100_inforom_image_version(
+    inforom: Option<&crate::gpu::gp100_inforom::Gp100InfoRom>,
+    params: &mut [u8],
+) -> NvStatus {
+    if params.len() < 16 {
+        return status::INVALID_PARAM_STRUCT;
+    }
+    zero_slice(params);
+    let mut version = [0u8; 16];
+    if !inforom.is_some_and(|ir| ir.image_version_into(&mut version)) {
+        return status::NOT_SUPPORTED;
+    }
+    let mut i = 0usize;
+    while i < 16 {
+        params[i] = core::hint::black_box(version[i]);
+        i += 1;
+    }
+    status::OK
+}
+
+/// 0x2080014b `NV2080_CTRL_CMD_GPU_GET_INFOROM_OBJECT_VERSION` on GP100: the version in the
+/// object header of the flash file system (ECC 4.1, OBD 1.1, EEN 1.0, PBL 3.0 on both
+/// P100s). nvidia-smi's "OEM Object" is the OBD answer. An object the InfoROM does not hold
+/// (PWR on the P100) and every object while the InfoROM is unread answer
+/// `OBJECT_NOT_FOUND`, which nvidia-smi shows as N/A.
+#[inline(never)]
+pub fn gp100_inforom_object_version(
+    inforom: Option<&crate::gpu::gp100_inforom::Gp100InfoRom>,
+    params: &mut [u8],
+) -> NvStatus {
+    if params.len() < 5 {
+        return status::INVALID_PARAM_STRUCT;
+    }
+    let tag = [params[0], params[1], params[2]];
+    match inforom.and_then(|ir| ir.object_version(&tag)) {
+        Some((version, subversion)) => {
+            params[3] = version;
+            params[4] = subversion;
+            status::OK
+        }
+        None => status::OBJECT_NOT_FOUND,
+    }
+}
+
 /// 0x20800133 (`NV2080_CTRL_CMD_GPU_QUERY_ECC_CONFIGURATION`, 8 bytes).
 #[inline(never)]
 pub fn gpu_query_ecc_configuration(ecc_enabled: bool, params: &mut [u8]) -> NvStatus {
@@ -495,6 +751,46 @@ pub fn fb_ecc_get_errors_with_dram(
         }
     }
     status::OK
+}
+
+/// Controls of the Pascal ECC objects 0xc0e0 (GR) and 0xc0e1 (FB) on the Tesla P100 PCIe
+/// 16 GB. NVIDIA's 580.178.04 answers, the same on both of our cards (control recordings of
+/// `nvidia-smi -q -d ECC,PAGE_RETIREMENT,ROW_REMAPPER` and of the `ecc.errors.*` query):
+/// - 0xc0e00103 (4 bytes): 0x1e. 0xc0e10108 (4 bytes): 3. Configuration words, not counts.
+/// - 0xc0e00101 (1936 bytes, volatile) and 0xc0e00102 (1936 bytes, aggregate): a header of
+///   5, 6, 2 and zero counts on both cards.
+/// - 0xc0e10101 (1040 bytes, volatile): a header of 2, 2, 16 and zero counts.
+/// - 0xc0e10105 (2112 bytes, aggregate): zero on one card, two words on the other, whose
+///   sum is nvidia-smi's aggregate Device Memory count.
+///
+/// No public source gives GP100's ECC counter registers, the layout of these blocks or the
+/// layout of the InfoROM ECC object that holds the aggregate counts. So the four count
+/// controls answer `NOT_SUPPORTED`, which NVML shows as N/A, rather than zeros that would
+/// claim "no errors" without reading the card. The class and command checks keep a control
+/// on the wrong object at `INVALID_OBJECT`.
+#[inline(never)]
+pub fn gp100_ecc_object_control(class: u32, cmd: u32, params: &mut [u8]) -> NvStatus {
+    let (want_class, size, word) = match cmd {
+        0xc0e0_0103 => (0xc0e0, 4, Some(0x1e)),
+        0xc0e1_0108 => (0xc0e1, 4, Some(3)),
+        0xc0e0_0101 | 0xc0e0_0102 => (0xc0e0, 1936, None),
+        0xc0e1_0101 => (0xc0e1, 1040, None),
+        0xc0e1_0105 => (0xc0e1, 2112, None),
+        _ => return status::NOT_SUPPORTED,
+    };
+    if class != want_class {
+        return status::INVALID_OBJECT;
+    }
+    if params.len() != size {
+        return status::INVALID_PARAM_STRUCT;
+    }
+    match word {
+        Some(value) => {
+            put(params, 0, value);
+            status::OK
+        }
+        None => status::NOT_SUPPORTED,
+    }
 }
 
 /// 0x20800513 `_nv058657rm` (`NV2080_CTRL_CMD_THERMAL_SYSTEM_EXECUTE_V2`, 1432 bytes).
@@ -746,6 +1042,25 @@ pub fn thermal_channel_info(params: &mut [u8]) -> NvStatus {
         (0x524, 0xf),
     ];
     apply_words(params, &WORDS);
+    status::OK
+}
+
+/// 0x2080853a on GP100 (Tesla P100): the GPU_AVG and GPU_MAX channels of the GV100 answer
+/// without its memory channel. The P100 VBIOS thermal channel table names no memory channel
+/// (header byte 7 = 0xff, both cards; `gp100_vbios_rom_tests`), and this driver has no memory
+/// temperature source on GP100: the channel status copies the GPU temperature into every
+/// channel, so a memory channel would show the GPU temperature as "Memory Current Temp".
+#[inline(never)]
+pub fn thermal_channel_info_gp100(params: &mut [u8]) -> NvStatus {
+    let rc = thermal_channel_info(params);
+    if rc != status::OK {
+        return rc;
+    }
+    put(params, 0x004, 0x0000_0003); // channels 0, 1
+    put(params, 0x024, 0xffff_0100); // priChIdx: GPU_AVG=0, GPU_MAX=1, BOARD/MEMORY=0xff
+    for offset in (0x500..0x528).step_by(4) {
+        put(params, offset, 0);
+    }
     status::OK
 }
 
@@ -1041,10 +1356,20 @@ const fn is_gv11b_arch(arch: [u32; 3]) -> bool {
     arch[0] == GV11B_ARCH && arch[1] == GV11B_IMPL
 }
 
+/// Tesla P100 PCIe (`GP100`) board envelope (`125 W`..`250 W`, `250 W` default). Stored and
+/// reported only: nothing under this driver enforces a power limit on GP100.
+pub const GP100_PWR_LIMITS: PwrLimits = PwrLimits {
+    min_mw: 125_000,
+    default_mw: 250_000,
+    max_mw: 250_000,
+};
+
 /// Returns the power policy envelope for `[arch, imp, rev]`.
 pub const fn pwr_limits_for_arch(arch: [u32; 3]) -> PwrLimits {
     if is_gv11b_arch(arch) {
         GV11B_PWR_LIMITS
+    } else if arch[0] == 0x130 && arch[1] == 0 {
+        GP100_PWR_LIMITS
     } else {
         GV100_PWR_LIMITS
     }
@@ -1359,6 +1684,107 @@ pub fn perf_pstates_status(params: &mut [u8]) -> NvStatus {
     ];
     apply_words(params, &WORDS);
     status::OK
+}
+
+/// MCLK words of the P0 entry in [`perf_pstates_info`] (all 877 MHz in the GV100 table).
+pub const PSTATES_INFO_MCLK_WORDS: [usize; 6] = [0x5d8, 0x5dc, 0x5e0, 0x5e4, 0x5e8, 0x5ec];
+/// MCLK words of the P0 entry in [`perf_pstates_status`] (all 877 MHz in the GV100 table).
+pub const PSTATES_STATUS_MCLK_WORDS: [usize; 6] = [0x788, 0x78c, 0x790, 0x794, 0x798, 0x79c];
+
+/// `0x2080a0a7` with the P0 memory clock replaced by `mclk_khz` when given. GP100 has one
+/// memory clock (the HBM2 PLL, no memory P-states), so its P0 min/max/nominal are the live
+/// clock; 0 when the PLL has not been read. `None` keeps the GV100 table.
+#[inline(never)]
+pub fn perf_pstates_info_with_mclk(mclk_khz: Option<u32>, params: &mut [u8]) -> NvStatus {
+    let st = perf_pstates_info(params);
+    if let (status::OK, Some(khz)) = (st, mclk_khz) {
+        for off in PSTATES_INFO_MCLK_WORDS {
+            put(params, off, khz);
+        }
+    }
+    st
+}
+
+/// `0x2080a0a8` with the P0 memory clock replaced by `mclk_khz` when given (see
+/// [`perf_pstates_info_with_mclk`]).
+#[inline(never)]
+pub fn perf_pstates_status_with_mclk(mclk_khz: Option<u32>, params: &mut [u8]) -> NvStatus {
+    let st = perf_pstates_status(params);
+    if let (status::OK, Some(khz)) = (st, mclk_khz) {
+        for off in PSTATES_STATUS_MCLK_WORDS {
+            put(params, off, khz);
+        }
+    }
+    st
+}
+
+/// GPC max words of the P0 entry in [`perf_pstates_info`] (1530 MHz in the GV100 table).
+pub const PSTATES_INFO_GPC_MAX_WORDS: [usize; 2] = [0x5a8, 0x5ac];
+/// Video (NVDCLK) max words of the P0 entry in [`perf_pstates_info`] (1372 MHz, GV100).
+pub const PSTATES_INFO_VIDEO_MAX_WORDS: [usize; 2] = [0x634, 0x638];
+/// GPC max words of the P0 entry in [`perf_pstates_status`].
+pub const PSTATES_STATUS_GPC_MAX_WORDS: [usize; 2] = [0x758, 0x75c];
+/// Video max words of the P0 entry in [`perf_pstates_status`].
+pub const PSTATES_STATUS_VIDEO_MAX_WORDS: [usize; 2] = [0x7e4, 0x7e8];
+
+/// The GP100 P0 maxima from the VBIOS P-state table, in kHz; `None` while unread.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Gp100MaxClocks {
+    /// Domain [`GP100_GPC_DOMAIN`]: "Max Clocks" Graphics and SM.
+    pub gpc_khz: Option<u32>,
+    /// Domain [`GP100_VIDEO_DOMAIN`]: "Max Clocks" Video.
+    pub video_khz: Option<u32>,
+}
+
+/// GP100 P-state words over the GV100 table: the live memory clock (see
+/// [`perf_pstates_info_with_mclk`]) and the GPC and video maxima from the VBIOS
+/// ([`Gp100MaxClocks`]). A maximum that could not be read is 0, never GV100's 1530/1372 MHz.
+fn gp100_pstate_words(
+    params: &mut [u8],
+    max: Gp100MaxClocks,
+    gpc_words: [usize; 2],
+    video_words: [usize; 2],
+) {
+    for off in gpc_words {
+        put(params, off, max.gpc_khz.unwrap_or(0));
+    }
+    for off in video_words {
+        put(params, off, max.video_khz.unwrap_or(0));
+    }
+}
+
+/// `0x2080a0a7` on GP100 (see [`gp100_pstate_words`]).
+#[inline(never)]
+pub fn perf_pstates_info_gp100(mclk_khz: u32, max: Gp100MaxClocks, params: &mut [u8]) -> NvStatus {
+    let st = perf_pstates_info_with_mclk(Some(mclk_khz), params);
+    if st == status::OK {
+        gp100_pstate_words(
+            params,
+            max,
+            PSTATES_INFO_GPC_MAX_WORDS,
+            PSTATES_INFO_VIDEO_MAX_WORDS,
+        );
+    }
+    st
+}
+
+/// `0x2080a0a8` on GP100 (see [`gp100_pstate_words`]).
+#[inline(never)]
+pub fn perf_pstates_status_gp100(
+    mclk_khz: u32,
+    max: Gp100MaxClocks,
+    params: &mut [u8],
+) -> NvStatus {
+    let st = perf_pstates_status_with_mclk(Some(mclk_khz), params);
+    if st == status::OK {
+        gp100_pstate_words(
+            params,
+            max,
+            PSTATES_STATUS_GPC_MAX_WORDS,
+            PSTATES_STATUS_VIDEO_MAX_WORDS,
+        );
+    }
+    st
 }
 
 /// 0x20809019 `_nv057530rm` (`NV2080_CTRL_CMD_CLK_CLK_DOMAINS_GET_INFO`, 10800 bytes).
@@ -1684,7 +2110,74 @@ pub fn parse_perf_util_v2_pct(params: &[u8]) -> (Option<u32>, Option<u32>) {
 
 #[cfg(test)]
 mod tests {
+    extern crate std;
     use super::*;
+
+    /// A PROM image with a BIT `P` v2 token whose +0x00 pointer leads to a P-state 5.x table
+    /// with two records (levels 0 and 15, ten clocks each).
+    fn gp100_pstate_prom(p0_gpc_max_mhz: u32) -> std::vec::Vec<u8> {
+        let mut prom = std::vec![0u8; 0x1000];
+        prom[0x100..0x106].copy_from_slice(&[0xff, 0xb8, b'B', b'I', b'T', 0x00]);
+        prom[0x108] = 12;
+        prom[0x109] = 6;
+        prom[0x10a] = 2;
+        prom[0x10c..0x112].copy_from_slice(&[b'i', 2, 0x10, 0, 0x00, 0x02]);
+        prom[0x112..0x118].copy_from_slice(&[b'P', 2, 0x9c, 0, 0x00, 0x03]);
+        prom[0x300..0x304].copy_from_slice(&0x400u32.to_le_bytes());
+        prom[0x400..0x40a].copy_from_slice(&[0x50, 10, 3, 2, 6, 10, 0, 15, 0, 0]);
+        for (i, level) in [0u8, 15].into_iter().enumerate() {
+            let at = 0x40a + i * 63;
+            prom[at] = level;
+            let max = if level == 15 { p0_gpc_max_mhz } else { 810 };
+            prom[at + 3..at + 5].copy_from_slice(&810u16.to_le_bytes());
+            prom[at + 5..at + 9].copy_from_slice(&(810 | (max << 14)).to_le_bytes());
+        }
+        prom
+    }
+
+    fn pstate_reader(prom: &[u8]) -> impl Fn(u64) -> u32 + '_ {
+        |addr| {
+            let at = (addr - 0x30_0000) as usize;
+            prom.get(at..at + 4)
+                .map_or(0xbadf_1100, |b| u32::from_le_bytes(b.try_into().unwrap()))
+        }
+    }
+
+    #[test]
+    fn gp100_gpc_max_is_half_the_p0_domain0_maximum() {
+        let prom = gp100_pstate_prom(2657);
+        assert_eq!(
+            read_prom_gp100_gpc_max_khz(pstate_reader(&prom)),
+            Some(1_328_500)
+        );
+        // The 'i' token is still found through the shared BIT lookup (it points at zeros).
+        assert_eq!(read_prom_chip_sku(pstate_reader(&prom)), None);
+        // Domain 4 (video) of the fixture's P0 record is blank; domain 10 does not exist.
+        assert_eq!(
+            read_prom_gp100_p0_max_khz(pstate_reader(&prom), GP100_VIDEO_DOMAIN),
+            None
+        );
+        assert_eq!(read_prom_gp100_p0_max_khz(pstate_reader(&prom), 10), None);
+        let mut video = prom.clone();
+        let at = 0x40a + 63 + 3 + 6 * 4;
+        video[at + 2..at + 6].copy_from_slice(&(1670 | (2657u32 << 14)).to_le_bytes());
+        assert_eq!(
+            read_prom_gp100_p0_max_khz(pstate_reader(&video), GP100_VIDEO_DOMAIN),
+            Some(1_328_500)
+        );
+        // No P0 record, a wrong header, a zero maximum, or PRI errors: unknown.
+        let mut no_p0 = prom.clone();
+        no_p0[0x40a + 63] = 14;
+        assert_eq!(read_prom_gp100_gpc_max_khz(pstate_reader(&no_p0)), None);
+        let mut bad = prom.clone();
+        bad[0x402] = 4;
+        assert_eq!(read_prom_gp100_gpc_max_khz(pstate_reader(&bad)), None);
+        assert_eq!(
+            read_prom_gp100_gpc_max_khz(pstate_reader(&gp100_pstate_prom(0))),
+            None
+        );
+        assert_eq!(read_prom_gp100_gpc_max_khz(|_| 0xbadf_1100), None);
+    }
 
     #[test]
     fn read_prom_bios_version_parses_bit_biosdata() {
@@ -2035,5 +2528,144 @@ mod tests {
         assert!(is_gv11b_arch([0x150, 0xb, 0]));
         assert!(!is_gv11b_arch([0x150, 0x0, 0]));
         assert!(!is_gv11b_arch([0x140, 0xb, 0]));
+    }
+
+    #[test]
+    fn gp100_pstates_memory_clock_is_the_live_hbm2_clock() {
+        let mut info = [0u8; 14988];
+        assert_eq!(perf_pstates_info_with_mclk(None, &mut info), status::OK);
+        assert_eq!(get(&info, 0x5d8), 877_000);
+        assert_eq!(
+            perf_pstates_info_with_mclk(Some(729_000), &mut info),
+            status::OK
+        );
+        for off in PSTATES_INFO_MCLK_WORDS {
+            assert_eq!(get(&info, off), 729_000);
+        }
+        // GPC words are untouched.
+        assert_eq!(get(&info, 0x5a8), 1_530_000);
+
+        let mut st = [0u8; 19724];
+        assert_eq!(perf_pstates_status_with_mclk(None, &mut st), status::OK);
+        assert_eq!(get(&st, 0x788), 877_000);
+        assert_eq!(
+            perf_pstates_status_with_mclk(Some(715_500), &mut st),
+            status::OK
+        );
+        for off in PSTATES_STATUS_MCLK_WORDS {
+            assert_eq!(get(&st, off), 715_500);
+        }
+        let mut short = [0u8; 8];
+        assert_eq!(
+            perf_pstates_info_with_mclk(Some(1), &mut short),
+            status::INVALID_PARAM_STRUCT
+        );
+    }
+
+    #[test]
+    fn gp100_power_limits_are_the_p100_envelope() {
+        let gp100 = pwr_limits_for_arch([0x130, 0, 0xa1]);
+        assert_eq!(gp100, GP100_PWR_LIMITS);
+        // GP107 and the other Pascal chips keep their envelope.
+        assert_eq!(pwr_limits_for_arch([0x130, 7, 0xa1]), GV100_PWR_LIMITS);
+
+        let mut info = [0u8; 8620];
+        assert_eq!(
+            pmgr_pwr_policy_info_for_limits(gp100, &mut info),
+            status::OK
+        );
+        assert_eq!(get(&info, 0x03f0), 125_000);
+        assert_eq!(get(&info, 0x03f4), 250_000);
+        assert_eq!(get(&info, 0x03f8), 250_000);
+
+        // nvidia-smi -pl 125 and -pl 200 are stored, -pl 124 and -pl 251 refused.
+        let mut slot = gp100.default_mw;
+        let mut req = [0u8; 12];
+        for mw in [125_000, 200_000, 250_000] {
+            put(&mut req, 4, mw);
+            assert_eq!(
+                pmgr_pwr_policy_limit_arb_input_set_for_limits(gp100, &mut slot, &mut req),
+                status::OK
+            );
+            assert_eq!(slot, mw);
+        }
+        for mw in [124_000, 251_000, 300_000] {
+            put(&mut req, 4, mw);
+            assert_eq!(
+                pmgr_pwr_policy_limit_arb_input_set_for_limits(gp100, &mut slot, &mut req),
+                status::INVALID_ARGUMENT
+            );
+        }
+        assert_eq!(slot, 250_000);
+        let mut out = [0u8; 8];
+        assert_eq!(
+            pmgr_pwr_policy_limit_get_for_limits(gp100, 0, &mut out),
+            status::OK
+        );
+        assert_eq!(get(&out, 4), 250_000);
+        put(&mut req, 4, 0xffff_ffff);
+        slot = 125_000;
+        assert_eq!(
+            pmgr_pwr_policy_limit_arb_input_set_for_limits(gp100, &mut slot, &mut req),
+            status::OK
+        );
+        assert_eq!(slot, 250_000);
+    }
+
+    /// A synthetic PROM: BIT at 0x40 with a `B` token and an `i` v2 token whose data starts at
+    /// 0x200; `info` is placed at 0x200.
+    fn prom_with_bit_i(version: u8, size: u16, info: &[u8]) -> std::vec::Vec<u8> {
+        let mut rom = std::vec![0u8; 0x1000];
+        rom[0x40..0x46].copy_from_slice(&[0xff, 0xb8, b'B', b'I', b'T', 0]);
+        rom[0x48] = 12;
+        rom[0x49] = 6;
+        rom[0x4a] = 2;
+        rom[0x4c..0x52].copy_from_slice(&[b'B', 2, 0x10, 0, 0x00, 0x01]);
+        rom[0x52..0x54].copy_from_slice(&[b'i', version]);
+        rom[0x54..0x56].copy_from_slice(&size.to_le_bytes());
+        rom[0x56..0x58].copy_from_slice(&0x200u16.to_le_bytes());
+        rom[0x200..0x200 + info.len()].copy_from_slice(info);
+        rom
+    }
+
+    // prom_reader: the shared helper above (from master's ECC-gate tests) serves these too.
+
+    #[test]
+    fn gp100_chip_sku_comes_from_bit_i_string() {
+        let mut info = [0u8; 0x44];
+        info[0x30..0x3c].copy_from_slice(b"1230X9990777");
+        assert_eq!(chip_sku_from_bit_i(&info), Some(*b"123\0"));
+        let rom = prom_with_bit_i(2, 0x44, &info);
+        assert_eq!(read_prom_chip_sku(prom_reader(&rom)), Some(*b"123\0"));
+        // Wrong token version, too short a token, a non-alphanumeric SKU, no BIT, PRI errors.
+        let rom = prom_with_bit_i(1, 0x44, &info);
+        assert_eq!(read_prom_chip_sku(prom_reader(&rom)), None);
+        let rom = prom_with_bit_i(2, 0x30, &info);
+        assert_eq!(read_prom_chip_sku(prom_reader(&rom)), None);
+        let mut blank = info;
+        blank[0x31] = 0;
+        assert_eq!(chip_sku_from_bit_i(&blank), None);
+        let rom = prom_with_bit_i(2, 0x44, &blank);
+        assert_eq!(read_prom_chip_sku(prom_reader(&rom)), None);
+        assert_eq!(chip_sku_from_bit_i(&info[..0x32]), None);
+        let empty = std::vec![0u8; 0x1000];
+        assert_eq!(read_prom_chip_sku(prom_reader(&empty)), None);
+        assert_eq!(read_prom_chip_sku(|_| 0xbadf_1100), None);
+    }
+
+    #[test]
+    fn gp100_chip_details_format_fields() {
+        let mut params = [0xffu8; 16];
+        assert_eq!(
+            gpu_chip_details(0x15f8, *b"892\0", 0xa, 1, &mut params),
+            status::OK
+        );
+        assert_eq!(get(&params, 0), 0x15f8);
+        assert_eq!(&params[4..8], b"892\0");
+        assert_eq!((get(&params, 8), get(&params, 12)), (0xa, 1));
+        assert_eq!(
+            gpu_chip_details(0x15f8, *b"892\0", 0xa, 1, &mut [0u8; 15]),
+            status::INVALID_PARAM_STRUCT
+        );
     }
 }

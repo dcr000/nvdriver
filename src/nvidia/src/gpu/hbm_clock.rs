@@ -1496,6 +1496,30 @@ pub const PROFILE_GP100: HbmArchProfile = HbmArchProfile {
     backoff_ladder: &GP100_BACKOFF_LADDER,
 };
 
+/// FBPA site 2 HBM PLL coefficient register that GP100 telemetry samples (`0x909250`).
+pub const GP100_TELEMETRY_COEFF_REG: u32 =
+    GP100_HBMPLL_COEFF_BASE + (GP100_HBMPLL_SITES[0] as u32) * FBPA_STRIDE;
+
+/// Live GP100 HBM2 clock in kHz from one raw HBM PLL coefficient read, through
+/// [`HbmArchProfile::coeff_khz`] so that MDIV=1 boards (`0x00013501`) report 715.5 MHz and
+/// not the 1431 MHz VCO. `None` for a bus error, zero, an MDIV the profile does not accept,
+/// or a result outside 400..1500 MHz.
+pub const fn gp100_live_mclk_khz(raw: u32) -> Option<u32> {
+    if raw == 0 || is_bus_error(raw) {
+        return None;
+    }
+    let coeff = HbmCoeff(raw);
+    if !PROFILE_GP100.accepts_mdiv(coeff.mdiv()) {
+        return None;
+    }
+    let khz = PROFILE_GP100.coeff_khz(coeff);
+    if khz >= 400_000 && khz <= 1_500_000 {
+        Some(khz)
+    } else {
+        None
+    }
+}
+
 /// GV100 (`Tesla V100` / `CMP 100-210`) HBM2 profile (`_nv020153rm`).
 pub const PROFILE_GV100: HbmArchProfile = HbmArchProfile {
     arch: HbmArch::Gv100,
@@ -3445,5 +3469,24 @@ mod tests {
         assert_eq!(sess2.baseline.map(|c| c.ndiv()), Some(66));
         assert!(sess2.restore(&mut mock2, |_| {}));
         assert_eq!(HbmCoeff(mock2.coeff[0]).ndiv(), 66);
+    }
+
+    #[test]
+    fn gp100_live_mclk_reports_the_hbm_clock_not_the_vco() {
+        assert_eq!(GP100_TELEMETRY_COEFF_REG, 0x0090_9250);
+        // MDIV=1 stock (card 0a, 2026-12-04) and the NDIV 54 tune: 715.5 and 729 MHz.
+        assert_eq!(gp100_live_mclk_khz(0x0001_3501), Some(715_500));
+        assert_eq!(gp100_live_mclk_khz(0x0001_3601), Some(729_000));
+        // MDIV=2 stock boards give the same clock.
+        assert_eq!(gp100_live_mclk_khz(0x0001_3502), Some(715_500));
+        // The generic GV100 formula would have reported the 1431 MHz VCO.
+        assert_eq!(HbmCoeff(0x0001_3501).khz(), 1_431_000);
+        // Unknown MDIV, bus errors and zero are not a clock.
+        assert_eq!(gp100_live_mclk_khz(0x0001_3503), None);
+        assert_eq!(gp100_live_mclk_khz(0xbadf_1100), None);
+        assert_eq!(gp100_live_mclk_khz(u32::MAX), None);
+        assert_eq!(gp100_live_mclk_khz(0), None);
+        // Out of range (NDIV 20 at MDIV 1 = 270 MHz).
+        assert_eq!(gp100_live_mclk_khz(0x0001_1401), None);
     }
 }

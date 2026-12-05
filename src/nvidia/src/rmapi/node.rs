@@ -2900,7 +2900,11 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             ) {
                 return self.handle_os_unix_fd_control(os, caller, request, params);
             }
-            // Commands of the client object read the GPU table and no object state.
+            // Commands of the client object read the GPU table and no object state, apart
+            // from IN_USE of 0x202 and 0x205: a device object on the GPU.
+            let classes = &self.classes;
+            self.gpus
+                .set_in_use(|gpu_id| classes.device_on(gpu_id).is_some());
             self.server.control_with_version(
                 caller,
                 request,
@@ -4121,12 +4125,14 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         }
         facts.active_nvlink_mask = active_nvlink_mask;
         let arch = facts.arch();
-        let mapping = if facts.pci_device_id == 0x15f8_10de
+        let mapping = if matches!(facts.pci_device_id, 0x15f8_10de | 0x15f9_10de)
             && arch[..2] == [0x130, 0]
             && active_nvlink_mask == 0
             && CeMapping::gp100_topology_unreadable(&words)
         {
             // PCIe P100 on stock 580.178.04 reports async CE0/CE1 and dedicated GRCE2.
+            // The P100 SXM2 (15f9) with no active NVLink link reads the same words and
+            // reports two async engines under stock (nvdriver issue 141, phamid).
             // Publish one mapping for the CE caps and engine/class enumeration.
             Some(CeMapping::from_present_mask(0x07, 0))
         } else {

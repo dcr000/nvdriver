@@ -20,6 +20,13 @@ unsafe extern "C" {
         size: *mut usize,
         handle: *mut *mut c_void,
     ) -> i32;
+    fn nv_rs_firmware_request_nowarn(
+        pci: *mut c_void,
+        name: *const u8,
+        data: *mut *const u8,
+        size: *mut usize,
+        handle: *mut *mut c_void,
+    ) -> i32;
     fn nv_rs_firmware_release(handle: *mut c_void);
 }
 
@@ -42,6 +49,17 @@ impl FirmwareBytes {
     /// `pci` is the live adapter token of the calling owner and the caller is
     /// in sleepable process context without spinlocks held.
     pub(crate) unsafe fn request(pci: *mut c_void, name: &[u8]) -> Result<Self, i32> {
+        unsafe { Self::request_with(pci, name, false) }
+    }
+
+    /// As `request`, without the loader's warning for a missing file (an optional file).
+    /// # Safety
+    /// As `request`.
+    pub(crate) unsafe fn request_nowarn(pci: *mut c_void, name: &[u8]) -> Result<Self, i32> {
+        unsafe { Self::request_with(pci, name, true) }
+    }
+
+    unsafe fn request_with(pci: *mut c_void, name: &[u8], nowarn: bool) -> Result<Self, i32> {
         unsafe {
             if name.last() != Some(&0) {
                 return Err(-22);
@@ -49,8 +67,11 @@ impl FirmwareBytes {
             let mut data = core::ptr::null();
             let mut size = 0;
             let mut handle = core::ptr::null_mut();
-            let error =
-                nv_rs_firmware_request(pci, name.as_ptr(), &mut data, &mut size, &mut handle);
+            let error = if nowarn {
+                nv_rs_firmware_request_nowarn(pci, name.as_ptr(), &mut data, &mut size, &mut handle)
+            } else {
+                nv_rs_firmware_request(pci, name.as_ptr(), &mut data, &mut size, &mut handle)
+            };
             if error != 0 {
                 return Err(error);
             }

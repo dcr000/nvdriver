@@ -1079,6 +1079,60 @@ impl GpuDirectRdmaRegistry {
     }
 }
 
+/// Fault classes of the GP100 polled interrupt path (`MC_SERVICE_INTERRUPTS`), logged as one
+/// rate-limited `nvidia_rs: Xid-like <kind> ...` line each. Bit meanings follow nouveau
+/// (`gk104_fifo_intr`, `gf100_gr_intr`), which GP100 shares.
+pub mod gp100_polled {
+    /// `NV_PFIFO_INTR_0` MMU fault (`0x10000000`): fault units in `0x259c`, info at
+    /// `0x2800 + unit * 0x10` (inst, va lo, va hi, type).
+    pub const FIFO_MMU_FAULT: u32 = 0x1000_0000;
+    /// `NV_PFIFO_INTR_0` PBDMA (`0x20000000`): pending PBDMAs in `0x25a0`.
+    pub const FIFO_PBDMA: u32 = 0x2000_0000;
+    /// PIO_ERROR, SCHED_ERROR, CHSW_ERROR, FB_FLUSH_TIMEOUT, LB_ERROR, DROPPED_MMU_FAULT.
+    pub const FIFO_ERROR_BITS: u32 = 0x0981_0110;
+    /// `NV_PGRAPH_INTR` NOTIFY (`0x1`): a normal event, never logged.
+    pub const GR_NOTIFY: u32 = 0x1;
+    /// `NV_PGRAPH_INTR` ILLEGAL_MTHD (`0x10`): a software-method trap. libcuda sends one at
+    /// every context creation (card 0a: 8 per context, method 0x228), so it is routine and
+    /// never logged, whether or not the driver implements the method.
+    pub const GR_SW_METHOD: u32 = 0x10;
+
+    /// Log kinds passed to the C logger (`nv_rs_xid_like_log`).
+    pub const KIND_PBDMA: u32 = 1;
+    pub const KIND_MMU: u32 = 2;
+    pub const KIND_GR: u32 = 3;
+    pub const KIND_FIFO: u32 = 4;
+
+    /// A status or mask register value, or 0 for an all-ones or `0xbadXXXXX` PRI error read.
+    pub const fn valid_mask(v: u32) -> u32 {
+        if v == u32::MAX || (v & 0xfff0_0000) == 0xbad0_0000 {
+            0
+        } else {
+            v
+        }
+    }
+
+    /// The PGRAPH interrupt bits worth an Xid-like line: everything except NOTIFY and the
+    /// software-method trap. A software method together with a real exception still logs
+    /// the exception bits.
+    pub const fn gr_error_bits(stat: u32) -> u32 {
+        if stat == u32::MAX {
+            0
+        } else {
+            stat & !(GR_NOTIFY | GR_SW_METHOD)
+        }
+    }
+
+    /// The PFIFO error bits worth a generic `fifo` line (PBDMA and MMU faults get their own).
+    pub const fn fifo_error_bits(intr: u32) -> u32 {
+        if intr == u32::MAX {
+            0
+        } else {
+            intr & FIFO_ERROR_BITS
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1288,5 +1342,29 @@ mod tests {
         assert_eq!(rdma.dma_map_pages(tok, 0x1000, Ok), Err(0x1f));
         assert!(!rdma.tables[0].dma_mapped);
         assert_eq!(rdma.tables[0].dma_addrs[0], 0);
+    }
+
+    #[test]
+    fn gp100_polled_fault_classes() {
+        use super::gp100_polled::*;
+        assert_eq!(gr_error_bits(GR_NOTIFY), 0);
+        // The routine software-method trap of every CUDA context start is not a fault.
+        assert_eq!(gr_error_bits(GR_SW_METHOD), 0);
+        assert_eq!(gr_error_bits(GR_SW_METHOD | GR_NOTIFY), 0);
+        // With a real exception the exception bits remain.
+        assert_eq!(gr_error_bits(0x0020_0010), 0x0020_0000);
+        assert_eq!(gr_error_bits(0x0010_0000), 0x0010_0000); // DATA_ERROR
+                                                             // TRAP (0x200000) and ILLEGAL_CLASS (0x20) are errors; NOTIFY is dropped.
+        assert_eq!(gr_error_bits(0x0020_0021), 0x0020_0020);
+        assert_eq!(gr_error_bits(u32::MAX), 0);
+        assert_eq!(
+            fifo_error_bits(0x4000_0000 | FIFO_PBDMA | FIFO_MMU_FAULT),
+            0
+        );
+        assert_eq!(fifo_error_bits(0x0080_0001), 0x0080_0000); // FB_FLUSH_TIMEOUT
+        assert_eq!(fifo_error_bits(u32::MAX), 0);
+        assert_eq!(valid_mask(0xbadf_1100), 0);
+        assert_eq!(valid_mask(u32::MAX), 0);
+        assert_eq!(valid_mask(0x0000_0002), 2);
     }
 }

@@ -70,6 +70,13 @@ pub const fn is_compute_class(class: u32) -> bool {
     )
 }
 
+/// A compute object of the Pascal CUDA runtime: `PASCAL_COMPUTE_B` (GP102..GP108) or
+/// `PASCAL_COMPUTE_A` (GP100). The class database admits only the chip's own class.
+#[inline]
+pub const fn is_pascal_runtime_compute(class: u32) -> bool {
+    matches!(class, CLASS_COMPUTE_PASCAL_A | CLASS_COMPUTE_PASCAL_B)
+}
+
 #[inline]
 pub const fn is_gr_class(class: u32) -> bool {
     is_compute_class(class) || class == CLASS_3D_VOLTA || class == CLASS_TWOD
@@ -267,6 +274,12 @@ pub trait Engine {
     /// GP107's client RAMFC layout uses Pascal CONFIG and no VEID or method buffer.
     fn uses_gp107_ramfc(&self, _gpu: u32) -> bool {
         false
+    }
+
+    /// The Pascal CUDA runtime's RAMFC, USERD and compute-preemption handling: GP107, and GP100
+    /// once its signed runtime is up. CUDA boost stays with [`Engine::uses_gp107_ramfc`].
+    fn uses_pascal_runtime_ramfc(&self, gpu: u32) -> bool {
+        self.uses_gp107_ramfc(gpu)
     }
 
     /// Route a CUDA boost acquire, clear or subdevice destruction to the live GP107 PMU.
@@ -1890,7 +1903,7 @@ impl<A: RmAlloc> Table<A> {
                     scatter_id: 0,
                     ..
                 } => {
-                    let video_offset = if engine.uses_gp107_ramfc(request.gpu) {
+                    let video_offset = if engine.uses_pascal_runtime_ramfc(request.gpu) {
                         slot_offset
                     } else {
                         userd_offset
@@ -2201,7 +2214,7 @@ impl<A: RmAlloc> Table<A> {
         }
         let mut result = engine.instance_zero(gpu, instance, 0, image::RAMFC_BYTES);
         if result == status::OK {
-            result = if engine.uses_gp107_ramfc(gpu) {
+            result = if engine.uses_pascal_runtime_ramfc(gpu) {
                 image::gp107_ramfc(parameters, &mut |op| apply(engine, gpu, instance, op))
             } else {
                 ramfc(&parameters, &mut |op| apply(engine, gpu, instance, op))
@@ -3247,7 +3260,7 @@ impl<A: RmAlloc> Table<A> {
         if group.gpu != gpu
             || !self.objects.iter().flatten().any(|object| {
                 object.client == client
-                    && object.class == CLASS_COMPUTE_PASCAL_B
+                    && is_pascal_runtime_compute(object.class)
                     && self
                         .channel(client, object.channel)
                         .is_some_and(|channel| channel.group == group.handle)

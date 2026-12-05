@@ -52,6 +52,9 @@ pub const REGISTERS: [u32; PCE_COUNT + GRCE_COUNT] = [
 ];
 const GRCE_SHARED: u32 = 1 << 30;
 const PCE_ASSIGNED_LCE_NONE: u32 = 0xf;
+/// Logical copy engines a PCIe GP100 (Tesla P100, no NVLink) reports present: CE0 and CE1
+/// async, CE2 the graphics CE. LCE3..5 are listed in PTOP but have no PCE behind them.
+pub const GP100_PCIE_PRESENT: u32 = 0x07;
 fn register_unreadable(word: u32) -> bool {
     word == u32::MAX || word >> 20 == 0xbad
 }
@@ -133,10 +136,13 @@ impl CeMapping {
                 let mask = if arch[1] == 6 { 0x05 } else { 0x07 };
                 Some(Self::from_present_mask(mask, 0))
             }
-            // Pascal: GP100/GP102/GP104/GP106 default to 2 shared GRCEs + 2 async CEs (0x0f);
-            // GP107/GP108 expose GRCE0 + async CE2 (0x05).
+            // Pascal: GP100 PCIe exposes CE0/CE1 async + CE2 GRCE (0x07); GP102/GP104/GP106
+            // default to 2 shared GRCEs + 2 async CEs (0x0f); GP107/GP108 expose GRCE0 + async
+            // CE2 (0x05).
             0x130 => {
-                if arch[1] >= 7 {
+                if arch[1] == 0 {
+                    Some(Self::from_present_mask(GP100_PCIE_PRESENT, 0))
+                } else if arch[1] >= 7 {
                     Some(Self::from_present_mask(0x05, 0x01))
                 } else {
                     Some(Self::from_present_mask(0x0f, 0x03))
@@ -215,6 +221,14 @@ impl CeMapping {
             0x150 => Self::decode_partial_pce(arch, values, 4, 4),
             _ => Self::from_registers(values),
         }
+    }
+
+    /// Logical copy engines a PCIe GP100 hands out: the ones the PCE crossbar feeds, never
+    /// more than CE0..CE2 ([`GP100_PCIE_PRESENT`]). Unreadable PCE words keep the stock set.
+    pub fn gp100_pcie_present(values: &[u32; PCE_COUNT + GRCE_COUNT]) -> u32 {
+        Self::from_registers_for_arch([0x130, 0, 0], values)
+            .map_or(GP100_PCIE_PRESENT, |mapping| !mapping.stubbed())
+            & GP100_PCIE_PRESENT
     }
 
     /// `_nv019120rm`: bit i set when LCE i is stubbed.
@@ -369,6 +383,25 @@ mod tests {
             (1, 9, 0x10, 0x13, 0x26)
         );
         assert_eq!(word(16), 0xa5a5_a5a5);
+    }
+    #[test]
+    fn gp100_pcie_hands_out_at_most_ce0_to_ce2() {
+        // PCEs feeding LCE 0..3: LCE 3 is never handed out on a PCIe P100.
+        let mut values = [0xbadf_1000u32; PCE_COUNT + GRCE_COUNT];
+        values[..GP100_PCE_COUNT].copy_from_slice(&[0, 1, 2, 3, 0xf, 0xf]);
+        values[PCE_COUNT] = 0;
+        values[PCE_COUNT + 1] = 0;
+        assert_eq!(CeMapping::gp100_pcie_present(&values), 0x07);
+        // Only LCE 0 and 2 fed: CE1 is withheld too.
+        values[..GP100_PCE_COUNT].copy_from_slice(&[0, 2, 0xf, 0xf, 0xf, 0xf]);
+        assert_eq!(CeMapping::gp100_pcie_present(&values), 0x05);
+        // Unreadable crossbar: the stock set.
+        let bad = [u32::MAX; PCE_COUNT + GRCE_COUNT];
+        assert_eq!(CeMapping::gp100_pcie_present(&bad), GP100_PCIE_PRESENT);
+        assert_eq!(
+            CeMapping::default_for_arch([0x130, 0, 0]).map(|m| !m.stubbed() & 0x1ff),
+            Some(GP100_PCIE_PRESENT)
+        );
     }
     #[test]
     fn unanswered_register_gives_no_mapping() {

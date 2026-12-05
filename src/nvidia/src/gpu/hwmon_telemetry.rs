@@ -84,6 +84,17 @@ pub struct HwmonSample {
     pub pstate: u32,
 }
 
+/// Decodes the pre-GSP thermal sensor word (BAR0 `0x20400`): the temperature in degrees
+/// Celsius, or `None` for a PRI error word (`0xbad…`), an all-ones read, or a value outside
+/// 1 to 125 C.
+pub fn sensor_celsius(raw: u32) -> Option<u32> {
+    if (raw >> 20) == 0xbad || raw == u32::MAX {
+        return None;
+    }
+    let c = raw & 0x1ff;
+    (1..=125).contains(&c).then_some(c)
+}
+
 impl HwmonSample {
     /// Builds a field-masked snapshot containing ONLY measurements that actually
     /// arrived from a live poll. Unavailable (`None`) fields keep their `valid_mask`
@@ -570,6 +581,20 @@ impl HwmonDiscovery {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sensor_celsius_accepts_only_plausible_temperatures() {
+        assert_eq!(sensor_celsius(0x0000_002a), Some(42));
+        assert_eq!(sensor_celsius(0x2000_002a), Some(42));
+        assert_eq!(sensor_celsius(1), Some(1));
+        assert_eq!(sensor_celsius(125), Some(125));
+        assert_eq!(sensor_celsius(0), None);
+        assert_eq!(sensor_celsius(126), None);
+        assert_eq!(sensor_celsius(0x1ff), None);
+        assert_eq!(sensor_celsius(0xbad0_0100), None);
+        assert_eq!(sensor_celsius(0xbadf_1301), None);
+        assert_eq!(sensor_celsius(u32::MAX), None);
+    }
     extern crate std;
     use std::vec;
 

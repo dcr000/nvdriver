@@ -131,6 +131,11 @@ impl<C: Callback> NanoTimer<C> {
             })
         }
     }
+    /// The C registration, for a callback that re-arms itself with `nv_rs_nano_start` (IRQ-safe;
+    /// refused once cancel or close has begun). Valid until `close` succeeds.
+    pub(crate) fn raw(&self) -> Option<NonNull<c_void>> {
+        self.timer
+    }
     pub fn callback(&self) -> Result<&C, i32> {
         let payload = self.payload.ok_or(-19)?;
         Ok(unsafe { &(*payload.as_ptr()).callback })

@@ -98,6 +98,20 @@ LEGACY_FAMILY_BUNDLES = {
     "gp10x": (0x1143150, 0x1143308, 0x1143768, 0x11432e0),  # GP104 Devinit PMU loader
 }
 
+# Direct records the stock GP100 WPR builder selects in addition to the tagged bundles (the list
+# of PR #332's P100 diagnostic patch, docs/pascal-validation-2026-12-03). Among them the GP100 PMU
+# LS signature (0x114b108), which the PMU LS bundle 0x1143740 (layout 0x114f6b0, image 0x114f6c8)
+# does not carry; the GP107 equivalents are 0x114f680 / 0x114f698 / 0x114b120.
+LEGACY_FAMILY_DIRECT = {
+    "gp100": (
+        0x1147e20, 0x11492f0, 0x11493f8, 0x11486c0,
+        0x114a478, 0x114a568, 0x1149878,
+        0x1147100, 0x11470d0, 0x11475c8,
+        0x114f6c8, 0x114f6b0, 0x114b108,
+        0x1153898, 0x11538b0, 0x11538f8,
+    ),
+}
+
 # GP107 chip selector 0x21 binds _nv052098rm to the PMU image getter.
 # _nv028614rm assigns the tagged layout and image and the direct LSF signature
 # to the Falcon's +0x498, +0x488 and +0x4b0 slots, respectively.
@@ -473,6 +487,9 @@ def main(argv=None) -> int:
                 rec = descriptor(desc_addr, bundle, word(entry))
                 fam_records.append(rec)
                 fam_seen[desc_addr] = rec
+        for offset in LEGACY_FAMILY_DIRECT.get(family_name, ()):
+            if offset not in fam_seen:
+                fam_records.append(descriptor(offset))
         blob = pack_container(fam_records)
         out_path = arguments.out.parent / f"{family_name}.fw"
         if arguments.check:

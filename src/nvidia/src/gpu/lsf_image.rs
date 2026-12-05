@@ -111,6 +111,18 @@ impl<'a> Plan<'a> {
         if actual_falcon_650 != 1 {
             return Err(Error::Architecture);
         }
+        Self::from_netlist(images, kind, assets)
+    }
+    /// The image assembly of `selected_gv100` without its GV100 variant gate (netlist slot 3,
+    /// Falcon architecture): the standard netlist region ids 0..3, the 24-byte metadata, the
+    /// bootloader and a 192-byte signature naming FECS or GPCCS. GP100 takes its 580 FECS and
+    /// GPCCS images from its own netlist this way (`wpr_blob::compose_gp100_into`).
+    #[inline(never)]
+    pub fn from_netlist(
+        images: &Images<'a>,
+        kind: Kind,
+        assets: Assets<'a>,
+    ) -> Result<Self, Error> {
         let (engine, code_id, data_id, falcon_id) = match kind {
             Kind::Fecs => (images.fecs, 1, 0, 2),
             Kind::Gpccs => (images.gpccs, 3, 2, 3),

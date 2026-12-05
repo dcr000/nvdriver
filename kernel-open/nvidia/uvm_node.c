@@ -31,6 +31,18 @@ struct nv_rs_external_map_diagnostic {
 
 #define NV_RS_UVM_MM_INITIALIZE 0x4b
 
+static unsigned int uvm_pt_vidmem;
+module_param(uvm_pt_vidmem, uint, 0400);
+MODULE_PARM_DESC(uvm_pt_vidmem, "Pascal only: 1 = every page-table page of a UVM client address space (root and all lower levels) in video memory, PDEs with the video aperture and VOL clear, instance-block PDB targeting video memory with VOL clear; 2 = the same with VOL set in the PDEs (as NVIDIA's public UVM source writes them); 0 = page tables in system memory as before; other values are taken as 0 (default: 0)");
+unsigned int nv_rs_uvm_pt_vidmem(void);
+unsigned int nv_rs_uvm_pt_vidmem(void) { return uvm_pt_vidmem; }
+
+static unsigned int uvm_sysmem_gpu_cache = 1;
+module_param(uvm_sysmem_gpu_cache, uint, 0400);
+MODULE_PARM_DESC(uvm_sysmem_gpu_cache, "Pascal only: 1 (default) = a UVM external mapping of local system memory allocated GPU-cacheable, with caching type Default, gets cached PTEs (VOL clear) as NVIDIA's driver decides it; the mapping pins the memory until its range is unmapped, and the L2 is evicted (0x70000, 0x70010, 0x70004) after the map, after each unmap in such a tree, when the tree goes and before GPU-cacheable system memory is freed; 0 = those mappings uncached as before; other values are taken as 0");
+unsigned int nv_rs_uvm_sysmem_gpu_cache(void);
+unsigned int nv_rs_uvm_sysmem_gpu_cache(void) { return uvm_sysmem_gpu_cache; }
+
 extern size_t nv_rs_uvm_file_size(void);
 extern size_t nv_rs_uvm_file_align(void);
 extern int nv_rs_uvm_file_init(void *file);

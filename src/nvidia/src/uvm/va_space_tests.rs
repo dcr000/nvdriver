@@ -1063,6 +1063,43 @@ fn external_host_page_failure_reports_completed_bytes_on_this_gpu() {
 }
 
 #[test]
+fn external_host_map_flush_failure_rolls_back_the_whole_length() {
+    // every PTE written, flush fails (`uvm_pt_vidmem` could not write the tree to video
+    // memory): a failure of the whole length, which the caller unmaps and does not record
+    assert_eq!(
+        finish_external_host_map(Ok(()), 4 * PAGE_SIZE, || false),
+        Err(ExternalHostMapFailure {
+            status: status::INVALID_STATE,
+            stage: c"host-flush",
+            mapped_bytes: 4 * PAGE_SIZE,
+        })
+    );
+    assert_eq!(
+        finish_external_host_map(Ok(()), 4 * PAGE_SIZE, || true),
+        Ok(())
+    );
+    // an earlier failure keeps its own status and byte count, and is not flushed here
+    let earlier = ExternalHostMapFailure {
+        status: status::NO_MEMORY,
+        stage: c"host-pte",
+        mapped_bytes: PAGE_SIZE,
+    };
+    let mut flushed = false;
+    assert_eq!(
+        finish_external_host_map(
+            Err(ExternalHostMapFailure { ..earlier }),
+            4 * PAGE_SIZE,
+            || {
+                flushed = true;
+                true
+            }
+        ),
+        Err(earlier)
+    );
+    assert!(!flushed);
+}
+
+#[test]
 fn external_mappings_follow_uvm_map_external_allocation() {
     let (mut file, mut mock) = ready();
     let default = attributes(&UUID_A, [1, 0, 0, 0, 0]);
