@@ -907,7 +907,13 @@ impl Backend for KernelUvmBackend {
             let gpu_id = tree.gpu_id;
             unsafe { rmapi_node::flush_gpu_tlb(gpu_id, tree.root_phys) };
             if had_cached_sysmem {
-                let _ = unsafe { rmapi_node::flush_gpu_l2_sysmem(gpu_id) };
+                let st = unsafe { rmapi_node::flush_gpu_l2_sysmem(gpu_id) };
+                if st != status::OK {
+                    if tree.hold == TreeHold::Normal {
+                        tree.hold = TreeHold::Unstopped;
+                    }
+                    return Err(Unavailable("GPU L2 sysmem eviction failed"));
+                }
             }
             tree.destroy();
         }
@@ -1174,7 +1180,12 @@ impl Backend for KernelUvmBackend {
         }
         unsafe { rmapi_node::flush_gpu_tlb(tree.gpu_id, tree.root_phys) };
         if cached {
-            let _ = unsafe { rmapi_node::flush_gpu_l2_sysmem(tree.gpu_id) };
+            let st = unsafe { rmapi_node::flush_gpu_l2_sysmem(tree.gpu_id) };
+            if st != status::OK {
+                tree.unmap_range(base, length);
+                unsafe { rmapi_node::flush_gpu_tlb(tree.gpu_id, tree.root_phys) };
+                return Ok(st);
+            }
         }
         Ok(status::OK)
     }
@@ -1189,7 +1200,10 @@ impl Backend for KernelUvmBackend {
             let had_cached_sysmem = tree.unmap_range(base, length);
             unsafe { rmapi_node::flush_gpu_tlb(tree.gpu_id, tree.root_phys) };
             if had_cached_sysmem {
-                let _ = unsafe { rmapi_node::flush_gpu_l2_sysmem(tree.gpu_id) };
+                let st = unsafe { rmapi_node::flush_gpu_l2_sysmem(tree.gpu_id) };
+                if st != status::OK {
+                    return Err(Unavailable("GPU L2 sysmem eviction failed"));
+                }
             }
         }
         Ok(())
@@ -1384,7 +1398,20 @@ impl Backend for KernelUvmBackend {
         }
         unsafe { rmapi_node::flush_gpu_tlb(tree.gpu_id, tree.root_phys) };
         if cached {
-            let _ = unsafe { rmapi_node::flush_gpu_l2_sysmem(tree.gpu_id) };
+            let st = unsafe { rmapi_node::flush_gpu_l2_sysmem(tree.gpu_id) };
+            if st != status::OK {
+                for slot in table.pages.iter() {
+                    if slot.pool == pool_idx as u32 {
+                        let va = base + u64::from(slot.index) * PAGE_4K;
+                        tree.unmap_page_4k(va);
+                    }
+                }
+                unsafe { rmapi_node::flush_gpu_tlb(tree.gpu_id, tree.root_phys) };
+                if tree.hold == TreeHold::Normal {
+                    tree.hold = TreeHold::Unstopped;
+                }
+                return Ok(st);
+            }
         }
         Ok(status::OK)
     }
@@ -1398,14 +1425,20 @@ impl Backend for KernelUvmBackend {
         let table = unsafe { &*ptr::addr_of!(SEM_POOLS) };
         if let Some(pool_idx) = table.find_pool(owner, base) {
             let length = table.pools.as_slice()[pool_idx].length;
-            if let Some(tree) = find_tree(gpu_va_space) {
+            if let Some(tree) = find_tree_mut(gpu_va_space) {
                 let mut had_cached_sysmem = false;
                 for i in 0..(length / PAGE_4K) {
                     had_cached_sysmem |= tree.unmap_page_4k(base + i * PAGE_4K);
                 }
                 unsafe { rmapi_node::flush_gpu_tlb(tree.gpu_id, tree.root_phys) };
                 if had_cached_sysmem {
-                    let _ = unsafe { rmapi_node::flush_gpu_l2_sysmem(tree.gpu_id) };
+                    let st = unsafe { rmapi_node::flush_gpu_l2_sysmem(tree.gpu_id) };
+                    if st != status::OK {
+                        if tree.hold == TreeHold::Normal {
+                            tree.hold = TreeHold::Unstopped;
+                        }
+                        return Err(Unavailable("GPU L2 sysmem eviction failed"));
+                    }
                 }
             }
         }
