@@ -59,6 +59,23 @@ unsafe fn iface_mut() -> &'static mut UvmInterfaceRegistry {
     unsafe { &mut *ptr::addr_of_mut!(UVM_IFACE) }
 }
 
+/// Evicts GPU-cacheable system memory lines from `gpu_id`'s L2 cache under
+/// `nv_rs_rmapi_node_lock`. Caller must NOT hold `nv_rs_rm_api_lock`.
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+unsafe fn flush_gpu_l2_sysmem_unlocked(gpu_id: u32) -> NvStatus {
+    unsafe extern "C" {
+        fn nv_rs_rmapi_node_lock();
+        fn nv_rs_rmapi_node_unlock();
+    }
+    unsafe {
+        nv_rs_rmapi_node_lock();
+        let st = crate::rmapi_node::flush_gpu_l2_sysmem(gpu_id);
+        nv_rs_rmapi_node_unlock();
+        st
+    }
+}
+
 /// Registers a live GV100 Tesla V100 GPU UUID (16 GiB or 32 GiB) in the RM↔UVM interface table.
 ///
 /// The platform info's `dma_addressable_limit` follows the GPU's recorded DMA width
@@ -524,7 +541,20 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_address_space_destroy(va_space: u64) ->
                 return st;
             }
         }
-        iface.address_space_destroy(va_space).0
+        #[cfg(not(nv_rs_edu_guest))]
+        let evict_gpu = iface.vas_cached_sysmem_gpu(va_space);
+        let st = iface.address_space_destroy(va_space);
+        drop(_guard);
+        #[cfg(not(nv_rs_edu_guest))]
+        if st == NvStatus::OK {
+            if let Some(gpu_id) = evict_gpu {
+                let flush_st = flush_gpu_l2_sysmem_unlocked(gpu_id);
+                if flush_st != NvStatus::OK {
+                    return flush_st.0;
+                }
+            }
+        }
+        st.0
     }
 }
 
@@ -597,6 +627,8 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_unset_page_directory(va_space: u64) -> 
     unsafe {
         let _guard = LockGuard::acquire();
         let iface = iface_mut();
+        #[cfg(not(nv_rs_edu_guest))]
+        let evict_gpu = iface.vas_cached_sysmem_gpu(va_space);
         if let Some((user_client, user_va_space)) = iface.vas_user_handles(va_space) {
             let _ = crate::rmapi_node::set_vaspace_page_directory_full(
                 user_client,
@@ -606,7 +638,20 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_unset_page_directory(va_space: u64) -> 
                 false,
             );
         }
-        iface.unset_page_directory(va_space).0
+        let st = iface.unset_page_directory(va_space);
+        drop(_guard);
+        #[cfg(not(nv_rs_edu_guest))]
+        if st == NvStatus::OK {
+            if let Some(gpu_id) = evict_gpu {
+                let flush_st = flush_gpu_l2_sysmem_unlocked(gpu_id);
+                if flush_st != NvStatus::OK {
+                    return flush_st.0;
+                }
+                let _guard = LockGuard::acquire();
+                iface_mut().clear_vas_cached_sysmem(va_space);
+            }
+        }
+        st.0
     }
 }
 
@@ -1103,7 +1148,21 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_dup_memory(
 pub unsafe extern "C" fn nv_rs_uvm_iface_free_duped_handle(device: u64, duped_handle: u32) -> u32 {
     unsafe {
         let _guard = LockGuard::acquire();
-        iface_mut().free_duped_handle(device, duped_handle).0
+        let iface = iface_mut();
+        #[cfg(not(nv_rs_edu_guest))]
+        let evict_gpu = iface.duped_handle_cached_sysmem_gpu(device, duped_handle);
+        let st = iface.free_duped_handle(device, duped_handle);
+        drop(_guard);
+        #[cfg(not(nv_rs_edu_guest))]
+        if st == NvStatus::OK {
+            if let Some(gpu_id) = evict_gpu {
+                let flush_st = flush_gpu_l2_sysmem_unlocked(gpu_id);
+                if flush_st != NvStatus::OK {
+                    return flush_st.0;
+                }
+            }
+        }
+        st.0
     }
 }
 
@@ -1637,6 +1696,7 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_get_external_alloc_ptes(
                             *pte_buf.add(i as usize) = pte;
                         }
                         if cached {
+                            iface.mark_cached_sysmem_mapping(va_space, duped_handle, vas_gpu_id);
                             evict_gpu = Some(vas_gpu_id);
                         }
                     }
@@ -1648,13 +1708,7 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_get_external_alloc_ptes(
         drop(_guard);
         #[cfg(not(nv_rs_edu_guest))]
         if let Some(gpu_id) = evict_gpu {
-            unsafe extern "C" {
-                fn nv_rs_rmapi_node_lock();
-                fn nv_rs_rmapi_node_unlock();
-            }
-            nv_rs_rmapi_node_lock();
-            let st = crate::rmapi_node::flush_gpu_l2_sysmem(gpu_id);
-            nv_rs_rmapi_node_unlock();
+            let st = flush_gpu_l2_sysmem_unlocked(gpu_id);
             if st != NvStatus::OK {
                 *num_written_out = 0;
                 *num_remaining_out = total_ptes;
