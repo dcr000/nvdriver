@@ -6032,7 +6032,7 @@ fn kernel_event_callbacks_0x78_and_0x7e_require_kernel_caller_and_allow_disp_com
         fn reserve_page_tables(&mut self, a: u32, b: u64, c: u64) -> NvStatus {
             NoOs.reserve_page_tables(a, b, c)
         }
-        fn flush_gpu_cache(&mut self, a: u32) {
+        fn flush_gpu_cache(&mut self, a: u32) -> NvStatus {
             NoOs.flush_gpu_cache(a)
         }
         fn map_video(&mut self, a: u32, b: u64, c: u64, d: i32) -> Result<u64, NvStatus> {
@@ -6342,7 +6342,9 @@ fn semsurf_ref_memory_dup_and_kernel_bar1_phys_map() {
         fn reserve_page_tables(&mut self, _: u32, _: u64, _: u64) -> NvStatus {
             status::OK
         }
-        fn flush_gpu_cache(&mut self, _: u32) {}
+        fn flush_gpu_cache(&mut self, _: u32) -> NvStatus {
+            status::OK
+        }
         fn map_video(&mut self, _: u32, _: u64, _: u64, _: i32) -> Result<u64, NvStatus> {
             Err(status::NOT_SUPPORTED)
         }
@@ -7152,7 +7154,9 @@ fn semsurf_32bit_max_submitted_stride() {
         fn reserve_page_tables(&mut self, _: u32, _: u64, _: u64) -> NvStatus {
             status::OK
         }
-        fn flush_gpu_cache(&mut self, _: u32) {}
+        fn flush_gpu_cache(&mut self, _: u32) -> NvStatus {
+            status::OK
+        }
         fn map_video(&mut self, _: u32, _: u64, _: u64, _: i32) -> Result<u64, NvStatus> {
             Err(status::NOT_SUPPORTED)
         }
@@ -7412,7 +7416,9 @@ fn map_memory_dma_dynamic_unaligned_and_turing_ctxdma_flags() {
         fn reserve_page_tables(&mut self, _: u32, _: u64, _: u64) -> NvStatus {
             status::OK
         }
-        fn flush_gpu_cache(&mut self, _: u32) {}
+        fn flush_gpu_cache(&mut self, _: u32) -> NvStatus {
+            status::OK
+        }
         fn map_video(&mut self, _: u32, _: u64, _: u64, _: i32) -> Result<u64, NvStatus> {
             Err(status::NOT_SUPPORTED)
         }
@@ -9074,6 +9080,8 @@ fn fb_flush_gpu_cache_control_and_cacheable_sysmem_teardown_flush() {
     struct RecordingOs {
         next_token: u64,
         flushes: std::vec::Vec<(u32, u32)>,
+        freed: std::vec::Vec<OsToken>,
+        retained: std::vec::Vec<(u32, OsToken, u64)>,
         op_status: NvStatus,
     }
     impl OsMemory for RecordingOs {
@@ -9089,7 +9097,9 @@ fn fb_flush_gpu_cache_control_and_cacheable_sysmem_teardown_flush() {
             self.next_token += 1;
             Ok(self.next_token)
         }
-        fn free_pages(&mut self, _: u32, _: OsToken, _: u64, _: bool, _: u32) {}
+        fn free_pages(&mut self, _: u32, pages: OsToken, _: u64, _: bool, _: u32) {
+            self.freed.push(pages);
+        }
         fn kernel_map(&mut self, _: u32, _: OsToken, _: u64) -> Result<(), NvStatus> {
             Ok(())
         }
@@ -9131,8 +9141,12 @@ fn fb_flush_gpu_cache_control_and_cacheable_sysmem_teardown_flush() {
         fn reserve_page_tables(&mut self, _: u32, _: u64, _: u64) -> NvStatus {
             status::OK
         }
-        fn flush_gpu_cache(&mut self, gpu: u32) {
+        fn flush_gpu_cache(&mut self, gpu: u32) -> NvStatus {
             self.flushes.push((gpu, l2_flush::OP_EVICT_SYSMEM));
+            self.op_status
+        }
+        fn retain_unevicted_pages(&mut self, gpu: u32, pages: OsToken, count: u64) {
+            self.retained.push((gpu, pages, count));
         }
         fn flush_gpu_cache_op(&mut self, gpu: u32, op_mask: u32) -> NvStatus {
             self.flushes.push((gpu, op_mask));
@@ -9150,6 +9164,8 @@ fn fb_flush_gpu_cache_control_and_cacheable_sysmem_teardown_flush() {
     let mut os = RecordingOs {
         next_token: 0x100,
         flushes: std::vec::Vec::new(),
+        freed: std::vec::Vec::new(),
+        retained: std::vec::Vec::new(),
         op_status: status::OK,
     };
     let mut writes = UserWrites::default();
@@ -9271,4 +9287,31 @@ fn fb_flush_gpu_cache_control_and_cacheable_sysmem_teardown_flush() {
             (0xb300, l2_flush::OP_EVICT_SYSMEM),
         ]
     );
+    assert_eq!(os.freed, std::vec![0x102, 0x101, 0x103]);
+    assert!(os.retained.is_empty());
+
+    // Eviction failure during release must retain (leak) the backing pages instead of freeing them.
+    os.flushes.clear();
+    os.freed.clear();
+    os.retained.clear();
+    os.op_status = status::TIMEOUT;
+    let obj = memory::Object {
+        client: 1,
+        handle: 3,
+        gpu: 0xb300,
+        size: 0x2000,
+        p2p: 0,
+        duped: false,
+        backing: memory::Backing::System {
+            pages: 0x999,
+            contiguous: false,
+            cache: 0,
+            gpu_cacheable: true,
+            kernel_mapped: false,
+        },
+    };
+    memory::release(&obj, &mut os);
+    assert_eq!(os.flushes, std::vec![(0xb300, l2_flush::OP_EVICT_SYSMEM)]);
+    assert!(os.freed.is_empty());
+    assert_eq!(os.retained, std::vec![(0xb300, 0x999, 2)]);
 }
