@@ -804,10 +804,12 @@ impl SemaphorePoolTable {
         }
     }
 
-    fn destroy_all(&mut self) {
-        for slot in self.pages.iter() {
-            if !slot.cpu.is_null() {
-                unsafe { nv_rs_uvm_free_pt_page(slot.cpu) };
+    fn destroy_all(&mut self, free_pages: bool) {
+        if free_pages {
+            for slot in self.pages.iter() {
+                if !slot.cpu.is_null() {
+                    unsafe { nv_rs_uvm_free_pt_page(slot.cpu) };
+                }
             }
         }
         self.pages.clear_and_free();
@@ -2305,14 +2307,22 @@ pub unsafe extern "C" fn nv_rs_uvm_node_cleanup() {
         drain_deferred_tlb_and_frees(true);
         ranges.clear_and_free();
 
-        (&mut *ptr::addr_of_mut!(SEM_POOLS)).destroy_all();
-
         let trees = &mut *ptr::addr_of_mut!(PAGE_TREES);
+        let mut l2_evict_ok = true;
+        for tree in trees.iter_mut() {
+            if tree.active && tree.has_cached_sysmem {
+                if rmapi_node::flush_gpu_l2_sysmem(tree.gpu_id) != status::OK {
+                    l2_evict_ok = false;
+                }
+            }
+        }
+
+        // Evict cached sysmem from GPU L2 before freeing semaphore pool pages; if any
+        // eviction failed, retain (leak) the backing pages rather than returning them to Linux.
+        (&mut *ptr::addr_of_mut!(SEM_POOLS)).destroy_all(l2_evict_ok);
+
         for tree in trees.iter_mut() {
             if tree.active {
-                if tree.has_cached_sysmem {
-                    let _ = rmapi_node::flush_gpu_l2_sysmem(tree.gpu_id);
-                }
                 tree.destroy();
             } else {
                 for page in tree.pages.iter() {
