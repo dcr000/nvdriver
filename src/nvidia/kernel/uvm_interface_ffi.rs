@@ -1653,8 +1653,13 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_get_external_alloc_ptes(
                 fn nv_rs_rmapi_node_unlock();
             }
             nv_rs_rmapi_node_lock();
-            let _ = crate::rmapi_node::flush_gpu_l2_sysmem(gpu_id);
+            let st = crate::rmapi_node::flush_gpu_l2_sysmem(gpu_id);
             nv_rs_rmapi_node_unlock();
+            if st != NvStatus::OK {
+                *num_written_out = 0;
+                *num_remaining_out = total_ptes;
+                return st.0;
+            }
         }
         NvStatus::OK.0
     }
