@@ -9315,3 +9315,20 @@ fn fb_flush_gpu_cache_control_and_cacheable_sysmem_teardown_flush() {
     assert!(os.freed.is_empty());
     assert_eq!(os.retained, std::vec![(0xb300, 0x999, 2)]);
 }
+
+#[test]
+fn default_flush_gpu_cache_op_rejects_nonzero_masks() {
+    use super::memory::{NoOs, OsMemory};
+    use crate::mmu::l2_flush;
+
+    let mut os = NoOs;
+    assert_eq!(os.flush_gpu_cache_op(0xb300, 0), status::OK);
+    assert_eq!(
+        os.flush_gpu_cache_op(0xb300, l2_flush::OP_EVICT_SYSMEM),
+        status::NOT_SUPPORTED
+    );
+    assert_eq!(
+        os.flush_gpu_cache_op(0xb300, l2_flush::OP_L2_PEERMEM_INVALIDATE),
+        status::NOT_SUPPORTED
+    );
+}

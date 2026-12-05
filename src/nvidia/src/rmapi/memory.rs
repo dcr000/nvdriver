@@ -1785,11 +1785,13 @@ pub trait OsMemory {
     fn retain_unevicted_pages(&mut self, _gpu: u32, _pages: OsToken, _count: u64) {}
     /// Hardware: explicit GPU L2 cache flush/invalidate (`NV2080_CTRL_CMD_FB_FLUSH_GPU_CACHE`,
     /// `op_mask` from [`crate::mmu::l2_flush`]). Propagates timeout or lost-GPU errors.
-    fn flush_gpu_cache_op(&mut self, gpu: u32, op_mask: u32) -> NvStatus {
-        if op_mask != 0 {
-            return self.flush_gpu_cache(gpu);
+    /// Providers without an op-aware hardware flush cannot perform nonzero masks.
+    fn flush_gpu_cache_op(&mut self, _gpu: u32, op_mask: u32) -> NvStatus {
+        if op_mask == 0 {
+            status::OK
+        } else {
+            status::NOT_SUPPORTED
         }
-        status::OK
     }
     /// Resolves a POSIX file descriptor in the calling process to the `owner` token of the
     /// `/dev/nvidiactl` file it refers to, or `None` if invalid or not a control node file.
