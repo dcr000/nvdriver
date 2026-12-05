@@ -332,12 +332,6 @@ const GP107_MAIN_COMPUTE_PREEMPTION_OFFSET: u64 = 0x84;
 const PRAMIN_WIN_REG: u64 = 0x1700;
 const PRAMIN_BASE: u64 = 0x70_0000;
 const BUS_FLUSH_REG: u64 = 0x7_0000;
-/// `NV_UFLUSH_L2_SYSMEM_INVALIDATE` and `NV_UFLUSH_L2_FLUSH_DIRTY`: with [`BUS_FLUSH_REG`] the
-/// three registers of RM's L2 eviction for system memory (`uvm_sysmem_gpu_cache`).
-const L2_SYSMEM_INVALIDATE_REG: u64 = 0x7_0004;
-const L2_FLUSH_DIRTY_REG: u64 = 0x7_0010;
-/// Reads of one register before [`LiveEngine::evict_l2_sysmem`] gives up on it.
-const L2_EVICT_POLLS: u32 = 200_000;
 const TIMER_LO_REG: u64 = 0x9400;
 const TIMER_HI_REG: u64 = 0x9410;
 const CCSR_BASE: u64 = 0x80_0000;
@@ -1932,44 +1926,6 @@ impl LiveEngine {
                 break;
             }
         }
-    }
-
-    /// `uvm_sysmem_gpu_cache`: this engine can evict its L2 for system memory (a live Pascal
-    /// engine with its register mapping).
-    pub fn l2_evict_ready(&self) -> bool {
-        self.active && !self.pci.is_null() && matches!(self.arch_mode, EngineArchMode::Pascal(_))
-    }
-
-    /// `uvm_sysmem_gpu_cache`: the L2 eviction RM does for GPU-cacheable system memory: 1
-    /// written to 0x70000 (FB flush), 0x70010 (L2 flush dirty) and 0x70004 (L2 system-memory
-    /// invalidate) in that order, each polled until bits 1:0 read 0, so dirty lines reach
-    /// system memory and no line of system memory stays in L2. Every register is written even
-    /// when an earlier poll failed; the first failure is returned: -19 not ready
-    /// ([`Self::l2_evict_ready`]), -5 a read of all ones (the card is gone), -110 a poll ran out.
-    pub fn evict_l2_sysmem(&self) -> Result<(), i32> {
-        if !self.l2_evict_ready() {
-            return Err(-19);
-        }
-        let mut result = Ok(());
-        for reg in [BUS_FLUSH_REG, L2_FLUSH_DIRTY_REG, L2_SYSMEM_INVALIDATE_REG] {
-            self.wr32(reg, 1);
-            let mut done = Err(-110);
-            for _ in 0..L2_EVICT_POLLS {
-                let v = self.rd32(reg);
-                if v == u32::MAX {
-                    done = Err(-5);
-                    break;
-                }
-                if v & 3 == 0 {
-                    done = Ok(());
-                    break;
-                }
-            }
-            if result.is_ok() {
-                result = done;
-            }
-        }
-        result
     }
 
     /// W1C-clears any pending PBDMA (`0x40108`/`0x40148`), PFIFO (`0x2100`), and HUB

@@ -281,26 +281,6 @@ pub const fn decode_external_attrs(
     (prot, cached)
 }
 
-/// The `cached` half of [`decode_external_attrs`] with the module parameter
-/// `uvm_sysmem_gpu_cache` (`option_on`): with caching type Default (0), local system memory
-/// allocated GPU-cacheable (`NVOS32_ATTR2_GPU_CACHEABLE_YES`) is cached, as
-/// `nvGpuOpsGetExternalAllocVolatility` decides Default from the allocation's own attribute.
-/// ForceUncached (1) and ForceCached (2) are unchanged; with the option off this is exactly
-/// `decode_external_attrs(_, caching_type, is_video).1`.
-#[inline]
-pub const fn external_cached(
-    caching_type: u32,
-    is_video: bool,
-    gpu_cacheable: bool,
-    option_on: bool,
-) -> bool {
-    match caching_type {
-        1 => false,
-        2 => true,
-        _ => is_video || (option_on && gpu_cacheable),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     extern crate std;
@@ -389,33 +369,6 @@ mod tests {
             peer_protection(Protection::ReadOnly, true),
             Protection::ReadOnly
         );
-    }
-
-    #[test]
-    fn external_cached_follows_the_allocation_only_with_the_option() {
-        for caching_type in 0..4u32 {
-            for is_video in [false, true] {
-                for gpu_cacheable in [false, true] {
-                    // option off: bit-for-bit what the mapping path decided before
-                    assert_eq!(
-                        external_cached(caching_type, is_video, gpu_cacheable, false),
-                        decode_external_attrs(0, caching_type, is_video).1
-                    );
-                }
-            }
-        }
-        // option on: Default system memory follows GPU_CACHEABLE
-        assert!(external_cached(0, false, true, true));
-        assert!(!external_cached(0, false, false, true));
-        // video memory with Default stays cached either way
-        assert!(external_cached(0, true, false, true));
-        // ForceUncached and ForceCached are not touched
-        assert!(!external_cached(1, false, true, true));
-        assert!(!external_cached(1, true, true, true));
-        assert!(external_cached(2, false, false, true));
-        // an unknown caching type is taken as Default, as decode_external_attrs does
-        assert!(external_cached(3, false, true, true));
-        assert!(!external_cached(3, false, true, false));
     }
 
     #[test]

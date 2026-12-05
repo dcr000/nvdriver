@@ -124,8 +124,6 @@ unsafe extern "C" {
         -> u32;
     fn nv_rs_rmapi_os_page_dma(gpu_id: u32, token: u64, page_index: u64, dma_out: *mut u64) -> u32;
     fn nv_rs_rmapi_os_flush_gpu_cache();
-    #[cfg(not(nv_rs_edu_guest))]
-    fn nv_rs_uvm_sysmem_gpu_cache() -> u32;
     fn nv_rs_rmapi_os_ctl_fd_owner(descriptor: i32) -> u64;
     fn nv_rs_rmapi_os_pages_uc(pages: *mut c_void, count: u64) -> bool;
     fn nv_rs_rmapi_os_pages_wb(pages: *mut c_void, count: u64) -> bool;
@@ -249,20 +247,11 @@ impl OsMemory for KernelOs {
     fn reserve_page_tables(&mut self, _: u32, _: u64, _: u64) -> NvStatus {
         status::OK
     }
-    /// Counts the request. The original writes 1 to BAR0 0x70000, 0x70010 and 0x70004 and
-    /// polls each; here that is done only with `uvm_sysmem_gpu_cache=1` (the only setting in
-    /// which this driver writes cached PTEs for system memory), on a live Pascal engine of
-    /// `gpu`, before the pages go back. Otherwise nothing is touched.
-    fn flush_gpu_cache(&mut self, gpu: u32) {
+    /// Counts the request and touches nothing. The original writes 1 to BAR0 0x70000,
+    /// 0x70010 and 0x70004 and polls each; that needs the GPU's register mapping.
+    fn flush_gpu_cache(&mut self, _gpu: u32) {
         // SAFETY: no arguments; node mutex held.
         unsafe { nv_rs_rmapi_os_flush_gpu_cache() }
-        // SAFETY: the node mutex is the RM API lock the engine's registers are used under.
-        #[cfg(not(nv_rs_edu_guest))]
-        if unsafe { nv_rs_uvm_sysmem_gpu_cache() } == 1 {
-            let _ = unsafe { super::uvm_l2_evict(gpu) };
-        }
-        #[cfg(nv_rs_edu_guest)]
-        let _ = gpu;
     }
     fn ctl_fd_owner(&self, fd: i32) -> Option<u64> {
         // SAFETY: node mutex held; C helper validates fd via fget/fput.
