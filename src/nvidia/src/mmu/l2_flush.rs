@@ -246,7 +246,12 @@ mod tests {
     #[test]
     fn flush_regs_reports_device_lost_on_all_ones_or_io_error() {
         let err_ff = flush_regs(OP_EVICT_SYSMEM, 8, |_| Ok(u32::MAX), |_, _| Ok(()));
-        assert_eq!(err_ff, Err(FlushError::DeviceLost { reg: NV_UFLUSH_FB_FLUSH }));
+        assert_eq!(
+            err_ff,
+            Err(FlushError::DeviceLost {
+                reg: NV_UFLUSH_FB_FLUSH
+            })
+        );
 
         let err_wr = flush_regs(
             OP_EVICT_SYSMEM,
@@ -302,14 +307,20 @@ mod tests {
         let flags_bad = 5u32 | (1 << 5);
         buf[FLUSH_PARAMS_FLAGS_OFF..FLUSH_PARAMS_FLAGS_OFF + 4]
             .copy_from_slice(&flags_bad.to_le_bytes());
-        assert_eq!(decode_fb_flush_gpu_cache(&buf), Err(STATUS_INVALID_ARGUMENT));
+        assert_eq!(
+            decode_fb_flush_gpu_cache(&buf),
+            Err(STATUS_INVALID_ARGUMENT)
+        );
 
         // Address-array mode with count > 500 -> INVALID_ARGUMENT.
         buf[FLUSH_PARAMS_FLAGS_OFF..FLUSH_PARAMS_FLAGS_OFF + 4]
             .copy_from_slice(&(APERTURE_SYSTEM_MEMORY | (1 << 3)).to_le_bytes());
         buf[FLUSH_PARAMS_ADDR_COUNT_OFF..FLUSH_PARAMS_ADDR_COUNT_OFF + 4]
             .copy_from_slice(&501u32.to_le_bytes());
-        assert_eq!(decode_fb_flush_gpu_cache(&buf), Err(STATUS_INVALID_ARGUMENT));
+        assert_eq!(
+            decode_fb_flush_gpu_cache(&buf),
+            Err(STATUS_INVALID_ARGUMENT)
+        );
     }
 
     #[test]
