@@ -1154,16 +1154,22 @@ impl Backend for KernelUvmBackend {
             |bytes, dma| tree.map_page_4k_kind(base + bytes, dma, false, prot, cached, kind),
         );
         if let Err(failure) = result {
-            if failure.mapped_bytes > 0 {
-                tree.unmap_range(base, failure.mapped_bytes);
-                unsafe { rmapi_node::flush_gpu_tlb(tree.gpu_id, tree.root_phys) };
-            }
             self.diagnostic = ExternalMapDiagnostic {
                 stage: failure.stage.as_ptr(),
                 gpu_minor: unsafe { rmapi_node::lookup_gpu_by_uuid(&attributes.gpu_uuid) }
                     .map_or(-1, |(minor, _)| i32::from(minor)),
                 mapped_bytes: failure.mapped_bytes,
             };
+            if failure.mapped_bytes > 0 {
+                let had_cached_sysmem = tree.unmap_range(base, failure.mapped_bytes);
+                unsafe { rmapi_node::flush_gpu_tlb(tree.gpu_id, tree.root_phys) };
+                if had_cached_sysmem {
+                    let st = unsafe { rmapi_node::flush_gpu_l2_sysmem(tree.gpu_id) };
+                    if st != status::OK {
+                        return Ok(st);
+                    }
+                }
+            }
             return Ok(failure.status);
         }
         unsafe { rmapi_node::flush_gpu_tlb(tree.gpu_id, tree.root_phys) };
