@@ -3591,15 +3591,16 @@ pub fn gpu_info_v2(params: &mut [u8]) -> NvStatus {
     gpu_info_v2_with_pdi(0x0000_d2c3_d23f_25ce, params)
 }
 
-/// GP100 GPU PDI from the two fuse words NVIDIA's driver reads while answering
-/// `nvidia-smi -q` (mmiotrace on both P100s): BAR0 0x21344 gives the low 32 bits and the
-/// low 16 bits of BAR0 0x21358 the high 16. `None` on a priv error or a lost device.
+/// GP100 GPU PDI from the two BAR0 words (in the 0x21000 fuse block) NVIDIA's 580.178.04
+/// driver reads while answering `nvidia-smi -q` on a Tesla P100 PCIe 16 GB (mmiotrace):
+/// 0x21344 is the low 32 bits, 0x21358 the high bits. `None` on a priv error or a lost device, and when the upper 16 bits of
+/// 0x21358 are set, which was not observed (the PDI is then unknown).
 pub fn gp100_pdi_from_fuses(low: u32, high: u32) -> Option<u64> {
     let bad = |w: u32| (w >> 20) == 0xbad || w == u32::MAX;
-    if bad(low) || bad(high) {
+    if bad(low) || bad(high) || (high >> 16) != 0 {
         return None;
     }
-    Some((u64::from(high & 0xffff) << 32) | u64::from(low))
+    Some((u64::from(high) << 32) | u64::from(low))
 }
 
 /// 0x20800102 `NV2080_CTRL_CMD_GPU_GET_INFO_V2` with explicit 48-bit GPU PDI
@@ -10154,8 +10155,12 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 Some(bars) => pci_bar_info(bars, params),
                 None => status::NOT_SUPPORTED,
             },
-            // GP100: the PDI from the fuse words NVIDIA's driver reads (`gp100_pdi_from_fuses`).
-            CMD_GPU_INFO_V2 if gpu.is_gp100() && gpu.gp100_pdi.is_some() => {
+            // Tesla P100 PCIe 16 GB: the PDI stock prints there [O], when the words were read.
+            CMD_GPU_INFO_V2
+                if gpu.is_gp100()
+                    && gpu.pci_device_id >> 16 == 0x15f8
+                    && gpu.gp100_pdi.is_some() =>
+            {
                 gpu_info_v2_with_pdi(gpu.gp100_pdi.unwrap_or_default(), params)
             }
             CMD_GPU_INFO_V2 => {
