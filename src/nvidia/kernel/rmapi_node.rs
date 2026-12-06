@@ -1991,12 +1991,9 @@ pub(crate) unsafe fn update_live_telemetry(
             let boot_id = nv_rs_core::gpu::chip_arch::BootId::decode(f.boot0, 0);
             if boot_id.boot0_arch == 0x130 && boot_id.boot0_impl == 0x0 {
                 let raw_coeff = rd(0x90_9250);
-                if (raw_coeff >> 20) != 0xbad && raw_coeff != u32::MAX && raw_coeff != 0 {
-                    let khz = nv_rs_core::gpu::hbm_clock::HbmCoeff(raw_coeff).khz();
-                    if (400_000..=1_500_000).contains(&khz) {
-                        f.live_mclk_khz = khz;
-                        f.live_mclk_observed = true;
-                    }
+                if let Some(khz) = nv_rs_core::gpu::hbm_clock::gp100_live_mclk_khz(raw_coeff) {
+                    f.live_mclk_khz = khz;
+                    f.live_mclk_observed = true;
                 }
             }
         }
