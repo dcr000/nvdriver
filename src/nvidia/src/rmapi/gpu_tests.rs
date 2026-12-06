@@ -9523,6 +9523,89 @@ fn gp100_utilization_v2_answers_the_domains_nvidia_smi_asks() {
     assert_eq!((word(&util, 0x488), word(&util, 0x48c)), (166_667, 1));
 }
 
+/// GP100's doubled clock domains: stock 580.178.04 maps a Tesla P100's graphics clock to
+/// GPC2CLK (`0x1000`) at 50 %, memory to MCLK, video to SYS2CLK (`0x8000`) at 50 % with flags
+/// 0, lists the 2x domains in `0x20809001`, and answers GPC2CLK at twice the clock nvidia-smi
+/// shows [O]. The node answers twice its live 1x clocks there, and twice its GPCCLK rating in
+/// `0x2080a026`. GV100 and GP102 keep their answers.
+#[test]
+fn gp100_answers_the_doubled_clock_domains() {
+    let public_map = |sub: &mut Gp100Subdevice| {
+        let mut p = std::vec![0u8; 520];
+        p[4] = 3;
+        for (i, public) in [1u32, 4, 8].into_iter().enumerate() {
+            p[8 + 16 * i..12 + 16 * i].copy_from_slice(&public.to_le_bytes());
+        }
+        assert_eq!(sub.control(CMD_CLK_GET_PUBLIC_DOMAIN_INFO, &mut p), 0);
+        let entry = |i: usize| {
+            let at = 8 + 16 * i;
+            (word(&p, at + 4), word(&p, at + 8), word(&p, at + 12))
+        };
+        [entry(0), entry(1), entry(2)]
+    };
+    let domains = |sub: &mut Gp100Subdevice| {
+        [0u8, 1].map(|kind| {
+            let mut p = std::vec![0u8; 8];
+            p[4] = kind;
+            assert_eq!(sub.control(CMD_CLK_GET_DOMAINS, &mut p), 0);
+            word(&p, 0)
+        })
+    };
+    let clock_info = |sub: &mut Gp100Subdevice| {
+        let mut p = std::vec![0u8; 1544];
+        p[4] = 3;
+        for (i, domain) in [0x1000u32, 0x10, 0x8000].into_iter().enumerate() {
+            p[12 + 48 * i..16 + 48 * i].copy_from_slice(&domain.to_le_bytes());
+        }
+        assert_eq!(sub.control(CMD_CLK_GET_INFO_V2, &mut p), 0);
+        [0, 1, 2].map(|i| word(&p, 16 + 48 * i))
+    };
+    let vpstate_boost = |sub: &mut Gp100Subdevice| {
+        let mut p = std::vec![0u8; 532];
+        p[0..4].copy_from_slice(&0x400u32.to_le_bytes());
+        p[16] = 2;
+        p[20..24].copy_from_slice(&0x1000u32.to_le_bytes());
+        p[36..40].copy_from_slice(&0x1u32.to_le_bytes());
+        assert_eq!(sub.control(CMD_PERF_GET_VIRTUAL_PSTATE_INFO, &mut p), 0);
+        (word(&p, 28), word(&p, 44))
+    };
+    let set_live = |sub: &mut Gp100Subdevice| {
+        let facts = sub.facts();
+        facts.live_gpc_khz = 1_189_500;
+        facts.live_sys_khz = 1_075_000;
+        facts.live_mclk_khz = 715_000;
+    };
+
+    let mut p100 = Gp100Subdevice::new();
+    set_live(&mut p100);
+    assert_eq!(
+        public_map(&mut p100),
+        [(0x1000, 1, 50), (0x10, 1, 100), (0x8000, 0, 50)]
+    );
+    assert_eq!(domains(&mut p100), [0x002d_f030, 0x0029_f000]);
+    assert_eq!(clock_info(&mut p100), [2_379_000, 715_000, 2_150_000]);
+    // Arch rating (no VBIOS table in the fixture): boost 1328 MHz.
+    assert_eq!(vpstate_boost(&mut p100), (2_656_000, 1_328_000));
+
+    for (boot0, pci) in [(0x1400_00a1, 0x1db5_10de), (0x1320_00a1, 0x1b06_10de)] {
+        let mut other = Gp100Subdevice::with_chip(boot0, pci);
+        set_live(&mut other);
+        assert_eq!(
+            public_map(&mut other),
+            [(0x1, 1, 100), (0x10, 1, 100), (0x10_0000, 1, 100)],
+            "{boot0:#x}"
+        );
+        assert_eq!(
+            domains(&mut other),
+            [0x003c_0037, 0x0038_0037],
+            "{boot0:#x}"
+        );
+        assert_eq!(clock_info(&mut other), [0, 715_000, 0], "{boot0:#x}");
+        let boost = GpuFacts::arch_clock_defaults(boot0).1;
+        assert_eq!(vpstate_boost(&mut other), (0, boost), "{boot0:#x}");
+    }
+}
+
 /// GP100: stock 580.178.04 shows "GPU Max Operating Temp", "Memory Max Operating Temp" and
 /// "Memory Current Temp" N/A on a Tesla P100 [O]. The thermal policy controls (0x2080852a,
 /// 0x2080852c) are not supported and the channel info (0x2080853a) lists GPU_AVG and GPU_MAX

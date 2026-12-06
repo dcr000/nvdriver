@@ -3184,6 +3184,48 @@ const fn gp100_utilization_v2_extra(domain: u32) -> Option<(u32, u32)> {
     }
 }
 
+/// GP100's doubled ("2x") clock domains (`NV2080_CTRL_CLK_DOMAIN_*` legacy bits, as in
+/// nvgpu's public `include/nvgpu/pmu/clk/clk.h`). Stock 580.178.04 maps a Tesla P100's public
+/// graphics clock to GPC2CLK at 50 % and video to SYS2CLK at 50 %, and NVML scales by that
+/// map: nvidia-smi shows half of every GPC2CLK / SYS2CLK value it reads [O].
+const GP100_GPC2CLK: u32 = 0x1000;
+const GP100_SYS2CLK: u32 = 0x8000;
+
+/// `0x20809064` on GP100: (clock domain, flags, percent) for a public domain, as stock
+/// answers on a Tesla P100 [O]. Memory is MCLK, 1, 100 as on every chip.
+const fn gp100_public_clock_domain(public: u32) -> Option<(u32, u32, u32)> {
+    match public {
+        0x1 => Some((GP100_GPC2CLK, 1, 50)),
+        0x4 => Some((0x10, 1, 100)),
+        0x8 => Some((GP100_SYS2CLK, 0, 50)),
+        _ => None,
+    }
+}
+
+/// `0x20809001` on GP100. ALL is stock's answer on a Tesla P100 [O]: MCLK, HOSTCLK, GPC2CLK,
+/// LTC2CLK, XBAR2CLK, SYS2CLK, HUB2CLK, UTILSCLK, PWRCLK, PCIEGENCLK. PROGRAMMABLE_ONLY is the
+/// word stock's `0x20809019` answer carries after ALL (offset 0x14, ALL at 0x10) [O]; the
+/// control itself was not recorded with type 1.
+const fn gp100_clock_domains(dom_type: u32) -> u32 {
+    match dom_type {
+        0 => 0x002d_f030,
+        1 => 0x0029_f000,
+        _ => 0,
+    }
+}
+
+/// `0x20809004` on GP100: GPC2CLK and SYS2CLK, the 2x domains nvidia-smi reads for the
+/// graphics and video clocks [O], are twice the live 1x clock (kHz), so that the shown value
+/// is the live clock. The other 2x domains are answered 0 like any domain nothing measures.
+fn gp100_doubled_clock_khz(gpu: &GpuFacts, domain: u32) -> Option<u32> {
+    let live_khz = match domain {
+        GP100_GPC2CLK => gpu.live_gpc_khz,
+        GP100_SYS2CLK => gpu.live_sys_khz,
+        _ => return None,
+    };
+    Some(live_khz.saturating_mul(2))
+}
+
 /// 0x800289 `NV0080_CTRL_CMD_GPU_GET_VIRTUALIZATION_MODE` (8 bytes): mode word and the GRID
 /// byte; the three bytes after it are not written. Modes 3 and 4 need a vGPU hypervisor
 /// host, which Linux bare metal is not (`os_is_vgx_hyper` is false).
@@ -8082,6 +8124,7 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 }
                 let dom_type = get(params, 4);
                 let mask = match dom_type {
+                    _ if gpu.is_gp100() => gp100_clock_domains(dom_type),
                     0 => 0x003c_0037, // ALL
                     1 => 0x0038_0037, // PROGRAMMABLE_ONLY
                     _ => 0,
@@ -8105,7 +8148,9 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 for i in 0..count {
                     let base = 8 + i * 48;
                     let dom = get(params, base + 4);
+                    let doubled = gp100_doubled_clock_khz(gpu, dom).filter(|_| gpu.is_gp100());
                     let (flags, freq, src, res) = match dom {
+                        _ if doubled.is_some() => (0x0, doubled.unwrap_or(0), 0x00, 0x0000_0000),
                         0x0000_0001 => (0x0, gpu.live_gpc_khz, 0x00, 0x0000_0000), // GPCCLK
                         0x0000_0002 => (0x0, gpu.live_xbar_khz, 0x00, 0x0000_0000), // XBARCLK
                         0x0000_0004 => (0x0, gpu.live_sys_khz, 0x00, 0x0000_0000), // SYSCLK
@@ -8146,7 +8191,9 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 for i in 0..count {
                     let base = 8 + i * 16;
                     let pub_dom = get(params, base);
+                    let gp100 = gp100_public_clock_domain(pub_dom).filter(|_| gpu.is_gp100());
                     let (clk_dom, flags, pct) = match pub_dom {
+                        _ if gp100.is_some() => gp100.unwrap_or((0, 0, 0)),
                         0x1 => (0x0000_0001, 1, 100), // GRAPHICS -> GPCCLK
                         0x4 => (0x0000_0010, 1, 100), // MEMORY -> MCLK
                         0x8 => (0x0010_0000, 1, 100), // VIDEO -> NVDCLK
@@ -8232,7 +8279,11 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 for i in 0..count {
                     let base = 20 + i * 16;
                     let dom = get(params, base);
+                    // GP100: a CUDA program start asks the domain `0x20809064` names for
+                    // graphics (GPC2CLK) and reports half of it as the clock rate (stock:
+                    // 2657000 kHz, clock rate 1328500) [O]; twice GPCCLK keeps that rate.
                     let freq = match dom {
+                        GP100_GPC2CLK if gpu.is_gp100() => gpc_khz.saturating_mul(2),
                         0x0000_0001 => gpc_khz,  // GPCCLK
                         0x0000_0010 => mclk_khz, // MCLK
                         _ => 0,
