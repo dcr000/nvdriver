@@ -378,7 +378,7 @@ pub fn read_prom_vbios_p0_clocks(mut rd32: impl FnMut(u64) -> u32) -> Option<Vbi
     let mut p0_gpc_max = 0u32;
     let mut p0_mclk_mhz = 0u32;
     if let Some(pptr) = adjust_prom_ptr(perf_table_raw, image0_end, expansion_delta) {
-        if pptr + 1 <= PROM_BYTES && prom_u8(&mut rd32, pptr) == 0x40 {
+        if pptr < PROM_BYTES && prom_u8(&mut rd32, pptr) == 0x40 {
             // Maxwell P-state 4.0 uses a different layout; keep arch defaults instead of
             // partially overlaying VPSTATE without P-state 5.0 validation.
             return None;
