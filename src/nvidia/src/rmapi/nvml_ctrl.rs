@@ -1472,6 +1472,26 @@ pub const fn pwr_limits_for_arch(arch: [u32; 3]) -> PwrLimits {
     }
 }
 
+/// Tesla P100 PCIe 16 GB (`GP100`, 10de:15f8) board envelope: min 125 W, default and max
+/// 250 W, as stock 580.178.04 reports on that board [O]. Stored and reported only: nothing
+/// under this driver enforces a power limit on GP100.
+pub const GP100_PCIE_16GB_PWR_LIMITS: PwrLimits = PwrLimits {
+    min_mw: 125_000,
+    default_mw: 250_000,
+    max_mw: 250_000,
+};
+
+/// Returns the power policy envelope for `[arch, imp, rev]` and the PCI device/vendor word.
+/// The envelope is the board's: only the Tesla P100 PCIe 16 GB (10de:15f8) differs from
+/// [`pwr_limits_for_arch`]; other GP100 boards (not observed) keep it.
+pub const fn pwr_limits_for_board(arch: [u32; 3], pci_device_id: u32) -> PwrLimits {
+    if arch[0] == 0x130 && arch[1] == 0 && pci_device_id >> 16 == 0x15f8 {
+        GP100_PCIE_16GB_PWR_LIMITS
+    } else {
+        pwr_limits_for_arch(arch)
+    }
+}
+
 /// Architecture-aware `0x2080a618` (`NV2080_CTRL_CMD_PMGR_PWR_POLICY_GET_INFO`, 8620 bytes).
 #[inline(never)]
 pub fn pmgr_pwr_policy_info_for_limits(limits: PwrLimits, params: &mut [u8]) -> NvStatus {

@@ -2919,7 +2919,7 @@ impl GpuFacts {
         let imp = (boot0 >> 20) & 0xf;
         let (base_gpc_khz, _, default_mclk_khz) = Self::arch_clock_defaults(boot0);
         let default_pwr_mw =
-            crate::rmapi::nvml_ctrl::pwr_limits_for_arch([arch, imp, 0]).default_mw;
+            crate::rmapi::nvml_ctrl::pwr_limits_for_board([arch, imp, 0], device_id).default_mw;
         Self {
             boot0,
             pci_device_id: device_id,
@@ -3056,6 +3056,10 @@ impl GpuFacts {
     pub fn is_gp100(&self) -> bool {
         let [architecture, implementation, _] = self.arch();
         (architecture, implementation) == (0x130, 0)
+    }
+    /// The board's power policy envelope (`nvml_ctrl::pwr_limits_for_board`).
+    pub fn pwr_limits(&self) -> crate::rmapi::nvml_ctrl::PwrLimits {
+        crate::rmapi::nvml_ctrl::pwr_limits_for_board(self.arch(), self.pci_device_id)
     }
     /// Any pre-GSP GPU (Maxwell GM10x/GM20x, Pascal GP100..GP108, Volta GV100, Xavier GV11B).
     pub fn is_pre_gsp(&self) -> bool {
@@ -7808,11 +7812,11 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 crate::rmapi::nvml_ctrl::pmgr_pwr_monitor_status_with_mw(gpu.live_power_mw, params)
             }
             CMD_PMGR_PWR_POLICY_GET_INFO => {
-                let limits = crate::rmapi::nvml_ctrl::pwr_limits_for_arch(gpu.arch());
+                let limits = gpu.pwr_limits();
                 crate::rmapi::nvml_ctrl::pmgr_pwr_policy_info_for_limits(limits, params)
             }
             CMD_PMGR_PWR_POLICY_GET_CONTROL => {
-                let limits = crate::rmapi::nvml_ctrl::pwr_limits_for_arch(gpu.arch());
+                let limits = gpu.pwr_limits();
                 crate::rmapi::nvml_ctrl::pmgr_pwr_policy_control_for_limits(
                     limits,
                     gpu.power_limit_mw,
@@ -7820,7 +7824,7 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 )
             }
             CMD_PMGR_PWR_POLICY_IDX_LIMIT_ARB_INPUT_GET_CLIENT => {
-                let limits = crate::rmapi::nvml_ctrl::pwr_limits_for_arch(gpu.arch());
+                let limits = gpu.pwr_limits();
                 crate::rmapi::nvml_ctrl::pmgr_pwr_policy_limit_arb_input_get_for_limits(
                     limits,
                     gpu.power_limit_mw,
@@ -7828,7 +7832,7 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 )
             }
             CMD_PMGR_PWR_POLICY_IDX_LIMIT_ARB_INPUT_GET => {
-                let limits = crate::rmapi::nvml_ctrl::pwr_limits_for_arch(gpu.arch());
+                let limits = gpu.pwr_limits();
                 crate::rmapi::nvml_ctrl::pmgr_pwr_policy_limit_get_for_limits(
                     limits,
                     gpu.power_limit_mw,
@@ -7836,7 +7840,7 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 )
             }
             CMD_PMGR_PWR_POLICY_IDX_LIMIT_ARB_INPUT_SET => {
-                let limits = crate::rmapi::nvml_ctrl::pwr_limits_for_arch(gpu.arch());
+                let limits = gpu.pwr_limits();
                 crate::rmapi::nvml_ctrl::pmgr_pwr_policy_limit_arb_input_set_for_limits(
                     limits,
                     &mut gpu.power_limit_mw,

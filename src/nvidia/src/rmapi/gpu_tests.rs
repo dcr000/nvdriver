@@ -8806,6 +8806,52 @@ fn gv11b_facts_initialize_xavier_15w_power_limit_default() {
     assert_eq!(gv100.power_limit_mw, 300_000);
 }
 
+/// Tesla P100 PCIe 16 GB (10de:15f8) power envelope: stock 580.178.04 reports min 125 W,
+/// default and max 250 W and takes `nvidia-smi -pl 150` [O]. The 12 GB board (10de:15f7, not
+/// observed) and GV100 keep 150 / 300 / 300 W.
+#[test]
+fn gp100_pcie_16gb_power_limits_are_125_to_250_w() {
+    let limits = |sub: &mut Gp100Subdevice| {
+        let mut info = std::vec![0u8; 8620];
+        assert_eq!(sub.control(CMD_PMGR_PWR_POLICY_GET_INFO, &mut info), 0);
+        (word(&info, 0x3f0), word(&info, 0x3f4), word(&info, 0x3f8))
+    };
+    // Policy index 1, client 0xfe, as nvidia-smi sends them.
+    let request = |mw: u32| {
+        let mut req = std::vec![0u8; 12];
+        req[0] = 1;
+        req[1] = 0xfe;
+        req[4..8].copy_from_slice(&mw.to_le_bytes());
+        req
+    };
+    let current = |sub: &mut Gp100Subdevice| {
+        let mut out = request(0);
+        let cmd = CMD_PMGR_PWR_POLICY_IDX_LIMIT_ARB_INPUT_GET_CLIENT;
+        assert_eq!(sub.control(cmd, &mut out), 0);
+        word(&out, 4)
+    };
+
+    let mut p100 = Gp100Subdevice::new();
+    assert_eq!(p100.facts().power_limit_mw, 250_000);
+    assert_eq!(limits(&mut p100), (125_000, 250_000, 250_000));
+    assert_eq!(current(&mut p100), 250_000);
+    let set = CMD_PMGR_PWR_POLICY_IDX_LIMIT_ARB_INPUT_SET;
+    assert_eq!(p100.control(set, &mut request(150_000)), 0);
+    assert_eq!(current(&mut p100), 150_000);
+    assert_eq!(
+        p100.control(set, &mut request(300_000)),
+        status::INVALID_ARGUMENT.0
+    );
+    assert_eq!(current(&mut p100), 150_000);
+
+    for (boot0, pci) in [(0x1300_00a1, 0x15f7_10de), (0x1400_00a1, 0x1db5_10de)] {
+        let mut other = Gp100Subdevice::with_chip(boot0, pci);
+        assert_eq!(other.facts().power_limit_mw, 300_000);
+        assert_eq!(limits(&mut other), (150_000, 300_000, 300_000));
+        assert_eq!(other.control(set, &mut request(300_000)), 0);
+    }
+}
+
 /// Runs `cmd` on a fresh subdevice of a GPU with the given `PMC_BOOT_0` and PCI device id,
 /// with a caller-filled parameter block, and returns `(status, reply)`.
 fn subdevice_control_on(boot0: u32, device_id: u16, cmd: u32, params: Vec<u8>) -> (u32, Vec<u8>) {
