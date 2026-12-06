@@ -10640,9 +10640,10 @@ fn fb_geometry_decodes_pascal_p40_and_1080ti_half_fbpa() {
 
 #[test]
 fn fb_geometry_decodes_gp100_tesla_p100_as_hbm2() {
-    // Tesla P100 PCIe 16 GB (GP100, 0x130 impl 0): the registers 580.178.04 reads at start on
-    // both recorded cards. [2..4] are the full-chip fuse values (no FBP, FBIO or half-FBPA
-    // fused off); [8] and [10] are not read by NVIDIA's driver on GP100.
+    // Tesla P100 PCIe 16 GB (GP100, 0x130 impl 0): the words two cards read (2026-12-06,
+    // read-only, under 580.178.04). [0], [1], [5..7] and [9] are also the values 580.178.04
+    // reads itself at start; it never reads [4] and [8] on GP100. [2..4]: nothing fused off.
+    // [10] (0x10f590, the Maxwell FBIO broadcast) was not read on the cards.
     let p100_words: [u32; 11] = [
         8,           // 0x22438: 8 FBPs
         0x10,        // 0x2243c: 16 FBPAs
@@ -10652,7 +10653,7 @@ fn fb_geometry_decodes_gp100_tesla_p100_as_hbm2() {
         0x10,        // 0x12006c: 16 LTCs
         0x221b_0118, // 0x17e480
         0x0002_0080, // 0x14058c: 2 slices/LTC, 128 KiB/slice
-        0,           // 0x17e58c
+        0x0002_0080, // 0x17e58c
         0xd0b,       // 0x9a0590: DDR_MODE 0xb (HBM1 in the table), HBM2 on every GP100
         0xbadf_0000, // 0x10f590
     ];
