@@ -3174,6 +3174,13 @@ fn physical_pre_gsp_without_kernel_nvlink(gpu: &GpuFacts) -> bool {
             == Some(false)
 }
 
+/// The Tesla P100 PCIe 16 GB board (GP100, 10de:15f8). The PCIe boards have no NVLink
+/// connector (the SXM2 module, 10de:15f9, has four links); the 12 GB PCIe board (10de:15f7)
+/// was not observed and keeps its prior answers.
+fn is_gp100_pcie_16gb(gpu: &GpuFacts) -> bool {
+    gpu.is_gp100() && gpu.pci_device_id >> 16 == 0x15f8
+}
+
 /// `0x2080a097` on GP100: the two words stock 580.178.04 puts after a domain's percentage on a
 /// Tesla P100 (recorded under a compute load, the same on two boards). No public header names them.
 const fn gp100_utilization_v2_extra(domain: u32) -> Option<(u32, u32)> {
@@ -8046,6 +8053,14 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                     && params.len() == crate::gpu::nvlink::STATUS_PARAMS_BYTES_580 =>
             {
                 crate::gpu::nvlink::encode_status_without_kernel_nvlink(params)
+            }
+            // Tesla P100 PCIe 16 GB (no NVLink connector): no enabled link, as stock 580.178.04
+            // answers on that board [O]. 580 layout only.
+            CMD_NVLINK_STATUS
+                if is_gp100_pcie_16gb(gpu)
+                    && params.len() == crate::gpu::nvlink::STATUS_PARAMS_BYTES_580 =>
+            {
+                crate::gpu::nvlink::encode_status_no_enabled_links(params)
             }
             CMD_NVLINK_CAPS => {
                 let profile = crate::gpu::nvlink::NvlinkProfile::for_family(
