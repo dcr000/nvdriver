@@ -54,6 +54,7 @@ unsafe extern "C" {
     fn nv_rs_bringup_note(pci: *mut c_void, code: u32, value: u32);
     fn nv_rs_vram_arena_full_log(pci: *mut c_void, used_kib: u32, left_kib: u32, request: u32);
     fn nv_rs_os_busy_us(microseconds: u32);
+    fn nv_rs_pascal_tlb_ack() -> u32;
     fn nv_rs_os_schedule_tick();
     fn nv_rs_live_pci_irq() -> bool;
     fn nv_rs_xid_like_log(pci: *mut c_void, kind: u32, a: u32, b: u32, c: u32, d: u32, e: u32, f: u32);
@@ -3451,6 +3452,22 @@ impl LiveEngine {
                         ack_type: 1,
                         cache_level: 0,
                     });
+                if unsafe { nv_rs_pascal_tlb_ack() } != 0 {
+                    // `pascal_tlb_ack`: the same three writes, with the waits nouveau and the
+                    // BAR1 invalidate here use (space before, PRI_FIFO_EMPTY set after); the
+                    // legacy poll below waits for bit 15 clear, which an idle MMU never shows.
+                    if !self.poll_mmu_ctrl(mmu_v2_pascal::invalidate_space) {
+                        return false;
+                    }
+                    for op in &ops[..3] {
+                        self.exec_legacy_mmio(*op);
+                    }
+                    if !self.poll_mmu_ctrl(mmu_v2_pascal::invalidate_done) {
+                        return false;
+                    }
+                    self.flush_bus();
+                    return true;
+                }
                 for op in ops {
                     if let MmioOp::Poll32 { mask, expect, .. } = op {
                         let v = self.exec_legacy_mmio(op);
@@ -3503,6 +3520,20 @@ impl LiveEngine {
         self.flush_bus();
         self.flush_bus();
         true
+    }
+
+    /// Reads `NV_PFB_PRI_MMU_CTRL` until `ready` (at most 10 000 reads, as the legacy poll).
+    fn poll_mmu_ctrl(&self, ready: fn(u32) -> bool) -> bool {
+        for _ in 0..10_000 {
+            let v = self.rd32(u64::from(mmu_v2_pascal::NV_PFB_PRI_MMU_CTRL));
+            if v == u32::MAX {
+                return false;
+            }
+            if ready(v) {
+                return true;
+            }
+        }
+        false
     }
 
     /// Executes one `legacy_hal::MmioOp` against this GPU's BAR0 space.

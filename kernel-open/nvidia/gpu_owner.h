@@ -97,6 +97,7 @@ unsigned int nv_rs_gp100_pmu_point(void);
 unsigned int nv_rs_gp100_pmu_hold_s(void);
 unsigned int nv_rs_gp100_pmu_idle_s(void);
 unsigned int nv_rs_gp100_idle_wake_alloc(void);
+unsigned int nv_rs_pascal_tlb_ack(void);
 unsigned int nv_rs_gp100_pwr_sensor(void);
 unsigned int nv_rs_gp100_pmgr(void);
 unsigned int nv_rs_gp100_pwr_cap(void);
