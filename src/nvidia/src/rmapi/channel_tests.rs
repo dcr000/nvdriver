@@ -70,6 +70,42 @@ pub(super) struct RecordingEngine {
     pub releases: Vec<(u64, bool)>,
     /// `method_buffers_release` calls: (group, reusable). The log keeps `method-buffers-free`.
     pub buffer_releases: Vec<(u32, bool)>,
+    /// A model of the legacy engine's page recycling (`LiveEngine::alloc_arena_page`,
+    /// `release_arena_page`): when set, instance blocks and method buffers come from its free
+    /// list first and `reusable` releases are pushed with the epoch the table passes back.
+    pub arena: Option<Box<ArenaModel>>,
+}
+
+/// The arena side of [`RecordingEngine::arena`]: the real free list and the activation.
+pub(super) struct ArenaModel {
+    pub epoch: u32,
+    pub list: crate::mmu::arena_pages::PageFreeList,
+}
+
+impl ArenaModel {
+    const FLOOR: u64 = 0x1000;
+    const TOP: u64 = 0x8_0000_0000;
+
+    pub fn boxed() -> Box<Self> {
+        let mut arena = Box::new(Self {
+            epoch: 0,
+            list: crate::mmu::arena_pages::PageFreeList::new(),
+        });
+        arena.reactivate();
+        arena
+    }
+    /// A new activation: a new epoch and an empty list, as `activate_legacy` does.
+    pub fn reactivate(&mut self) {
+        self.epoch += 1;
+        self.list.open(self.epoch, Self::FLOOR, Self::TOP);
+    }
+    fn release(&mut self, page: u64, reusable: bool, epoch: u32) {
+        if reusable {
+            let _ = self.list.push(epoch, page, Self::FLOOR);
+        } else {
+            self.list.leak(1);
+        }
+    }
 }
 
 impl Default for RecordingEngine {
@@ -102,6 +138,7 @@ impl Default for RecordingEngine {
             instances: 0,
             releases: Vec::new(),
             buffer_releases: Vec::new(),
+            arena: None,
         }
     }
 }
@@ -185,6 +222,12 @@ impl Engine for RecordingEngine {
         let base = 0x204_1000 + 0x1_0000 * u64::from(group);
         self.log
             .push(format!("method-buffers-alloc group={group:x}"));
+        if let Some(arena) = self.arena.as_mut() {
+            let epoch = arena.epoch;
+            let b0 = arena.list.pop(epoch).unwrap_or(base);
+            let b1 = arena.list.pop(epoch).unwrap_or(base + 0x8000);
+            return Ok([b0, b1]);
+        }
         Ok([base, base + 0x8000])
     }
     fn method_buffers_free(&mut self, _: u32, group: u32) {
@@ -195,19 +238,37 @@ impl Engine for RecordingEngine {
         &mut self,
         gpu: u32,
         group: u32,
-        _: [u64; RUNQUEUES],
+        buffers: [u64; RUNQUEUES],
         reusable: bool,
+        epoch: u32,
     ) {
         self.buffer_releases.push((group, reusable));
+        if let Some(arena) = self.arena.as_mut() {
+            for page in buffers {
+                arena.release(page, reusable, epoch);
+            }
+        }
         self.method_buffers_free(gpu, group);
+    }
+    fn arena_epoch(&self, _: u32) -> u32 {
+        self.arena.as_ref().map_or(0, |arena| arena.epoch)
     }
     fn instance_alloc(&mut self, _: u32, channel: u32) -> Result<Instance, NvStatus> {
         let result = self.result("instance-alloc");
         if result != status::OK {
             return Err(result);
         }
-        let address = 0x7_fdb9_6000 - 0x1000 * self.instances;
-        self.instances += 1;
+        let fresh = 0x7_fdb9_6000 - 0x1000 * self.instances;
+        let address = match self.arena.as_mut() {
+            Some(arena) => {
+                let epoch = arena.epoch;
+                arena.list.pop(epoch).unwrap_or(fresh)
+            }
+            None => fresh,
+        };
+        if address == fresh {
+            self.instances += 1;
+        }
         self.log
             .push(format!("instance-alloc ch={channel:x} = {address:x}"));
         Ok(Instance {
@@ -221,8 +282,18 @@ impl Engine for RecordingEngine {
             instance.address
         ));
     }
-    fn instance_release(&mut self, gpu: u32, channel: u32, instance: Instance, reusable: bool) {
+    fn instance_release(
+        &mut self,
+        gpu: u32,
+        channel: u32,
+        instance: Instance,
+        reusable: bool,
+        epoch: u32,
+    ) {
         self.releases.push((instance.address, reusable));
+        if let Some(arena) = self.arena.as_mut() {
+            arena.release(instance.address, reusable, epoch);
+        }
         self.instance_free(gpu, channel, instance);
     }
     fn instance_zero(&mut self, _: u32, instance: Instance, offset: u32, bytes: u32) -> NvStatus {
@@ -4600,6 +4671,72 @@ fn unscheduled_and_failed_channels_release_reusable() {
         .iter()
         .all(|(_, reusable)| *reusable));
 }
+
+/// A GP100 world (`uses_gp107_ramfc` false) with device, address space and notifier.
+fn gp100_world() -> World {
+    let mut world = World::bare();
+    let mut facts = GpuFacts::new(0x1300_00a1, 0x15f8_10de, 0x0000_10de, 0xa1);
+    facts.video = v100().facts.unwrap().video;
+    world.node.gpus.set_facts(GPU, facts).unwrap();
+    let client = world.client;
+    world.populate(client);
+    world
+}
+
+/// Review F1: a channel and its implicit group allocated in one activation of the arena and
+/// freed after a re-activation (new epoch, empty list) give nothing to the new arena: the
+/// table passes back the epoch it recorded at allocation, the list refuses it, and the old
+/// addresses are never handed out again. In the same activation the pages do come back.
+#[test]
+fn release_after_a_reactivation_never_feeds_the_new_arena() {
+    let mut world = gp100_world();
+    world.engine.arena = Some(ArenaModel::boxed());
+    let mut params = ChannelParams::workload(0, NOTIFIER, 0);
+    params.space = SPACE;
+    params.userd = 0;
+    params.userd_offset = 0;
+    let client = world.client;
+    let alloc = |world: &mut World, handle: u32| {
+        assert_eq!(
+            world
+                .alloc(DEVICE, handle, channel::CLASS_CHANNEL_PASCAL, &params.bytes())
+                .0,
+            0
+        );
+        world
+            .node
+            .classes
+            .channels
+            .channel_info(client, handle)
+            .unwrap()
+            .instance
+            .address
+    };
+    let old = alloc(&mut world, CH0);
+    world.engine.arena.as_mut().unwrap().reactivate();
+    assert_eq!(world.free(CH0), 0);
+    // The teardown was proven: the table did offer the pages...
+    assert_eq!(world.engine.releases, [(old, true)]);
+    assert_eq!(world.engine.buffer_releases.len(), 1);
+    assert!(world.engine.buffer_releases[0].1);
+    // ...but with the old epoch: refused (dropped), nothing listed.
+    let arena = world.engine.arena.as_ref().unwrap();
+    assert!(arena.list.is_empty());
+    assert_eq!(arena.list.counts().freed, 0);
+    assert_eq!(arena.list.counts().dropped, 3);
+    // The next channel gets a fresh block, never the old one.
+    let fresh = alloc(&mut world, CH0 + 1);
+    assert_ne!(fresh, old);
+    assert_eq!(world.engine.arena.as_ref().unwrap().list.counts().reused, 0);
+    // Control: freed in its own activation, the block is listed and handed out next.
+    world.engine.releases.clear();
+    assert_eq!(world.free(CH0 + 1), 0);
+    assert_eq!(world.engine.releases, [(fresh, true)]);
+    assert_eq!(world.engine.arena.as_ref().unwrap().list.counts().freed, 3);
+    assert_eq!(alloc(&mut world, CH0 + 2), fresh);
+    assert_ne!(alloc(&mut world, CH0 + 3), old);
+}
+
 
 #[test]
 fn gp100_ce2_allocation_preserves_the_compute_channel_runlist() {

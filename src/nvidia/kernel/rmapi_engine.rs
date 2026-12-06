@@ -652,7 +652,8 @@ pub struct LiveEngine {
     arena: nv_rs_core::mmu::vram::ArenaWatch,
     /// 4 KiB arena pages given back by proven channel and group teardowns (notes
     /// 0x4c47_0407..040a). Open only between `activate_legacy` and `deactivate`, tagged with
-    /// [`Self::uvm_pt_epoch`].
+    /// [`Self::uvm_pt_epoch`]. A release carries the epoch its owner recorded at allocation
+    /// (`Engine::arena_epoch`), so a page of an earlier activation is refused.
     arena_pages: nv_rs_core::mmu::arena_pages::PageFreeList,
 }
 
@@ -1083,8 +1084,10 @@ impl LiveEngine {
 
     /// Gives back a page from `alloc_arena_page` once its owner is gone. `reusable`: the
     /// teardown proved the GPU can no longer reach it; otherwise it is kept out of use (leaked
-    /// as before the free list) and counted. Never allocates.
-    fn release_arena_page(&mut self, page: u64, reusable: bool) {
+    /// as before the free list) and counted. `epoch`: the activation the page was allocated
+    /// in, as its owner recorded it (`Engine::arena_epoch`); a page of an earlier activation
+    /// is refused by the list (counted as dropped) and never handed out. Never allocates.
+    fn release_arena_page(&mut self, page: u64, reusable: bool, epoch: u32) {
         use nv_rs_core::mmu::arena_pages::Refused;
         if page == 0 {
             return;
@@ -1096,10 +1099,7 @@ impl LiveEngine {
             self.note_arena_pages(NOTE_ARENA_PAGES_LEAKED, counts.leaked, after);
             return;
         }
-        match self
-            .arena_pages
-            .push(self.uvm_pt_epoch, page, self.vram_cursor)
-        {
+        match self.arena_pages.push(epoch, page, self.vram_cursor) {
             Ok(()) => {
                 let after = self.arena_pages.counts().freed;
                 self.note_arena_pages(NOTE_ARENA_PAGES_FREED, counts.freed, after);
@@ -5038,8 +5038,8 @@ impl Engine for LiveEngine {
     ) -> Result<[u64; RUNQUEUES], NvStatus> {
         let b0 = self.alloc_arena_page().ok_or(status::NO_MEMORY)?;
         let Some(b1) = self.alloc_arena_page() else {
-            // Nothing has seen `b0` yet.
-            self.release_arena_page(b0, true);
+            // Nothing has seen `b0` yet; it is of this activation.
+            self.release_arena_page(b0, true, self.uvm_pt_epoch);
             return Err(status::NO_MEMORY);
         };
         // A fresh and a reused page get the same content: all zero.
@@ -5062,11 +5062,16 @@ impl Engine for LiveEngine {
         group: u32,
         buffers: [u64; RUNQUEUES],
         reusable: bool,
+        epoch: u32,
     ) {
         self.method_buffers_free(gpu, group);
         for page in buffers {
-            self.release_arena_page(page, reusable);
+            self.release_arena_page(page, reusable, epoch);
         }
+    }
+
+    fn arena_epoch(&self, _gpu: u32) -> u32 {
+        self.uvm_pt_epoch
     }
 
     fn instance_alloc(&mut self, _gpu: u32, _channel: u32) -> Result<Instance, NvStatus> {
@@ -5083,10 +5088,17 @@ impl Engine for LiveEngine {
     /// Without proof of the teardown the block is kept out of use (as before the free list).
     fn instance_free(&mut self, _gpu: u32, _channel: u32, _instance: Instance) {}
 
-    fn instance_release(&mut self, gpu: u32, channel: u32, instance: Instance, reusable: bool) {
+    fn instance_release(
+        &mut self,
+        gpu: u32,
+        channel: u32,
+        instance: Instance,
+        reusable: bool,
+        epoch: u32,
+    ) {
         self.instance_free(gpu, channel, instance);
         if instance.aperture == Aperture::Video {
-            self.release_arena_page(instance.address, reusable);
+            self.release_arena_page(instance.address, reusable, epoch);
         }
     }
 
@@ -6926,10 +6938,15 @@ impl Engine for LiveEnginePool {
         group: u32,
         buffers: [u64; RUNQUEUES],
         reusable: bool,
+        epoch: u32,
     ) {
         if let Some(e) = self.by_gpu_mut(gpu) {
-            e.method_buffers_release(gpu, group, buffers, reusable);
+            e.method_buffers_release(gpu, group, buffers, reusable, epoch);
         }
+    }
+
+    fn arena_epoch(&self, gpu: u32) -> u32 {
+        self.by_gpu(gpu).map_or(0, |e| e.arena_epoch(gpu))
     }
 
     fn instance_alloc(&mut self, gpu: u32, channel: u32) -> Result<Instance, NvStatus> {
@@ -6945,9 +6962,16 @@ impl Engine for LiveEnginePool {
         }
     }
 
-    fn instance_release(&mut self, gpu: u32, channel: u32, instance: Instance, reusable: bool) {
+    fn instance_release(
+        &mut self,
+        gpu: u32,
+        channel: u32,
+        instance: Instance,
+        reusable: bool,
+        epoch: u32,
+    ) {
         if let Some(e) = self.by_gpu_mut(gpu) {
-            e.instance_release(gpu, channel, instance, reusable);
+            e.instance_release(gpu, channel, instance, reusable, epoch);
         }
     }
 
