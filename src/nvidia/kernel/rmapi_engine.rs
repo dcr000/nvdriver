@@ -317,6 +317,11 @@ const NOTE_ARENA_PAGES_FREED: u32 = 0x4c47_0407;
 const NOTE_ARENA_PAGES_REUSED: u32 = 0x4c47_0408;
 const NOTE_ARENA_PAGES_LEAKED: u32 = 0x4c47_0409;
 const NOTE_ARENA_PAGES_DROPPED: u32 = 0x4c47_040a;
+/// GR context buffers (one per group, `tsg_gr_ctxs`) kept out of use in this activation
+/// because their group's teardown was not proven (the method buffers' `reusable` was false).
+/// First event and every 256th, and again at teardown when not 0. (0x4c47_040b is the
+/// `gp100_vram_reserve` note in `adapter_start`.)
+const NOTE_GR_CTX_KEPT: u32 = 0x4c47_040c;
 
 const USERMODE_DOORBELL_REG: u64 = 0x81_0090;
 /// GV100 internal CE scrubber channel: CE3 (`runlist 7`) has PCE 1 in 1:1 default mode
@@ -363,13 +368,9 @@ pub struct TsgTrack {
     pub runlist: u8,
 }
 
-/// Per-TSG copy of the golden GR MAIN context buffer in VRAM (`_nv033210rm`).
-#[derive(Clone, Copy)]
-pub struct TsgGrCtx {
-    pub active: bool,
-    pub group_id: u32,
-    pub vram: u64,
-}
+/// Per-TSG copy of the golden GR MAIN context buffer in VRAM (`_nv033210rm`). A slot whose
+/// group's teardown was not proven is `kept` and never taken again in this activation.
+pub type TsgGrCtx = nv_rs_core::mmu::arena_pages::GrCtxSlot;
 
 /// Internal GV100 Copy Engine (`0xC3B5`) channel state for physical-VRAM zero-scrubbing
 /// (`NV01_MEMORY_LOCAL_USER` `0x40`) and fast golden GR context cloning.
@@ -655,6 +656,8 @@ pub struct LiveEngine {
     /// [`Self::uvm_pt_epoch`]. A release carries the epoch its owner recorded at allocation
     /// (`Engine::arena_epoch`), so a page of an earlier activation is refused.
     arena_pages: nv_rs_core::mmu::arena_pages::PageFreeList,
+    /// GR context slots kept out of use in this activation (note 0x4c47_040c).
+    gr_ctx_kept: u32,
 }
 
 /// Source of [`LiveEngine::uvm_pt_epoch`]; 0 is never handed out.
@@ -732,6 +735,7 @@ impl LiveEngine {
             uvm_pt_epoch: 0,
             arena: nv_rs_core::mmu::vram::ArenaWatch::new(),
             arena_pages: nv_rs_core::mmu::arena_pages::PageFreeList::new(),
+            gr_ctx_kept: 0,
         }
     }
 
@@ -1064,6 +1068,9 @@ impl LiveEngine {
             nv_rs_bringup_note(self.pci, NOTE_ARENA_PAGES_REUSED, pages.reused);
             nv_rs_bringup_note(self.pci, NOTE_ARENA_PAGES_LEAKED, pages.leaked);
             nv_rs_bringup_note(self.pci, NOTE_ARENA_PAGES_DROPPED, pages.dropped);
+            if self.gr_ctx_kept != 0 {
+                nv_rs_bringup_note(self.pci, NOTE_GR_CTX_KEPT, self.gr_ctx_kept);
+            }
         }
         let floor = self.vram_floor;
         self.arena.start(0, floor);
@@ -1133,6 +1140,23 @@ impl LiveEngine {
                 let after = self.arena_pages.counts().leaked;
                 self.note_arena_pages(NOTE_ARENA_PAGES_LEAKED, before, after);
             }
+        }
+    }
+
+    /// An unproven group teardown: its GR context slot is kept out of use for the rest of the
+    /// activation (the next group gets another buffer) and counted (note 0x4c47_040c).
+    #[cold]
+    #[inline(never)]
+    fn keep_gr_ctx(&mut self, group: u32) {
+        let kept = nv_rs_core::mmu::arena_pages::gr_ctx_release(
+            self.tsg_gr_ctxs.as_mut_slice(),
+            group,
+            false,
+        );
+        if kept != 0 {
+            let before = self.gr_ctx_kept;
+            self.gr_ctx_kept = before.saturating_add(kept);
+            self.note_arena_pages(NOTE_GR_CTX_KEPT, before, self.gr_ctx_kept);
         }
     }
 
@@ -3033,11 +3057,10 @@ impl LiveEngine {
         if self.scrub_ce.retire_pending && !self.stop_scrub_ce(runlists) {
             return Err(NvStatus(0x65));
         }
-        if let Some(pos) = self
-            .tsg_gr_ctxs
-            .iter()
-            .position(|s| !s.active && s.vram != 0)
-            .or_else(|| self.tsg_gr_ctxs.iter().position(|s| !s.active))
+        // A slot kept by an unproven teardown is never taken (`kept`); with no free slot a
+        // new one is added below, which fails cleanly when it cannot grow.
+        if let Some(pos) =
+            nv_rs_core::mmu::arena_pages::gr_ctx_slot_to_take(self.tsg_gr_ctxs.as_slice())
         {
             let vram = if self.tsg_gr_ctxs.as_slice()[pos].vram != 0 {
                 self.tsg_gr_ctxs.as_slice()[pos].vram
@@ -3058,6 +3081,7 @@ impl LiveEngine {
                 active: true,
                 group_id,
                 vram,
+                kept: false,
             };
             return Ok((vram, mapping_size));
         }
@@ -3074,6 +3098,7 @@ impl LiveEngine {
                     active: false,
                     group_id: 0,
                     vram,
+                    kept: false,
                 });
             }
             return Err(NvStatus(0x65));
@@ -3082,6 +3107,7 @@ impl LiveEngine {
             active: true,
             group_id,
             vram,
+            kept: false,
         });
         Ok((vram, mapping_size))
     }
@@ -4270,6 +4296,7 @@ impl LiveEngine {
         }
         // `uvm_pt_epoch` is new for this activation (above), so the list holds nothing old.
         self.arena_pages.open(self.uvm_pt_epoch, floor, arena_top);
+        self.gr_ctx_kept = 0;
         if self.arena.watching() {
             let (used, _) = self.arena.usage(self.vram_cursor);
             let used = nv_rs_core::mmu::vram::note_bytes(used);
@@ -5049,11 +5076,7 @@ impl Engine for LiveEngine {
     }
 
     fn method_buffers_free(&mut self, _gpu: u32, group: u32) {
-        for slot in self.tsg_gr_ctxs.iter_mut() {
-            if slot.active && slot.group_id == group {
-                slot.active = false;
-            }
-        }
+        nv_rs_core::mmu::arena_pages::gr_ctx_release(self.tsg_gr_ctxs.as_mut_slice(), group, true);
     }
 
     fn method_buffers_release(
@@ -5064,7 +5087,12 @@ impl Engine for LiveEngine {
         reusable: bool,
         epoch: u32,
     ) {
-        self.method_buffers_free(gpu, group);
+        if reusable {
+            self.method_buffers_free(gpu, group);
+        } else {
+            // The group's GR context buffer could still be reached too: keep its slot.
+            self.keep_gr_ctx(group);
+        }
         for page in buffers {
             self.release_arena_page(page, reusable, epoch);
         }

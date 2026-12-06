@@ -167,3 +167,42 @@ fn rollback_restores_only_an_untouched_cursor() {
     );
     assert_eq!(rollback(u64::MAX, 0, 1), Rollback::Leak(u32::MAX));
 }
+
+fn slot(active: bool, group_id: u32, vram: u64) -> GrCtxSlot {
+    GrCtxSlot {
+        active,
+        group_id,
+        vram,
+        kept: false,
+    }
+}
+
+/// Review F3: the GR context buffer of a group whose teardown was not proven is kept out of
+/// use; a proven teardown frees it for the next group, as before.
+#[test]
+fn gr_context_of_an_unproven_group_is_never_taken_again() {
+    let mut slots = [slot(true, 3, 0x10_0000), slot(true, 4, 0x20_0000)];
+    assert_eq!(gr_ctx_slot_to_take(&slots), None);
+    // Proven: the slot is free and its buffer is taken next (as before).
+    assert_eq!(gr_ctx_release(&mut slots, 3, true), 0);
+    assert_eq!(gr_ctx_slot_to_take(&slots), Some(0));
+    // Not proven: kept, counted, never taken.
+    assert_eq!(gr_ctx_release(&mut slots, 4, false), 1);
+    assert!(slots[1].kept && !slots[1].active);
+    assert_eq!(gr_ctx_slot_to_take(&slots), Some(0));
+    slots[0].active = true;
+    slots[0].group_id = 5;
+    // Every slot busy or kept: no slot, so the caller takes its add-a-slot path (which fails
+    // cleanly when it cannot grow) instead of reusing the kept buffer.
+    assert_eq!(gr_ctx_slot_to_take(&slots), None);
+    // A kept slot is not freed again by a later release of the same group id.
+    assert_eq!(gr_ctx_release(&mut slots, 4, true), 0);
+    assert!(slots[1].kept);
+    assert_eq!(gr_ctx_slot_to_take(&slots), None);
+    // A free slot with a buffer wins over an empty one; an empty free slot is still taken.
+    let slots = [slot(false, 0, 0), slot(false, 0, 0x30_0000)];
+    assert_eq!(gr_ctx_slot_to_take(&slots), Some(1));
+    let slots = [slot(false, 0, 0)];
+    assert_eq!(gr_ctx_slot_to_take(&slots), Some(0));
+    assert_eq!(gr_ctx_slot_to_take(&[]), None);
+}

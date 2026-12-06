@@ -241,6 +241,49 @@ pub const fn rollback(saved: u64, left: u64, now: u64) -> Rollback {
     })
 }
 
+/// One cached per-group GR context buffer of the legacy engine (`LiveEngine::tsg_gr_ctxs` in
+/// the kernel): a copy of the golden context in arena VRAM, several MiB, pointed at by the
+/// instance blocks of the group's channels (WFI_PTR).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct GrCtxSlot {
+    /// In use by `group_id`.
+    pub active: bool,
+    pub group_id: u32,
+    /// The buffer, 0 when the slot has none (yet).
+    pub vram: u64,
+    /// Kept out of use: its group's teardown could not prove that no channel of the group can
+    /// still reach the buffer (FECS could still save a context into it). Never handed out
+    /// again in this activation; the slot table is rebuilt at the next one.
+    pub kept: bool,
+}
+
+/// The slot a new group's GR context takes: a free slot that already has a buffer first, else
+/// any free slot; a kept slot never. `None`: the caller adds a slot (its existing path, which
+/// can fail cleanly).
+pub fn gr_ctx_slot_to_take(slots: &[GrCtxSlot]) -> Option<usize> {
+    let free = |s: &GrCtxSlot| !s.active && !s.kept;
+    slots
+        .iter()
+        .position(|s| free(s) && s.vram != 0)
+        .or_else(|| slots.iter().position(free))
+}
+
+/// A group's teardown: its active slots become free when `reusable`, else kept. Returns the
+/// number of slots kept.
+pub fn gr_ctx_release(slots: &mut [GrCtxSlot], group: u32, reusable: bool) -> u32 {
+    let mut kept = 0u32;
+    for slot in slots.iter_mut() {
+        if slot.active && slot.group_id == group {
+            slot.active = false;
+            if !reusable {
+                slot.kept = true;
+                kept = kept.saturating_add(1);
+            }
+        }
+    }
+    kept
+}
+
 /// Whether a counter that went from `before` to `after` should be reported: the first event
 /// and each new multiple of [`NOTE_STEP`].
 pub const fn note_due(before: u32, after: u32) -> bool {
