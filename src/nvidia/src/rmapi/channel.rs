@@ -1520,11 +1520,18 @@ impl<A: RmAlloc> Table<A> {
             return;
         }
         let group = slot.take().expect("slot is live");
+        // The resource server frees the member channels first. Should a member still be in
+        // the table anyway, its RAMFC can point at the buffers: not proven free.
+        let live_member = self
+            .channels
+            .iter()
+            .flatten()
+            .any(|ch| ch.client == client && ch.group == handle);
         engine.method_buffers_release(
             group.gpu,
             group.id,
             group.method_buffers,
-            !group.buffers_unconfirmed,
+            !group.buffers_unconfirmed && !live_member,
             group.buffers_epoch,
         );
     }

@@ -4683,6 +4683,60 @@ fn gp100_world() -> World {
     world
 }
 
+/// Review F4: a group destroyed while one of its channels is still in the table (the resource
+/// server's order never does this; nothing in the table enforces it) releases its method
+/// buffers not reusable. In the normal order they are reusable.
+#[test]
+fn group_free_with_a_live_member_keeps_the_method_buffers() {
+    let mut world = gp100_world();
+    world.compute_group(TSG, SHARE);
+    let mut params = ChannelParams::workload(0, NOTIFIER, SHARE);
+    params.userd = 0;
+    params.userd_offset = 0;
+    assert_eq!(
+        world
+            .alloc(TSG, CH0, channel::CLASS_CHANNEL_PASCAL, &params.bytes())
+            .0,
+        0
+    );
+    let client = world.client;
+    let group = world
+        .node
+        .classes
+        .channels
+        .channel_info(client, CH0)
+        .unwrap()
+        .group_id;
+    world
+        .node
+        .classes
+        .channels
+        .group_free(&mut world.engine, client, TSG);
+    assert_eq!(world.engine.buffer_releases, [(group, false)]);
+    // The normal order: channel first, then the group.
+    world.engine.buffer_releases.clear();
+    world.compute_group(TSG + 0x100, SHARE + 0x100);
+    let mut params = ChannelParams::workload(1, NOTIFIER, SHARE + 0x100);
+    params.userd = 0;
+    params.userd_offset = 0;
+    assert_eq!(
+        world
+            .alloc(TSG + 0x100, CH1, channel::CLASS_CHANNEL_PASCAL, &params.bytes())
+            .0,
+        0
+    );
+    let group = world
+        .node
+        .classes
+        .channels
+        .channel_info(client, CH1)
+        .unwrap()
+        .group_id;
+    assert_eq!(world.free(CH1), 0);
+    assert_eq!(world.free(TSG + 0x100), 0);
+    assert_eq!(world.engine.buffer_releases, [(group, true)]);
+}
+
 /// Review F1: a channel and its implicit group allocated in one activation of the arena and
 /// freed after a re-activation (new epoch, empty list) give nothing to the new arena: the
 /// table passes back the epoch it recorded at allocation, the list refuses it, and the old
