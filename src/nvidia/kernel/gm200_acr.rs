@@ -324,11 +324,11 @@ pub(super) fn start_graphics(
     let pci = aperture.guard.pci_token();
     stage_channel(aperture, scratch, state)?;
     step(pci, 8);
-    state.floorsweeping = Some(
-        graphics
-            .initialize(aperture.guard)
-            .map_err(failed(pci, 8))?,
-    );
+    let (floorsweeping, pes_masks) = graphics
+        .initialize(aperture.guard)
+        .map_err(failed(pci, 8))?;
+    state.floorsweeping = Some(floorsweeping);
+    state.pes_masks = Some(pes_masks);
     // Opt-in (gp100_gating, default 0): NVIDIA's clock-gating words, after the GP100 graphics
     // init and before the context-switch firmware (report 40). The Tesla P100 starts here, not
     // in `gp107_firmware::start_graphics`.
@@ -350,7 +350,9 @@ pub(super) fn start_graphics(
     }
     let main_bytes = start_falcons(aperture.guard).map_err(failed(pci, 10))?;
     let channel = state.channel.as_ref().ok_or(-5)?;
-    verify_context_transfer(aperture, channel, main_bytes, graphics)?;
+    state.golden_image = Some(verify_context_transfer(
+        aperture, channel, main_bytes, graphics,
+    )?);
     state.context_bytes = main_bytes;
     if let Some(rtos) = rtos {
         rtos.graphics_up(aperture.guard)?;

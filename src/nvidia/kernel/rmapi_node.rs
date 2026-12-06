@@ -2387,9 +2387,9 @@ pub(crate) unsafe fn activate_legacy_runtime(
                 facts.gp100_inforom = None;
                 // SAFETY: activation runs under the RM API lock; a slot belongs to one GPU id
                 // and is only written here.
-                match unsafe { gp100_inforom_slot(gpu_id) } {
+                match gp100_inforom_slot(gpu_id) {
                     Some(slot) => {
-                        let ir = unsafe { &mut (*ptr::addr_of_mut!(GP100_INFOROM))[slot] };
+                        let ir = &mut (*ptr::addr_of_mut!(GP100_INFOROM))[slot];
                         if nv_rs_core::gpu::gp100_inforom::read_into(&rd, ir) {
                             facts.gp100_inforom = Some(&*ir);
                         }
