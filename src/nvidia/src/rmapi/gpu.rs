@@ -2710,6 +2710,10 @@ pub struct GpuFacts {
     /// reads it; GV100 keeps `None` (the prior reply) although stock parses the same BIT
     /// `'i'` token there and GV100's MemorySystem ECC init (`_nv044618rm`) checks the same gate.
     pub vbios_ecc_capable: Option<bool>,
+    /// Tesla P100 PCIe 16 GB (10de:15f8) only: the GPU PDI from BAR0 0x21344/0x21358
+    /// (`gp100_pdi_from_fuses`), read by the Maxwell/Pascal activation. `None` elsewhere or
+    /// when not read, which keeps the UUID-derived PDI of `0x20800102`.
+    pub gp100_pdi: Option<u64>,
     /// Live clock frequencies (kHz), GPU utilization (%), and board power (mW) refreshed at 1 Hz.
     pub live_gpc_khz: u32,
     pub live_xbar_khz: u32,
@@ -2975,6 +2979,7 @@ impl GpuFacts {
             bios_oem_version: 0x03,
             vbios_clocks: None,
             vbios_ecc_capable: None,
+            gp100_pdi: None,
             live_gpc_khz: base_gpc_khz,
             live_xbar_khz: 0x0012_c4b0, // 1230 MHz
             live_sys_khz: 0x0012_4f80,  // 1200 MHz
@@ -3530,6 +3535,18 @@ pub fn grmgr_fs_info(fs: &GrFloorsweeping, params: &mut [u8]) -> NvStatus {
 /// 0x20800102 `NV2080_CTRL_CMD_GPU_GET_INFO_V2` (`_nv057817rm` -> `_nv029324rm`, 564 bytes).
 pub fn gpu_info_v2(params: &mut [u8]) -> NvStatus {
     gpu_info_v2_with_pdi(0x0000_d2c3_d23f_25ce, params)
+}
+
+/// GP100 GPU PDI from the two BAR0 words (in the 0x21000 fuse block) NVIDIA's 580.178.04
+/// driver reads while answering `nvidia-smi -q` on a Tesla P100 PCIe 16 GB (mmiotrace):
+/// 0x21344 is the low 32 bits, 0x21358 the high bits. `None` on a priv error or a lost device, and when the upper 16 bits of
+/// 0x21358 are set, which was not observed (the PDI is then unknown).
+pub fn gp100_pdi_from_fuses(low: u32, high: u32) -> Option<u64> {
+    let bad = |w: u32| (w >> 20) == 0xbad || w == u32::MAX;
+    if bad(low) || bad(high) || (high >> 16) != 0 {
+        return None;
+    }
+    Some((u64::from(high) << 32) | u64::from(low))
 }
 
 /// 0x20800102 `NV2080_CTRL_CMD_GPU_GET_INFO_V2` with explicit 48-bit GPU PDI
@@ -9947,6 +9964,14 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 Some(bars) => pci_bar_info(bars, params),
                 None => status::NOT_SUPPORTED,
             },
+            // Tesla P100 PCIe 16 GB: the PDI stock prints there [O], when the words were read.
+            CMD_GPU_INFO_V2
+                if gpu.is_gp100()
+                    && gpu.pci_device_id >> 16 == 0x15f8
+                    && gpu.gp100_pdi.is_some() =>
+            {
+                gpu_info_v2_with_pdi(gpu.gp100_pdi.unwrap_or_default(), params)
+            }
             CMD_GPU_INFO_V2 => {
                 let pdi = if gpu.uuid.iter().any(|&b| b != 0) {
                     u64::from_le_bytes([

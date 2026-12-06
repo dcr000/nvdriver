@@ -2226,6 +2226,12 @@ pub(crate) unsafe fn activate_legacy_runtime(
                     facts.ecc_enabled = (ecc_ctl & 1) != 0;
                 }
             }
+            if facts.is_gp100() && facts.pci_device_id >> 16 == 0x15f8 {
+                use nv_rs_core::rmapi::gpu::gp100_pdi_from_fuses;
+                facts.gp100_pdi = try_rd(0x2_1344)
+                    .zip(try_rd(0x2_1358))
+                    .and_then(|(low, high)| gp100_pdi_from_fuses(low, high));
+            }
             refresh_live_fb_geometry(facts, &rd);
             populate_live_inforom(pci, &mut facts.props);
             legacy_uuid = facts.uuid;

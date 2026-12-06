@@ -1284,6 +1284,55 @@ fn try_compute_gpu_uuid_from_fuses_rejects_failed_or_sentinel_reads() {
     );
 }
 
+/// `0x20800102` indices 0x23/0x24 (GPU PDI) on a Tesla P100 PCIe 16 GB: stock 580.178.04 prints
+/// the value of BAR0 0x21358 (low 16 bits) and 0x21344 [O]. Without the words, and on every
+/// other board and chip, the answer stays the first six bytes of the GPU UUID.
+#[test]
+fn gp100_pdi_comes_from_the_fuse_words_other_chips_unchanged() {
+    // Made-up fuse words.
+    assert_eq!(
+        gp100_pdi_from_fuses(0x89ab_cdef, 0x0000_4567),
+        Some(0x4567_89ab_cdef)
+    );
+    assert_eq!(gp100_pdi_from_fuses(0xbadf_1100, 0x0000_4567), None);
+    assert_eq!(gp100_pdi_from_fuses(0x89ab_cdef, u32::MAX), None);
+    assert_eq!(gp100_pdi_from_fuses(0x89ab_cdef, 0x0001_4567), None);
+    let info = |sub: &mut Gp100Subdevice| {
+        let mut params = std::vec![0u8; 564];
+        params[0..4].copy_from_slice(&2u32.to_le_bytes());
+        params[4..8].copy_from_slice(&0x23u32.to_le_bytes());
+        params[12..16].copy_from_slice(&0x24u32.to_le_bytes());
+        assert_eq!(sub.control(0x2080_0102, &mut params), status::OK.0);
+        params
+    };
+    let uuid = [
+        0x10, 0x32, 0x54, 0x76, 0x98, 0xba, 0xdc, 0xfe, 1, 2, 3, 4, 5, 6, 7, 8,
+    ];
+    let mut p100 = Gp100Subdevice::new();
+    p100.facts().uuid = uuid;
+    let before = info(&mut p100);
+    assert_eq!((word(&before, 8), word(&before, 16)), (0x7654_3210, 0xba98));
+    p100.facts().gp100_pdi = Some(0x4567_89ab_cdef);
+    let after = info(&mut p100);
+    assert_eq!((word(&after, 8), word(&after, 16)), (0x89ab_cdef, 0x4567));
+    p100.facts().gp100_pdi = None;
+    assert_eq!(info(&mut p100), before);
+    // The 12 GB P100 board, GV100, GP102 and GP104 keep their bytes even with a PDI in their
+    // facts.
+    for (boot0, pci) in [
+        (0x1300_00a1, 0x15f7_10de),
+        (0x1400_00a1, 0x1db5_10de),
+        (0x1320_00a1, 0x1b06_10de),
+        (0x1340_00a1, 0x1b80_10de),
+    ] {
+        let mut other = Gp100Subdevice::with_chip(boot0, pci);
+        other.facts().uuid = uuid;
+        let before = info(&mut other);
+        other.facts().gp100_pdi = Some(0x4567_89ab_cdef);
+        assert_eq!(info(&mut other), before, "boot0 {boot0:#x}");
+    }
+}
+
 #[test]
 fn nv50_p2p_alloc_and_free_matches_nv049876rm() {
     use crate::rmapi::client::UserWrites;
