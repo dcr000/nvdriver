@@ -123,6 +123,7 @@ void nv_rs_gpu_owner_set_aer_recovering(struct nv_rs_gpu_owner *owner, bool reco
 void nv_rs_runtime_park(struct nv_rs_pci *pci);
 int nv_rs_runtime_park_wait(struct nv_rs_pci *pci);
 void nv_rs_runtime_set_park_ms(struct nv_rs_pci *pci, unsigned int ms);
+void nv_rs_runtime_refuse_requests(struct nv_rs_pci *pci);
 void nv_rs_runtime_gr_reset_complete(struct nv_rs_pci *pci, int rc);
 int nv_rs_runtime_request_gr_reset(struct nv_rs_pci *pci);
 void nv_rs_runtime_hshub_get_args(struct nv_rs_pci *pci, u32 *out_cfg4);

@@ -53,6 +53,10 @@ struct nv_rs_gpu_owner {
     /* Park wake period in ms (0: 1000) and when the next full (1 s) wake is due. */
     unsigned int runtime_park_ms;
     unsigned long runtime_park_due;
+    /* The runtime thread answers GR reset and HSHUB requests with -EOPNOTSUPP without serving
+     * them: the submitters answer themselves and never wait for it
+     * (nv_rs_runtime_refuse_requests). */
+    bool runtime_refuse_requests;
     wait_queue_head_t runtime_wq;
     atomic_t runtime_starting;
     struct task_struct *runtime_task;
@@ -1082,6 +1086,21 @@ void nv_rs_runtime_set_park_ms(struct nv_rs_pci *pci, unsigned int ms)
     WRITE_ONCE(owner->runtime_park_ms, ms);
 }
 
+/* The runtime thread, before its first park: GR reset and HSHUB requests are answered
+ * -EOPNOTSUPP by their submitters from now on, without waking it. The barrier orders the flag
+ * before runtime_parked, which park_wait sets later; a submitter reads runtime_parked first
+ * (smp_rmb in the request functions), so one that sees the runtime parked sees the flag.
+ * Only the runtime thread itself calls it, and only before its first park. */
+void nv_rs_runtime_refuse_requests(struct nv_rs_pci *pci)
+{
+    struct nv_rs_gpu_owner *owner = find_runtime_owner(pci);
+
+    if (!owner || READ_ONCE(owner->runtime_task) != current || owner->runtime_parked)
+        return;
+    WRITE_ONCE(owner->runtime_refuse_requests, true);
+    smp_wmb();
+}
+
 void nv_rs_runtime_park(struct nv_rs_pci *pci)
 {
     int ev;
@@ -1213,6 +1232,9 @@ int nv_rs_runtime_request_hshub_update(struct nv_rs_pci *pci, u32 cfg0, u32 cfg1
     unsigned long left;
     if (!owner || !owner->runtime_parked || READ_ONCE(owner->runtime_stop_req))
         return -ENODEV;
+    smp_rmb();
+    if (READ_ONCE(owner->runtime_refuse_requests))
+        return -EOPNOTSUPP;
     reinit_completion(&owner->runtime_hshub_done);
     owner->runtime_hshub_cfg[0] = cfg0;
     owner->runtime_hshub_cfg[1] = cfg1;
@@ -1242,6 +1264,9 @@ int nv_rs_runtime_request_gr_reset(struct nv_rs_pci *pci)
     unsigned long left;
     if (!owner || !owner->runtime_parked || READ_ONCE(owner->runtime_stop_req))
         return -ENODEV;
+    smp_rmb();
+    if (READ_ONCE(owner->runtime_refuse_requests))
+        return -EOPNOTSUPP;
     reinit_completion(&owner->runtime_gr_reset_done);
     owner->runtime_gr_reset_rc = -EIO;
     WRITE_ONCE(owner->runtime_gr_reset_req, true);
@@ -1329,6 +1354,7 @@ int nv_rs_gpu_owner_runtime_start(struct nv_rs_gpu_owner *owner)
     owner->runtime_parked = false;
     owner->runtime_stop_req = false;
     owner->runtime_park_ms = 0;
+    owner->runtime_refuse_requests = false;
     WRITE_ONCE(owner->runtime_stopping, false);
     owner->runtime_gr_reset_req = false;
     owner->runtime_gr_reset_rc = 0;
