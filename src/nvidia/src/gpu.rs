@@ -82,6 +82,7 @@ pub mod gp100_fallback;
 pub mod gp100_gating;
 pub mod gp100_guard;
 pub mod gp100_halt;
+pub mod gp100_held_low;
 pub mod gp100_idle;
 pub mod gp100_inforom;
 pub mod gp100_ladder;

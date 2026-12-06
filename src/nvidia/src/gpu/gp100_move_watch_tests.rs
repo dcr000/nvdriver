@@ -556,3 +556,14 @@ fn only_the_watch_runs_while_a_move_is_watched() {
         }
     );
 }
+
+#[test]
+fn a_move_up_held_low_holds_the_rung_without_the_way_back() {
+    let up = leg(45, 46);
+    assert_eq!(
+        after_leg(up, LegEnd::HeldLow),
+        after(Some(46), HELD_LOW_CODE, Then::HeldLow)
+    );
+    // Never the way back, never the failure path, never `ArrivedUp` (the count stays).
+    assert_ne!(after_leg(up, LegEnd::HeldLow).then, Then::ArrivedUp);
+}

@@ -257,3 +257,64 @@ fn a_new_cap_starts_the_window_again() {
     assert!(run(&mut governor, 30, higher).is_empty());
     assert_eq!(governor.ceiling(), None);
 }
+
+/// A card that follows the governor's ceiling, one move taking `MOVE_S` seconds (not settled
+/// meanwhile), with a power per rung. Returns the seconds at which the governor stepped up.
+fn follow(power: &dyn Fn(usize) -> u32, start: usize, seconds: u32) -> (usize, Vec<u32>) {
+    const MOVE_S: u32 = 3;
+    let mut governor = Governor::NEW;
+    let (mut held, mut moving, mut ups) = (start, 0u32, Vec::new());
+    for second in 0..seconds {
+        let settled = moving == 0;
+        moving = moving.saturating_sub(1);
+        let decision = governor.tick(Input {
+            settled,
+            ..input(power(held), held)
+        });
+        if matches!(decision, Decision::Up { .. } | Decision::Released { .. }) {
+            ups.push(second);
+        }
+        let want = governor.apply(TOP);
+        if settled && want != held {
+            held = want;
+            moving = MOVE_S;
+        }
+    }
+    (held, ups)
+}
+
+/// Report 52 under a 150 W cap: a rung held low (`gp100_held_low`) draws what the rung below
+/// draws (card 0a: 0x2d 1252 MHz and 0x2e held at 1252 MHz, both about 141.8 W). Inside the
+/// margin the governor stays at the held-low rung for good: no flapping between the two.
+#[test]
+fn a_held_low_rung_inside_the_margin_stays() {
+    let (low, held_low) = (TOP - 5, TOP - 4);
+    let power = |rung: usize| match rung {
+        r if r <= low => 141_800,
+        r if r == held_low => 141_800,
+        r if r == held_low + 1 => 152_000,
+        _ => 160_000,
+    };
+    let (held, ups) = follow(&power, TOP, 1800);
+    assert_eq!(held, held_low);
+    assert!(ups.is_empty(), "{ups:?}");
+}
+
+/// The same rung below the margin: the governor tries the rung above (higher rails, a normal
+/// move) and comes back when it is over, at most once per `UP_HOLD_BACK_S`: bounded, as for
+/// any two rungs that straddle the cap.
+#[test]
+fn a_held_low_rung_below_the_margin_retries_the_rung_above_slowly() {
+    let held_low = TOP - 4;
+    let power = |rung: usize| match rung {
+        r if r <= held_low => 138_000,
+        r if r == held_low + 1 => 152_000,
+        _ => 160_000,
+    };
+    let (held, ups) = follow(&power, TOP, 1800);
+    assert!(held == held_low || held == held_low + 1);
+    assert!(ups.len() >= 2);
+    for pair in ups.windows(2) {
+        assert!(pair[1] - pair[0] >= UP_HOLD_BACK_S, "{ups:?}");
+    }
+}

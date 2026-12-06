@@ -40,6 +40,7 @@ use nv_rs_core::gpu::{
     gp100_idle::{self, Change, IdleWatch},
     gp100_guard::{self, Breach, Window},
     gp100_halt,
+    gp100_held_low as held_low,
     gp100_ladder::{
         self as ladder, AfterStage2, Ctrl, CtrlRefused, HoldEnd, HoldSamples, Hub, HubRefused, Left,
         Outcome, Perf, Plan, PlanTop, Rung,
@@ -551,12 +552,12 @@ pub(crate) mod note {
     pub const LIMIT_MOVE: u32 = 0x4c47_03d6;
     /// After that move, 4 values: the rung moved to, the outcome (`gp100_ladder::Outcome` as
     /// 0 arrived, 1 not arrived, 2 rails, 3 not sent; 4 an error or a guard trip during the
-    /// move), the ms the move took (under the node lock), the rung the card is at. Not arrived
-    /// or rails on a move up, not arrived on a move down: `LIMIT_BACK` follows. Rails on a
-    /// move down:
+    /// move; 5 a move up taken as arrived, held low, after `RUNG_HELD_LOW`), the ms the move
+    /// took (under the node lock), the rung the card is at. Not arrived or rails on a move
+    /// up, not arrived on a move down: `LIMIT_BACK` follows. Rails on a move down:
     /// `HOLD_END` (reason 4) follows, the plan walked down to rung 0 and stopped holding. Not
     /// sent: the card stays at the rung it held, and the same rung is not tried again until
-    /// the limit changes.
+    /// the limit changes or `LIMIT_EXPIRED` (600 s).
     pub const LIMIT_DONE: u32 = 0x4c47_03d7;
     /// The limit asks for a move that is not made now, 3 values, noted once per reason and
     /// rung: the reason (1 controllers on, 2 the transport not ready or failed, 3 no request
@@ -567,7 +568,7 @@ pub(crate) mod note {
     /// voltage first after a move down), 4 values: the rung that failed, the outcome of the
     /// move back (as `LIMIT_DONE`), the ms since the failed move started, the rung the card is
     /// at. Outcome 0: that rung is held, and the failed rung is not tried again until the
-    /// limit changes. Any other: `HOLD_END` (reason 4) follows.
+    /// limit changes or `LIMIT_EXPIRED` (600 s). Any other: `HOLD_END` (reason 4) follows.
     pub const LIMIT_BACK: u32 = 0x4c47_03d9;
     /// Idle clocks (`gp100_pmu_idle_s`): no engine worked for the idle time, the target is
     /// rung 0 now (`LIMIT_MOVE` and `LIMIT_DONE` follow at once, in the same tick), 4 values:
@@ -596,6 +597,22 @@ pub(crate) mod note {
     /// `gp100_move_watch::GAP_MAX_MS` between two samples (the node lock was busy), the
     /// longest gap in ms. Nothing else changes.
     pub const RUNG_WATCH: u32 = 0x4c47_03de;
+    /// A limit move up taken as arrived although its clock stayed just under the rung
+    /// (`gp100_held_low`: the two rungs have the same rails, every request and sample
+    /// answered 0, the watch ran its full time, every sample steady between the origin's clock
+    /// less 0.2 % and the target's clock less 0.2 %), right after `RUNG_WATCH` and the
+    /// `POINT_RAILS` that read both rails at their targets, 6 values: the rung, the origin
+    /// rung's GPC clock, the rung's GPC clock (kHz), the lowest and highest sample (kHz), the
+    /// samples. `LIMIT_DONE` follows with outcome 5: the card holds the rung, no way back, no
+    /// lowered ceiling, the failed-moves-up count unchanged.
+    pub const RUNG_HELD_LOW: u32 = 0x4c47_0458;
+    /// `gp100_app_clock::COOLDOWN_MS` (600 s) after a failure, before the next limit move is
+    /// worked out, 3 values: the kind (1 the ceiling `LIMIT_CEILING` lowered is lifted; 2 the
+    /// rung `LIMIT_BACK` outcome 0 or `LIMIT_DONE` outcome 3 blocked may be tried again), the
+    /// rung (1: the ceiling that was in force; 2: the rung no longer blocked), then the failed
+    /// moves up in a row, which the lift keeps (`MAX_UP_FAILURES` in a row stop the moves up
+    /// for good; a stop never expires).
+    pub const LIMIT_EXPIRED: u32 = 0x4c47_0459;
 }
 
 /// The halt dump as notes (`note::HALT_*`). Process context.
@@ -1180,7 +1197,8 @@ pub(crate) struct Rtos {
     /// the highest a limit move may go.
     plan_rung: u32,
     /// The rung a limit move last refused unsent, or that failed on the way up and was left
-    /// again (`gp100_app_clock::Blocked`): not tried again until the limit changes.
+    /// again (`gp100_app_clock::Blocked`): not tried again until the limit changes or
+    /// `gp100_app_clock::COOLDOWN_MS` passed (`expire_limits`).
     limit_blocked: Option<gp100_app_clock::Blocked>,
     /// The last `LIMIT_SKIPPED` noted (reason << 16 | rung; 0: none).
     limit_skipped: u32,
@@ -1194,7 +1212,8 @@ pub(crate) struct Rtos {
     /// `IDLE_OFF` noted.
     idle_off_noted: bool,
     /// Failed limit moves up in this hold: the lowered ceiling and the count
-    /// (`gp100_app_clock::UpFailures`), until the application clock limit changes.
+    /// (`gp100_app_clock::UpFailures`), until the application clock limit changes (the
+    /// ceiling also lifts after `gp100_app_clock::COOLDOWN_MS`).
     up_failures: gp100_app_clock::UpFailures,
     /// The move in its arrival watch (`move_begin` to `move_end`; one at a time per card).
     pending: Pending,
@@ -1379,6 +1398,7 @@ impl RtosStorage {
             (&raw mut (*rtos).pending.order).write(point::Order::VoltageFirst);
             (&raw mut (*rtos).pending.rung).write(0);
             (&raw mut (*rtos).pending.watch).write(move_watch::Watch::new(0, 0));
+            (&raw mut (*rtos).pending.low).write(held_low::Low::NONE);
             (&raw mut (*rtos).watch_buffer).write(core::ptr::null_mut());
             (&raw mut (*rtos).watch_leg).write(LimitLeg {
                 leg: Leg::Limit,
@@ -3332,7 +3352,7 @@ impl Rtos {
                     from = Some(to);
                     reached = Some(to);
                 }
-                Moved::Sent(point, _) => {
+                Moved::Sent(point, _) | Moved::HeldLow(point) => {
                     // Not arrived or not at its targets: back down from this rung.
                     at = point;
                     from = Some(to);
@@ -3377,7 +3397,7 @@ impl Rtos {
                         self.pmgr_load(aperture, transport, buffer)?;
                     }
                 }
-                Moved::Sent(point, _) => {
+                Moved::Sent(point, _) | Moved::HeldLow(point) => {
                     self.note_stage(0, Some(to), Left::NotLeft, false);
                     return Ok((Some(to), reached, point, false));
                 }
@@ -3533,6 +3553,9 @@ impl Rtos {
         self.pending.order = order;
         self.pending.rung = to;
         self.pending.watch = move_watch::Watch::new(target.clocks[0], now_ms());
+        let limit = matches!(check, MoveCheck::Limit { .. });
+        let up = from.is_some_and(|from| to > from);
+        self.pending.low = held_low::Low::begin(limit, up, at, &target);
         Ok(match self.move_sample(aperture, transport, buffer, summary)? {
             Step::Wait => Begun::Watch,
             step => {
@@ -3556,9 +3579,11 @@ impl Rtos {
         let bytes = point::sample_request(domain, buffer).unwrap_or(0);
         let request = &mut buffer[..bytes];
         if self.point_send(aperture, transport, request, 154, false, summary)? != 0 {
+            self.pending.low.span.refused = true;
             return Ok(Step::NotArrived);
         }
         let khz = point::sample_khz(&buffer[..bytes], domain);
+        self.pending.low.span.feed(khz);
         Ok(self.pending.watch.feed(now_ms(), khz))
     }
 
@@ -3586,7 +3611,7 @@ impl Rtos {
         }
         let (target, order) = (self.pending.target, self.pending.order);
         if !arrived {
-            return Ok(Moved::Sent(target, Outcome::NotArrived));
+            return self.missed_move(aperture, transport, buffer, summary);
         }
         let parts = clock_part(order) + 1..3;
         let sent = self
@@ -3599,6 +3624,41 @@ impl Rtos {
         } else {
             Moved::Sent(target, Outcome::Rails)
         })
+    }
+
+    /// A move whose clock did not arrive (`move_end`): a limit move up between two rungs with
+    /// the same rails whose samples pass `gp100_held_low::held_low` reads both rails back
+    /// (`point_rails`, read only) and, when all four read the targets, ends held low
+    /// (`RUNG_HELD_LOW`); everything else stays not arrived, as before.
+    #[inline(never)]
+    fn missed_move(
+        &mut self,
+        aperture: &mut Aperture<'_>,
+        transport: &mut pmu_fbq::Transport,
+        buffer: &mut [u8; gp100_replay::MAX_REQUEST],
+        summary: &mut Summary,
+    ) -> Result<Moved, i32> {
+        let target = self.pending.target;
+        if !self.pending.low.holds(target.clocks[0]) {
+            return Ok(Moved::Sent(target, Outcome::NotArrived));
+        }
+        let want = [target.rails[0].target_uv, target.rails[1].target_uv];
+        if !self.point_rails(aperture, transport, buffer, want, summary)? {
+            return Ok(Moved::Sent(target, Outcome::NotArrived));
+        }
+        let low = &self.pending.low;
+        let values = [
+            self.pending.rung as u32,
+            low.origin_clock,
+            target.clocks[0],
+            low.span.min,
+            low.span.max,
+            low.span.samples,
+        ];
+        for value in values {
+            note(self.pci, note::RUNG_HELD_LOW, value);
+        }
+        Ok(Moved::HeldLow(target))
     }
 
     /// Rung by rung from `rung` (the card at `at`) down to rung 0, clocks first. A move that
@@ -3632,7 +3692,9 @@ impl Rtos {
             )?;
             match moved {
                 Moved::Arrived(point) => (rung, at) = (to, point),
-                Moved::Sent(point, _) => (rung, at, clean) = (to, point, false),
+                Moved::Sent(point, _) | Moved::HeldLow(point) => {
+                    (rung, at, clean) = (to, point, false)
+                }
                 Moved::NotSent => {
                     clean = false;
                     break;
@@ -3678,7 +3740,7 @@ impl Rtos {
         )?;
         let (after, clean) = match moved {
             Moved::Arrived(_) => (0, true),
-            Moved::Sent(..) => (0, false),
+            Moved::Sent(..) | Moved::HeldLow(_) => (0, false),
             Moved::NotSent => (rung, false),
         };
         self.rung = after as u32;
@@ -3957,7 +4019,7 @@ impl Rtos {
     /// 2 the lowered ceiling, 3 the moves up stopped), in MHz as nvidia-smi shows them.
     #[inline(never)]
     fn lower_ceiling(&mut self, plan: &Plan, held: usize, failed: usize) {
-        let after = self.up_failures.failed_up(plan, held, failed);
+        let after = self.up_failures.failed_up(plan, held, failed, now_ms());
         let lowered = self.up_failures.ceiling(self.plan_rung as usize);
         let count = match after {
             gp100_app_clock::AfterUpFailure::Stopped => self.up_failures.failures(),
@@ -3979,6 +4041,25 @@ impl Rtos {
                 gp100_app_clock::AfterUpFailure::Stopped => {
                     nv_rs_gp100_limit_log(self.pci, 3, asked, now, count);
                 }
+            }
+        }
+    }
+
+    /// `gp100_app_clock::COOLDOWN_MS` after a failure: the lowered ceiling lifts
+    /// (`UpFailures::expire`) and the blocked rung is tried again (`Blocked::expired`), each
+    /// noted once (`LIMIT_EXPIRED`).
+    #[inline(never)]
+    fn expire_limits(&mut self) {
+        let now = now_ms();
+        if let Some(lifted) = self.up_failures.expire(now) {
+            for value in [1, lifted as u32, self.up_failures.failures()] {
+                note(self.pci, note::LIMIT_EXPIRED, value);
+            }
+        }
+        if let Some(blocked) = self.limit_blocked.filter(|blocked| blocked.expired(now)) {
+            self.limit_blocked = None;
+            for value in [2, blocked.rung as u32, self.up_failures.failures()] {
+                note(self.pci, note::LIMIT_EXPIRED, value);
             }
         }
     }
@@ -4169,6 +4250,7 @@ impl Rtos {
         // `MAX_UP_FAILURES` nothing moves up, and idle does not drop the card either (it could
         // not come back).
         self.up_failures.follow(self.clock_limit);
+        self.expire_limits();
         let stopped = self.up_failures.stopped();
         // The lower of the application clock limit and, while idle, rung 0's clock.
         let idle = self.idle_watch.idle() && !stopped;
@@ -4309,6 +4391,7 @@ impl Rtos {
         let blocked = gp100_app_clock::Blocked {
             rung: to,
             limit: leg.limit,
+            at_ms: now_ms(),
         };
         match then {
             Then::ArrivedUp => self.up_failures.arrived_up(),
@@ -4321,7 +4404,7 @@ impl Rtos {
                     self.failed_down(plan, from, to, leg.idle);
                 }
             }
-            Then::Hold | Then::Back | Then::Release | Then::Tripped => {}
+            Then::Hold | Then::HeldLow | Then::Back | Then::Release | Then::Tripped => {}
         }
         let code_note = match leg.leg {
             Leg::Limit => note::LIMIT_DONE,
@@ -5046,6 +5129,8 @@ struct Pending {
     order: point::Order,
     rung: usize,
     watch: move_watch::Watch,
+    /// The held-low candidate and every sample of the watch (`gp100_held_low`).
+    low: held_low::Low,
 }
 
 /// The first part of a move (`Rtos::move_begin`): over (refused, a request not answering 0,
@@ -5064,6 +5149,10 @@ enum Moved {
     Sent(point::Point, Outcome),
     /// Refused by the hard limits, or the sanity check did not answer 0: nothing set.
     NotSent,
+    /// A limit move up whose clock stayed steady just under the rung, every request answered
+    /// 0, both rails read back their targets: taken as arrived, held low (`gp100_held_low`).
+    /// Only a limit move (`MoveCheck::Limit`) ends so; every other caller treats it as `Sent`.
+    HeldLow(point::Point),
 }
 
 impl Moved {
@@ -5073,6 +5162,7 @@ impl Moved {
             Self::Arrived(point) => (point, Outcome::Arrived),
             Self::Sent(point, outcome) => (point, outcome),
             Self::NotSent => (at, Outcome::NotSent),
+            Self::HeldLow(point) => (point, Outcome::NotArrived),
         }
     }
 }
@@ -5129,6 +5219,7 @@ fn leg_end(moved: Moved) -> (LegEnd, Option<point::Point>) {
         Moved::Arrived(point) => (LegEnd::Arrived, Some(point)),
         Moved::Sent(point, outcome) => (LegEnd::Sent(outcome), Some(point)),
         Moved::NotSent => (LegEnd::NotSent, None),
+        Moved::HeldLow(point) => (LegEnd::HeldLow, Some(point)),
     }
 }
 

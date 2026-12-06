@@ -201,6 +201,9 @@ impl LimitLeg {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LegEnd {
     Arrived,
+    /// A limit move up whose clock stayed just under the rung, taken as arrived
+    /// (`gp100_held_low`).
+    HeldLow,
     Sent(Outcome),
     NotSent,
     /// A request, a register read or the guard failed; `tripped`: the guard latched.
@@ -216,6 +219,9 @@ pub enum Then {
     Hold,
     /// The move up arrived: `UpFailures::arrived_up`, the rung held.
     ArrivedUp,
+    /// The move up was taken as arrived, held low (`gp100_held_low`): the rung held, no way
+    /// back, no lowered ceiling, and the failed-moves-up count kept as it was.
+    HeldLow,
     /// Nothing was set: the rung asked for is blocked until the limit changes.
     Block,
     /// One checked move back (`LimitLeg::back`).
@@ -239,7 +245,8 @@ pub struct AfterLeg {
 }
 
 /// `AfterLeg` of `leg` that ended in `end`, as `Rtos::follow_limit` decided in one tick:
-/// - limit move: arrived 0 (held); sent and not arrived 1, rails 2: the way back when
+/// - limit move: arrived 0 (held); held low 5 (held, `gp100_held_low`); sent and not
+///   arrived 1, rails 2: the way back when
 ///   `after_limit_move` says so, the failure path otherwise, the card taken as at `to`
 ///   either way; refused unsent 3 (blocked); an error 4 (the rung unchanged; the failure
 ///   path unless the guard latched);
@@ -257,6 +264,11 @@ pub const fn after_leg(leg: LimitLeg, end: LegEnd) -> AfterLeg {
                 } else {
                     Then::Hold
                 },
+            },
+            LegEnd::HeldLow => AfterLeg {
+                rung: Some(to),
+                code: HELD_LOW_CODE,
+                then: Then::HeldLow,
             },
             LegEnd::Sent(outcome) => {
                 let code = if matches!(outcome, Outcome::Rails) {
@@ -283,7 +295,8 @@ pub const fn after_leg(leg: LimitLeg, end: LegEnd) -> AfterLeg {
         },
         Leg::Back => {
             let outcome = match end {
-                LegEnd::Arrived => Outcome::Arrived,
+                // Not reached: the way back is a move down, never held low.
+                LegEnd::Arrived | LegEnd::HeldLow => Outcome::Arrived,
                 LegEnd::Sent(outcome) => outcome,
                 LegEnd::NotSent => Outcome::NotSent,
                 LegEnd::Error { tripped } => return failed_leg(tripped),
@@ -304,6 +317,9 @@ pub const fn after_leg(leg: LimitLeg, end: LegEnd) -> AfterLeg {
         }
     }
 }
+
+/// `LIMIT_DONE`'s outcome for a move up taken as arrived, held low (`gp100_held_low`).
+pub const HELD_LOW_CODE: u32 = 5;
 
 /// A leg that ended in an error: code 4, the rung unchanged.
 const fn failed_leg(tripped: bool) -> AfterLeg {

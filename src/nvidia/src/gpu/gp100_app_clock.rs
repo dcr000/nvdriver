@@ -357,17 +357,32 @@ pub const fn rung_after_failed_back(before: usize, failed: usize, back: Outcome)
     }
 }
 
+/// How long a lowered ceiling (`UpFailures`) and a blocked rung (`Blocked`) last (ms): then
+/// the rung is tried again. A failure that depends on temperature or load (report 52: card 0a,
+/// hot, did not keep 1265 MHz at 762.5 mV) should not cost the rung for the whole session; 10
+/// minutes is long next to a load's warm-up and the governor's own steps (`UP_HOLD_BACK_S`
+/// 120 s), so a rung that keeps failing is tried at most six times an hour, and
+/// `MAX_UP_FAILURES` in a row still stop the moves up for good.
+pub const COOLDOWN_MS: u64 = 600_000;
+
 /// A rung the limit asked for that is not tried again while the application clock limit is
-/// the one in force when it failed or was refused.
+/// the one in force when it failed or was refused, for `COOLDOWN_MS`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Blocked {
     /// The rung that failed or was refused.
     pub rung: usize,
     /// The application clock limit then (kHz of the doubled clock; None: none).
     pub limit: Option<u32>,
+    /// When it failed or was refused (ms on the monotonic clock).
+    pub at_ms: u64,
 }
 
 impl Blocked {
+    /// `COOLDOWN_MS` passed since it was blocked: the rung may be tried again.
+    pub fn expired(self, now_ms: u64) -> bool {
+        now_ms.saturating_sub(self.at_ms) >= COOLDOWN_MS
+    }
+
     /// Still in force with this application clock limit (any other limit lifts it).
     pub fn holds(self, limit: Option<u32>) -> bool {
         self.limit == limit
@@ -405,7 +420,9 @@ pub enum AfterUpFailure {
 
 /// The failed moves up of one hold: a lowered ceiling for the limit moves, and a count. Both
 /// last until the application clock limit changes to a different value (`follow`; the same
-/// value sent again, idle and wake keep them).
+/// value sent again, idle and wake keep them); the ceiling also lifts `COOLDOWN_MS` after it
+/// was last lowered (`expire`), the count does not: `MAX_UP_FAILURES` failed moves up with no
+/// move up arriving between them stop the moves up until the limit changes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct UpFailures {
     /// The application clock limit when they started.
@@ -416,6 +433,8 @@ pub struct UpFailures {
     failed: u32,
     /// The ceiling went below the floor rung (`floor_rung`): no move up either.
     floored: bool,
+    /// When the ceiling was last lowered (ms on the monotonic clock).
+    lowered_ms: u64,
 }
 
 impl UpFailures {
@@ -424,6 +443,7 @@ impl UpFailures {
         ceiling: usize::MAX,
         failed: 0,
         floored: false,
+        lowered_ms: 0,
     };
 
     /// Lifts everything when the application clock limit is not the one they started under.
@@ -454,10 +474,31 @@ impl UpFailures {
         self.failed = 0;
     }
 
-    /// A move up from `held` to `failed` did not arrive and the way back to `held` did. A
-    /// ceiling below the floor rung (`floor_rung`) stops the moves up too.
-    pub fn failed_up(&mut self, plan: &Plan, held: usize, failed: usize) -> AfterUpFailure {
+    /// `COOLDOWN_MS` after the ceiling was last lowered, it lifts (the count stays): returns
+    /// the ceiling that was lifted. Never once the moves up are stopped (`stopped`).
+    pub fn expire(&mut self, now_ms: u64) -> Option<usize> {
+        if self.ceiling == usize::MAX || self.stopped() {
+            return None;
+        }
+        if now_ms.saturating_sub(self.lowered_ms) < COOLDOWN_MS {
+            return None;
+        }
+        let lifted = self.ceiling;
+        self.ceiling = usize::MAX;
+        Some(lifted)
+    }
+
+    /// A move up from `held` to `failed` did not arrive and the way back to `held` did, at
+    /// `now_ms`. A ceiling below the floor rung (`floor_rung`) stops the moves up too.
+    pub fn failed_up(
+        &mut self,
+        plan: &Plan,
+        held: usize,
+        failed: usize,
+        now_ms: u64,
+    ) -> AfterUpFailure {
         self.failed = self.failed.saturating_add(1);
+        self.lowered_ms = now_ms;
         self.ceiling = self.ceiling.min(lowered_ceiling(plan, held, failed));
         if self.ceiling < floor_rung(plan.rungs) {
             self.floored = true;
