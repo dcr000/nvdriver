@@ -411,6 +411,14 @@ impl Guard {
         }
     }
 
+    /// True while the pace may be slow: the parameter on and the card at its verified idle
+    /// point, no `fast_now` since. Hold sampling asks before it sends anything
+    /// (`Rtos::hold_sample`). Process context.
+    pub(crate) fn idle_pace(&self) -> bool {
+        let data = unsafe { self.data.as_ref() };
+        data.idle_ms != 0 && data.at_idle.load(Ordering::SeqCst)
+    }
+
     /// The request that `fast_now` allowed has finished (sent or not). The pace stays fast
     /// until the next `idle_point`. Process context.
     pub(crate) fn request_done(&self) {

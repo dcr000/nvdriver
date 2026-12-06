@@ -4663,6 +4663,14 @@ impl Rtos {
         if self.sample_parameter == 0 || self.transport.is_null() || !self.samples.due(now) {
             return;
         }
+        // A sample is three kinds of PMU request, and every request but the PMGR status read
+        // puts the guard's pace back at 1 ms until the next idle arrival (`pace_fast`). So at
+        // the verified idle point with `gp100_pmu_guard_idle_ms` on nothing is sampled (the
+        // sample stays due): otherwise the first sample, 2 s at most after the arrival, would
+        // end the slow pace for the whole idle time.
+        if self.guard.as_ref().is_some_and(Guard::idle_pace) {
+            return;
+        }
         let transport = unsafe { &mut *self.transport };
         if !transport.is_ready() || transport.has_failed() {
             self.samples.stopped = true;

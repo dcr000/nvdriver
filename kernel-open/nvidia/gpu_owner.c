@@ -206,7 +206,7 @@ MODULE_PARM_DESC(gp100_pmu_guard_test_rail, "With gp100_pmu_guard_test, which re
 unsigned int nv_rs_gp100_pmu_guard_test_rail(void) { return gp100_pmu_guard_test_rail; }
 static unsigned int gp100_pmu_guard_idle_ms;
 module_param(gp100_pmu_guard_idle_ms, uint, 0400);
-MODULE_PARM_DESC(gp100_pmu_guard_idle_ms, "With gp100_pmu_idle_s only, the voltage guard's period (ms) while the card sits at the plan's idle point after a verified idle move, with no request that can move a clock or a rail in flight, the guard clean and no trip test pending; the guard goes back to 1 ms and completes a pass at 1 ms before any such request is sent (or the request is not sent); 0 = off, the guard always runs every 1 ms; 2 to 100, anything else is off (default: 0)");
+MODULE_PARM_DESC(gp100_pmu_guard_idle_ms, "With gp100_pmu_idle_s only, the voltage guard's period (ms) while the card sits at the plan's idle point after a verified idle move, with no request that can move a clock or a rail in flight, the guard clean and no trip test pending; the guard goes back to 1 ms and completes a pass at 1 ms before any such request is sent (or the request is not sent); hold sampling (gp100_pmu_sample) pauses while the guard is slow; 0 = off, the guard always runs every 1 ms; 2 to 100, anything else is off (default: 0)");
 unsigned int nv_rs_gp100_pmu_guard_idle_ms(void)
 {
     if (gp100_pmu_guard_idle_ms != 0 && (gp100_pmu_guard_idle_ms < 2 || gp100_pmu_guard_idle_ms > 100)) {
