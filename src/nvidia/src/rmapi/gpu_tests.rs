@@ -8622,6 +8622,23 @@ fn tesla_p40_name_strings_match_stock() {
     assert_eq!(&short[..6], b"GP10x\0");
 }
 
+/// `0x20800111` on the Tesla P100 PCIe 16 GB (10de:15f8): stock 580.178.04 answers "GP100GL-A"
+/// [O]. Another GP100 device id keeps "GP100"; GV100 keeps "GV100GL-A".
+#[test]
+fn gp100_pcie_16gb_short_name_matches_stock() {
+    let short = |boot0: u32, pci: u32| {
+        let mut params = [0xaau8; 64];
+        let facts = GpuFacts::new(boot0, pci, 0x118f_10de, 0xa1);
+        assert_eq!(gpu_short_name_string(&facts, &mut params), status::OK);
+        let end = params.iter().position(|&b| b == 0).unwrap();
+        assert!(params[end..].iter().all(|&b| b == 0));
+        String::from_utf8(params[..end].to_vec()).unwrap()
+    };
+    assert_eq!(short(0x1300_00a1, 0x15f8_10de), "GP100GL-A");
+    assert_eq!(short(0x1300_00a1, 0x15f7_10de), "GP100");
+    assert_eq!(short(0x1400_00a1, 0x1db5_10de), "GV100GL-A");
+}
+
 /// Product-table name resolution covers Ada (RTX 4070 Ti SUPER 0x2705, #533),
 /// CMP unlock SKUs (CMP 100-210 0x1df4, #399), subsystem-specific SKUs,
 /// UTF-16LE output (`flags == 1`), and architecture fallback for unlisted IDs.
