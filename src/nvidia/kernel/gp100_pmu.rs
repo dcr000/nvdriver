@@ -600,8 +600,8 @@ pub(crate) mod note {
     /// A limit move up taken as arrived although its clock stayed just under the rung
     /// (`gp100_held_low`: the two rungs have the same rails, every request and sample
     /// answered 0, the watch ran its full time, every sample steady between the origin's clock
-    /// less 0.2 % and the target's clock less 0.2 %), right after `RUNG_WATCH` and the
-    /// `POINT_RAILS` that read both rails at their targets, 6 values: the rung, the origin
+    /// less 0.2 % and the target's clock less 0.2 %), right after `RUNG_WATCH`, `MOVE_MISSED`
+    /// and the `POINT_RAILS` that read both rails at their targets, 6 values: the rung, the origin
     /// rung's GPC clock, the rung's GPC clock (kHz), the lowest and highest sample (kHz), the
     /// samples. `LIMIT_DONE` follows with outcome 5: the card holds the rung, no way back, no
     /// lowered ceiling, the failed-moves-up count unchanged.
@@ -621,6 +621,21 @@ pub(crate) mod note {
     /// move then goes on as an arrival (its voltage request, `POINT_RAILS`). `RUNG_ARRIVAL`'s
     /// ms is then the watch's end.
     pub const RUNG_GAPS: u32 = 0x4c47_045a;
+    /// A move whose clock did not arrive, right after `RUNG_WATCH` and before anything else
+    /// (the way back, `LIMIT_DONE`), 3 values: the rung, the GPU temperature (°C, the sensor
+    /// nvidia-smi shows, BAR0 0x20400; u32::MAX: no reading), then 1 when both rails are read
+    /// back next (`POINT_RAILS`, read only: firmware rail 0 and 1, host VID and PWM, then the
+    /// two values expected, which are the move's targets when the voltage went first and the
+    /// origin rung's when the clocks went first), 0 when not (a sample request was refused or
+    /// the transport failed). `RUNG_HELD_LOW` may follow.
+    pub const MOVE_MISSED: u32 = 0x4c47_045b;
+    /// Hold sampling (`gp100_pmu_sample`), at every change of a sample into or out of more
+    /// than 0.2 % under the held clock (`HoldSamples::low_edge`; the first `MAX_LOW_EDGES` =
+    /// 64 changes of the hold; `SAMPLE_LOW` still notes the first low sample as before), 6
+    /// values: 1 into low or 0 out of it, ms into the hold, the counter (kHz), the held clock
+    /// (kHz), the GPU temperature (°C as in `MOVE_MISSED`; u32::MAX: no reading), the change's
+    /// number in the hold.
+    pub const SAMPLE_EDGE: u32 = 0x4c47_045c;
 }
 
 /// The halt dump as notes (`note::HALT_*`). Process context.
@@ -3638,10 +3653,13 @@ impl Rtos {
         })
     }
 
-    /// A move whose clock did not arrive (`move_end`): a limit move up between two rungs with
-    /// the same rails whose samples pass `gp100_held_low::held_low` reads both rails back
-    /// (`point_rails`, read only) and, when all four read the targets, ends held low
-    /// (`RUNG_HELD_LOW`); everything else stays not arrived, as before.
+    /// A move whose clock did not arrive (`move_end`): `MOVE_MISSED` with the GPU temperature,
+    /// then both rails read back (`point_rails`, read only) against what they should be (the
+    /// targets when the voltage went first, the origin rung's when the clocks went first and
+    /// the voltage request stayed unsent), unless a sample request was refused or the
+    /// transport failed. A limit move up between two rungs with the same rails whose samples
+    /// pass `gp100_held_low::held_low` and whose four rail readings are the targets ends held
+    /// low (`RUNG_HELD_LOW`); everything else stays not arrived, as before.
     #[inline(never)]
     fn missed_move(
         &mut self,
@@ -3651,11 +3669,23 @@ impl Rtos {
         summary: &mut Summary,
     ) -> Result<Moved, i32> {
         let target = self.pending.target;
-        if !self.pending.low.holds(target.clocks[0]) {
+        let read =
+            !self.pending.low.span.refused && transport.is_ready() && !transport.has_failed();
+        let temperature = gpu_temperature(aperture.guard);
+        for value in [self.pending.rung as u32, temperature, u32::from(read)] {
+            note(self.pci, note::MOVE_MISSED, value);
+        }
+        if !read {
             return Ok(Moved::Sent(target, Outcome::NotArrived));
         }
-        let want = [target.rails[0].target_uv, target.rails[1].target_uv];
-        if !self.point_rails(aperture, transport, buffer, want, summary)? {
+        let voltage_sent = matches!(self.pending.order, point::Order::VoltageFirst);
+        let want = if voltage_sent {
+            [target.rails[0].target_uv, target.rails[1].target_uv]
+        } else {
+            self.pending.low.origin_rails
+        };
+        let rails = self.point_rails(aperture, transport, buffer, want, summary)?;
+        if !(rails && voltage_sent && self.pending.low.holds(target.clocks[0])) {
             return Ok(Moved::Sent(target, Outcome::NotArrived));
         }
         let low = &self.pending.low;
@@ -4813,6 +4843,7 @@ impl Rtos {
             return Ok(false);
         }
         let low = self.samples.clock(held_khz, khz, now);
+        let edge = self.samples.low_edge(held_khz, khz);
         // The other three counters, information only: a failed read is counted, never an
         // error, and does not end the sample (a guard trip inside the request still does).
         for slot in self.samples.other_domains() {
@@ -4854,6 +4885,13 @@ impl Rtos {
         if low {
             for value in [now, khz, held_khz, firmware[0], firmware[1]] {
                 note(self.pci, note::SAMPLE_LOW, value);
+            }
+        }
+        if let Some(into) = edge {
+            let temperature = gpu_temperature(aperture.guard);
+            let values = [u32::from(into), now, khz, held_khz, temperature, self.samples.edges];
+            for value in values {
+                note(self.pci, note::SAMPLE_EDGE, value);
             }
         }
         Ok(complete)
@@ -5233,6 +5271,17 @@ fn leg_end(moved: Moved) -> (LegEnd, Option<point::Point>) {
         Moved::NotSent => (LegEnd::NotSent, None),
         Moved::HeldLow(point) => (LegEnd::HeldLow, Some(point)),
     }
+}
+
+/// The GPU temperature (°C) from the thermal sensor nvidia-smi and hwmon show (BAR0
+/// `0x20400`, `hwmon_telemetry::sensor_celsius`), read only; u32::MAX when the read failed or
+/// the value is not a temperature.
+fn gpu_temperature(guard: &mut LockedGpuRegisters) -> u32 {
+    guard
+        .read(nv_rs_core::gpu::gp100_thermal::SENSOR)
+        .ok()
+        .and_then(nv_rs_core::gpu::hwmon_telemetry::sensor_celsius)
+        .unwrap_or(u32::MAX)
 }
 
 /// The monotonic clock in ms (`gp100_move_watch::Watch`).

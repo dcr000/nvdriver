@@ -1128,7 +1128,16 @@ pub struct HoldSamples {
     pub domain_failed: u32,
     /// Samples that read the other domains so far (the rotation's position).
     pub domain_rounds: u32,
+    /// The last sample was more than 0.2 % under the held clock (`low_edge`).
+    pub low: bool,
+    /// Changes into and out of low so far (`low_edge`).
+    pub edges: u32,
 }
+
+/// Changes into and out of low noted per hold (`HoldSamples::low_edge`, `SAMPLE_EDGE`): at
+/// one sample every `SAMPLE_PERIOD_MS` that is at most one note group every 2 s, and 64
+/// changes keep the notes of a long hold bounded.
+pub const MAX_LOW_EDGES: u32 = 64;
 
 /// The counters sampled besides 0x1000 (`gp100_operating_point::DOMAINS[1..]`).
 pub const OTHER_DOMAINS: usize = 3;
@@ -1159,6 +1168,19 @@ impl HoldSamples {
             return true;
         }
         false
+    }
+
+    /// A clock answer's change into low (Some(true): more than 0.2 % under `held`, the last
+    /// was not) or out of it (Some(false)); None when it did not change, or after
+    /// `MAX_LOW_EDGES` changes (the state is still followed).
+    pub fn low_edge(&mut self, held: u32, khz: u32) -> Option<bool> {
+        let low = sample_low(held, khz);
+        if low == self.low {
+            return None;
+        }
+        self.low = low;
+        self.edges = self.edges.saturating_add(1);
+        (self.edges <= MAX_LOW_EDGES).then_some(low)
     }
 
     /// Which of `DOMAINS[1..]` (0, 1, 2) this sample reads: all three in the first sample
@@ -2061,6 +2083,34 @@ mod tests {
         assert_eq!(hold_limit_s(HOLD_DEFAULT_S), 90);
         assert_eq!(hold_limit_s(0), 0);
         assert_eq!(hold_limit_s(100_000), HOLD_MAX_S);
+    }
+
+    /// Report 52: card 0a holding rung 0x2e (2531000) slipped to 2505951 and back.
+    #[test]
+    fn every_change_into_and_out_of_low_is_seen_and_bounded() {
+        let held = 2_531_000;
+        let mut s = HoldSamples::default();
+        assert_eq!(s.low_edge(held, 2_531_400), None);
+        assert_eq!(s.low_edge(held, 2_505_951), Some(true));
+        assert_eq!(s.low_edge(held, 2_505_951), None);
+        assert_eq!(s.low_edge(held, 2_531_400), Some(false));
+        // Inside 0.2 % (5062 kHz) is not low.
+        assert_eq!(s.low_edge(held, held - 5_062), None);
+        assert_eq!(s.edges, 2);
+        // The rung held changes (the card moved to 0x2d): judged against the new clock.
+        assert_eq!(s.low_edge(2_505_000, 2_505_951), None);
+        // Bounded: no more notes after `MAX_LOW_EDGES` changes, the state still followed.
+        let mut s = HoldSamples::default();
+        let mut noted = 0;
+        for index in 0..200 {
+            let khz = if index % 2 == 0 { 2_505_951 } else { held };
+            if s.low_edge(held, khz).is_some() {
+                noted += 1;
+            }
+        }
+        assert_eq!(noted, MAX_LOW_EDGES);
+        assert!(!s.low);
+        assert_eq!(s.edges, 200);
     }
 
     #[test]
