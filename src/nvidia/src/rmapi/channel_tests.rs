@@ -74,6 +74,8 @@ pub(super) struct RecordingEngine {
     /// `release_arena_page`): when set, instance blocks and method buffers come from its free
     /// list first and `reusable` releases are pushed with the epoch the table passes back.
     pub arena: Option<Box<ArenaModel>>,
+    /// `evict_ctx` succeeds (default: NOT_SUPPORTED, the trait default).
+    pub evict: bool,
 }
 
 /// The arena side of [`RecordingEngine::arena`]: the real free list and the activation.
@@ -139,6 +141,7 @@ impl Default for RecordingEngine {
             releases: Vec::new(),
             buffer_releases: Vec::new(),
             arena: None,
+            evict: false,
         }
     }
 }
@@ -252,6 +255,14 @@ impl Engine for RecordingEngine {
     }
     fn arena_epoch(&self, _: u32) -> u32 {
         self.arena.as_ref().map_or(0, |arena| arena.epoch)
+    }
+    fn evict_ctx(&mut self, _: u32, group: u32, channel: u32, _: Instance) -> NvStatus {
+        if !self.evict {
+            return status::NOT_SUPPORTED;
+        }
+        self.log
+            .push(format!("evict group={group:x} ch={channel:x}"));
+        status::OK
     }
     fn instance_alloc(&mut self, _: u32, channel: u32) -> Result<Instance, NvStatus> {
         let result = self.result("instance-alloc");
@@ -4683,6 +4694,64 @@ fn gp100_world() -> World {
     world
 }
 
+/// Allocates channel `handle` under `parent` (DEVICE: its own implicit group; a group: in
+/// it) with a compute object and a bound context.
+fn compute_channel(world: &mut World, parent: u32, handle: u32, n: u64) {
+    let share = if parent == DEVICE { 0 } else { SHARE };
+    let mut params = ChannelParams::workload(n, NOTIFIER, share);
+    if parent == DEVICE {
+        params.space = SPACE;
+    }
+    params.userd = 0;
+    params.userd_offset = 0;
+    assert_eq!(
+        world
+            .alloc(
+                parent,
+                handle,
+                channel::CLASS_CHANNEL_PASCAL,
+                &params.bytes()
+            )
+            .0,
+        0
+    );
+    let class = channel::CLASS_COMPUTE_PASCAL_A;
+    assert_eq!(world.alloc(handle, handle + 0x100, class, &[]).0, 0);
+    let client = world.client;
+    assert!(world
+        .node
+        .classes
+        .channels
+        .set_context_bound(client, handle, true));
+}
+
+/// Schedules channel `handle` (`compute_channel`) and returns its instance address, group id
+/// and runlist. The channel is then bound and on the runlist.
+fn schedule_channel(world: &mut World, handle: u32) -> (u64, u32, u32) {
+    assert_eq!(
+        world
+            .control(handle, channel::CMD_CHANNEL_SCHEDULE, &[1, 0, 0])
+            .0,
+        0
+    );
+    let client = world.client;
+    let info = world
+        .node
+        .classes
+        .channels
+        .channel_info(client, handle)
+        .unwrap();
+    let ch = world.node.classes.channels.channel(client, handle).unwrap();
+    assert!(ch.bound && ch.on_runlist);
+    (info.instance.address, info.group_id, info.runlist)
+}
+
+/// `compute_channel` and `schedule_channel`.
+fn scheduled_compute(world: &mut World, parent: u32, handle: u32, n: u64) -> (u64, u32, u32) {
+    compute_channel(world, parent, handle, n);
+    schedule_channel(world, handle)
+}
+
 /// Review F4: a group destroyed while one of its channels is still in the table (the resource
 /// server's order never does this; nothing in the table enforces it) releases its method
 /// buffers not reusable. In the normal order they are reusable.
@@ -4721,7 +4790,12 @@ fn group_free_with_a_live_member_keeps_the_method_buffers() {
     params.userd_offset = 0;
     assert_eq!(
         world
-            .alloc(TSG + 0x100, CH1, channel::CLASS_CHANNEL_PASCAL, &params.bytes())
+            .alloc(
+                TSG + 0x100,
+                CH1,
+                channel::CLASS_CHANNEL_PASCAL,
+                &params.bytes()
+            )
             .0,
         0
     );
@@ -4753,7 +4827,12 @@ fn release_after_a_reactivation_never_feeds_the_new_arena() {
     let alloc = |world: &mut World, handle: u32| {
         assert_eq!(
             world
-                .alloc(DEVICE, handle, channel::CLASS_CHANNEL_PASCAL, &params.bytes())
+                .alloc(
+                    DEVICE,
+                    handle,
+                    channel::CLASS_CHANNEL_PASCAL,
+                    &params.bytes()
+                )
                 .0,
             0
         );
@@ -4791,6 +4870,170 @@ fn release_after_a_reactivation_never_feeds_the_new_arena() {
     assert_ne!(alloc(&mut world, CH0 + 3), old);
 }
 
+/// A group with two scheduled channels where only one stop proves its preempt: that
+/// member's block is kept out of use, the other's is reusable, and the group's method
+/// buffers are not reusable.
+#[test]
+fn group_with_one_unproven_member_keeps_its_method_buffers() {
+    let mut world = gp100_world();
+    world.compute_group(TSG, SHARE);
+    compute_channel(&mut world, TSG, CH0, 0);
+    compute_channel(&mut world, TSG, CH1, 1);
+    let (x0, group, _) = schedule_channel(&mut world, CH0);
+    let (x1, group1, _) = schedule_channel(&mut world, CH1);
+    assert_eq!(group, group1);
+    world.engine.fail = Some(("preempt", NvStatus(0x65)));
+    assert_eq!(world.free(CH0), 0);
+    world.engine.fail = None;
+    assert_eq!(world.free(CH1), 0);
+    assert_eq!(world.free(TSG), 0);
+    assert_eq!(world.engine.releases, [(x0, false), (x1, true)]);
+    assert_eq!(world.engine.buffer_releases, [(group, false)]);
+}
+
+/// GP100: the runlist submit without the channel fails during the stop. The stop leaves the
+/// channel bound; the physical channel's own stop then finds it off the software runlist,
+/// waits and unbinds without a confirmed removal. The sticky `removal_unconfirmed` keeps the
+/// block and the group's method buffers out of use, and a later reap releases nothing again.
+#[test]
+fn gp100_runlist_failure_in_the_stop_keeps_the_pages() {
+    let mut world = gp100_world();
+    let (x, group, runlist) = scheduled_compute(&mut world, DEVICE, CH0, 0);
+    world.engine.fail = Some(("runlist-submit", NvStatus(0x65)));
+    assert_eq!(world.free(CH0), 0);
+    world.engine.fail = None;
+    assert_eq!(world.engine.releases, [(x, false)]);
+    assert_eq!(world.engine.buffer_releases, [(group, false)]);
+    world
+        .node
+        .classes
+        .channels
+        .reap_retired_channels(&mut world.engine, GPU, runlist);
+    assert_eq!(world.engine.releases, [(x, false)]);
+    assert_eq!(world.engine.buffer_releases, [(group, false)]);
+}
+
+/// RC recovery records what it could prove; the later free of the recovered channel (no
+/// longer bound) releases its block reusable only if the recovery's preempt and runlist
+/// submit both succeeded.
+#[test]
+fn rc_recovery_then_free_releases_by_the_recovery_proof() {
+    for (failing, reusable) in [
+        (None, true),
+        (Some("preempt"), false),
+        (Some("runlist-submit"), false),
+    ] {
+        let mut world = gp100_world();
+        let (x, group, _) = scheduled_compute(&mut world, DEVICE, CH0, 0);
+        world.engine.fail = failing.map(|name| (name, NvStatus(0x65)));
+        let _ = world.node.classes.channels.rc_recover_by_instance(
+            &mut world.engine,
+            &mut world.os,
+            GPU,
+            x,
+            31,
+            0,
+        );
+        world.engine.fail = None;
+        assert_eq!(world.free(CH0), 0);
+        assert_eq!(world.engine.releases, [(x, reusable)], "{failing:?}");
+        assert_eq!(
+            world.engine.buffer_releases,
+            [(group, reusable)],
+            "{failing:?}"
+        );
+    }
+}
+
+/// `evict_ctx` clears `bound` without unbinding or leaving the runlist; the later stop still
+/// sees the channel on the runlist and must prove the preempt for the block to be reusable.
+#[test]
+fn evict_then_free_still_needs_the_stop_proof() {
+    for (timeout, reusable) in [(false, true), (true, false)] {
+        let mut world = gp100_world();
+        world.engine.evict = true;
+        let (x, group, _) = scheduled_compute(&mut world, DEVICE, CH0, 0);
+        let client = world.client;
+        let mut params = [0u8; 20];
+        put(&mut params, 12, client);
+        put(&mut params, 16, CH0);
+        assert_eq!(
+            world
+                .node
+                .classes
+                .channels
+                .evict_ctx(&mut world.engine, client, &params),
+            status::OK
+        );
+        assert!(
+            !world
+                .node
+                .classes
+                .channels
+                .channel(client, CH0)
+                .unwrap()
+                .bound
+        );
+        if timeout {
+            world.engine.fail = Some(("preempt", NvStatus(0x65)));
+        }
+        assert_eq!(world.free(CH0), 0);
+        assert_eq!(world.engine.releases, [(x, reusable)], "timeout={timeout}");
+        assert_eq!(
+            world.engine.buffer_releases,
+            [(group, reusable)],
+            "timeout={timeout}"
+        );
+    }
+}
+
+/// A channel with allocation flag bit 6 (`flag_3b0`) skips the teardown on its stop, so
+/// nothing about the hardware is proven: once scheduled, its block is never reused,
+/// whichever path releases it.
+#[test]
+fn flag_3b0_channel_is_never_reused_once_scheduled() {
+    let mut world = gp100_world();
+    let mut params = ChannelParams::workload(0, NOTIFIER, 0);
+    params.space = SPACE;
+    params.userd = 0;
+    params.userd_offset = 0;
+    params.flags = 1 << 6;
+    assert_eq!(
+        world
+            .alloc(DEVICE, CH0, channel::CLASS_CHANNEL_PASCAL, &params.bytes())
+            .0,
+        0
+    );
+    let class = channel::CLASS_COMPUTE_PASCAL_A;
+    assert_eq!(world.alloc(CH0, CH0 + 0x100, class, &[]).0, 0);
+    let client = world.client;
+    assert!(world
+        .node
+        .classes
+        .channels
+        .set_context_bound(client, CH0, true));
+    assert_eq!(
+        world
+            .control(CH0, channel::CMD_CHANNEL_SCHEDULE, &[1, 0, 0])
+            .0,
+        0
+    );
+    let info = world
+        .node
+        .classes
+        .channels
+        .channel_info(client, CH0)
+        .unwrap();
+    let ch = world.node.classes.channels.channel(client, CH0).unwrap();
+    assert!(ch.flag_3b0 && ch.bound && ch.on_runlist);
+    assert_eq!(world.free(CH0), 0);
+    world
+        .node
+        .classes
+        .channels
+        .reap_retired_channels(&mut world.engine, GPU, info.runlist);
+    assert_eq!(world.engine.releases, [(info.instance.address, false)]);
+}
 
 #[test]
 fn gp100_ce2_allocation_preserves_the_compute_channel_runlist() {
