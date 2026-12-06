@@ -283,11 +283,73 @@ pub const fn decode_external_attrs(
     (prot, cached)
 }
 
+/// Upper bound of the page-table pages (4 KiB each; a PDE0 table counted as one page) that
+/// mapping `bytes` at any 4 KiB-aligned VA can add below an existing PDE3: per level, the
+/// aligned regions a range of `bytes` can touch, `ceil(bytes / span) + 1`: PTE tables (2 MiB
+/// each), PDE0 tables (512 MiB), PDE1 tables (256 GiB), PDE2 tables (128 TiB). 0 bytes needs
+/// nothing. Lets a caller refuse a mapping up front instead of failing halfway through it.
+pub const fn table_pages_worst_case(bytes: u64) -> u64 {
+    if bytes == 0 {
+        return 0;
+    }
+    const SPANS: [u64; 4] = [1 << 21, 1 << 29, 1 << 38, 1 << 47];
+    let mut pages = 0u64;
+    let mut level = 0;
+    while level < SPANS.len() {
+        pages = pages.saturating_add(bytes.div_ceil(SPANS[level]).saturating_add(1));
+        level += 1;
+    }
+    pages
+}
+
 #[cfg(test)]
 mod tests {
     extern crate std;
     use super::*;
     use std::{vec, vec::Vec};
+
+    #[test]
+    fn table_pages_worst_case_bounds_every_alignment() {
+        assert_eq!(table_pages_worst_case(0), 0);
+        // One page: one table per level at most.
+        assert_eq!(table_pages_worst_case(PAGE_4K), 8);
+        // 2 MiB can straddle two PTE tables.
+        assert_eq!(table_pages_worst_case(PAGE_2M), 2 + 2 + 2 + 2);
+        assert_eq!(table_pages_worst_case(PAGE_2M + PAGE_4K), 3 + 2 + 2 + 2);
+        // 600 MiB: 300 + 1 PTE tables, 2 + 1 PDE0 tables, 2 + 2.
+        assert_eq!(table_pages_worst_case(600 << 20), 301 + 3 + 2 + 2);
+        // No overflow at the extreme.
+        assert!(table_pages_worst_case(u64::MAX) > u64::MAX >> 22);
+        // The bound holds for ranges that start anywhere: count the distinct tables a range
+        // really touches at each level and compare.
+        let touched = |va: u64, bytes: u64| -> u64 {
+            let last = va + bytes - 1;
+            [21u32, 29, 38, 47]
+                .iter()
+                .map(|shift| (last >> shift) - (va >> shift) + 1)
+                .sum()
+        };
+        for bytes in [
+            PAGE_4K,
+            0x3000,
+            PAGE_2M - PAGE_4K,
+            PAGE_2M,
+            PAGE_2M + PAGE_4K,
+            0x61_0000,
+        ] {
+            for va in [
+                0x1_0000_0000u64,
+                0x1_001f_f000,
+                0x1_1fff_f000,
+                0x3f_ffff_f000,
+            ] {
+                assert!(
+                    touched(va, bytes) <= table_pages_worst_case(bytes),
+                    "{va:x} {bytes:x}"
+                );
+            }
+        }
+    }
 
     #[test]
     fn video_pde_encodings() {

@@ -2611,18 +2611,25 @@ pub(crate) unsafe fn flush_gpu_tlb_trylock(gpu_id: u32, pdb_phys: u64) -> bool {
     }
 }
 
+/// `Ok(None)`: no live engine for `gpu_id` (no hardware page directory, as before);
+/// `Err(NO_MEMORY)`: the internal arena is full and nothing was allocated.
 #[cfg(not(nv_rs_edu_guest))]
-pub(crate) unsafe fn uvm_hw_create_vas(gpu_id: u32) -> Option<(u64, u64)> {
+pub(crate) unsafe fn uvm_hw_create_vas(
+    gpu_id: u32,
+) -> Result<Option<(u64, u64)>, nv_rs_abi::NvStatus> {
     unsafe {
-        (&mut *ptr::addr_of_mut!(LIVE_ENGINES))
-            .by_gpu_mut(gpu_id)?
-            .uvm_create_vas()
+        match (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).by_gpu_mut(gpu_id) {
+            Some(engine) => engine.uvm_create_vas(),
+            None => Ok(None),
+        }
     }
 }
 
 #[cfg(nv_rs_edu_guest)]
-pub(crate) unsafe fn uvm_hw_create_vas(_gpu_id: u32) -> Option<(u64, u64)> {
-    None
+pub(crate) unsafe fn uvm_hw_create_vas(
+    _gpu_id: u32,
+) -> Result<Option<(u64, u64)>, nv_rs_abi::NvStatus> {
+    Ok(None)
 }
 
 #[cfg(not(nv_rs_edu_guest))]
@@ -2689,12 +2696,31 @@ pub(crate) unsafe fn uvm_hw_bind_ce_channel(
     gpfifo_va: u64,
     gpfifo_entries: u32,
     userd_phys: u64,
-) -> Option<u64> {
+) -> Result<Option<u64>, nv_rs_abi::NvStatus> {
     unsafe {
-        (&mut *ptr::addr_of_mut!(LIVE_ENGINES))
-            .by_gpu_mut(gpu_id)?
-            .uvm_bind_ce_channel(hw_chid, pde3, gpfifo_va, gpfifo_entries, userd_phys)
+        match (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).by_gpu_mut(gpu_id) {
+            Some(engine) => {
+                engine.uvm_bind_ce_channel(hw_chid, pde3, gpfifo_va, gpfifo_entries, userd_phys)
+            }
+            None => Ok(None),
+        }
     }
+}
+
+/// Whether `pages` 4 KiB pages still fit in the internal arena of `gpu_id` (true without a
+/// live engine: nothing will be allocated there).
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn uvm_hw_arena_has_room(gpu_id: u32, pages: u64) -> bool {
+    unsafe {
+        (&*ptr::addr_of!(LIVE_ENGINES))
+            .by_gpu(gpu_id)
+            .is_none_or(|engine| engine.arena_has_room(pages))
+    }
+}
+
+#[cfg(nv_rs_edu_guest)]
+pub(crate) unsafe fn uvm_hw_arena_has_room(_gpu_id: u32, _pages: u64) -> bool {
+    true
 }
 
 #[cfg(nv_rs_edu_guest)]
@@ -2705,8 +2731,8 @@ pub(crate) unsafe fn uvm_hw_bind_ce_channel(
     _gpfifo_va: u64,
     _gpfifo_entries: u32,
     _userd_phys: u64,
-) -> Option<u64> {
-    None
+) -> Result<Option<u64>, nv_rs_abi::NvStatus> {
+    Ok(None)
 }
 
 #[cfg(not(nv_rs_edu_guest))]
@@ -2884,17 +2910,28 @@ pub(crate) unsafe fn uvm_pt_note(gpu_id: u32, code: u32, value: u32) {
 #[cfg(nv_rs_edu_guest)]
 pub(crate) unsafe fn uvm_pt_note(_gpu_id: u32, _code: u32, _value: u32) {}
 
+/// `Err(NO_MEMORY)`: a table was missing and the internal arena could not hold the worst
+/// case; nothing was written.
 #[cfg(not(nv_rs_edu_guest))]
-pub(crate) unsafe fn uvm_hw_map_global_ctx_in_pde3(gpu_id: u32, pde3: u64) {
+pub(crate) unsafe fn uvm_hw_map_global_ctx_in_pde3(
+    gpu_id: u32,
+    pde3: u64,
+) -> Result<(), nv_rs_abi::NvStatus> {
     unsafe {
-        if let Some(eng) = (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).by_gpu_mut(gpu_id) {
-            eng.uvm_map_global_ctx_in_pde3(pde3);
+        match (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).by_gpu_mut(gpu_id) {
+            Some(eng) => eng.uvm_map_global_ctx_in_pde3(pde3),
+            None => Ok(()),
         }
     }
 }
 
 #[cfg(nv_rs_edu_guest)]
-pub(crate) unsafe fn uvm_hw_map_global_ctx_in_pde3(_gpu_id: u32, _pde3: u64) {}
+pub(crate) unsafe fn uvm_hw_map_global_ctx_in_pde3(
+    _gpu_id: u32,
+    _pde3: u64,
+) -> Result<(), nv_rs_abi::NvStatus> {
+    Ok(())
+}
 
 #[cfg(not(nv_rs_edu_guest))]
 pub(crate) unsafe fn is_replayable_fault_buffer_enabled() -> bool {

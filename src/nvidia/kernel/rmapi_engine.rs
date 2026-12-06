@@ -1230,21 +1230,31 @@ impl LiveEngine {
     /// - Maxwell (`GM107`–`GM206`): 2-level MMU v1 PDE table (`mmu_v1`).
     /// - Pascal (`GP100`–`GP108`) & Volta (`GV100`): 5-level MMU v2 page directory.
     #[inline(never)]
-    pub fn uvm_create_vas(&mut self) -> Option<(u64, u64)> {
+    pub fn uvm_create_vas(&mut self) -> Result<Option<(u64, u64)>, NvStatus> {
         if !self.active || self.pci.is_null() {
-            return None;
+            return Ok(None);
         }
+        // A full arena is an error, with every page of this call given back: nothing points
+        // at them yet, and nothing else allocated in between (one caller, under the lock).
+        let cursor = self.vram_cursor;
+        let take = |engine: &mut Self, bytes: u64| {
+            let page = engine.alloc_vram(bytes, 0x1000);
+            if page.is_none() {
+                engine.vram_cursor = cursor;
+            }
+            page.ok_or(status::NO_MEMORY)
+        };
         if self.arch_mode.is_maxwell() {
             // Maxwell MMU v1: 2-level 40-bit VA, 8-byte dual PDE table (16 KiB = 2048 PDEs).
-            let pde = self.alloc_vram(0x4000, 0x1000)?;
+            let pde = take(self, 0x4000)?;
             self.pramin_zero(pde, 0x4000);
             self.flush_bus();
-            return Some((pde, pde));
+            return Ok(Some((pde, pde)));
         }
-        let pde3 = self.alloc_vram(0x1000, 0x1000)?;
-        let pde2 = self.alloc_vram(0x1000, 0x1000)?;
-        let pde1 = self.alloc_vram(0x1000, 0x1000)?;
-        let pde0 = self.alloc_vram(0x2000, 0x1000)?;
+        let pde3 = take(self, 0x1000)?;
+        let pde2 = take(self, 0x1000)?;
+        let pde1 = take(self, 0x1000)?;
+        let pde0 = take(self, 0x2000)?;
         self.pramin_zero(pde3, 0x1000);
         self.pramin_zero(pde2, 0x1000);
         self.pramin_zero(pde1, 0x1000);
@@ -1254,7 +1264,7 @@ impl LiveEngine {
         self.pramin_write64(pde2, ((pde1 >> 12) << 8) | 2);
         self.pramin_write64(pde1 + 8 * 8, ((pde0 >> 12) << 8) | 2);
         self.flush_bus();
-        Some((pde3, pde0))
+        Ok(Some((pde3, pde0)))
     }
 
     /// Maps a contiguous 4 KiB-aligned sysmem or VRAM range into a UVM VA space
@@ -1631,12 +1641,19 @@ impl LiveEngine {
         gpfifo_va: u64,
         gpfifo_entries: u32,
         userd_phys: u64,
-    ) -> Option<u64> {
+    ) -> Result<Option<u64>, NvStatus> {
         if !self.active || self.pci.is_null() || pde3 == 0 || !gpfifo_entries.is_power_of_two() {
-            return None;
+            return Ok(None);
         }
-        let inst = self.alloc_vram(0x1000, 0x1000)?;
-        let mb = self.alloc_vram(0x1000, 0x1000)?;
+        // A full arena is an error; the first page goes back (nothing has seen it).
+        let cursor = self.vram_cursor;
+        let Some(inst) = self.alloc_vram(0x1000, 0x1000) else {
+            return Err(status::NO_MEMORY);
+        };
+        let Some(mb) = self.alloc_vram(0x1000, 0x1000) else {
+            self.vram_cursor = cursor;
+            return Err(status::NO_MEMORY);
+        };
         self.pramin_zero(inst, 0x1000);
         self.pramin_zero(mb, 0x1000);
 
@@ -1685,11 +1702,22 @@ impl LiveEngine {
         self.pramin_write32(inst + 0x224, (mb >> 32) as u32);
         self.flush_bus();
 
-        let bind_word = nv_rs_core::fifo::ccsr_binding(inst, Aperture::Video).ok()?;
+        let Ok(bind_word) = nv_rs_core::fifo::ccsr_binding(inst, Aperture::Video) else {
+            return Ok(None);
+        };
         let gpu_id = self.gpu_id;
         let _ = self.bind(gpu_id, hw_chid, bind_word);
         let _ = self.enable(gpu_id, hw_chid);
-        Some(inst)
+        Ok(Some(inst))
+    }
+
+    /// Whether `pages` 4 KiB pages still fit in the internal arena (`alloc_vram`), so that a
+    /// caller can refuse a multi-step setup before its first write instead of halfway.
+    pub fn arena_has_room(&self, pages: u64) -> bool {
+        pages
+            .checked_mul(0x1000)
+            .and_then(|bytes| self.vram_cursor.checked_sub(bytes))
+            .is_some_and(|lowest| (lowest & !0xfff) >= self.vram_floor)
     }
 
     /// Submits a GV100 CE runlist containing all active UVM channels on `runlist`,
@@ -1809,15 +1837,38 @@ impl LiveEngine {
     /// referenced by the saved golden context image into a stock-UVM-owned VRAM V2 page
     /// directory (`pde3`), walking existing PDEs via PRAMIN without clobbering any
     /// UVM-created entries, then flushes the bus and invalidates the GV100 MMU TLB.
+    ///
+    /// When a directory or table is missing and the arena cannot hold the worst case of new
+    /// tables (`nv_rs_core::uvm::mmu_v2::table_pages_worst_case`), nothing is written and the
+    /// call fails with `NO_MEMORY`.
     #[inline(never)]
-    pub fn uvm_map_global_ctx_in_pde3(&mut self, pde3: u64) {
+    pub fn uvm_map_global_ctx_in_pde3(&mut self, pde3: u64) -> Result<(), NvStatus> {
         use nv_rs_core::uvm::mmu_v2;
         use nv_rs_core::uvm::va_space::Protection;
 
         if !self.active || self.pci.is_null() || pde3 == 0 {
-            return;
+            return Ok(());
         }
         let globals = self.global_ctx_buffers_phys();
+        if self.global_ctx_needs_tables(pde3, &globals) {
+            let mut worst = 0u64;
+            for &(va_base, phys_base, size) in &globals {
+                if va_base != 0 && phys_base != 0 {
+                    worst = worst.saturating_add(mmu_v2::table_pages_worst_case(size));
+                }
+            }
+            if !self.arena_has_room(worst) {
+                return Err(status::NO_MEMORY);
+            }
+        }
+        // After the check above `alloc_vram` cannot fail here (nothing else allocates under
+        // the lock). Should it anyway, the entries written so far are made visible
+        // (flush and TLB invalidate) before the error is returned.
+        let fail = |engine: &mut Self| -> Result<(), NvStatus> {
+            engine.flush_bus();
+            let _ = engine.flush_tlb(pde3);
+            Err(status::NO_MEMORY)
+        };
         for &(va_base, phys_base, size) in &globals {
             if va_base == 0 || phys_base == 0 || size == 0 {
                 continue;
@@ -1833,7 +1884,7 @@ impl LiveEngine {
                     | (u64::from(self.pramin_read32(e3_addr + 4)) << 32);
                 let pde2 = if (e3 & 0x6) == 0 {
                     let Some(pg) = self.alloc_vram(0x1000, 0x1000) else {
-                        return;
+                        return fail(self);
                     };
                     self.pramin_zero(pg, 0x1000);
                     self.pramin_write64(e3_addr, mmu_v2::make_single_pde(pg, true));
@@ -1847,7 +1898,7 @@ impl LiveEngine {
                     | (u64::from(self.pramin_read32(e2_addr + 4)) << 32);
                 let pde1 = if (e2 & 0x6) == 0 {
                     let Some(pg) = self.alloc_vram(0x1000, 0x1000) else {
-                        return;
+                        return fail(self);
                     };
                     self.pramin_zero(pg, 0x1000);
                     self.pramin_write64(e2_addr, mmu_v2::make_single_pde(pg, true));
@@ -1861,7 +1912,7 @@ impl LiveEngine {
                     | (u64::from(self.pramin_read32(e1_addr + 4)) << 32);
                 let pde0 = if (e1 & 0x6) == 0 {
                     let Some(pg) = self.alloc_vram(0x1000, 0x1000) else {
-                        return;
+                        return fail(self);
                     };
                     self.pramin_zero(pg, 0x1000);
                     self.pramin_write64(e1_addr, mmu_v2::make_single_pde(pg, true));
@@ -1875,7 +1926,7 @@ impl LiveEngine {
                     | (u64::from(self.pramin_read32(e0_small_addr + 4)) << 32);
                 let pt = if (e0 & 0x6) == 0 {
                     let Some(pg) = self.alloc_vram(0x1000, 0x1000) else {
-                        return;
+                        return fail(self);
                     };
                     self.pramin_zero(pg, 0x1000);
                     self.pramin_write64(e0_small_addr, mmu_v2::make_dual_pde_small(pg, true));
@@ -1890,6 +1941,43 @@ impl LiveEngine {
         }
         self.flush_bus();
         let _ = self.flush_tlb(pde3);
+        Ok(())
+    }
+
+    /// Whether mapping `globals` below `pde3` needs any new directory or table: a read-only
+    /// walk of the existing entries (the same reads `uvm_map_global_ctx_in_pde3` does).
+    fn global_ctx_needs_tables(&self, pde3: u64, globals: &[(u64, u64, u64); 3]) -> bool {
+        use nv_rs_core::uvm::mmu_v2;
+        let entry = |engine: &Self, addr: u64| {
+            u64::from(engine.pramin_read32(addr))
+                | (u64::from(engine.pramin_read32(addr + 4)) << 32)
+        };
+        let next = |e: u64| ((e >> 8) & 0x01ff_ffff) << 12;
+        for &(va_base, phys_base, size) in globals {
+            if va_base == 0 || phys_base == 0 || size == 0 {
+                continue;
+            }
+            for p in 0..size / mmu_v2::PAGE_4K {
+                let (i3, i2, i1, i0, _) = mmu_v2::va_indices_4k(va_base + p * mmu_v2::PAGE_4K);
+                let e3 = entry(self, pde3 + u64::from(i3) * 8);
+                if e3 & 0x6 == 0 {
+                    return true;
+                }
+                let e2 = entry(self, next(e3) + u64::from(i2) * 8);
+                if e2 & 0x6 == 0 {
+                    return true;
+                }
+                let e1 = entry(self, next(e2) + u64::from(i1) * 8);
+                if e1 & 0x6 == 0 {
+                    return true;
+                }
+                let e0 = entry(self, next(e1) + u64::from(i0) * 16 + 8);
+                if e0 & 0x6 == 0 {
+                    return true;
+                }
+            }
+        }
+        false
     }
 
     /// Builds a real 5-level GV100 V2 page directory in VRAM mapping `ctx_vram`
@@ -2333,7 +2421,7 @@ impl LiveEngine {
         {
             return;
         }
-        let Some((pde3, pde0)) = self.uvm_create_vas() else {
+        let Ok(Some((pde3, pde0))) = self.uvm_create_vas() else {
             unsafe { nv_rs_bringup_note(self.pci, NOTE_SCRUB_CE, 1) };
             return;
         };

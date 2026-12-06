@@ -515,8 +515,15 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_address_space_create(
             Ok((handle, info)) => {
                 if let Some((gpu_id, _bar0)) = iface.device_hw_ids(device) {
                     if gpu_id != 0 {
-                        if let Some((pde3, pde0)) = crate::rmapi_node::uvm_hw_create_vas(gpu_id) {
-                            iface.set_vas_hw_pdb(handle, pde3, pde0);
+                        match crate::rmapi_node::uvm_hw_create_vas(gpu_id) {
+                            Ok(Some((pde3, pde0))) => iface.set_vas_hw_pdb(handle, pde3, pde0),
+                            Ok(None) => {}
+                            // The internal arena is full: no address space without its page
+                            // directory. Nothing was allocated in the arena.
+                            Err(st) => {
+                                let _ = iface.address_space_destroy(handle);
+                                return st.0;
+                            }
                         }
                     }
                 }
@@ -778,6 +785,16 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_channel_allocate(
                         iface.tsg_hw_info(tsg)
                     {
                         if gpu_id != 0 && pde3 != 0 && pde0 != 0 {
+                            // The GPFIFO tables and the instance block plus method buffer
+                            // must fit in the internal arena, or nothing is mapped or bound.
+                            let pages = nv_rs_core::uvm::mmu_v2::table_pages_worst_case(
+                                gpfifo_bytes,
+                            )
+                            .saturating_add(2);
+                            if !crate::rmapi_node::uvm_hw_arena_has_room(gpu_id, pages) {
+                                let _ = iface.channel_destroy(h);
+                                return nv_rs_core::uvm::status::NO_MEMORY.0;
+                            }
                             if let (Some(gpfifo_va), Some(hw_chid)) = (
                                 iface.alloc_internal_gpu_va(gpfifo_bytes, 0x1000),
                                 iface.channel_hw_chid(h),
@@ -791,14 +808,26 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_channel_allocate(
                                     gpfifo_bytes,
                                     false,
                                 );
-                                if let Some(inst_phys) = crate::rmapi_node::uvm_hw_bind_ce_channel(
+                                let bound = crate::rmapi_node::uvm_hw_bind_ce_channel(
                                     gpu_id,
                                     u32::from(hw_chid),
                                     pde3,
                                     gpfifo_va,
                                     p.num_gp_fifo_entries,
                                     userd_phys,
-                                ) {
+                                );
+                                // Not reached after the room check above (the arena only
+                                // moves under this lock); kept as a clean refusal anyway.
+                                // Nothing was bound; the GPFIFO VA stays mapped in this
+                                // address space only, unused.
+                                let bound = match bound {
+                                    Ok(bound) => bound,
+                                    Err(st) => {
+                                        let _ = iface.channel_destroy(h);
+                                        return st.0;
+                                    }
+                                };
+                                if let Some(inst_phys) = bound {
                                     let _ = iface.channel_set_hw(
                                         h, gpu_id, runlist, hw_tsg_id, inst_phys, userd_phys,
                                     );
@@ -1316,7 +1345,12 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_bind_channel_resources(
             if n > 0 {
                 if let Some((_, _, pde3, _)) = iface.vas_hw_info(va_space) {
                     if gpu_id != 0 && pde3 != 0 {
-                        crate::rmapi_node::uvm_hw_map_global_ctx_in_pde3(gpu_id, pde3);
+                        // The internal arena could not hold the tables: nothing was mapped.
+                        if let Err(st) =
+                            crate::rmapi_node::uvm_hw_map_global_ctx_in_pde3(gpu_id, pde3)
+                        {
+                            return st.0;
+                        }
                     }
                 }
             }
