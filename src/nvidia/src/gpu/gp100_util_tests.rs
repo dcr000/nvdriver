@@ -65,17 +65,6 @@ fn gpu_percent_is_gr_over_the_reference() {
 }
 
 #[test]
-fn utilization_v2_answer_words_are_nvidias() {
-    assert_eq!(util_v2_extra(UTIL_V2_GPU), Some((40, 20)));
-    assert_eq!(util_v2_extra(UTIL_V2_FB), Some((58, 29)));
-    assert_eq!(util_v2_extra(1), None);
-    assert_eq!(
-        (UTIL_V2_GPU, UTIL_V2_FB, UTIL_V2_PERIOD_US),
-        (0x1000, 0x10, 167_000)
-    );
-}
-
-#[test]
 fn the_reader_needs_two_reads_and_restarts_after_a_failed_one() {
     let mut reader = Reader::NEW;
     let a = [100, 0, 50, 0, 0, 0, 0];

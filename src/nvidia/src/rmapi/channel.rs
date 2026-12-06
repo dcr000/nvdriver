@@ -6771,6 +6771,7 @@ mod unit_tests {
                     cache: 0,
                     gpu_cacheable: false,
                     kernel_mapped: false,
+                    shared: false,
                 },
             })
             .unwrap();

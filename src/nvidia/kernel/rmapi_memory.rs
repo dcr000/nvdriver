@@ -41,6 +41,7 @@ unsafe extern "C" {
     ) -> u32;
     fn nv_rs_rmapi_os_unlock_user_pages(token: u64);
     fn nv_rs_rmapi_os_kernel_map(token: u64, size: u64) -> u32;
+    fn nv_rs_rmapi_os_kernel_address(token: u64) -> u64;
     fn nv_rs_rmapi_os_kernel_unmap(token: u64);
     fn nv_rs_rmapi_os_user_map(
         token: u64,
@@ -100,6 +101,7 @@ unsafe extern "C" {
         length: u64,
         address: *mut u64,
     ) -> u32;
+    fn nv_rs_rmapi_os_kernel_unmap_video(address: u64);
     fn nv_rs_rmapi_os_kernel_video_phys(
         gpu_id: u32,
         offset: u64,
@@ -132,6 +134,39 @@ unsafe extern "C" {
 
 /// The kernel's memory services for the RM API nodes. Use only under the node mutex.
 pub struct KernelOs;
+
+/// The offset inside BAR1 of a video-memory mapping request (`offset` is the video-memory
+/// byte offset, or a channel USERD offset), refusing requests outside the identity window.
+fn bar1_window_offset(gpu: u32, offset: u64, length: u64) -> Result<u64, NvStatus> {
+    #[cfg(not(nv_rs_edu_guest))]
+    {
+        if super::pascal_userd_bar1_active(gpu) {
+            // The dedicated root has no general framebuffer identity mapping.
+            return Err(status::NOT_SUPPORTED);
+        }
+        // `mmu::bar1_setup` maps aperture `base + v` to VRAM `v`: the identity
+        // window starts at the base it returned (the instance-block/mailbox
+        // area below it is reserved), so a VRAM offset becomes the aperture
+        // offset `base + offset` before the OS helpers add
+        // `pci_resource_start(bar1)`. A guest/GSP path without a window has
+        // base 0 and keeps the plain offset.
+        let bar1_offset = offset
+            .checked_add(super::bar1_identity_base(gpu))
+            .ok_or(status::INVALID_ADDRESS)?;
+        if crate::gsp_route::bar1_doorbell(gpu)
+            .is_some_and(|d| bar1_offset.checked_add(length).is_none_or(|end| end > d))
+        {
+            // The doorbell's slot of the window is not video memory.
+            return Err(status::INVALID_ADDRESS);
+        }
+        Ok(bar1_offset)
+    }
+    #[cfg(nv_rs_edu_guest)]
+    {
+        let _ = gpu;
+        Ok(offset)
+    }
+}
 
 impl OsMemory for KernelOs {
     /// One zeroed kernel page per 4 KiB page. Big and huge granules and contiguous runs of
@@ -173,6 +208,15 @@ impl OsMemory for KernelOs {
     fn kernel_unmap(&mut self, _gpu: u32, pages: OsToken) {
         // SAFETY: as for `free_pages`.
         unsafe { nv_rs_rmapi_os_kernel_unmap(pages) }
+    }
+    /// The address of the kernel mapping made by [`Self::kernel_map`] (`alloc->kernel` on
+    /// the C side; `page_address` for one page, the `vmap` address for more).
+    fn kernel_address(&mut self, pages: OsToken) -> Result<u64, NvStatus> {
+        // SAFETY: as for `free_pages`.
+        match unsafe { nv_rs_rmapi_os_kernel_address(pages) } {
+            0 => Err(status::INVALID_STATE),
+            address => Ok(address),
+        }
     }
     /// As the original's open layer: the physical address of the page plus the offset.
     /// Nothing is mapped until the process calls mmap on the file of the mapping context.
@@ -281,29 +325,24 @@ impl OsMemory for KernelOs {
         descriptor: i32,
     ) -> Result<u64, NvStatus> {
         let mut address = 0u64;
-        #[cfg(not(nv_rs_edu_guest))]
-        if super::pascal_userd_bar1_active(gpu) {
-            // The dedicated root has no general framebuffer identity mapping.
-            return Err(status::NOT_SUPPORTED);
-        }
-        #[cfg(not(nv_rs_edu_guest))]
-        let bar1_offset = offset
-            .checked_add(super::bar1_identity_base(gpu))
-            .ok_or(status::INVALID_ADDRESS)?;
-        #[cfg(not(nv_rs_edu_guest))]
-        if crate::gsp_route::bar1_doorbell(gpu)
-            .is_some_and(|d| bar1_offset.checked_add(length).is_none_or(|end| end > d))
-        {
-            // The doorbell's slot of the window is not video memory.
-            return Err(status::INVALID_ADDRESS);
-        }
-        #[cfg(nv_rs_edu_guest)]
-        let bar1_offset = offset;
+        let bar1_offset = bar1_window_offset(gpu, offset, length)?;
         // SAFETY: out pointer is a live local; node mutex is held. The C side refuses a
         // descriptor whose device node is not `gpu`.
         match unsafe {
             nv_rs_rmapi_os_map_video(gpu, bar1_offset, length, descriptor, &mut address)
         } {
+            0 => Ok(address),
+            error => Err(NvStatus(error)),
+        }
+    }
+    /// A kernel CPU mapping of the BAR1 window for a kernel client (`nvidia-modeset`): the
+    /// original's kernel `nv_map_memory` entry point ioremaps the aperture, where the user
+    /// entry point attaches an mmap context to a device-node file.
+    fn kernel_map_video(&mut self, gpu: u32, offset: u64, length: u64) -> Result<u64, NvStatus> {
+        let mut address = 0u64;
+        let bar1_offset = bar1_window_offset(gpu, offset, length)?;
+        // SAFETY: out pointer is a live local; node mutex is held.
+        match unsafe { nv_rs_rmapi_os_kernel_map_video(gpu, bar1_offset, length, &mut address) } {
             0 => Ok(address),
             error => Err(NvStatus(error)),
         }
@@ -362,6 +401,10 @@ impl OsMemory for KernelOs {
             0 => Ok(address),
             error => Err(NvStatus(error)),
         }
+    }
+    fn kernel_unmap_video(&mut self, _gpu: u32, address: u64) {
+        // SAFETY: `address` was returned by `kernel_map_video` and is unmapped once.
+        unsafe { nv_rs_rmapi_os_kernel_unmap_video(address) }
     }
     #[cfg(not(nv_rs_edu_guest))]
     fn map_pascal_userd(
@@ -465,23 +508,10 @@ impl OsMemory for KernelOs {
             error => Err(NvStatus(error)),
         }
     }
-    fn kernel_map_video(&mut self, gpu: u32, offset: u64, length: u64) -> Result<u64, NvStatus> {
-        let mut address = 0u64;
-        #[cfg(not(nv_rs_edu_guest))]
-        let bar1_offset = offset.wrapping_add(super::bar1_identity_base(gpu));
-        #[cfg(nv_rs_edu_guest)]
-        let bar1_offset = offset;
-        match unsafe { nv_rs_rmapi_os_kernel_map_video(gpu, bar1_offset, length, &mut address) } {
-            0 => Ok(address),
-            error => Err(NvStatus(error)),
-        }
-    }
     fn kernel_video_phys(&mut self, gpu: u32, offset: u64, length: u64) -> Result<u64, NvStatus> {
         let mut phys = 0u64;
-        #[cfg(not(nv_rs_edu_guest))]
-        let bar1_offset = offset.wrapping_add(super::bar1_identity_base(gpu));
-        #[cfg(nv_rs_edu_guest)]
-        let bar1_offset = offset;
+        // Same identity-window rule as kernel_map_video.
+        let bar1_offset = bar1_window_offset(gpu, offset, length)?;
         match unsafe { nv_rs_rmapi_os_kernel_video_phys(gpu, bar1_offset, length, &mut phys) } {
             0 => Ok(phys),
             error => Err(NvStatus(error)),
@@ -538,18 +568,201 @@ static mut ALLOC_SLOTS: KernelVec<Option<AllocRecord>> = KernelVec::new();
 pub unsafe extern "C" fn nv_rs_alloc_reg_can_admit(
     count: u64,
     user_pinned: bool,
+    pool_reuse: bool,
     pool_pages: u64,
     total_max: u64,
     mem_max: u64,
 ) -> bool {
     let ledger = unsafe { &*ptr::addr_of!(ALLOC_LEDGER) };
-    ledger.can_admit(count, user_pinned, pool_pages, total_max, mem_max)
+    ledger.can_admit(count, user_pinned, pool_reuse, pool_pages, total_max, mem_max)
+}
+
+/// Admits `count` pages and keeps them reserved until `nv_rs_alloc_reg_insert` takes the reservation over or
+/// `nv_rs_alloc_reg_unreserve` returns it; `nv_rs_alloc_reg_can_admit` only reads the budget.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_alloc_reg_reserve(
+    count: u64,
+    user_pinned: bool,
+    pool_reuse: bool,
+    pool_pages: u64,
+    total_max: u64,
+    mem_max: u64,
+) -> bool {
+    let ledger = unsafe { &mut *ptr::addr_of_mut!(ALLOC_LEDGER) };
+    ledger.reserve(count, user_pinned, pool_reuse, pool_pages, total_max, mem_max)
+}
+
+/// Admits the encoded addresses of a record's first per-device DMA map beside the record whose admission is being
+/// prepared (`AllocLedger::reserve_map`): they are reserved until `nv_rs_alloc_reg_insert` takes them over or
+/// `nv_rs_alloc_reg_unreserve_map` returns them, so a record admitted up to a ceiling can still be mapped.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_alloc_reg_reserve_map(
+    pages: u64,
+    user_pinned: bool,
+    pool_pages: u64,
+    total_max: u64,
+    mem_max: u64,
+) -> bool {
+    let ledger = unsafe { &mut *ptr::addr_of_mut!(ALLOC_LEDGER) };
+    ledger.reserve_map(pages, user_pinned, pool_pages, total_max, mem_max)
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_alloc_reg_unreserve_map(pages: u64, user_pinned: bool) {
+    let ledger = unsafe { &mut *ptr::addr_of_mut!(ALLOC_LEDGER) };
+    ledger.unreserve_map(pages, user_pinned);
+}
+
+/// Pages left the page pool (`nv_rs_sysmem_pool_pop_pages`, `nv_rs_rmapi_trim_page_pools`): the claim a driver
+/// reservation had on them ends.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_alloc_reg_pool_popped(pages: u64) {
+    let ledger = unsafe { &mut *ptr::addr_of_mut!(ALLOC_LEDGER) };
+    ledger.pool_popped(pages);
+}
+
+/// Returns an admission whose pages were never registered.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_alloc_reg_unreserve(count: u64, user_pinned: bool) {
+    let ledger = unsafe { &mut *ptr::addr_of_mut!(ALLOC_LEDGER) };
+    ledger.unreserve(count, user_pinned);
+}
+
+/// Pages admitted and reserved whose record does not exist yet (0 while the driver is idle).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_alloc_reg_reserved_pages() -> u64 {
+    let ledger = unsafe { &*ptr::addr_of!(ALLOC_LEDGER) };
+    ledger.reserved_pages()
+}
+
+/// The pool size the driver should trim to before retrying a failed admission, or `false` when no trim can help
+/// (`AllocLedger::pool_trim_target`). Called with `nv_rs_rmapi_alloc_lock` held: the target is a function of the
+/// ledger state and the current pool, which the caller read under the same lock. `*out_target` is set only when the
+/// function returns `true`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_alloc_reg_pool_trim_target(
+    count: u64,
+    map_pages: u64,
+    pool_pages: u64,
+    total_max: u64,
+    mem_max: u64,
+    out_target: *mut u64,
+) -> bool {
+    let ledger = unsafe { &*ptr::addr_of!(ALLOC_LEDGER) };
+    let Some(target) = ledger.pool_trim_target(count, map_pages, pool_pages, total_max, mem_max) else {
+        return false;
+    };
+    if !out_target.is_null() {
+        unsafe { *out_target = target };
+    }
+    true
+}
+
+/// Admits and charges `pages` that no record carries: a shared-file extent's pages, a record's per-device DMA map.
+/// `nv_rs_alloc_reg_uncharge_extra` returns them when what they paid for goes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_alloc_reg_charge_extra(
+    pages: u64,
+    user_pinned: bool,
+    pool_pages: u64,
+    total_max: u64,
+    mem_max: u64,
+) -> bool {
+    let ledger = unsafe { &mut *ptr::addr_of_mut!(ALLOC_LEDGER) };
+    if !ledger.admits_fresh(pages, user_pinned, pool_pages, total_max, mem_max) {
+        return false;
+    }
+    ledger.charge_detached(pages, user_pinned);
+    true
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_alloc_reg_uncharge_extra(pages: u64, user_pinned: bool) {
+    let ledger = unsafe { &mut *ptr::addr_of_mut!(ALLOC_LEDGER) };
+    ledger.uncharge_detached(pages, user_pinned);
+}
+
+/// Drops the charge a removed record handed back (`nv_rs_alloc_reg_put_ptr`, `nv_rs_alloc_reg_mark_freed_and_put`,
+/// `nv_rs_alloc_reg_pop_any`) once its pages are pooled or freed (`AllocLedger::release_charge`).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_alloc_reg_release_charge(charge: u64, user_pinned: bool) {
+    let ledger = unsafe { &mut *ptr::addr_of_mut!(ALLOC_LEDGER) };
+    ledger.release_charge(charge, user_pinned);
+}
+
+/// Charges `pages` for the arrays of the per-device DMA map of the record at `alloc_ptr`: the record's own map
+/// reservation first, a fresh admission for the rest, or nothing at all when that does not fit
+/// (`AllocLedger::charge_map`).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_alloc_reg_charge_map(
+    alloc_ptr: *mut c_void,
+    pages: u64,
+    user_pinned: bool,
+    pool_pages: u64,
+    total_max: u64,
+    mem_max: u64,
+    out_taken: *mut u64,
+) -> bool {
+    if alloc_ptr.is_null() {
+        return false;
+    }
+    let ledger = unsafe { &mut *ptr::addr_of_mut!(ALLOC_LEDGER) };
+    let slots = unsafe { &mut *ptr::addr_of_mut!(ALLOC_SLOTS) };
+    let Some(taken) = ledger.charge_map(
+        slots.as_mut_slice(),
+        alloc_ptr as usize,
+        pages,
+        user_pinned,
+        pool_pages,
+        total_max,
+        mem_max,
+    ) else {
+        return false;
+    };
+    if !out_taken.is_null() {
+        unsafe { *out_taken = taken };
+    }
+    true
+}
+
+/// Gives back a map charge that never reached a map: what the record named by `token` had reserved for it returns
+/// to its reservation, or to the budget when the record is gone (`AllocLedger::return_map_charge`). A token, not the
+/// record's address: the map outlives the critical section that created it, and its record's address can be taken by
+/// another record before the map is destroyed.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_alloc_reg_return_map_charge(
+    token: u64,
+    pages: u64,
+    user_pinned: bool,
+) {
+    let ledger = unsafe { &mut *ptr::addr_of_mut!(ALLOC_LEDGER) };
+    let slots = unsafe { &mut *ptr::addr_of_mut!(ALLOC_SLOTS) };
+    ledger.return_map_charge(slots.as_mut_slice(), token, pages, user_pinned);
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_alloc_reg_charge_shared(
+    pages: u64,
+    pool_pages: u64,
+    total_max: u64,
+    mem_max: u64,
+) -> bool {
+    let ledger = unsafe { &mut *ptr::addr_of_mut!(ALLOC_LEDGER) };
+    ledger.charge_shared(pages, pool_pages, total_max, mem_max)
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_alloc_reg_uncharge_shared(pages: u64) {
+    let ledger = unsafe { &mut *ptr::addr_of_mut!(ALLOC_LEDGER) };
+    ledger.uncharge_shared(pages);
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nv_rs_alloc_reg_insert(
     alloc_ptr: *mut c_void,
     count: u64,
+    charge: u64,
+    map_charge: u64,
     user_pinned: bool,
     out_token: *mut u64,
 ) -> bool {
@@ -558,14 +771,28 @@ pub unsafe extern "C" fn nv_rs_alloc_reg_insert(
     }
     let ledger = unsafe { &mut *ptr::addr_of_mut!(ALLOC_LEDGER) };
     let slots = unsafe { &mut *ptr::addr_of_mut!(ALLOC_SLOTS) };
-    if let Some(tok) = ledger.insert(slots.as_mut_slice(), alloc_ptr as usize, count, user_pinned) {
+    if let Some(tok) = ledger.insert(
+        slots.as_mut_slice(),
+        alloc_ptr as usize,
+        count,
+        charge,
+        map_charge,
+        user_pinned,
+    ) {
         unsafe { *out_token = tok };
         return true;
     }
     if slots.push(None).is_none() {
         return false;
     }
-    if let Some(tok) = ledger.insert(slots.as_mut_slice(), alloc_ptr as usize, count, user_pinned) {
+    if let Some(tok) = ledger.insert(
+        slots.as_mut_slice(),
+        alloc_ptr as usize,
+        count,
+        charge,
+        map_charge,
+        user_pinned,
+    ) {
         unsafe { *out_token = tok };
         return true;
     }
@@ -599,6 +826,7 @@ pub unsafe extern "C" fn nv_rs_alloc_reg_retain_ptr(alloc_ptr: *mut c_void) -> b
 pub unsafe extern "C" fn nv_rs_alloc_reg_mark_freed_and_put(
     token: u64,
     out_ptr: *mut *mut c_void,
+    out_charge: *mut u64,
 ) -> bool {
     let ledger = unsafe { &mut *ptr::addr_of_mut!(ALLOC_LEDGER) };
     let slots = unsafe { &mut *ptr::addr_of_mut!(ALLOC_SLOTS) };
@@ -606,14 +834,28 @@ pub unsafe extern "C" fn nv_rs_alloc_reg_mark_freed_and_put(
     if !out_ptr.is_null() {
         unsafe { *out_ptr = res.ptr as *mut c_void };
     }
+    if !out_charge.is_null() {
+        unsafe { *out_charge = res.charge };
+    }
     res.destroy
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn nv_rs_alloc_reg_put_ptr(alloc_ptr: *mut c_void) -> bool {
+pub unsafe extern "C" fn nv_rs_alloc_reg_put_ptr(
+    alloc_ptr: *mut c_void,
+    out_charge: *mut u64,
+) -> bool {
     let ledger = unsafe { &mut *ptr::addr_of_mut!(ALLOC_LEDGER) };
     let slots = unsafe { &mut *ptr::addr_of_mut!(ALLOC_SLOTS) };
-    ledger.put_ptr(slots.as_mut_slice(), alloc_ptr as usize)
+    match ledger.put_ptr(slots.as_mut_slice(), alloc_ptr as usize) {
+        Some(charge) => {
+            if !out_charge.is_null() {
+                unsafe { *out_charge = charge };
+            }
+            true
+        }
+        None => false,
+    }
 }
 
 #[unsafe(no_mangle)]
@@ -637,10 +879,18 @@ pub unsafe extern "C" fn nv_rs_alloc_reg_total_pages() -> u64 {
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn nv_rs_alloc_reg_pop_any() -> *mut c_void {
+pub unsafe extern "C" fn nv_rs_alloc_reg_pop_any(out_charge: *mut u64) -> *mut c_void {
     let ledger = unsafe { &mut *ptr::addr_of_mut!(ALLOC_LEDGER) };
     let slots = unsafe { &mut *ptr::addr_of_mut!(ALLOC_SLOTS) };
-    ledger.pop_any(slots.as_mut_slice()) as *mut c_void
+    match ledger.pop_any(slots.as_mut_slice()) {
+        Some((ptr, charge)) => {
+            if !out_charge.is_null() {
+                unsafe { *out_charge = charge };
+            }
+            ptr as *mut c_void
+        }
+        None => core::ptr::null_mut(),
+    }
 }
 
 #[unsafe(no_mangle)]
@@ -718,6 +968,22 @@ pub unsafe extern "C" fn nv_rs_dma_reg_insert(
     );
     *count += usize::from(inserted);
     inserted
+}
+
+/// Removes the map registered for `(alloc_ptr, gpu_id, dev_ptr)`, for a map this call created and mapped no page.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_dma_reg_remove(
+    alloc_ptr: *mut c_void,
+    gpu_id: u32,
+    dev_ptr: *mut c_void,
+) -> *mut c_void {
+    let slots = unsafe { &mut *ptr::addr_of_mut!(DMA_MAP_SLOTS) };
+    DmaMapLedger::remove(
+        slots.as_mut_slice(),
+        alloc_ptr as usize,
+        gpu_id,
+        dev_ptr as usize,
+    ) as *mut c_void
 }
 
 #[unsafe(no_mangle)]

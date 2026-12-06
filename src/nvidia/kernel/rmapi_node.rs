@@ -2223,13 +2223,12 @@ pub(crate) unsafe fn update_live_telemetry(
             f.live_mclk_observed = true;
         } else if mclk_khz == 0 {
             // On GP100 (Tesla P100), sample live HBM2 PLL COEFF at FBPA site 2
-            // (`0x901250 + 2 * 0x4000 = 0x909250`, 580.178.04 `_nv020152rm`) and convert it
-            // with the GP100 profile: an MDIV=1 board reads 0x13501, which is 715.5 MHz HBM2
-            // behind the fixed /2, not the 1431 MHz of the generic formula. A failed read leaves
+            // (`0x901250 + 2 * 0x4000 = 0x909250`, 580.178.04 `_nv020152rm`): an MDIV=1 board
+            // reads 0x13501, which is 715.5 MHz HBM2, not the 1431 MHz VCO. A failed read leaves
             // the last real value (or 0 = N/A before the first one).
             if gp100 {
-                use nv_rs_core::gpu::hbm_clock::{gp100_live_mclk_khz, GP100_TELEMETRY_COEFF_REG};
-                if let Some(khz) = gp100_live_mclk_khz(rd(u64::from(GP100_TELEMETRY_COEFF_REG))) {
+                let raw_coeff = rd(0x90_9250);
+                if let Some(khz) = nv_rs_core::gpu::hbm_clock::gp100_live_mclk_khz(raw_coeff) {
                     f.live_mclk_khz = khz;
                     f.live_mclk_observed = true;
                 }
@@ -4275,7 +4274,7 @@ pub(crate) unsafe fn execute_kernel_rmapi_op(ops_cmd: *mut core::ffi::c_void) {
             None
         };
         #[cfg(not(nv_rs_edu_guest))]
-        let value = (&mut *node).execute_full(
+        let value = (&mut *node).execute_full_kernel(
             &mut KernelOs,
             &mut *ptr::addr_of_mut!(LIVE_ENGINES),
             &call,
@@ -4285,7 +4284,7 @@ pub(crate) unsafe fn execute_kernel_rmapi_op(ops_cmd: *mut core::ffi::c_void) {
             &mut pending,
         );
         #[cfg(nv_rs_edu_guest)]
-        let value = (&mut *node).execute_full(
+        let value = (&mut *node).execute_full_kernel(
             &mut KernelOs,
             &mut nv_rs_core::rmapi::channel::NoEngine,
             &call,

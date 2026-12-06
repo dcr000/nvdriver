@@ -3129,8 +3129,7 @@ impl GpuFacts {
     pub fn is_pascal(&self) -> bool {
         self.arch()[0] == 0x130
     }
-    /// Tesla P100 / CMP 100-100 (`GP100`, `0x130:0`). The telemetry and perf answers that
-    /// this driver has no real source for on GP100 are N/A there, not GV100 values.
+    /// Tesla P100 (`GP100`, `0x130:0`).
     pub fn is_gp100(&self) -> bool {
         let [architecture, implementation, _] = self.arch();
         (architecture, implementation) == (0x130, 0)
@@ -3270,6 +3269,16 @@ fn is_gp100_pcie_board(gpu: &GpuFacts) -> bool {
 /// domains' 50 %), so neither is given without the other.
 fn is_gp100_recorded_board(gpu: &GpuFacts) -> bool {
     gpu.is_gp100() && gpu.pci_device_id >> 16 == 0x15f8
+}
+
+/// `0x2080a097` on GP100: the two words stock 580.178.04 puts after a domain's percentage on a
+/// Tesla P100 (recorded under a compute load, the same on two boards). No public header names them.
+const fn gp100_utilization_v2_extra(domain: u32) -> Option<(u32, u32)> {
+    match domain {
+        0x1000 => Some((40, 20)),
+        0x10 => Some((58, 29)),
+        _ => None,
+    }
 }
 
 /// 0x800289 `NV0080_CTRL_CMD_GPU_GET_VIRTUALIZATION_MODE` (8 bytes): mode word and the GRID
@@ -5900,6 +5909,7 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
         bytes: u64,
         write_only: bool,
         bar1: bool,
+        compat_window: bool,
     ) -> NvStatus {
         let Some(device) = self
             .device_above(object)
@@ -5930,6 +5940,7 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
                     bytes,
                     write_only,
                     bar1,
+                    compat_window,
                 },
                 p2p: 0,
                 duped: false,
@@ -6093,6 +6104,7 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
                     cache: request.cache,
                     gpu_cacheable: request.gpu_cacheable,
                     kernel_mapped: request.kernel_mapping,
+                    shared: false,
                 },
                 p2p: 0,
                 duped: false,
@@ -6171,19 +6183,23 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
                 .map(|e| e.space_id)
         };
         let GpuClasses { memory, spaces, .. } = &mut *self.classes;
-        let range =
-            match memory.virtual_alloc_with_reserved(&mut reply, &heap, gsp_reserved, |c, s| {
-                match target_space_id {
-                    Some(id) => spaces
-                        .iter()
-                        .flatten()
-                        .any(|e| e.client == c && e.handle == s && e.space_id == id),
-                    None => c == object.client && s == 0,
-                }
-            }) {
-                Ok(range) => range,
-                Err(status) => return status,
-            };
+        let range = match memory.virtual_alloc_reserved_matching(
+            &mut reply,
+            &heap,
+            gsp_reserved,
+            None,
+            is_gsp_rm,
+            |c, _, s| match target_space_id {
+                Some(id) => spaces
+                    .iter()
+                    .flatten()
+                    .any(|e| e.client == c && e.handle == s && e.space_id == id),
+                None => c == object.client && s == 0,
+            },
+        ) {
+            Ok(range) => range,
+            Err(status) => return status,
+        };
         if let (true, Some(range)) = (reserves, range) {
             let size = range.last - range.base + 1;
             if self.os.reserve_page_tables(device.gpu_id, range.base, size) != status::OK {
@@ -6198,6 +6214,7 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
                         space: handle,
                         range: Some(range),
                         pte_kind: 0,
+                        page_size: 0,
                         sparse: false,
                     },
                     p2p: 0,
@@ -6222,6 +6239,7 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
             reply[32..36].copy_from_slice(&u32::from(virt_kind).to_le_bytes());
         }
         let sparse = (get(&reply, 8) & memory::FLAG_SPARSE) != 0;
+        let virt_page_size = memory::virtual_selected_page_size(params, is_gsp_rm);
         copy_block(&mut params[..memory::PARAMS], &reply);
         self.memory_entry(
             object,
@@ -6234,6 +6252,7 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
                     space: handle,
                     range,
                     pte_kind: virt_kind,
+                    page_size: virt_page_size,
                     sparse,
                 },
                 p2p: 0,
@@ -7204,6 +7223,7 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                             space: h_vaspace,
                             range: None,
                             pte_kind: 0,
+                            page_size: 0,
                             sparse: false,
                         },
                         p2p: 0,
@@ -7218,17 +7238,18 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             memory::CLASS_VIDEO => self.video_memory(object, params),
             memory::CLASS_SYSTEM => self.system_memory(object, params),
             // `NV01_MEMORY_LOCAL_PRIVILEGED` (`0x3f`, `regmemConstruct_IMPL`): BAR0 register space.
-            // Matches `regmemConstruct_IMPL` admin check so unprivileged clients cannot map BAR0.
+            // NOT admin-gated: the stock userspace GL driver issues exactly this
+            // allocation (RM_ALLOC_MEMORY class 0x3f, 0x10000 bytes) inside
+            // eglCreateContext for every unprivileged client, and stock RM allows it
+            // ([O] ioctl trace, round 38: root status 0x0, uid-1000 status 0x1b here
+            // caused EGL_BAD_ALLOC). Denying it breaks all non-root GL.
             0x3f => {
-                if !scope.caller.admin {
-                    return status::INSUFFICIENT_PERMISSIONS;
-                }
                 let bar0_size = self
                     .device_above(object)
                     .and_then(|d| self.gpus.facts_mut(d.gpu_id))
                     .and_then(|f| f.bars)
                     .map_or(0x100_0000, |b| b.bar0_size.max(0x100_0000));
-                self.register_window(object, 0, bar0_size, false, false)
+                self.register_window(object, 0, bar0_size, false, false, true)
             }
             // `NV01_MEMORY_LOCAL_USER` (`0xc2`, `_rmAllocMemoryLocalUser`): full-FB alias handle
             // returning FB byte length in `params[0..8]` without reserving VRAM heap.
@@ -7267,15 +7288,15 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 let base = if is_gsp { 0xbb_0000 } else { 0x81_0000 };
                 // NV_HOPPER_USERMODE_A_PARAMS: bBar1Mapping, bPriv
                 let bar1 = object.class >= 0xc661 && params.first().is_some_and(|b| *b != 0);
-                self.register_window(object, base, 0x1_0000, true, bar1)
+                self.register_window(object, base, 0x1_0000, true, bar1, false)
             }
             // NvDisplay `DispSfUser` (`*71`, `kdispGetDisplaySfUserBaseAndSize_v03_00`: BAR0 0x6f0000, 4 KiB)
             // and `DispCapabilities` (`*73`, `kdispGetDisplayCapsBaseAndSize_v03_00`: BAR0 0x640000, 4 KiB).
             0xc371 | 0xc671 | 0xc771 | 0xc971 | 0xca71 | 0xcb71 => {
-                self.register_window(object, 0x6f_0000, 0x1000, false, false)
+                self.register_window(object, 0x6f_0000, 0x1000, false, false, false)
             }
             0xc373 | 0xc573 | 0xc673 | 0xc773 | 0xc973 | 0xca73 | 0xcb73 => {
-                self.register_window(object, 0x64_0000, 0x1000, false, false)
+                self.register_window(object, 0x64_0000, 0x1000, false, false, false)
             }
             // NvDisplay Core / Window / WindowImm / CursorImm channels: register BAR0 user-area
             // window (`_nv040100rm`) so kernel/userspace `NvRmMapMemory` maps PUT/GET registers.
@@ -7300,6 +7321,7 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                         u64::from(a.size),
                         false,
                         false,
+                        false,
                     ),
                     _ => self.child(object, Kind::BinaryApi),
                 };
@@ -7321,7 +7343,9 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 put(&mut synth, 64, 0x4000);
                 self.system_memory(object, &mut synth)
             }
-            memory::CLASS_SUBDEVICE_MASTER => self.register_window(object, 0, 0x1000, false, false),
+            memory::CLASS_SUBDEVICE_MASTER => {
+                self.register_window(object, 0, 0x1000, false, false, false)
+            }
             channel::CLASS_GROUP => self.channel_group(object, params, scope),
             channel::CLASS_SHARE => self.context_share(object, params),
             channel::CLASS_CHANNEL
@@ -8939,31 +8963,29 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 if num_domains == 0 || num_domains > 32 || num_clk_samples > 32 {
                     return status::INVALID_ARGUMENT;
                 }
-                // GP100: nvidia-smi asks for utilization.gpu as domain 0x1000 there, and NVIDIA's
-                // answer has two more words per domain and its own tail (`gp100_util`).
+                // GP100: nvidia-smi 580.178.04 asks a Tesla P100 for utilization.gpu as domain
+                // 0x1000 (and utilization.memory as 0x10). Stock answers it with the GPU
+                // utilization, two more words per domain and its own tail [O].
                 let gp100 = gpu.is_gp100();
                 for i in 0..num_domains {
                     let dom = get(params, 4 + 16 * i);
                     let pct = match dom {
                         0x1 => gpu.live_gpu_util_pct.min(100),
                         0x10 => gpu.live_mem_util_pct.min(100),
-                        crate::gpu::gp100_util::UTIL_V2_GPU if gp100 => {
-                            gpu.live_gpu_util_pct.min(100)
-                        }
+                        0x1000 if gp100 => gpu.live_gpu_util_pct.min(100),
                         0x20 | 0x1000 | 0x10_0000 => 0,
                         _ => return status::INVALID_ARGUMENT,
                     };
                     put(params, 8 + 16 * i, pct);
-                    if let Some((first, second)) =
-                        crate::gpu::gp100_util::util_v2_extra(dom).filter(|_| gp100)
+                    if let Some((first, second)) = gp100_utilization_v2_extra(dom).filter(|_| gp100)
                     {
                         put(params, 12 + 16 * i, first);
                         put(params, 16 + 16 * i, second);
                     }
                 }
                 if gp100 {
-                    put(params, 0x488, crate::gpu::gp100_util::UTIL_V2_PERIOD_US);
-                    put(params, 0x48c, 0);
+                    put(params, 0x488, 167_000); // samplingPeriodUs
+                    put(params, 0x48c, 0); // bValid
                 } else {
                     put(params, 0x488, 166_667); // samplingPeriodUs
                     put(params, 0x48c, 1); // bValid

@@ -1206,17 +1206,17 @@ impl Ga10xGsp {
         Ok((data, size, handle))
     }
 
+    /// Builds an unpatched Booter image into an empty slot.
     #[inline(never)]
-    fn booter_build_from_blob(
-        &mut self,
+    fn booter_build_image(
+        dma: &mut LinuxDma,
+        h: &mut Hs,
         which: u8,
         blob: &[u8],
-        patch_now: bool,
     ) -> Result<(), i32> {
         let b = fw::parse_booter(blob).map_err(fw_errno)?;
         let data =
             fw::span(blob, b.data_off as usize, b.ucode.image_len as usize).map_err(fw_errno)?;
-        let (h, dma) = self.hs_and_dma(which);
         h.patched = false;
         h.sig_src = if which == 1 { 3 } else { 2 };
         h.sigs_off = b.sigs_off;
@@ -1226,19 +1226,59 @@ impl Ga10xGsp {
             h.buf.free(dma);
             return Err(e);
         }
+        Ok(())
+    }
+
+    #[inline(never)]
+    fn booter_build_from_blob(
+        &mut self,
+        which: u8,
+        blob: &[u8],
+        patch_now: bool,
+    ) -> Result<(), i32> {
+        let (h, dma) = self.hs_and_dma(which);
+        Self::booter_build_image(dma, h, which, blob)?;
         if patch_now {
-            let u = b.ucode;
+            let (u, sigs_off) = {
+                let h = self.hs(which);
+                (h.ucode, h.sigs_off)
+            };
             let reg = u.fuse_register().map_err(fw_errno)?;
             let fuse = self.rd(reg);
             let idx = u.signature_index(fuse).map_err(fw_errno)?;
             let size = u.sig_size as usize;
-            let at = b.sigs_off as usize + idx as usize * size;
+            let at = sigs_off as usize + idx as usize * size;
             let sig = fw::span(blob, at, size).map_err(fw_errno)?;
             let (h, dma) = self.hs_and_dma(which);
             h.buf.write(dma, u64::from(u.sig_base_img), sig)?;
             h.patched = true;
         }
         Ok(())
+    }
+
+    /// Replaces the bundled Booters only after both new images are ready.
+    #[inline(never)]
+    fn booter_rebuild_for_release(
+        &mut self,
+        release: nv_rs_core::gpu::gsp_image::GspFwRelease,
+    ) -> Result<(), i32> {
+        let (load, unload) = booters_for(self.fw_family, release).ok_or(EOPNOTSUPP)?;
+        // Safety: all-zero Hs and DmaBuf fields are valid. Keep the two images on
+        // the heap rather than introducing a large kernel-stack staging object.
+        let mut staging = unsafe { Heap::<[Hs; 2]>::zeroed() }.ok_or(ENOMEM)?;
+        let images = staging.get();
+        let result = Self::booter_build_image(&mut self.dma, &mut images[0], 0, load)
+            .and_then(|()| Self::booter_build_image(&mut self.dma, &mut images[1], 1, unload));
+        if result.is_ok() {
+            core::mem::swap(&mut self.booter_load, &mut images[0]);
+            core::mem::swap(&mut self.booter_unload, &mut images[1]);
+            self.release = release;
+        }
+        // On failure these are partial new images; on success they are the old
+        // pair. The live pair and its release stay intact until the commit above.
+        images[0].buf.free(&mut self.dma);
+        images[1].buf.free(&mut self.dma);
+        result
     }
 
     /// A ucode slot and the DMA context, borrowed together.
@@ -1281,78 +1321,64 @@ impl Ga10xGsp {
     }
     #[inline(never)]
     fn gsprm_load(&mut self) -> Result<(), i32> {
-        use nv_rs_core::gpu::gsp_image;
-        // `ga10x_gsp.rs` speaks the 580 XOR-framed RPC protocol (`GspSystemInfo` 0x3a8, `GspStaticConfigInfo`
-        // 0x700), shared by 580.178.04 and 580.196.07, so request that release's firmware for `self.fw_family`
-        // directly (never cross-loading `gsp_ga10x.bin` on Turing/GA100/Hopper/Blackwell or R620).
+        use nv_rs_core::gpu::gsp_image::{self, GspFwRelease};
+        const ENOENT: i32 = -2;
+        let auto = {
+            let _ver_guard = crate::rmapi_node::VersionLockGuard::acquire();
+            nv_rs_core::rmapi::client::is_auto_driver_version()
+        };
         let mut active_release = self.release;
-        let Some(name) =
-            gsp_image::firmware_filename_cstr_for_release(self.fw_family, active_release)
-        else {
-            self.error(
-                b"gsp firmware: no image of this release for the family\0",
-                0,
-                0,
-                0,
-                0,
-            );
-            return Err(EOPNOTSUPP);
+        let mut fallback = if auto {
+            match active_release {
+                GspFwRelease::V580_178_04 => Some(GspFwRelease::V580_196_07),
+                GspFwRelease::V580_196_07 => Some(GspFwRelease::V580_178_04),
+                _ => None,
+            }
+        } else {
+            None
         };
-        let (mut data, mut size, mut handle) = (ptr::null(), 0usize, ptr::null_mut());
-        let mut rc = unsafe {
-            nv_rs_firmware_request(self.pci, name.as_ptr(), &mut data, &mut size, &mut handle)
-        };
-        if (rc != 0 || data.is_null())
-            && active_release != gsp_image::GspFwRelease::V580_178_04
-        {
+        let (data, size, handle) = loop {
+            let Some(name) =
+                gsp_image::firmware_filename_cstr_for_release(self.fw_family, active_release)
+            else {
+                self.error(
+                    b"gsp firmware: no image of this release for the family\0",
+                    0,
+                    0,
+                    0,
+                    0,
+                );
+                return Err(EOPNOTSUPP);
+            };
+            let (mut data, mut size, mut handle) = (ptr::null(), 0usize, ptr::null_mut());
+            let rc = unsafe {
+                nv_rs_firmware_request(self.pci, name.as_ptr(), &mut data, &mut size, &mut handle)
+            };
+            if rc == 0 && !data.is_null() && !handle.is_null() {
+                break (data, size, handle);
+            }
             if !handle.is_null() {
                 unsafe { nv_rs_firmware_release(handle) };
-                handle = ptr::null_mut();
             }
-            data = ptr::null();
-            size = 0;
-            if let Some(fb_name) = gsp_image::firmware_filename_cstr_for_release(
-                self.fw_family,
-                gsp_image::GspFwRelease::V580_178_04,
-            ) {
-                let fb_rc = unsafe {
-                    nv_rs_firmware_request(
-                        self.pci,
-                        fb_name.as_ptr(),
-                        &mut data,
-                        &mut size,
-                        &mut handle,
-                    )
-                };
-                if fb_rc == 0 && !data.is_null() {
-                    active_release = gsp_image::GspFwRelease::V580_178_04;
-                    self.release = active_release;
-                    rc = 0;
-                    // On GA10x, `prepare_vbios()` already built bundled booter load/unload
-                    // images for the initial release; rebuild both so booter binaries and
-                    // signatures stay paired with the fallback 580.178.04 release.
-                    if self.fw_family
-                        == nv_rs_core::gpu::gsp_boot::GspFirmwareChipFamily::Ga10x
-                    {
-                        self.booter_load.buf.free(&mut self.dma);
-                        self.booter_load.patched = false;
-                        self.booter_unload.buf.free(&mut self.dma);
-                        self.booter_unload.patched = false;
-                        if let Err(e) = self.booter_build(0).and_then(|_| self.booter_build(1)) {
-                            unsafe { nv_rs_firmware_release(handle) };
-                            return Err(e);
-                        }
-                    }
+            if rc == ENOENT {
+                if let Some(next) = fallback.take() {
+                    active_release = next;
+                    continue;
                 }
             }
-        }
-        if rc != 0 || data.is_null() {
             let err = if rc != 0 { rc } else { EIO };
             self.error(b"gsp firmware: request_firmware\0", err as u64, 0, 0, 0);
-            if !handle.is_null() {
-                unsafe { nv_rs_firmware_release(handle) };
-            }
             return Err(err);
+        };
+        if active_release != self.release {
+            if self.fw_family == nv_rs_core::gpu::gsp_boot::GspFirmwareChipFamily::Ga10x {
+                if let Err(e) = self.booter_rebuild_for_release(active_release) {
+                    unsafe { nv_rs_firmware_release(handle) };
+                    return Err(e);
+                }
+            } else {
+                self.release = active_release;
+            }
         }
         let r = self.gsprm_copy(unsafe { core::slice::from_raw_parts(data, size) });
         unsafe { nv_rs_firmware_release(handle) };

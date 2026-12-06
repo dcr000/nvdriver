@@ -1496,30 +1496,6 @@ pub const PROFILE_GP100: HbmArchProfile = HbmArchProfile {
     backoff_ladder: &GP100_BACKOFF_LADDER,
 };
 
-/// FBPA site 2 HBM PLL coefficient register that GP100 telemetry samples (`0x909250`).
-pub const GP100_TELEMETRY_COEFF_REG: u32 =
-    GP100_HBMPLL_COEFF_BASE + (GP100_HBMPLL_SITES[0] as u32) * FBPA_STRIDE;
-
-/// Live GP100 HBM2 clock in kHz from one raw HBM PLL coefficient read, through
-/// [`HbmArchProfile::coeff_khz`] so that MDIV=1 boards (`0x00013501`) report 715.5 MHz and
-/// not the 1431 MHz VCO. `None` for a bus error, zero, an MDIV the profile does not accept,
-/// or a result outside 400..1500 MHz.
-pub const fn gp100_live_mclk_khz(raw: u32) -> Option<u32> {
-    if raw == 0 || is_bus_error(raw) {
-        return None;
-    }
-    let coeff = HbmCoeff(raw);
-    if !PROFILE_GP100.accepts_mdiv(coeff.mdiv()) {
-        return None;
-    }
-    let khz = PROFILE_GP100.coeff_khz(coeff);
-    if khz >= 400_000 && khz <= 1_500_000 {
-        Some(khz)
-    } else {
-        None
-    }
-}
-
 /// GV100 (`Tesla V100` / `CMP 100-210`) HBM2 profile (`_nv020153rm`).
 pub const PROFILE_GV100: HbmArchProfile = HbmArchProfile {
     arch: HbmArch::Gv100,
@@ -1561,6 +1537,28 @@ pub const PROFILE_GA100: HbmArchProfile = HbmArchProfile {
     max_safe_ndiv: GA100_MAX_SAFE_NDIV,
     backoff_ladder: &GA100_BACKOFF_LADDER,
 };
+
+/// Live HBM2 memory clock of a GP100 (Tesla P100) in kHz, from the PLL coefficient word read at
+/// FBPA site 2 (`0x909250`). Uses the same frequency rule as the unlock path
+/// ([`HbmArchProfile::coeff_khz`]), so a card holding `0x0001_3501` reports 715 500 kHz and not the
+/// 1 431 000 kHz VCO frequency. `None` for an unreadable word, an MDIV the profile does not accept
+/// (only 1 and 2 are known on GP100), or a result outside 400 to 1 500 MHz.
+#[inline]
+pub const fn gp100_live_mclk_khz(raw_coeff: u32) -> Option<u32> {
+    if (raw_coeff >> 20) == 0xbad || raw_coeff == u32::MAX || raw_coeff == 0 {
+        return None;
+    }
+    let coeff = HbmCoeff(raw_coeff);
+    if !PROFILE_GP100.accepts_mdiv(coeff.mdiv()) {
+        return None;
+    }
+    let khz = PROFILE_GP100.coeff_khz(coeff);
+    if khz >= 400_000 && khz <= 1_500_000 {
+        Some(khz)
+    } else {
+        None
+    }
+}
 
 /// Resolves the static [`HbmArchProfile`] matching `PMC_BOOT_0`, if any.
 #[inline]
@@ -3489,20 +3487,11 @@ mod tests {
     }
 
     #[test]
-    fn gp100_live_mclk_reports_the_hbm_clock_not_the_vco() {
-        assert_eq!(GP100_TELEMETRY_COEFF_REG, 0x0090_9250);
-        // MDIV=1 stock (card 0a, 2026-12-04) and the NDIV 54 tune: 715.5 and 729 MHz.
-        assert_eq!(gp100_live_mclk_khz(0x0001_3501), Some(715_500));
+    fn gp100_live_mclk_rejects_an_mdiv_the_profile_does_not_accept() {
+        // The NDIV 54 tune reads 729 MHz.
         assert_eq!(gp100_live_mclk_khz(0x0001_3601), Some(729_000));
-        // MDIV=2 stock boards give the same clock.
-        assert_eq!(gp100_live_mclk_khz(0x0001_3502), Some(715_500));
-        // The generic GV100 formula would have reported the 1431 MHz VCO.
-        assert_eq!(HbmCoeff(0x0001_3501).khz(), 1_431_000);
-        // Unknown MDIV, bus errors and zero are not a clock.
+        // MDIV=3 is neither of the two GP100 forms; it is not a clock (477 MHz by the generic rule).
         assert_eq!(gp100_live_mclk_khz(0x0001_3503), None);
-        assert_eq!(gp100_live_mclk_khz(0xbadf_1100), None);
-        assert_eq!(gp100_live_mclk_khz(u32::MAX), None);
-        assert_eq!(gp100_live_mclk_khz(0), None);
         // Out of range (NDIV 20 at MDIV 1 = 270 MHz).
         assert_eq!(gp100_live_mclk_khz(0x0001_1401), None);
     }

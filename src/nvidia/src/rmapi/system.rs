@@ -149,16 +149,20 @@ impl GpuTable {
     /// the whole adapter initialization and fails without it: here the GPU becomes visible
     /// to the attached-GPU controls and to the device classes with its engines absent.
     ///
-    /// GP100 (Tesla P100): `sliStatus` is `NV0000_CTRL_SLI_STATUS_GPU_NOT_SUPPORTED` (0x40),
-    /// as NVIDIA's 580.178.04 answers 0x202 and 0x205 on both P100s from the first call on.
-    /// Other chips keep 0 (`NV0000_CTRL_SLI_STATUS_OK`).
+    /// GP100 (Tesla P100, `0x130:0`): `sliStatus` is `NV0000_CTRL_SLI_STATUS_GPU_NOT_SUPPORTED`
+    /// (0x40), as stock 580.178.04 answers 0x202 and 0x205 on a Tesla P100 from the first
+    /// call on [O]. Other chips keep 0 (`NV0000_CTRL_SLI_STATUS_OK`).
     pub fn open(&mut self, minor: u32) -> Result<(), i32> {
         let free_instance = self.lowest_free(|attached| attached.gpu_instance);
         let free_device = self.lowest_free(|attached| attached.device_instance);
         let gpu = self.by_minor(minor).ok_or(ENOENT)?;
         let next_opens = gpu.opens.checked_add(1).ok_or(EBUSY)?;
         if gpu.attached.is_none() {
-            let sli_status = if gpu.facts.as_ref().is_some_and(GpuFacts::is_gp100) {
+            let gp100 = gpu
+                .facts
+                .as_ref()
+                .is_some_and(|facts| matches!(facts.arch(), [0x130, 0, _]));
+            let sli_status = if gp100 {
                 SLI_STATUS_GPU_NOT_SUPPORTED
             } else {
                 0
@@ -547,8 +551,8 @@ mod tests {
         assert_eq!(table.release(0), None);
     }
 
-    /// NVIDIA's 580.178.04 on both Tesla P100 PCIe cards: `sliStatus` 0x40 (GPU not
-    /// supported) in 0x205 (+0x10) and 0x202 (+0x18). GV100 keeps 0.
+    /// Stock 580.178.04 on a Tesla P100 PCIe (10de:15f8): `sliStatus` 0x40 (GPU not
+    /// supported) in 0x205 (+0x10) and 0x202 (+0x18). GV100 and GP102 keep 0.
     #[test]
     fn gp100_sli_status_is_gpu_not_supported() {
         use crate::rmapi::client::{id_info, id_info_v2};
@@ -576,5 +580,6 @@ mod tests {
         };
         assert_eq!(sli(0x1300_00a1, 0x15f8_10de), (0x40, 0x40));
         assert_eq!(sli(0x1400_00a1, 0x1db5_10de), (0, 0));
+        assert_eq!(sli(0x1320_00a1, 0x1b06_10de), (0, 0));
     }
 }

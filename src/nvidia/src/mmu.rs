@@ -611,4 +611,5 @@ pub mod arena_pages;
 pub mod arena_tables;
 pub mod l2_flush;
 pub mod pramin;
+pub mod v2_map;
 pub mod vram;

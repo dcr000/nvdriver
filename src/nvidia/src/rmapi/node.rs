@@ -627,6 +627,9 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
     /// before its parameter copy changes `top` (its status field).
     /// Stateless `prepare()` fast path for `NV_ESC_RM_ALLOC` (`0x2b`): computes the
     /// user parameter `(address, len)` to copy without needing `nv_rs_rmapi_lock`.
+    /// The size is the active interface's (`abi::parameter_size`, as in [`Self::prepare`] and
+    /// the server's own check): under a driver profile a class can be larger than in the 580
+    /// table (615.71.09: `0xa06c` 28 vs 20 bytes, `0x503b` 88 vs 72).
     pub fn prepare_alloc_stateless(control_node: bool, top: &[u8]) -> (u64, usize) {
         let class = if top.len() >= 16 { word(top, 12) } else { 0 };
         let Route::Accept { class, .. } =
@@ -635,7 +638,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             return (0, 0);
         };
         let address = quad(top, 16);
-        match resources::parameter_size(class, address != 0) {
+        match crate::rmapi::abi::parameter_size(class, address != 0) {
             Ok(len) => (address, len as usize),
             Err(_) => (0, 0),
         }
@@ -678,7 +681,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         match escape {
             escape::RM_ALLOC => {
                 let address = quad(top, 16);
-                match resources::parameter_size(class, address != 0) {
+                match crate::rmapi::abi::parameter_size(class, address != 0) {
                     Ok(len) => {
                         // R620 userspace sends a 376-byte `NV_CHANNEL_ALLOC_PARAMS` (it inserted
                         // `hHandleVASpace` at +0x20); on a GSP-RM GPU ask for the whole struct so
@@ -1154,6 +1157,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                         video: false,
                         kernel: true,
                         phys_only: false,
+                        kernel_io: false,
                         userd_cookie: 0,
                     });
                     return status::OK;
@@ -1200,6 +1204,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                     video: false,
                     kernel: false,
                     phys_only: false,
+                    kernel_io: false,
                     userd_cookie: 0,
                 });
                 status::OK
@@ -1269,6 +1274,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                     video: true,
                     kernel: is_kernel,
                     phys_only,
+                    kernel_io: is_kernel && !phys_only && userd_cookie == 0,
                     userd_cookie,
                 }) {
                     if userd_cookie != 0 {
@@ -1282,8 +1288,20 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 offset: base,
                 write_only,
                 bar1,
+                compat_window,
                 ..
             } => {
+                // A non-admin class-0x3f client may allocate the register object for
+                // GL compatibility, but may only map the 64 KiB compatibility window;
+                // anything else would hand it the whole BAR0 read aperture.
+                if compat_window && !caller.admin {
+                    let Some(end) = offset.checked_add(length) else {
+                        return status::INVALID_BASE;
+                    };
+                    if end > memory::LOCAL_PRIVILEGED_COMPAT_BYTES {
+                        return status::INSUFFICIENT_PERMISSIONS;
+                    }
+                }
                 let address = if is_kernel {
                     match os.kernel_map_register(object.gpu, base + offset, length) {
                         Ok(address) => address,
@@ -1313,6 +1331,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                     video: false,
                     kernel: is_kernel,
                     phys_only: false,
+                    kernel_io: false,
                     userd_cookie: 0,
                 });
                 status::OK
@@ -1335,7 +1354,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             os.unmap_pascal_userd(mapping.userd_cookie);
             return status::OK;
         }
-        let is_kernel = caller.is_kernel();
+        let is_kernel = mapping.kernel;
         match self
             .classes
             .memory
@@ -1363,7 +1382,13 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                     os.unmap_register(gpu, mapping.address);
                 }
             }
-            _ => {}
+            _ => {
+                // A channel USERD mapping has no memory-table object: the mapping
+                // record is the only evidence that `kernel_map_video` ioremapped it.
+                if mapping.kernel_io {
+                    os.kernel_unmap_io(mapping.address);
+                }
+            }
         }
         status::OK
     }
@@ -1513,7 +1538,11 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 .div_ceil(0x1000)
                 .saturating_mul(0x1000)
                 .min(size.saturating_sub(aligned_off));
-            if let Backing::Video { .. } = backing {
+            let is_turing_plus = self
+                .gpus
+                .facts(gpu)
+                .is_some_and(|f| f.uses_gsp_rm() || f.arch()[0] >= 0x160);
+            let video_eff_kind = if let Backing::Video { pte_kind, .. } = backing {
                 if let Err(st) = self.classes.memory.visit_video_range(
                     &mem,
                     aligned_off,
@@ -1528,7 +1557,20 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 ) {
                     return st;
                 }
-            }
+                match memory::resolve_mapping_pte_kind(
+                    is_turing_plus,
+                    flags,
+                    kind_override,
+                    false,
+                    pte_kind,
+                    dma_pte_kind,
+                ) {
+                    Ok(eff_kind) => eff_kind,
+                    Err(st) => return st,
+                }
+            } else {
+                0
+            };
             let (aligned_va, reply_va, dma_slot, prev_dma) = if let Some(va) = fixed_reply_va {
                 let aligned_va = va & !0xfff;
                 if matches!(backing, Backing::Video { .. })
@@ -1583,14 +1625,8 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                         aligned_off / 0x1000,
                         aligned_len / 0x1000,
                     ),
-                Backing::Video { pte_kind, .. } => {
-                    let eff_kind = if (flags & FLAG_PTE_KIND_OVERRIDE) != 0 {
-                        kind_override as u8
-                    } else if (flags & FLAG_USE_VIRTUAL_PTE_KIND) != 0 {
-                        dma_pte_kind
-                    } else {
-                        pte_kind
-                    };
+                Backing::Video { .. } => {
+                    let eff_kind = video_eff_kind;
                     let mut mapped_bytes = 0u64;
                     match self.classes.memory.visit_video_range(
                         &mem,
@@ -2239,6 +2275,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 video: false,
                 kernel: true,
                 phys_only: false,
+                kernel_io: false,
                 userd_cookie: 0,
             });
             return status::OK;
@@ -2277,6 +2314,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             video: false,
             kernel: false,
             phys_only: false,
+            kernel_io: false,
             userd_cookie: 0,
         });
         status::OK
@@ -2437,6 +2475,53 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         nested: &mut [u8],
         writes: &mut UserWrites,
     ) -> i32 {
+        self.execute_full_impl(
+            os, engine, call, file_owner, top, params, nested, writes, false,
+        )
+    }
+
+    /// [`Self::execute_full`] for an `rm_kernel_rmapi_op` command of `nvidia-modeset.ko`
+    /// (`nv-kernel.o_binary` `rm_kernel_rmapi_op`). The kernel client has no file
+    /// descriptor, so `NV_ESC_RM_MAP_MEMORY` produces a kernel mapping instead of a user
+    /// mapping context (`rm_create_mmap_context`), as the original's kernel thunk
+    /// (`_nv014202rm`) does through its own OS mapping entry point.
+    #[allow(clippy::too_many_arguments)]
+    pub fn execute_full_kernel(
+        &mut self,
+        os: &mut dyn OsMemory,
+        engine: &mut dyn Engine,
+        call: &Call,
+        top: &mut [u8],
+        params: &mut [u8],
+        nested: &mut [u8],
+        writes: &mut UserWrites,
+    ) -> i32 {
+        self.execute_full_impl(
+            os,
+            engine,
+            call,
+            call.caller.owner,
+            top,
+            params,
+            nested,
+            writes,
+            true,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn execute_full_impl(
+        &mut self,
+        os: &mut dyn OsMemory,
+        engine: &mut dyn Engine,
+        call: &Call,
+        file_owner: u64,
+        top: &mut [u8],
+        params: &mut [u8],
+        nested: &mut [u8],
+        writes: &mut UserWrites,
+        kernel: bool,
+    ) -> i32 {
         let Call {
             caller,
             escape,
@@ -2529,6 +2614,27 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         let result: NvStatus = match escape {
             escape::RM_ALLOC => {
                 let legacy = top.len() == 0x20;
+                // A memory class allocated through NV_ESC_RM_ALLOC carries
+                // NV_MEMORY_ALLOCATION_PARAMS. Its constructor derives the attribute words
+                // from the request's flags (`_nv015907rm` -> `_nv000741rm`) instead of
+                // trusting the caller's `attr`/`attr2`. A kernel client (nvidia-modeset)
+                // leaves display-engine values there, so translate them the way the
+                // constructor does before `system_memory`/`video_memory` read the block.
+                let derived = if kernel
+                    && !legacy
+                    && matches!(class, memory::CLASS_SYSTEM | memory::CLASS_VIDEO)
+                {
+                    // The kernel adapter may hand an empty/undersized block when
+                    // the caller's parameter pointer is null. Never index it
+                    // before the constructor's own size validation.
+                    if params.len() < memory::PARAMS {
+                        Err(status::INVALID_PARAM_STRUCT)
+                    } else {
+                        memory::derive_attrs(params, class, word(params, 8))
+                    }
+                } else {
+                    Ok(())
+                };
                 let mut request = Alloc {
                     root: word(top, 0),
                     parent: word(top, 4),
@@ -2543,17 +2649,18 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                         descriptor.internal_class == event::EVENT_CLASS_ID
                     })
                 };
-                let fixed = if is_event(class) {
-                    event::fixup(
+                let fixed = match derived {
+                    Err(st) => st,
+                    Ok(()) if is_event(class) => event::fixup(
                         request.root,
                         &mut request.parent,
                         &mut request.class,
                         params,
                         &is_event,
-                    )
-                } else {
-                    status::OK
+                    ),
+                    Ok(()) => status::OK,
                 };
+
                 let mut bound = Bound {
                     classes: &mut self.classes,
                     gpus: &mut self.gpus,

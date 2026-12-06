@@ -291,6 +291,7 @@ struct AccessCntrSlot {
 struct AccessBitsBufSlot {
     in_use: bool,
     hw_populated: bool,
+    gsp_backed: bool,
     handle: u64,
     device_handle: u64,
     dirty_bits: bool,
@@ -305,6 +306,7 @@ impl AccessBitsBufSlot {
     const EMPTY: Self = Self {
         in_use: false,
         hw_populated: false,
+        gsp_backed: false,
         handle: 0,
         device_handle: 0,
         dirty_bits: false,
@@ -2429,6 +2431,7 @@ impl UvmInterfaceRegistry {
             if !slot.in_use {
                 slot.in_use = true;
                 slot.hw_populated = false;
+                slot.gsp_backed = false;
                 slot.handle = handle;
                 slot.device_handle = device;
                 slot.dirty_bits = false;
@@ -2451,6 +2454,87 @@ impl UvmInterfaceRegistry {
             }
         }
         Err(NV_ERR_INSUFFICIENT_RESOURCES)
+    }
+
+    /// Marks whether `(device, handle)` is backed by a live GSP-RM `0xc763`/`0xc863` object.
+    pub fn access_bits_buf_set_gsp_backed(&mut self, device: u64, handle: u64, backed: bool) {
+        for slot in self.access_bits_bufs.iter_mut() {
+            if slot.in_use && slot.handle == handle && slot.device_handle == device {
+                slot.gsp_backed = backed;
+                return;
+            }
+        }
+    }
+
+    /// Returns whether `(device, handle)` is backed by a live GSP-RM `0xc763`/`0xc863` object.
+    pub fn access_bits_buf_is_gsp_backed(&self, device: u64, handle: u64) -> bool {
+        self.access_bits_bufs.iter().any(|slot| {
+            slot.in_use && slot.handle == handle && slot.device_handle == device && slot.gsp_backed
+        })
+    }
+
+    /// Collects `(gpu_id, handle_u32)` pairs for all GSP-backed access-bits buffer slots owned by `device`.
+    pub fn collect_access_bits_bufs_for_device(
+        &self,
+        device: u64,
+        out: &mut [core::mem::MaybeUninit<(u32, u32)>; MAX_UVM_ACCESS_BITS_BUFS],
+    ) -> usize {
+        let Some((gpu_id, _)) = self.device_hw_ids(device) else {
+            return 0;
+        };
+        let mut n = 0usize;
+        for slot in self.access_bits_bufs.iter() {
+            if slot.in_use && slot.gsp_backed && slot.device_handle == device && n < out.len() {
+                out[n].write((gpu_id, slot.handle as u32));
+                n += 1;
+            }
+        }
+        n
+    }
+
+    /// Collects `(gpu_id, handle_u32)` pairs for all GSP-backed access-bits buffer slots owned by `session`.
+    pub fn collect_access_bits_bufs_for_session(
+        &self,
+        session: u64,
+        out: &mut [core::mem::MaybeUninit<(u32, u32)>; MAX_UVM_ACCESS_BITS_BUFS],
+    ) -> usize {
+        let mut n = 0usize;
+        for slot in self.access_bits_bufs.iter() {
+            if !slot.in_use || !slot.gsp_backed || n >= out.len() {
+                continue;
+            }
+            let dev_in_session = self
+                .devices
+                .iter()
+                .flatten()
+                .any(|d| d.handle == slot.device_handle && d.session_handle == session);
+            if dev_in_session {
+                if let Some((gpu_id, _)) = self.device_hw_ids(slot.device_handle) {
+                    out[n].write((gpu_id, slot.handle as u32));
+                    n += 1;
+                }
+            }
+        }
+        n
+    }
+
+    /// Validates that `(device, handle)` refers to an active allocated access-bits buffer slot.
+    pub fn access_bits_buf_has_slot(&self, device: u64, handle: u64) -> NvStatus {
+        if handle == 0 {
+            return NvStatus::INVALID_ARGUMENT;
+        }
+        if let Err(st) = self.device_gpu(device) {
+            return st;
+        }
+        if self
+            .access_bits_bufs
+            .iter()
+            .any(|slot| slot.in_use && slot.handle == handle && slot.device_handle == device)
+        {
+            NvStatus::OK
+        } else {
+            NV_ERR_INVALID_OBJECT_HANDLE
+        }
     }
 
     /// Reads the allocation metadata (`dirty_bits`, `granularity`, `enabled_mask`) for an

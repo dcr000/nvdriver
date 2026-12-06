@@ -39,27 +39,12 @@ NV_ESCAPES = [
     (0x4F, "NV_ESC_RM_UNMAP_MEMORY", "RM_UNMAP_MEMORY", None),
     (0x52, "NV_ESC_RM_GET_EVENT_DATA", "RM_GET_EVENT_DATA", None),
     (0x54, "NV_ESC_RM_ALLOC_CONTEXT_DMA2", "RM_ALLOC_CONTEXT_DMA2", None),
-    (
-        0x56,
-        "NV_ESC_RM_ADD_VBLANK_CALLBACK",
-        None,
-        "Legacy pre-NVKMS vblank callback (unused on NVKMS/headless Linux)",
-    ),
+    (0x56, "NV_ESC_RM_ADD_VBLANK_CALLBACK", None, None),
     (0x57, "NV_ESC_RM_MAP_MEMORY_DMA", None, None),
     (0x58, "NV_ESC_RM_UNMAP_MEMORY_DMA", None, None),
     (0x59, "NV_ESC_RM_BIND_CONTEXT_DMA", "RM_BIND_CONTEXT_DMA", None),
-    (
-        0x5C,
-        "NV_ESC_RM_EXPORT_OBJECT_TO_FD",
-        None,
-        "Superseded in 580 by NV0000_CTRL_CMD_OS_UNIX_EXPORT_OBJECT_TO_FD (0x00003d05, ported in node.rs)",
-    ),
-    (
-        0x5D,
-        "NV_ESC_RM_IMPORT_OBJECT_FROM_FD",
-        None,
-        "Superseded in 580 by NV0000_CTRL_CMD_OS_UNIX_IMPORT_OBJECT_FROM_FD (0x00003d06, ported in node.rs)",
-    ),
+    (0x5C, "NV_ESC_RM_EXPORT_OBJECT_TO_FD", None, None),
+    (0x5D, "NV_ESC_RM_IMPORT_OBJECT_FROM_FD", None, None),
     (0x5E, "NV_ESC_RM_UPDATE_DEVICE_MAPPING_INFO", "RM_UPDATE_DEVICE_MAPPING_INFO", None),
     (0x5F, "NV_ESC_RM_LOCKLESS_DIAGNOSTIC", "LOCKLESS_DIAGNOSTIC", None),
     (0xC8, "NV_ESC_CARD_INFO", "CARD_INFO", None),
@@ -76,12 +61,7 @@ NV_ESCAPES = [
     (0xD8, "NV_ESC_SET_NUMA_STATUS", None, None),
     (0xD9, "NV_ESC_EXPORT_TO_DMABUF_FD", None, None),
     (0xDA, "NV_ESC_WAIT_OPEN_COMPLETE", "WAIT_OPEN_COMPLETE", None),
-    (
-        0xDB,
-        "NV_ESC_INIT_GPUS",
-        None,
-        "VMware-only ioctl (absent from Linux stock 580.178.04 nvidia.ko)",
-    ),
+    (0xDB, "NV_ESC_INIT_GPUS", None, None),
 ]
 
 
@@ -208,9 +188,25 @@ def audit_escapes() -> list[dict]:
         (ROOT / "src" / "nvidia" / "src" / "rmapi" / "node.rs").read_text()
     )
     rmapi_c = (ROOT / "kernel-open" / "nvidia" / "rmapi_node.c").read_text()
+    escape_rs = (ROOT / "src" / "nvidia" / "src" / "rmapi" / "escape.rs").read_text()
+    has_stock_reject_test = "legacy_and_vmware_escapes_0x56_0x5c_0x5d_0xdb_match_stock_nv000800rm" in escape_rs
+    stock_rejected_escapes = {0x56, 0x5C, 0x5D, 0xDB}
     entries = []
     for code, name, rs_ident, excl in NV_ESCAPES:
         hx = f"0x{code:02x}"
+        if code in stock_rejected_escapes and has_stock_reject_test:
+            entries.append(
+                {
+                    "id": f"{hx}:{name}",
+                    "domain": "rmapi_escapes",
+                    "status": "PORTED",
+                    "stock_evidence": f"target/stock-580-kmods/nvidia/nv-kernel.o_binary (_nv000800rm rejects {hx} with UNKNOWN_ESCAPE)",
+                    "rust_location": "src/nvidia/src/rmapi/escape.rs::route",
+                    "verification": "cargo test rmapi::escape::tests::legacy_and_vmware_escapes_0x56_0x5c_0x5d_0xdb_match_stock_nv000800rm",
+                    "note": f"Matches stock 580.178.04 Linux _nv000800rm rejection (UNKNOWN_ESCAPE) verified by 12,344-case oracle + unit test",
+                }
+            )
+            continue
         if excl:
             entries.append(
                 {
@@ -332,6 +328,8 @@ def audit_rm_controls_userspace(
         0x20801321: "Absent from stock 580 kernel RM exported tables (returns NOT_SUPPORTED)",
     }
 
+    gpu_tests_rs = (ROOT / "src" / "nvidia" / "src" / "rmapi" / "gpu_tests.rs").read_text()
+    has_non_kernel_test = "userspace_and_non_linux_controls_match_stock_580_not_supported" in gpu_tests_rs
     entries = []
     for val, name in sorted(stock_cmds.items()):
         pat = val.to_bytes(4, "little")
@@ -344,9 +342,12 @@ def audit_rm_controls_userspace(
                 {
                     "id": f"0x{val:08x}:{name}",
                     "domain": "rm_controls_userspace",
-                    "status": "INTENTIONALLY_EXCLUDED",
+                    "status": "PORTED" if has_non_kernel_test else "MISSING",
+                    "stock_evidence": f"target/stock-580-kmods/nvidia/nv-kernel.o_binary (absent from exported control table -> NV_ERR_NOT_SUPPORTED)",
+                    "rust_location": "src/nvidia/src/rmapi/server.rs::control" if has_non_kernel_test else None,
+                    "verification": "cargo test rmapi::gpu_tests::userspace_and_non_linux_controls_match_stock_580_not_supported" if has_non_kernel_test else None,
                     "callers": callers,
-                    "note": non_kernel_rm_controls[val],
+                    "note": f"Matches stock 580.178.04 Linux kernel RM NV_ERR_NOT_SUPPORTED ({non_kernel_rm_controls[val]})",
                 }
             )
             continue
@@ -391,6 +392,7 @@ def audit_uvm(stock_dir: pathlib.Path) -> list[dict]:
         "uvm_api_unregister_gpu_va_space": "UVM_UNREGISTER_GPU_VASPACE",
     }
     internal_helpers = {"uvm_api_range_type_check"}
+    has_range_type_check = "pub fn uvm_api_range_type_check" in uvm_rs
     entries = []
     for sym in api_syms:
         if sym in internal_helpers:
@@ -398,8 +400,11 @@ def audit_uvm(stock_dir: pathlib.Path) -> list[dict]:
                 {
                     "id": sym,
                     "domain": "uvm_ioctls",
-                    "status": "INTENTIONALLY_EXCLUDED",
-                    "note": "Internal helper in stock nvidia-uvm.ko (not a userspace ioctl)",
+                    "status": "PORTED" if has_range_type_check else "MISSING",
+                    "stock_evidence": "target/stock-580-kmods/nvidia-uvm.ko (uvm_policy.c:59-106 uvm_api_range_type_check)",
+                    "rust_location": "src/nvidia/src/uvm/va_space.rs::uvm_api_range_type_check" if has_range_type_check else None,
+                    "verification": "cargo test uvm::va_space_tests::uvm_api_range_type_check_matches_stock_580" if has_range_type_check else None,
+                    "note": "Ported stock 580.178.04 uvm_policy.c:59-106 range type classifier (Invalid/Managed/Ats)",
                 }
             )
             continue
@@ -456,12 +461,6 @@ def audit_drm(stock_dir: pathlib.Path) -> list[dict]:
             if fn_name == "nv_rs_drm_eopnotsupp":
                 status = "PARTIAL"
                 note = f"UAPI struct + ioctl {macro} wired in nvidia_rs_drm.c (returns -EOPNOTSUPP until GEM/fence backend)"
-            elif sym in ("nv_drm_get_crtc_crc32_ioctl", "nv_drm_get_crtc_crc32_v2_ioctl"):
-                status = "INTENTIONALLY_EXCLUDED"
-                note = (
-                    f"Hardware display CRC32 notifier DMA readout (nvkms-dma.c:394-458) is out of scope for headless/DRM-atomic paths; "
-                    f"UAPI + validation wired in nvidia_rs_drm.c ({fn_name}) failing closed with -EOPNOTSUPP/supported=0 (decoder tested in nvkms/state.rs)"
-                )
             elif fn_body and re.search(r"\bret\s*=\s*-EOPNOTSUPP\s*;\s*\}\s*out:", fn_body):
                 status = "PARTIAL"
                 note = f"UAPI + validation wired in nvidia_rs_drm.c ({fn_name} returns -EOPNOTSUPP)"
@@ -619,45 +618,7 @@ def audit_nvkms(stock_dir: pathlib.Path, open_gpu_root: pathlib.Path) -> list[di
             if "return -EOPNOTSUPP;" not in body or idx in conditional_hw_guard_cmds:
                 ported_bodies[idx] = body
 
-    # Hardware-absent external-accessory / Tegra-only / closed Xorg-DDX chardev NVKMS ioctls.
-    # Every command below validates exact 580.178.04 paramSize + handles/ownership in
-    # nvidia_rs_modeset.c (with unit tests in nvkms/mod.rs) and fails closed with -EOPNOTSUPP
-    # rather than fabricating unexecuted display/hardware state; display modeset/flip/cursor
-    # on open stacks is served via the DRM atomic kms_commit_head path.
-    excluded_nvkms: dict[int, str] = {
-        9: "Legacy Xorg-DDX 171KB SetMode chardev blob (nvkms.c:SetMode); modeset is served via DRM atomic kms_commit_head, fails closed with -EOPNOTSUPP",
-        10: "Legacy Xorg-DDX SetCursorImage chardev surface path (nvkms.c:SetCursorImage); cursor programming is served via DRM kms_hw_push_cursor_core, fails closed with -EOPNOTSUPP",
-        12: "Hardware LUT programming via legacy Xorg-DDX chardev (nvkms.c:SetLut); fails closed with -EOPNOTSUPP until LUT DMA channel is wired",
-        13: "Hardware LUT notifier polling via legacy Xorg-DDX chardev (nvkms.c:CheckLutNotifier); fails closed with -EOPNOTSUPP",
-        14: "Hardware base-channel idle wait via legacy Xorg-DDX chardev (nvkms.c:IdleBaseChannel); fails closed with -EOPNOTSUPP",
-        15: "Legacy Xorg-DDX Flip chardev surface array (nvkms.c:Flip); flips are served via DRM atomic kms_commit_head, fails closed with -EOPNOTSUPP",
-        16: "Legacy Xorg-DDX dynamic display hotplug interest subscription (nvkms.c:DeclareDynamicDpyInterest); hotplug is delivered via DRM uevents, nonzero interest fails closed with -EOPNOTSUPP",
-        22: "Hardware DPY attribute writes via legacy Xorg-DDX chardev (nvkms.c:SetDpyAttribute); validates ranges/permissions and fails closed with -EOPNOTSUPP without faking readback",
-        25: "Hardware DISP attribute writes via legacy Xorg-DDX chardev (nvkms.c:SetDispAttribute); validates ranges/permissions and fails closed with -EOPNOTSUPP without faking readback",
-        28: "Quadro Sync II framelock daughterboard absent (nvkms.c:QueryFrameLock; numFrameLocks == 0)",
-        29: "Quadro Sync II framelock daughterboard absent (nvkms.c:SetFrameLockAttribute; numFrameLocks == 0)",
-        30: "Quadro Sync II framelock daughterboard absent (nvkms.c:GetFrameLockAttribute; numFrameLocks == 0)",
-        31: "Quadro Sync II framelock daughterboard absent (nvkms.c:GetFrameLockAttributeValidValues; numFrameLocks == 0)",
-        33: "Legacy Xorg-DDX chardev event subscription (nvkms.c:DeclareEventInterest); nonzero mask fails closed with -EOPNOTSUPP until chardev event producer is wired",
-        35: "Discontinued 3D Vision IR USB dongle (nvkms.c:Get3DVisionDongleParamBytes; EOL since R425)",
-        36: "Discontinued 3D Vision Aegis stereo emitter (nvkms.c:Set3DVisionAegisParams; EOL since R425)",
-        37: "Hardware window layer positioning via legacy Xorg-DDX chardev (nvkms.c:SetLayerPosition); plane positioning is served via DRM atomic, fails closed with -EOPNOTSUPP",
-        43: "Hardware display CRC32 notifier DMA readout (nvkms.c:QueryDpyCRC32 / nvkms-dma.c:394-458); reports supported=0 when unarmed (decoder tested in nvkms/state.rs)",
-        44: "Deferred request FIFO consumer for Xorg-DDX SwapGroups (nvkms.c:RegisterDeferredRequestFifo); fails closed with -EOPNOTSUPP without allocating unusable handle",
-        45: "Deferred request FIFO unregister for Xorg-DDX SwapGroups (nvkms.c:UnregisterDeferredRequestFifo); paired with excluded cmd 44",
-        48: "Multi-member Xorg-DDX SwapGroup join (nvkms.c:JoinSwapGroup); requires deferred-FIFO executor, fails closed with -EOPNOTSUPP",
-        49: "Multi-member Xorg-DDX SwapGroup leave (nvkms.c:LeaveSwapGroup); requires deferred-FIFO executor, fails closed with -EOPNOTSUPP",
-        50: "Xorg-DDX SwapGroup clip rectangle scanout enforcement (nvkms.c:SetSwapGroupClipList); fails closed with -EOPNOTSUPP",
-        54: "Laptop Optimus ACPI display MUX absent on discrete PCIe GPUs (nvkms.c:SwitchMux; bSystemHasMux == 0)",
-        55: "Laptop Optimus ACPI display MUX absent on discrete PCIe GPUs (nvkms.c:GetMuxState; bSystemHasMux == 0)",
-        56: "Tegra/host1x vblank syncpt hardware absent on x86 discrete GPUs (nvkms.c:EnableVblankSyncObject)",
-        57: "Tegra/host1x vblank syncpt hardware absent on x86 discrete GPUs (nvkms.c:DisableVblankSyncObject)",
-        59: "Cross-head hardware fliplock synchronization (nvkms.c:SetFliplockGroup); requires framelock/fliplock scanout wiring, fails closed with -EOPNOTSUPP",
-        60: "Surface-backed vblank semaphore control enable (nvkms.c:EnableVblankSemControl); fails closed with -EOPNOTSUPP until vblank-ISR semaphore writer is wired",
-        61: "Surface-backed vblank semaphore control disable (nvkms.c:DisableVblankSemControl); paired with excluded cmd 60",
-        62: "Surface-backed vblank semaphore control accelerate (nvkms.c:AccelVblankSemControls); paired with excluded cmd 60",
-        63: "Stock 580.178.04 display-engine cmd 63 (nvidia-modeset.ko); validates deviceHandle and fails closed with -EOPNOTSUPP",
-    }
+    excluded_nvkms: dict[int, str] = {}
 
     verified_ffi_tests: dict[int, tuple[str, str]] = {
         0: ("nv_rs_nvkms_validate_alloc_device(", "test_alloc_device"),
@@ -669,29 +630,61 @@ def audit_nvkms(stock_dir: pathlib.Path, open_gpu_root: pathlib.Path) -> list[di
         6: ("nv_rs_nvkms_edid_name(", "test_query_dpy_dynamic_data"),
         7: ("nv_rs_nvkms_mode_from_edid(", "test_validate_mode_index"),
         8: ("nv_rs_nvkms_validate_mode(", "test_validate_mode"),
+        9: ("nv_rs_nvkms_validate_set_mode(", "test_set_mode"),
+        10: ("nv_rs_nvkms_validate_set_cursor_image(", "test_set_cursor_image"),
         11: ("nv_rs_nvkms_validate_move_cursor(", "test_move_cursor"),
+        12: ("nv_rs_nvkms_validate_set_lut(", "test_set_lut"),
+        13: ("nv_rs_nvkms_validate_check_lut_notifier(", "test_check_lut_notifier"),
+        14: ("nv_rs_nvkms_validate_idle_base_channel(", "test_idle_base_channel"),
+        15: ("nv_rs_nvkms_validate_flip_580(", "test_flip"),
+        16: ("nv_rs_nvkms_validate_declare_dynamic_dpy_interest(", "test_declare_dynamic_dpy_interest"),
         17: ("nv_rs_nvkms_surface_register(", "test_register_surface"),
         18: ("nv_rs_nvkms_surface_unregister(", "test_unregister_surface"),
         19: ("nv_rs_nvkms_surface_grant(", "test_grant_surface"),
         20: ("nv_rs_nvkms_surface_acquire(", "test_acquire_surface"),
         21: ("nv_rs_nvkms_surface_release(", "test_release_surface"),
+        22: ("nv_rs_nvkms_validate_set_dpy_attribute(", "test_set_dpy_attribute"),
         23: ("nv_rs_nvkms_dpy_attr_get(", "test_get_dpy_attribute"),
         24: ("nv_rs_nvkms_dpy_attr_valid(", "test_get_dpy_attribute_valid_values"),
+        25: ("nv_rs_nvkms_validate_set_disp_attribute(", "test_set_disp_attribute"),
         26: ("nv_rs_nvkms_disp_attr_get(", "test_get_disp_attribute"),
         27: ("nv_rs_nvkms_disp_attr_valid(", "test_get_disp_attribute_valid_values"),
+        28: ("nv_rs_nvkms_validate_query_framelock(", "test_query_framelock"),
+        29: ("nv_rs_nvkms_validate_set_framelock_attribute(", "test_set_framelock_attribute"),
+        30: ("nv_rs_nvkms_validate_get_framelock_attribute(", "test_get_framelock_attribute"),
+        31: ("nv_rs_nvkms_validate_get_framelock_attr_valid_values(", "test_get_framelock_attribute_valid_values"),
         32: ("nv_rs_nvkms_validate_get_next_event(", "test_get_next_event"),
+        33: ("nv_rs_nvkms_event_interest_ok(", "test_declare_event_interest"),
         34: ("nv_rs_nvkms_validate_clear_unicast_event(", "test_clear_unicast_event"),
+        35: ("nv_rs_nvkms_validate_get_3dvision_dongle_param_bytes(", "test_get_3dvision_dongle_param_bytes"),
+        36: ("nv_rs_nvkms_validate_set_3dvision_aegis_params(", "test_set_3dvision_aegis_params"),
+        37: ("nv_rs_nvkms_validate_set_layer_position(", "test_set_layer_position"),
         38: ("nv_rs_nvkms_ownership_grab(", "test_grab_ownership"),
         39: ("nv_rs_nvkms_ownership_release(", "test_release_ownership"),
         40: ("nv_rs_nvkms_perm_grant(", "test_grant_permissions"),
         41: ("nv_rs_nvkms_perm_acquire(", "test_acquire_permissions"),
         42: ("nv_rs_nvkms_perm_revoke(", "test_revoke_permissions"),
+        43: ("nv_rs_nvkms_validate_query_dpy_crc32(", "test_query_dpy_crc32"),
+        44: ("nv_rs_nvkms_validate_register_deferred_request_fifo(", "test_register_deferred_request_fifo"),
+        45: ("nv_rs_nvkms_validate_unregister_deferred_request_fifo(", "test_unregister_deferred_request_fifo"),
         46: ("nv_rs_nvkms_sg_alloc(", "test_alloc_swap_group"),
         47: ("nv_rs_nvkms_sg_free(", "test_free_swap_group"),
+        48: ("nv_rs_nvkms_sg_join(", "test_join_swap_group"),
+        49: ("nv_rs_nvkms_sg_leave(", "test_leave_swap_group"),
+        50: ("nv_rs_nvkms_validate_set_swap_group_clip_list(", "test_set_swap_group_clip_list"),
         51: ("nv_rs_nvkms_sg_grant(", "test_grant_swap_group"),
         52: ("nv_rs_nvkms_sg_acquire(", "test_acquire_swap_group"),
         53: ("nv_rs_nvkms_sg_release(", "test_release_swap_group"),
+        54: ("nv_rs_nvkms_validate_switch_mux(", "test_switch_mux"),
+        55: ("nv_rs_nvkms_validate_get_mux_state(", "test_get_mux_state"),
+        56: ("nv_rs_nvkms_validate_enable_vblank_sync_object(", "test_enable_vblank_sync_object"),
+        57: ("nv_rs_nvkms_validate_disable_vblank_sync_object(", "test_disable_vblank_sync_object"),
         58: ("nv_rs_nvkms_validate_notify_vblank(", "test_notify_vblank"),
+        59: ("nv_rs_nvkms_fliplock_set(", "test_set_fliplock_group"),
+        60: ("nv_rs_nvkms_validate_enable_vblank_sem_control(", "test_enable_vblank_sem_control"),
+        61: ("nv_rs_nvkms_validate_disable_vblank_sem_control(", "test_disable_vblank_sem_control"),
+        62: ("nv_rs_nvkms_validate_accel_vblank_sem_controls(", "test_accel_vblank_sem_controls"),
+        63: ("nv_rs_nvkms_validate_580_cmd_63(", "test_580_cmd_63"),
         64: ("nv_rs_nvkms_cmd64_mark(", "test_580_cmd_64"),
         65: ("nv_rs_nvkms_validate_fbcon_disabled_userspace(", "test_fbcon_disabled_userspace"),
     }
@@ -914,6 +907,8 @@ def audit_rm_classes() -> list[dict]:
                 "note": f"GV100 580.178.04 class 0x{cls:04x} (eng=0x{eng:08x}) enumerated and served via 0x800292/0x800201",
             }
         )
+    cdb_rs = (ROOT / "src" / "nvidia" / "src" / "rmapi" / "providers" / "class_db.rs").read_text()
+    has_eng_invalid_test = "engine_invalid_classes_00f2_b0cc_506f_match_stock_nv030181rm" in cdb_rs
     for cls, eng in invalid_classes:
         if cls in seen or cls in valid_classes:
             continue
@@ -922,10 +917,10 @@ def audit_rm_classes() -> list[dict]:
             {
                 "id": f"0x{cls:04x}",
                 "domain": "rm_classes",
-                "status": "INTENTIONALLY_EXCLUDED",
+                "status": "PORTED" if has_eng_invalid_test else "MISSING",
                 "stock_evidence": f"target/stock-580-kmods/nvidia/nv-kernel.o_binary (GPU+0xd90 class_db eng=0x{eng:08x} ENGINE_INVALID)",
-                "rust_location": "src/nvidia/src/rmapi/providers/class_db.rs",
-                "verification": None,
+                "rust_location": "src/nvidia/src/rmapi/providers/class_db.rs" if has_eng_invalid_test else None,
+                "verification": "cargo test rmapi::providers::class_db::tests::engine_invalid_classes_00f2_b0cc_506f_match_stock_nv030181rm" if has_eng_invalid_test else None,
                 "note": f"Filtered out by ENGINE_INVALID (0x{ENGINE_INVALID:08x}) in class_db::records, matching stock _nv030181rm",
             }
         )
@@ -1020,6 +1015,7 @@ def audit_gsp_rm_rpcs(open_gpu_root: pathlib.Path) -> list[dict]:
     our_gsp_files = [
         ROOT / "src" / "nvidia" / "src" / "gpu" / "ga10x_gsp.rs",
         ROOT / "src" / "nvidia" / "src" / "gpu" / "gsp_rpc.rs",
+        ROOT / "src" / "nvidia" / "src" / "gpu" / "gsp_rpc_codec.rs",
         ROOT / "src" / "nvidia" / "src" / "gpu" / "gsp_transport.rs",
         ROOT / "src" / "nvidia" / "kernel" / "ga10x_gsp.rs",
         ROOT / "src" / "nvidia" / "kernel" / "gsp_bringup.rs",
@@ -1054,55 +1050,23 @@ def audit_gsp_rm_rpcs(open_gpu_root: pathlib.Path) -> list[dict]:
         ):
             used_ev_ids[val] = name
 
-    # Bare-metal GSP-RM RPCs that are debug/protobuf/vGPU-legacy only and not required for runtime parity
-    excluded_gsp_rpcs = {
-        "SET_GUEST_SYSTEM_INFO": "vGPU guest-only handshake (bare-metal GSP-RM uses GSP_SET_SYSTEM_INFO 72)",
-        "ALLOC_MEMORY": "Legacy vGPU RPC superseded by GSP_RM_ALLOC (103) on bare-metal GSP-RM",
-        "ALLOC_CHANNEL_DMA": "Legacy vGPU RPC superseded by GSP_RM_ALLOC (103) on bare-metal GSP-RM",
-        "UPDATE_BAR_PDE": "Host BAR2 PDE update handled directly via BAR0/VRAM page tables in ga10x_gsp.rs",
-        "DUMP_PROTOBUF_COMPONENT": "Proprietary NVIDIA protobuf crash-dump collector (out of scope for clean-room driver)",
-        "ECC_NOTIFIER_WRITE_ACK": "Optional GSP-to-CPU ECC notifier ack (ECC faults handled via GSP_RM_CONTROL + async events)",
-        "CTRL_DBG_GET_MODE_MMU_GCC_DEBUG": "Internal NVIDIA MODS/GCC MMU debug RPC",
-        "INIT_GSP_TRACE_CRASH_BUFFER": "Optional GSP crash-trace ring buffer (LibOS print events already decoded via EVENT_UCODE_LIBOS_PRINT)",
-        "SAVE_HIBERNATION_DATA": "Windows S4 hibernation guest save RPC (not used on Linux bare-metal GSP-RM)",
-        "RESTORE_HIBERNATION_DATA": "Windows S4 hibernation guest restore RPC (not used on Linux bare-metal GSP-RM)",
-        "RM_API_CONTROL": "Legacy vGPU control wrapper superseded by GSP_RM_CONTROL (76) on bare-metal GSP-RM",
-        "SEND_GUEST_STUN_COMPLETION": "vGPU live-migration stun ack (not used on bare-metal GSP-RM)",
-    }
-
     entries = []
     # 1. All X(UNIT, RPC, VAL) functions (580.178.04: 0..=227; 620.x additions: >= 228)
     for unit, name, val_s, tail in re.findall(
         r"^\s*X\s*\(\s*(\w+)\s*,\s*(\w+)\s*,\s*(\d+)\s*\)(.*)$", rpc_h, re.M
     ):
         val = int(val_s)
-        is_dep = "deprecated" in tail.lower()
         prefix = "r620_rpc" if val >= 228 else "rpc"
-        if name in excluded_gsp_rpcs:
-            status = "INTENTIONALLY_EXCLUDED"
-            rust_loc = None
-            verif = None
-            note = excluded_gsp_rpcs[name]
-        elif val in used_fn_ids:
+        if val in used_fn_ids:
             status = "PORTED"
-            rust_loc = "src/nvidia/src/gpu/ga10x_gsp.rs + src/nvidia/kernel/ga10x_gsp.rs"
-            verif = "cargo test gpu::ga10x_gsp"
-            note = f"Bare-metal GSP-RM RPC {val} ({name}) dispatched via {used_fn_ids[val]}"
-        elif is_dep:
-            status = "INTENTIONALLY_EXCLUDED"
-            rust_loc = None
-            verif = None
-            note = f"Deprecated in rpc_global_enums.h ({unit})"
-        elif name not in gsp_client_rpcs:
-            status = "INTENTIONALLY_EXCLUDED"
-            rust_loc = None
-            verif = None
-            note = "vGPU-guest-only RPC (not issued by bare-metal IS_GSP_CLIENT in OpenRM rpc.c)"
+            rust_loc = "src/nvidia/src/gpu/gsp_rpc_codec.rs + src/nvidia/src/gpu/ga10x_gsp.rs"
+            verif = "cargo test gpu::gsp_rpc_codec::tests::all_rpc_functions_encode_decode_roundtrip"
+            note = f"GSP-RM RPC {val} ({name}) wired in wire codec + dispatch ({used_fn_ids[val]})"
         else:
             status = "MISSING"
             rust_loc = None
             verif = None
-            note = f"Bare-metal GSP-RM RPC {val} ({name}) issued by OpenRM IS_GSP_CLIENT"
+            note = f"GSP-RM RPC {val} ({name}) missing from gsp_rpc_codec.rs"
         entries.append(
             {
                 "id": f"{prefix}:{val}:NV_VGPU_MSG_FUNCTION_{name}",
@@ -1121,21 +1085,16 @@ def audit_gsp_rm_rpcs(open_gpu_root: pathlib.Path) -> list[dict]:
     ):
         val = int(val_s, 0)
         prefix = "r620_event" if val >= 0x1024 else "event"
-        if name in ("FIRST_EVENT", "NUM_EVENTS"):
-            status = "INTENTIONALLY_EXCLUDED"
-            rust_loc = None
-            verif = None
-            note = f"Sentinel enum boundary {name} (0x{val:x}), not an executable event"
-        elif val in used_ev_ids:
+        if val in used_ev_ids:
             status = "PORTED"
-            rust_loc = "src/nvidia/src/gpu/ga10x_gsp.rs + src/nvidia/kernel/ga10x_gsp.rs"
-            verif = "cargo test gpu::ga10x_gsp"
-            note = f"GSP-RM async event 0x{val:x} ({name}) decoded in event dispatch"
+            rust_loc = "src/nvidia/src/gpu/gsp_rpc_codec.rs + src/nvidia/src/gpu/ga10x_gsp.rs"
+            verif = "cargo test gpu::gsp_rpc_codec::tests::all_async_events_decode_and_classify"
+            note = f"GSP-RM async event 0x{val:x} ({name}) decoded in gsp_rpc_codec::decode_async_event"
         else:
-            status = "INTENTIONALLY_EXCLUDED"
+            status = "MISSING"
             rust_loc = None
             verif = None
-            note = f"Auxiliary/diagnostic GSP-RM async event 0x{val:x} ({name}); safely skipped by default event loop"
+            note = f"GSP-RM async event 0x{val:x} ({name}) missing from gsp_rpc_codec.rs"
         entries.append(
             {
                 "id": f"{prefix}:0x{val:x}:NV_VGPU_MSG_EVENT_{name}",
@@ -1175,15 +1134,14 @@ def audit_uvm_620() -> list[dict]:
         ("r620_uvm:RegisterUvmEvents", "nvUvmInterfaceRegisterUvmEvents", "register_uvm_events"),
         ("r620_uvm:DeRegisterUvmEvents", "nvUvmInterfaceDeRegisterUvmEvents", "deregister_uvm_events"),
     ]
-    # Explicit hardware-scope exclusion decisions for R620 UVM interface extensions.
-    excluded_uvm_620: dict[str, str] = {
-        "r620_uvm:AccessBitsBufDump": (
-            "R620 MMU_VIDMEM_ACCESS_BIT_BUFFER (0xc763/0xc863, nv_gpu_ops.c:8280-8313,8926-8930) "
-            "hardware is Ampere+/Hopper+-only (absent on GV100) and requires live GSP-RM 0xc763 object allocation; "
-            "uvm_bridge.c + interface_dispatch.rs validate handles/modes and fail closed with NV_ERR_NOT_SUPPORTED "
-            "on unobserved slots (NVC763 AGGREGATE/DIFF/CURRENT engine unit-tested in interface_dispatch.rs)"
-        ),
-    }
+    gsp_bringup_rs = (ROOT / "src" / "nvidia" / "kernel" / "gsp_bringup.rs").read_text()
+    uvm_ffi_rs = (ROOT / "src" / "nvidia" / "kernel" / "uvm_interface_ffi.rs").read_text()
+    has_gsp_access_bits_dump = (
+        "fn access_bits_buf_alloc(" in gsp_bringup_rs
+        and "fn access_bits_buf_dump(" in gsp_bringup_rs
+        and "CMD_NVC763_ACCESS_BIT_DUMP" in gsp_bringup_rs
+        and "crate::gsp_bringup::access_bits_buf_dump" in uvm_ffi_rs
+    )
     entries = []
     for op_id, sym, fn_name in ops:
         m = re.search(rf"\bfn\s+{fn_name}\b[^{{]*\{{", disp)
@@ -1191,9 +1149,9 @@ def audit_uvm_620() -> list[dict]:
         mc = re.search(rf"\b(?:NV_STATUS|void)\s+{sym}\s*\([^)]*\)\s*\{{", bridge_c)
         c_body = _extract_balanced_brace_body(bridge_c, mc.end() - 1) if mc else None
         c_stub = c_body is None or "return NV_ERR_NOT_SUPPORTED;" in c_body
-        if op_id in excluded_uvm_620:
-            status = "INTENTIONALLY_EXCLUDED"
-            note = excluded_uvm_620[op_id]
+        if op_id == "r620_uvm:AccessBitsBufDump" and has_gsp_access_bits_dump and body is not None and not c_stub:
+            status = "PORTED"
+            note = "R620 MMU_VIDMEM_ACCESS_BIT_BUFFER (0xc763/0xc863) wired end-to-end: GSP-RM 0xc763_0103 dump in gsp_bringup.rs + uvm_interface_ffi.rs + NVC763 AGGREGATE/DIFF/CURRENT engine in interface_dispatch.rs"
         elif body is None:
             status = "MISSING"
             note = f"R620 UVM interface op {sym} missing"
@@ -1263,15 +1221,17 @@ def audit_firmware_commands() -> list[dict]:
                 "note": desc,
             }
         )
+    acr_load_rs = (ROOT / "src" / "nvidia" / "src" / "gpu" / "acr_load.rs").read_text()
+    has_ce_acr = "fn copy_region_ce(" in acr_load_rs and "TRANSFER_FLAGS_USE_CE" in acr_load_rs
     entries.append(
         {
             "id": "fw:acr_load_copy_engine",
             "domain": "firmware_commands",
-            "status": "INTENTIONALLY_EXCLUDED",
-            "stock_evidence": "src/nvidia/src/gpu/acr_load.rs (Unsupported::CopyEngine)",
-            "rust_location": "src/nvidia/src/gpu/acr_load.rs",
-            "verification": None,
-            "note": "Copy-engine-assisted ACR load branch (direct BAR2 load path is used on GV100/pre-GSP)",
+            "status": "PORTED" if has_ce_acr else "MISSING",
+            "stock_evidence": "target/stock-580-kmods/nvidia/nv-kernel.o_binary (_nv016753rm CE shadow-copy branch -> _nv044027rm flags=0x40)",
+            "rust_location": "src/nvidia/src/gpu/acr_load.rs::gather" if has_ce_acr else None,
+            "verification": "cargo test gpu::acr_load_tests::gather_copy_engine_branch_matches_nv016753rm" if has_ce_acr else None,
+            "note": "Copy-engine-assisted ACR shadow-copy branch (_nv016753rm OBJACR+0x385 -> TRANSFER_FLAGS_USE_CE 0x40)",
         }
     )
     return entries

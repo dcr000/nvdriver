@@ -31,8 +31,8 @@
 //! nvidia-smi reads both through `0x2080a097` (`PERF_GET_UTILIZATION_V2`), and on this board
 //! it asks for domain 0x1000 (utilization.gpu) and 0x10 (utilization.memory), not for domain
 //! 1 (recorded from nvidia-smi 580.178.04 on NVIDIA's driver, plain query and `dmon`; run
-//! `util2`: the counters gave 99 % and nvidia-smi still showed 0 %). `UTIL_V2_*` below is
-//! NVIDIA's answer on our cards.
+//! `util2`: the counters gave 99 % and nvidia-smi still showed 0 %). NVIDIA's answer on our
+//! cards is in `rmapi::gpu` (`gp100_utilization_v2_extra`).
 
 /// `NV_PPWR_PMU_IDLE_COUNT(i)` (nvgpu `pwr_pmu_idle_count_r`): 0x10a508 + 16 i, 31-bit count.
 pub const IDLE_COUNT: u32 = 0x10_a508;
@@ -52,23 +52,6 @@ pub const COUNTERS: [u32; 7] = [REFERENCE, 1, 3, 4, 5, 6, 7];
 pub const BASE: usize = 0;
 pub const GR: usize = 2;
 pub const MEM: usize = 3;
-
-/// `0x2080a097` on this board: the domain nvidia-smi asks utilization.gpu as.
-pub const UTIL_V2_GPU: u32 = 0x1000;
-/// `0x2080a097`: the domain of utilization.memory.
-pub const UTIL_V2_FB: u32 = 0x10;
-/// `0x2080a097`: `samplingPeriodUs` in NVIDIA's answer on this board (the word after it is 0).
-pub const UTIL_V2_PERIOD_US: u32 = 167_000;
-
-/// `0x2080a097`: the two words NVIDIA's answer carries after a domain's percentage on this
-/// board. They were the same idle and under load, on both cards.
-pub const fn util_v2_extra(domain: u32) -> Option<(u32, u32)> {
-    match domain {
-        UTIL_V2_GPU => Some((40, 20)),
-        UTIL_V2_FB => Some((58, 29)),
-        _ => None,
-    }
-}
 
 pub const fn count_register(counter: u32) -> u32 {
     IDLE_COUNT + IDLE_STRIDE * counter
