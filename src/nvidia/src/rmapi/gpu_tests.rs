@@ -8963,6 +8963,31 @@ fn nvlink_no_kernel_nvlink_reply_is_limited_to_physical_gpu_and_580_layout() {
     }
 }
 
+/// `0x20803002` on a Tesla P100 PCIe 16 GB (10de:15f8): stock 580.178.04 answers with no
+/// enabled link; the only non-zero word of the 13,344-byte reply is `enabledLinks.lenMasks`
+/// (+0x08) = 1 [O]. The 12 GB PCIe board (10de:15f7, not observed), the P100 SXM2
+/// (10de:15f9) and GV100 keep the six-link reply.
+#[test]
+fn gp100_pcie_nvlink_status_has_no_enabled_link() {
+    let status_of = |sub: &mut Gp100Subdevice| {
+        let mut params = std::vec![0u8; 13_344];
+        assert_eq!(sub.control(0x2080_3002, &mut params), status::OK.0);
+        params
+    };
+    let p100 = status_of(&mut Gp100Subdevice::new());
+    let nonzero: Vec<usize> = (0..p100.len() / 4)
+        .filter(|&w| word(&p100, 4 * w) != 0)
+        .collect();
+    assert_eq!(nonzero, std::vec![2]);
+    assert_eq!(word(&p100, 8), 1);
+    for pci in [0x15f7_10de, 0x15f9_10de] {
+        let other = status_of(&mut Gp100Subdevice::with_chip(0x1300_00a1, pci));
+        assert_eq!(word(&other, 0), 0x3f, "{pci:#x}");
+    }
+    let v100 = status_of(&mut Gp100Subdevice::with_chip(0x1400_00a1, 0x1db5_10de));
+    assert_eq!(word(&v100, 0), 0x3f);
+}
+
 #[test]
 fn gv11b_clock_defaults_follow_bpmp_dvfs_policy() {
     use crate::gpu::gv11b_dvfs::{max_gpcclk_for_power_mw, GV11B_GPCCLK_OPP_KHZ};
