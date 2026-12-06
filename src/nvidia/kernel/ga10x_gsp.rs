@@ -1911,9 +1911,11 @@ impl Ga10xGsp {
                     );
                 }
             }
-            function::EVENT_GSP_POST_NOCAT_RECORD
-            | function::EVENT_UCODE_LIBOS_PRINT
-            | function::EVENT_PERF_BRIDGELESS_INFO_UPDATE
+            function::EVENT_GSP_POST_NOCAT_RECORD | function::EVENT_UCODE_LIBOS_PRINT => {
+                self.note(b"boot msg (function, length, w0, w1)\0", u64::from(m.function), n as u64,
+                    u64::from(fw::rd32(p, 0).unwrap_or(0)), u64::from(fw::rd32(p, 4).unwrap_or(0)));
+            }
+            function::EVENT_PERF_BRIDGELESS_INFO_UPDATE
             | function::GSP_SET_SYSTEM_INFO
             | function::SET_REGISTRY => {}
             f => self.note(
@@ -2994,6 +2996,7 @@ impl Ga10xGsp {
             Err(e) => {
                 self.running = false;
                 self.dump(b"no GSP_INIT_DONE\0");
+                self.dump_libos_logs();
                 return Err(e);
             }
         }
@@ -3067,6 +3070,45 @@ impl Ga10xGsp {
             _ => Ok(()),
         }
     }
+    /// Raw tail of each LibOS log ring (`put`, then qwords), for decoding against the firmware ELF offline.
+    #[inline(never)]
+    fn dump_libos_logs(&self) {
+        let cap = fw::LIBOS_LOG_BYTES / 8 - 1;
+        for (li, buf) in self.logs.iter().enumerate() {
+            if !buf.live {
+                continue;
+            }
+            let q = |i: u64| {
+                u64::from(buf.rd32(&self.dma, i * 8)) | u64::from(buf.rd32(&self.dma, i * 8 + 4)) << 32
+            };
+            let put = q(0);
+            self.note(b"libos log (index, put)\0", li as u64, put, 0, 0);
+            let n = put.min(768);
+            let mut j = 0;
+            while j < n {
+                let at = |k: u64| if k < n { q(1 + (put - n + k) % cap) } else { 0 };
+                self.note(
+                    b"libos q (log<<32|pos, q0, q1, q2)\0",
+                    (li as u64) << 32 | j,
+                    at(j),
+                    at(j + 1),
+                    at(j + 2),
+                );
+                j += 3;
+            }
+            let put_after = q(0);
+            if put_after != put {
+                self.note(
+                    b"libos log advanced during dump (index, put_before, put_after)\0",
+                    li as u64,
+                    put,
+                    put_after,
+                    0,
+                );
+            }
+        }
+    }
+
     #[inline(never)]
     fn dump(&self, when: &'static [u8]) {
         let (status, more) = if self.turing() {
