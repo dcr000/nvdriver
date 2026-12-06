@@ -1113,6 +1113,29 @@ impl LiveEngine {
         }
     }
 
+    /// Undoes the takes of one multi-step allocation after a later step failed. `saved`: the
+    /// cursor before the call's first take; `left`: the cursor right after its last successful
+    /// take (`saved` if none). The cursor goes back only if it is still at `left`: the
+    /// stock-UVM interface entry points (`nv_rs_rm_api_lock`) and the RM ioctls
+    /// (`nv_rs_rmapi_lock`) allocate here under different mutexes, so another call may have
+    /// taken pages below ours in between, and restoring `saved` would hand them out twice.
+    /// Then the call's pages stay unused and count as leaked (note 0x4c47_0409).
+    #[cold]
+    #[inline(never)]
+    fn arena_rollback(&mut self, saved: u64, left: u64) {
+        use nv_rs_core::mmu::arena_pages::{Rollback, rollback};
+        match rollback(saved, left, self.vram_cursor) {
+            Rollback::Restore(cursor) => self.vram_cursor = cursor,
+            Rollback::Leak(0) => {}
+            Rollback::Leak(pages) => {
+                let before = self.arena_pages.counts().leaked;
+                self.arena_pages.leak(pages);
+                let after = self.arena_pages.counts().leaked;
+                self.note_arena_pages(NOTE_ARENA_PAGES_LEAKED, before, after);
+            }
+        }
+    }
+
     fn note_arena_pages(&self, code: u32, before: u32, after: u32) {
         if self.arena.watching() && nv_rs_core::mmu::arena_pages::note_due(before, after) {
             unsafe { nv_rs_bringup_note(self.pci, code, after) };
@@ -1236,15 +1259,21 @@ impl LiveEngine {
         if !self.active || self.pci.is_null() {
             return Ok(None);
         }
-        // A full arena is an error, with every page of this call given back: nothing points
-        // at them yet, and nothing else allocated in between (one caller, under the lock).
-        let cursor = self.vram_cursor;
-        let take = |engine: &mut Self, bytes: u64| {
-            let page = engine.alloc_vram(bytes, 0x1000);
-            if page.is_none() {
-                engine.vram_cursor = cursor;
+        // A full arena is an error. Nothing points at the pages of this call yet, so they come
+        // back, unless another allocator moved the cursor in between (the stock-UVM interface
+        // path does not hold the RM ioctl lock): then they stay unused (`arena_rollback`).
+        let saved = self.vram_cursor;
+        let mut left = saved;
+        let mut take = |engine: &mut Self, bytes: u64| match engine.alloc_vram(bytes, 0x1000) {
+            Some(page) => {
+                // `alloc_vram` leaves the cursor at the page it returns.
+                left = page;
+                Ok(page)
             }
-            page.ok_or(status::NO_MEMORY)
+            None => {
+                engine.arena_rollback(saved, left);
+                Err(status::NO_MEMORY)
+            }
         };
         if self.arch_mode.is_maxwell() {
             // Maxwell MMU v1: 2-level 40-bit VA, 8-byte dual PDE table (16 KiB = 2048 PDEs).
@@ -1647,13 +1676,14 @@ impl LiveEngine {
         if !self.active || self.pci.is_null() || pde3 == 0 || !gpfifo_entries.is_power_of_two() {
             return Ok(None);
         }
-        // A full arena is an error; the first page goes back (nothing has seen it).
-        let cursor = self.vram_cursor;
+        // A full arena is an error; the first page goes back (nothing has seen it) unless
+        // another allocator moved the cursor in between (`arena_rollback`).
+        let saved = self.vram_cursor;
         let Some(inst) = self.alloc_vram(0x1000, 0x1000) else {
             return Err(status::NO_MEMORY);
         };
         let Some(mb) = self.alloc_vram(0x1000, 0x1000) else {
-            self.vram_cursor = cursor;
+            self.arena_rollback(saved, inst);
             return Err(status::NO_MEMORY);
         };
         self.pramin_zero(inst, 0x1000);
@@ -1842,7 +1872,11 @@ impl LiveEngine {
     ///
     /// When a directory or table is missing and the arena cannot hold the worst case of new
     /// tables (`nv_rs_core::uvm::mmu_v2::table_pages_worst_case`), nothing is written and the
-    /// call fails with `NO_MEMORY`.
+    /// call fails with `NO_MEMORY`. That room check is advisory: on the stock-UVM interface
+    /// path another allocator can take arena pages after it (different mutex). A table
+    /// allocation that still fails stops the call halfway: the entries written so far stay,
+    /// each pointing at a zeroed table (no dangling entry), they are made visible (flush and
+    /// TLB invalidate), and `NO_MEMORY` is returned. So the call is not all-or-nothing.
     #[inline(never)]
     pub fn uvm_map_global_ctx_in_pde3(&mut self, pde3: u64) -> Result<(), NvStatus> {
         use nv_rs_core::uvm::mmu_v2;
@@ -1863,8 +1897,9 @@ impl LiveEngine {
                 return Err(status::NO_MEMORY);
             }
         }
-        // After the check above `alloc_vram` cannot fail here (nothing else allocates under
-        // the lock). Should it anyway, the entries written so far are made visible
+        // The check above is advisory: on the stock-UVM interface path (`nv_rs_rm_api_lock`
+        // only) an RM ioctl (`nv_rs_rmapi_lock`) can take arena pages after it, so
+        // `alloc_vram` can still fail here. Then the entries written so far are made visible
         // (flush and TLB invalidate) before the error is returned.
         let fail = |engine: &mut Self| -> Result<(), NvStatus> {
             engine.flush_bus();
@@ -3759,10 +3794,10 @@ impl LiveEngine {
     /// Not zeroed here: the caller writes the whole page before anything points at it.
     pub fn alloc_uvm_pt_page(&mut self) -> Option<u64> {
         self.uvm_pt_vidmem_epoch()?;
-        let cursor = self.vram_cursor;
+        let saved = self.vram_cursor;
         let page = self.alloc_vram(0x1000, 0x1000)?;
         if page < self.vram_floor || page >= self.vram_end {
-            self.vram_cursor = cursor;
+            self.arena_rollback(saved, page);
             return None;
         }
         Some(page)

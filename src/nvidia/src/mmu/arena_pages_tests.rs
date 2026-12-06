@@ -140,3 +140,30 @@ fn leaks_are_counted_and_notes_follow_the_step() {
     assert!(!note_due(256, 257));
     assert!(note_due(511, 512));
 }
+
+/// The rollback of a multi-step take (`uvm_create_vas`, `uvm_bind_ce_channel`,
+/// `alloc_uvm_pt_page`): the cursor goes back only when nothing else moved it since the
+/// call's last take; otherwise the call's pages are leaked and nobody's page is handed out
+/// twice.
+#[test]
+fn rollback_restores_only_an_untouched_cursor() {
+    let saved = TOP - 16 * PAGE;
+    // Two pages taken, nothing else moved the cursor: everything comes back.
+    let left = saved - 2 * PAGE;
+    assert_eq!(rollback(saved, left, left), Rollback::Restore(saved));
+    // No page taken yet: restoring is a no-op.
+    assert_eq!(rollback(saved, saved, saved), Rollback::Restore(saved));
+    // Another allocator took a page below ours in between (the review's scenario): the cursor
+    // stays, our two pages stay out of use.
+    assert_eq!(rollback(saved, left, left - PAGE), Rollback::Leak(2));
+    // A page given back above us in between (a moved cursor of any kind) also keeps it.
+    assert_eq!(rollback(saved, left, left + PAGE), Rollback::Leak(2));
+    // Nothing of ours to leak: the cursor just stays.
+    assert_eq!(rollback(saved, saved, saved - PAGE), Rollback::Leak(0));
+    // Alignment gaps inside the call's range count as pages too; huge ranges saturate.
+    assert_eq!(
+        rollback(saved, saved - 0x4000 - 0x1000, 0),
+        Rollback::Leak(5)
+    );
+    assert_eq!(rollback(u64::MAX, 0, 1), Rollback::Leak(u32::MAX));
+}

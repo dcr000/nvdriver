@@ -816,10 +816,11 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_channel_allocate(
                                     p.num_gp_fifo_entries,
                                     userd_phys,
                                 );
-                                // Not reached after the room check above (the arena only
-                                // moves under this lock); kept as a clean refusal anyway.
-                                // Nothing was bound; the GPFIFO VA stays mapped in this
-                                // address space only, unused.
+                                // The room check above is advisory: this path holds only
+                                // `nv_rs_rm_api_lock`, and RM ioctls allocate from the same
+                                // arena under `nv_rs_rmapi_lock`, so the bind can still find
+                                // the arena full. Nothing was bound then; the GPFIFO VA stays
+                                // mapped in this address space only, unused.
                                 let bound = match bound {
                                     Ok(bound) => bound,
                                     Err(st) => {

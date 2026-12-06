@@ -12,8 +12,11 @@
 //! Rules this type enforces:
 //! - Every page belongs to one activation (`epoch`, never 0). A push or a pop with another
 //!   epoch is refused, and [`PageFreeList::open`] (a new activation) or
-//!   [`PageFreeList::close`] (teardown) empties the list, so a page of an earlier arena is never
-//!   handed out.
+//!   [`PageFreeList::close`] (teardown) empties the list. The epoch of a push must be the
+//!   activation the page was *allocated* in, recorded by its owner (the channel table keeps it
+//!   next to the instance block and the method buffers, `Engine::arena_epoch`); only then is a
+//!   page of an earlier arena, released after a re-activation, refused instead of handed out
+//!   a second time.
 //! - A page must be page aligned and lie in the part of the arena already handed out:
 //!   `[cursor, top)` with `cursor >= floor`.
 //! - The same page twice is refused (double free).
@@ -205,6 +208,37 @@ impl PageFreeList {
     pub fn leak(&mut self, pages: u32) {
         self.counts.leaked = self.counts.leaked.saturating_add(pages);
     }
+}
+
+/// What a multi-step arena allocation does with the pages it already took when a later step
+/// fails. See [`rollback`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Rollback {
+    /// Put the cursor back to this value: every page of the call comes back.
+    Restore(u64),
+    /// Leave the cursor where it is; this many pages of the call stay out of use (leaked).
+    Leak(u32),
+}
+
+/// The rollback of one call that takes several pieces from the top-down arena cursor.
+/// `saved`: the cursor before the call's first take; `left`: the cursor right after the call's
+/// last successful take (`saved` if none); `now`: the cursor when the failure is handled.
+///
+/// The cursor goes back to `saved` only when nothing moved it since the call's last take
+/// (`now == left`). Otherwise another allocator took pages below the call's pieces in between
+/// (the stock-UVM interface entry points and the RM ioctls hold different mutexes), restoring
+/// `saved` would hand those pages out a second time, and the call's pieces `[left, saved)`
+/// are left unused instead.
+pub const fn rollback(saved: u64, left: u64, now: u64) -> Rollback {
+    if now == left {
+        return Rollback::Restore(saved);
+    }
+    let pages = saved.saturating_sub(left) / PAGE;
+    Rollback::Leak(if pages > u32::MAX as u64 {
+        u32::MAX
+    } else {
+        pages as u32
+    })
 }
 
 /// Whether a counter that went from `before` to `after` should be reported: the first event
