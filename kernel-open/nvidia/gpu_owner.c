@@ -1600,7 +1600,7 @@ void nv_rs_bringup_note(struct nv_rs_pci *pci, u32 code, u32 value)
     dev_info(nv_rs_pci_device(pci), "bringup note %08x %08x\n", code, value);
 }
 /* The internal VRAM arena of the legacy Pascal runtime (rmapi_engine.rs alloc_vram, a bump
- * allocator with no free) refused an allocation. Rust calls this once per engine for the life of
+ * allocator; only 4 KiB instance blocks and method buffers are recycled) refused an allocation. Rust calls this once per engine for the life of
  * the module (notes 0x4c470400..0x4c470405). used_kib/left_kib: the arena's use; request: bytes. */
 void nv_rs_vram_arena_full_log(struct nv_rs_pci *pci, u32 used_kib, u32 left_kib, u32 request)
 {

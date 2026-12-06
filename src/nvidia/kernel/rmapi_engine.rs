@@ -291,7 +291,8 @@ const NOTE_IRQ_SERVICED: u32 = 0x4952_0001;
 const NOTE_IRQ_STORM: u32 = 0x4952_0002;
 const NOTE_SCRUB_CE: u32 = 0x5343_0001;
 const NOTE_BAR1_EXTEND: u32 = 0x4231_0020;
-/// Internal VRAM arena of the legacy Pascal path (`alloc_vram`, a bump allocator with no free;
+/// Internal VRAM arena of the legacy Pascal path (`alloc_vram`, a bump allocator, 4 KiB pages
+/// recycled through `arena_pages`;
 /// GP100: `[fb - 512 MiB, WPR shadow)`, 384 MiB on a 16 GiB card). Values are bytes, saturated
 /// to 32 bits. While running, the pair 0x0400/0x0401 each time the use crosses a new 8 MiB
 /// boundary: bytes used (top minus cursor), bytes left (cursor minus floor).
@@ -304,6 +305,18 @@ const NOTE_ARENA_END_FAILED: u32 = 0x4c47_0404;
 /// The first failed `alloc_vram` of this engine since module load: the bytes asked for
 /// (with the kernel warning from `nv_rs_vram_arena_full_log`).
 const NOTE_ARENA_FULL: u32 = 0x4c47_0405;
+/// Bytes used at the end of `activate_legacy`: the fixed cost of the activation (USERD pool
+/// and its BAR1 tables, dummy page, runlist buffers). `used` minus this is growth.
+const NOTE_ARENA_FIXED: u32 = 0x4c47_0406;
+/// Free list of 4 KiB arena pages (instance blocks, method buffers;
+/// `nv_rs_core::mmu::arena_pages`), page counts of this activation: given back after a
+/// proven teardown, handed out again, kept out of use because the teardown was not proven,
+/// refused by the list (full, or not a page of this arena). Each on its first event and
+/// every 256th (`arena_pages::NOTE_STEP`), and all four again at teardown.
+const NOTE_ARENA_PAGES_FREED: u32 = 0x4c47_0407;
+const NOTE_ARENA_PAGES_REUSED: u32 = 0x4c47_0408;
+const NOTE_ARENA_PAGES_LEAKED: u32 = 0x4c47_0409;
+const NOTE_ARENA_PAGES_DROPPED: u32 = 0x4c47_040a;
 
 const USERMODE_DOORBELL_REG: u64 = 0x81_0090;
 /// GV100 internal CE scrubber channel: CE3 (`runlist 7`) has PCE 1 in 1:1 default mode
@@ -631,8 +644,12 @@ pub struct LiveEngine {
     /// `activate_legacy`), so VRAM page-table pages kept for reuse are never handed out
     /// across a re-activation that reset the VRAM allocator.
     pub uvm_pt_epoch: u32,
-    /// Use of the internal VRAM arena on the legacy Pascal path (notes 0x4c47_0400..0405).
+    /// Use of the internal VRAM arena on the legacy Pascal path (notes 0x4c47_0400..0406).
     arena: nv_rs_core::mmu::vram::ArenaWatch,
+    /// 4 KiB arena pages given back by proven channel and group teardowns (notes
+    /// 0x4c47_0407..040a). Open only between `activate_legacy` and `deactivate`, tagged with
+    /// [`Self::uvm_pt_epoch`].
+    arena_pages: nv_rs_core::mmu::arena_pages::PageFreeList,
 }
 
 /// Source of [`LiveEngine::uvm_pt_epoch`]; 0 is never handed out.
@@ -711,6 +728,7 @@ impl LiveEngine {
             last_throttle: ThermalThrottleLevel::Nominal,
             uvm_pt_epoch: 0,
             arena: nv_rs_core::mmu::vram::ArenaWatch::new(),
+            arena_pages: nv_rs_core::mmu::arena_pages::PageFreeList::new(),
         }
     }
 
@@ -1025,8 +1043,11 @@ impl LiveEngine {
         }
     }
 
-    /// Teardown notes of the internal arena (0x4c47_0402..0404), once per activation.
+    /// Teardown notes of the internal arena (0x4c47_0402..0404, 0407..040a), once per
+    /// activation. The page free list is closed here (and stays closed when nothing watched).
     fn note_arena_end(&mut self) {
+        let pages = self.arena_pages.counts();
+        self.arena_pages.close();
         if !self.arena.watching() {
             return;
         }
@@ -1036,9 +1057,64 @@ impl LiveEngine {
             nv_rs_bringup_note(self.pci, NOTE_ARENA_END_USED, note_bytes(used));
             nv_rs_bringup_note(self.pci, NOTE_ARENA_END_LEFT, note_bytes(left));
             nv_rs_bringup_note(self.pci, NOTE_ARENA_END_FAILED, self.arena.failures());
+            nv_rs_bringup_note(self.pci, NOTE_ARENA_PAGES_FREED, pages.freed);
+            nv_rs_bringup_note(self.pci, NOTE_ARENA_PAGES_REUSED, pages.reused);
+            nv_rs_bringup_note(self.pci, NOTE_ARENA_PAGES_LEAKED, pages.leaked);
+            nv_rs_bringup_note(self.pci, NOTE_ARENA_PAGES_DROPPED, pages.dropped);
         }
         let floor = self.vram_floor;
         self.arena.start(0, floor);
+    }
+
+    /// One 4 KiB arena page for an instance block or a method buffer: a page given back by a
+    /// proven teardown of this activation first, else a fresh page from `alloc_vram`. Either
+    /// way the caller zeroes it before use (the arena never zeroes a page itself).
+    fn alloc_arena_page(&mut self) -> Option<u64> {
+        let before = self.arena_pages.counts().reused;
+        if let Some(page) = self.arena_pages.pop(self.uvm_pt_epoch) {
+            let after = self.arena_pages.counts().reused;
+            self.note_arena_pages(NOTE_ARENA_PAGES_REUSED, before, after);
+            return Some(page);
+        }
+        self.alloc_vram(0x1000, 0x1000)
+    }
+
+    /// Gives back a page from `alloc_arena_page` once its owner is gone. `reusable`: the
+    /// teardown proved the GPU can no longer reach it; otherwise it is kept out of use (leaked
+    /// as before the free list) and counted. Never allocates.
+    fn release_arena_page(&mut self, page: u64, reusable: bool) {
+        use nv_rs_core::mmu::arena_pages::Refused;
+        if page == 0 {
+            return;
+        }
+        let counts = self.arena_pages.counts();
+        if !reusable {
+            self.arena_pages.leak(1);
+            let after = self.arena_pages.counts().leaked;
+            self.note_arena_pages(NOTE_ARENA_PAGES_LEAKED, counts.leaked, after);
+            return;
+        }
+        match self
+            .arena_pages
+            .push(self.uvm_pt_epoch, page, self.vram_cursor)
+        {
+            Ok(()) => {
+                let after = self.arena_pages.counts().freed;
+                self.note_arena_pages(NOTE_ARENA_PAGES_FREED, counts.freed, after);
+            }
+            // A closed list (GV100, or after teardown) keeps today's behaviour silently.
+            Err(Refused::Closed) => {}
+            Err(_) => {
+                let after = self.arena_pages.counts().dropped;
+                self.note_arena_pages(NOTE_ARENA_PAGES_DROPPED, counts.dropped, after);
+            }
+        }
+    }
+
+    fn note_arena_pages(&self, code: u32, before: u32, after: u32) {
+        if self.arena.watching() && nv_rs_core::mmu::arena_pages::note_due(before, after) {
+            unsafe { nv_rs_bringup_note(self.pci, code, after) };
+        }
     }
 
     fn pramin_write32(&self, phys: u64, val: u32) {
@@ -1998,6 +2074,7 @@ impl LiveEngine {
         let (vram_cursor, vram_floor, _) = gv100_vram_window(vram_usable);
         self.vram_cursor = vram_cursor;
         self.vram_floor = vram_floor;
+        self.arena_pages.close();
         self.disarm_pgraph_irq();
         self.used_runlists = 0;
         self.golden_shadow.clear_and_free();
@@ -3960,6 +4037,9 @@ impl LiveEngine {
         let (cursor, floor, _video_last) = nv_rs_core::mmu::vram::legacy_vram_window(vram_bytes);
         self.vram_floor = floor;
         self.vram_cursor = graphics.map_or(cursor, |saved| cursor.min(saved.vram_limit));
+        // Closed until this activation is published below: no page of an earlier arena.
+        self.arena_pages.close();
+        let arena_top = self.vram_cursor;
         if !profile.id.is_maxwell() {
             self.arena.start(self.vram_cursor, floor);
         }
@@ -4040,6 +4120,13 @@ impl LiveEngine {
         } else if let Some(ctx_vram) = self.alloc_vram(main_sz, 0x1000) {
             self.pramin_zero(ctx_vram, main_sz);
             self.gr_ctx_vram = ctx_vram;
+        }
+        // `uvm_pt_epoch` is new for this activation (above), so the list holds nothing old.
+        self.arena_pages.open(self.uvm_pt_epoch, floor, arena_top);
+        if self.arena.watching() {
+            let (used, _) = self.arena.usage(self.vram_cursor);
+            let used = nv_rs_core::mmu::vram::note_bytes(used);
+            unsafe { nv_rs_bringup_note(pci, NOTE_ARENA_FIXED, used) };
         }
         self.active = true;
         Ok(())
@@ -4800,8 +4887,13 @@ impl Engine for LiveEngine {
         _gpu: u32,
         _group: u32,
     ) -> Result<[u64; RUNQUEUES], NvStatus> {
-        let b0 = self.alloc_vram(0x1000, 0x1000).ok_or(status::NO_MEMORY)?;
-        let b1 = self.alloc_vram(0x1000, 0x1000).ok_or(status::NO_MEMORY)?;
+        let b0 = self.alloc_arena_page().ok_or(status::NO_MEMORY)?;
+        let Some(b1) = self.alloc_arena_page() else {
+            // Nothing has seen `b0` yet.
+            self.release_arena_page(b0, true);
+            return Err(status::NO_MEMORY);
+        };
+        // A fresh and a reused page get the same content: all zero.
         self.pramin_zero(b0, 0x1000);
         self.pramin_zero(b1, 0x1000);
         Ok([b0, b1])
@@ -4815,8 +4907,22 @@ impl Engine for LiveEngine {
         }
     }
 
+    fn method_buffers_release(
+        &mut self,
+        gpu: u32,
+        group: u32,
+        buffers: [u64; RUNQUEUES],
+        reusable: bool,
+    ) {
+        self.method_buffers_free(gpu, group);
+        for page in buffers {
+            self.release_arena_page(page, reusable);
+        }
+    }
+
     fn instance_alloc(&mut self, _gpu: u32, _channel: u32) -> Result<Instance, NvStatus> {
-        let addr = self.alloc_vram(0x1000, 0x1000).ok_or(status::NO_MEMORY)?;
+        let addr = self.alloc_arena_page().ok_or(status::NO_MEMORY)?;
+        // A fresh and a reused page get the same content: all zero, flushed.
         self.pramin_zero(addr, 0x1000);
         self.flush_bus();
         Ok(Instance {
@@ -4825,7 +4931,15 @@ impl Engine for LiveEngine {
         })
     }
 
+    /// Without proof of the teardown the block is kept out of use (as before the free list).
     fn instance_free(&mut self, _gpu: u32, _channel: u32, _instance: Instance) {}
+
+    fn instance_release(&mut self, gpu: u32, channel: u32, instance: Instance, reusable: bool) {
+        self.instance_free(gpu, channel, instance);
+        if instance.aperture == Aperture::Video {
+            self.release_arena_page(instance.address, reusable);
+        }
+    }
 
     fn instance_begin(&mut self, _gpu: u32, _instance: Instance, _phase: Phase) -> NvStatus {
         if self.pramin_depth == 0 {
@@ -6657,6 +6771,18 @@ impl Engine for LiveEnginePool {
         }
     }
 
+    fn method_buffers_release(
+        &mut self,
+        gpu: u32,
+        group: u32,
+        buffers: [u64; RUNQUEUES],
+        reusable: bool,
+    ) {
+        if let Some(e) = self.by_gpu_mut(gpu) {
+            e.method_buffers_release(gpu, group, buffers, reusable);
+        }
+    }
+
     fn instance_alloc(&mut self, gpu: u32, channel: u32) -> Result<Instance, NvStatus> {
         match self.by_gpu_mut(gpu) {
             Some(e) => e.instance_alloc(gpu, channel),
@@ -6667,6 +6793,12 @@ impl Engine for LiveEnginePool {
     fn instance_free(&mut self, gpu: u32, channel: u32, instance: Instance) {
         if let Some(e) = self.by_gpu_mut(gpu) {
             e.instance_free(gpu, channel, instance);
+        }
+    }
+
+    fn instance_release(&mut self, gpu: u32, channel: u32, instance: Instance, reusable: bool) {
+        if let Some(e) = self.by_gpu_mut(gpu) {
+            e.instance_release(gpu, channel, instance, reusable);
         }
     }
 

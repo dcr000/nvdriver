@@ -66,6 +66,10 @@ pub(super) struct RecordingEngine {
     ce2_runlist: Option<u32>,
     unavailable_userd_block: Option<u32>,
     instances: u64,
+    /// `instance_release` calls: (address, reusable). The log keeps `instance-free`.
+    pub releases: Vec<(u64, bool)>,
+    /// `method_buffers_release` calls: (group, reusable). The log keeps `method-buffers-free`.
+    pub buffer_releases: Vec<(u32, bool)>,
 }
 
 impl Default for RecordingEngine {
@@ -96,6 +100,8 @@ impl Default for RecordingEngine {
             ce2_runlist: None,
             unavailable_userd_block: None,
             instances: 0,
+            releases: Vec::new(),
+            buffer_releases: Vec::new(),
         }
     }
 }
@@ -185,6 +191,16 @@ impl Engine for RecordingEngine {
         self.log
             .push(format!("method-buffers-free group={group:x}"));
     }
+    fn method_buffers_release(
+        &mut self,
+        gpu: u32,
+        group: u32,
+        _: [u64; RUNQUEUES],
+        reusable: bool,
+    ) {
+        self.buffer_releases.push((group, reusable));
+        self.method_buffers_free(gpu, group);
+    }
     fn instance_alloc(&mut self, _: u32, channel: u32) -> Result<Instance, NvStatus> {
         let result = self.result("instance-alloc");
         if result != status::OK {
@@ -204,6 +220,10 @@ impl Engine for RecordingEngine {
             "instance-free ch={channel:x} {:x}",
             instance.address
         ));
+    }
+    fn instance_release(&mut self, gpu: u32, channel: u32, instance: Instance, reusable: bool) {
+        self.releases.push((instance.address, reusable));
+        self.instance_free(gpu, channel, instance);
     }
     fn instance_zero(&mut self, _: u32, instance: Instance, offset: u32, bytes: u32) -> NvStatus {
         self.log
@@ -4451,6 +4471,134 @@ fn gp107_device_parent_channels_preempt_their_implicit_tsg_before_free() {
         assert!(first(&format!("disable ch={:x}", info.id)) < preempt);
         assert!(preempt < remove && remove < unbind && unbind < free);
     }
+}
+
+/// A scheduled compute channel in its implicit group, freed with or without a preempt
+/// timeout: the instance block and the method buffers are released `reusable` only when the
+/// teardown proved the preempt and the runlist removal (`Engine::instance_release`).
+#[test]
+fn teardown_releases_pages_reusable_only_after_a_proven_stop() {
+    // (GP107 RAMFC, preempt times out, expected reusable)
+    for (gp107, timeout, reusable) in [
+        (false, false, true),
+        (false, true, false),
+        (true, false, true),
+        // GP107 keeps the channel until a later confirmed preempt: then it is proven.
+        (true, true, true),
+    ] {
+        let mut world = World::bare();
+        let mut facts = GpuFacts::new(0x1370_00a1, 0x1cba_10de, 0x0000_10de, 0xa1);
+        facts.video = v100().facts.unwrap().video;
+        world.node.gpus.set_facts(GPU, facts).unwrap();
+        world.engine.gp107_ramfc = gp107;
+        let client = world.client;
+        world.populate(client);
+        let mut params = ChannelParams::workload(0, NOTIFIER, 0);
+        params.space = SPACE;
+        params.userd = 0;
+        params.userd_offset = 0;
+        assert_eq!(
+            world
+                .alloc(DEVICE, CH0, channel::CLASS_CHANNEL_PASCAL, &params.bytes())
+                .0,
+            0
+        );
+        let class = channel::CLASS_COMPUTE_PASCAL_B;
+        assert_eq!(world.alloc(CH0, CH0 + 3, class, &[0; 16]).0, 0);
+        assert!(world
+            .node
+            .classes
+            .channels
+            .set_context_bound(client, CH0, true));
+        assert_eq!(
+            world
+                .control(CH0, channel::CMD_CHANNEL_SCHEDULE, &[1, 0, 0])
+                .0,
+            0
+        );
+        let info = world
+            .node
+            .classes
+            .channels
+            .channel_info(client, CH0)
+            .unwrap();
+        if timeout {
+            world.engine.fail = Some(("preempt", NvStatus(0x65)));
+        }
+        assert_eq!(world.free(CH0), 0);
+        if gp107 && timeout {
+            assert!(world.engine.releases.is_empty());
+            world.engine.fail = None;
+            world
+                .node
+                .classes
+                .channels
+                .reap_retired_channels(&mut world.engine, GPU, info.runlist);
+        }
+        assert_eq!(
+            world.engine.releases,
+            [(info.instance.address, reusable)],
+            "gp107={gp107} timeout={timeout}"
+        );
+        assert_eq!(
+            world.engine.buffer_releases,
+            [(info.group_id, reusable)],
+            "gp107={gp107} timeout={timeout}"
+        );
+    }
+}
+
+/// A channel that was never scheduled, and a channel whose construction failed, never
+/// reached the hardware: both release their instance block `reusable`.
+#[test]
+fn unscheduled_and_failed_channels_release_reusable() {
+    let mut world = World::bare();
+    let mut facts = GpuFacts::new(0x1370_00a1, 0x1cba_10de, 0x0000_10de, 0xa1);
+    facts.video = v100().facts.unwrap().video;
+    world.node.gpus.set_facts(GPU, facts).unwrap();
+    let client = world.client;
+    world.populate(client);
+    let mut params = ChannelParams::workload(0, NOTIFIER, 0);
+    params.space = SPACE;
+    params.userd = 0;
+    params.userd_offset = 0;
+    assert_eq!(
+        world
+            .alloc(DEVICE, CH0, channel::CLASS_CHANNEL_PASCAL, &params.bytes())
+            .0,
+        0
+    );
+    let info = world
+        .node
+        .classes
+        .channels
+        .channel_info(client, CH0)
+        .unwrap();
+    assert_eq!(world.free(CH0), 0);
+    assert_eq!(world.engine.releases, [(info.instance.address, true)]);
+    assert_eq!(world.engine.buffer_releases, [(info.group_id, true)]);
+    // A failing instance write during construction: the block is released at once.
+    world.engine.releases.clear();
+    world.engine.buffer_releases.clear();
+    world.engine.fail = Some(("write", NvStatus(0x65)));
+    assert_ne!(
+        world
+            .alloc(
+                DEVICE,
+                CH0 + 1,
+                channel::CLASS_CHANNEL_PASCAL,
+                &params.bytes()
+            )
+            .0,
+        0
+    );
+    assert_eq!(world.engine.releases.len(), 1);
+    assert!(world.engine.releases[0].1);
+    assert!(world
+        .engine
+        .buffer_releases
+        .iter()
+        .all(|(_, reusable)| *reusable));
 }
 
 #[test]
