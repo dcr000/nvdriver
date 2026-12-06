@@ -6332,11 +6332,11 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
                     || !self
                         .gpus
                         .facts(gpu)
-                        .is_some_and(|facts| facts.arch()[0] == 0x130)
+                        .is_some_and(|facts| matches!(facts.arch()[0], 0x110 | 0x120 | 0x130))
                 {
                     return status::NOT_SUPPORTED;
                 }
-                // A framebuffer-backed Pascal channel maps its USERD through BAR1.
+                // A framebuffer-backed Maxwell/Pascal channel maps its USERD through BAR1.
                 memory::ADDR_SPACE_FBMEM
             }
             // An object without a GPU behind it.

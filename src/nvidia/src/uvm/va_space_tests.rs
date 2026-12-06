@@ -1002,56 +1002,100 @@ fn external_map_reports_table_exhaustion_only_for_bookkeeping() {
 }
 
 #[test]
-fn external_host_page_failure_reports_completed_bytes_on_this_gpu() {
-    for page in [0, 2] {
-        let dma_failure =
-            map_external_host_pages(4 * PAGE_SIZE, |i| (i != page).then_some(i), |_, _| true);
-        assert_eq!(
-            dma_failure,
-            Err(ExternalHostMapFailure {
-                status: status::INVALID_ARGUMENT,
-                stage: c"host-dma",
-                mapped_bytes: page * PAGE_SIZE,
-            })
-        );
-        let pte_failure =
-            map_external_host_pages(4 * PAGE_SIZE, Some, |offset, _| offset != page * PAGE_SIZE);
-        assert_eq!(
-            pte_failure,
-            Err(ExternalHostMapFailure {
-                status: status::NO_MEMORY,
-                stage: c"host-pte",
-                mapped_bytes: page * PAGE_SIZE,
-            })
-        );
-    }
-    let mut visited = Vec::new();
+fn external_host_pages_batch_dma_and_write_every_pte() {
+    let mut batches = Vec::new();
+    let mut ptes = Vec::new();
+    let dma_for = |page: u64| 0x1_0000_0000 + (199 - page) * PAGE_SIZE;
     assert_eq!(
         map_external_host_pages(
-            2 * PAGE_SIZE,
-            |i| Some(17 + i),
+            200 * PAGE_SIZE,
+            |start, out: &mut [u64]| {
+                batches.push((start, out.len()));
+                for (i, dma) in out.iter_mut().enumerate() {
+                    *dma = dma_for(start + i as u64);
+                }
+                true
+            },
             |offset, dma| {
-                visited.push((offset, dma));
+                ptes.push((offset, dma));
                 true
             }
         ),
         Ok(())
     );
-    assert_eq!(visited, [(0, 17), (PAGE_SIZE, 18)]);
+    assert_eq!(batches, [(0, 64), (64, 64), (128, 64), (192, 8)]);
+    let expected: Vec<_> = (0..200)
+        .map(|page| (page * PAGE_SIZE, dma_for(page)))
+        .collect();
+    assert_eq!(ptes, expected);
+}
 
-    // Unaligned lengths are rejected up front without touching any DMA or PTE callback.
-    let (mut touched_dma, mut touched_pte) = (false, false);
+#[test]
+fn external_host_pages_dma_failure_discards_failed_batch() {
+    for failed_start in [0, 64] {
+        let mut written = 0;
+        let result = map_external_host_pages(
+            130 * PAGE_SIZE,
+            |start, out: &mut [u64]| {
+                out.fill(0x1000);
+                start != failed_start
+            },
+            |offset, _| {
+                assert_eq!(offset, written);
+                written += PAGE_SIZE;
+                true
+            },
+        );
+        assert_eq!(
+            result,
+            Err(ExternalHostMapFailure {
+                status: status::INVALID_ARGUMENT,
+                stage: c"host-dma",
+                mapped_bytes: failed_start * PAGE_SIZE,
+            })
+        );
+        assert_eq!(written, failed_start * PAGE_SIZE);
+    }
+}
+
+#[test]
+fn external_host_pages_pte_failure_counts_only_written_pages() {
+    for failed_page in [0, 2, 69] {
+        let mut written = 0;
+        let result = map_external_host_pages(
+            130 * PAGE_SIZE,
+            |_, out: &mut [u64]| {
+                out.fill(0x1000);
+                true
+            },
+            |offset, _| {
+                assert_eq!(offset, written);
+                if offset == failed_page * PAGE_SIZE {
+                    return false;
+                }
+                written += PAGE_SIZE;
+                true
+            },
+        );
+        assert_eq!(
+            result,
+            Err(ExternalHostMapFailure {
+                status: status::NO_MEMORY,
+                stage: c"host-pte",
+                mapped_bytes: failed_page * PAGE_SIZE,
+            })
+        );
+        assert_eq!(written, failed_page * PAGE_SIZE);
+    }
+}
+
+#[test]
+fn external_host_pages_reject_unaligned_length_before_callbacks() {
     assert_eq!(
         map_external_host_pages(
             PAGE_SIZE + 1,
-            |_| {
-                touched_dma = true;
-                Some(0x1000)
-            },
-            |_, _| {
-                touched_pte = true;
-                true
-            }
+            |_, _| panic!("DMA lookup for an unaligned length"),
+            |_, _| panic!("PTE write for an unaligned length")
         ),
         Err(ExternalHostMapFailure {
             status: status::INVALID_ARGUMENT,
@@ -1059,7 +1103,6 @@ fn external_host_page_failure_reports_completed_bytes_on_this_gpu() {
             mapped_bytes: 0,
         })
     );
-    assert!(!touched_dma && !touched_pte);
 }
 
 #[test]

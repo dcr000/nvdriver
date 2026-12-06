@@ -649,11 +649,13 @@ pub unsafe extern "C" fn nv_rs_alloc_reg_release_storage() {
     slots.clear_and_free();
     let dma_slots = unsafe { &mut *ptr::addr_of_mut!(DMA_MAP_SLOTS) };
     dma_slots.clear_and_free();
+    unsafe { DMA_MAP_COUNT = 0 };
     let file_maps = unsafe { &mut *ptr::addr_of_mut!(FILE_MAP_SLOTS) };
     file_maps.clear_and_free();
 }
 
 static mut DMA_MAP_SLOTS: KernelVec<Option<DmaMapRecord>> = KernelVec::new();
+static mut DMA_MAP_COUNT: usize = 0;
 static mut FILE_MAP_SLOTS: KernelVec<Option<FileMappingRecord>> = KernelVec::new();
 static mut GPU_SLOTS: GpuSlotLedger = GpuSlotLedger::new();
 
@@ -672,6 +674,25 @@ pub unsafe extern "C" fn nv_rs_dma_reg_find(
     ) as *mut c_void
 }
 
+/// Doubles the DMA-map table (64 slots at least) and moves its records. `false` without memory.
+fn dma_map_grow(slots: &mut KernelVec<Option<DmaMapRecord>>) -> bool {
+    let want = slots.len().saturating_mul(2).max(64);
+    let mut next = KernelVec::new();
+    while next.len() < want {
+        if next.push(None).is_none() {
+            next.clear_and_free();
+            return false;
+        }
+    }
+    if !DmaMapLedger::rehash(slots.as_slice(), next.as_mut_slice()) {
+        next.clear_and_free();
+        return false;
+    }
+    slots.clear_and_free();
+    *slots = next;
+    true
+}
+
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nv_rs_dma_reg_insert(
     alloc_ptr: *mut c_void,
@@ -683,46 +704,36 @@ pub unsafe extern "C" fn nv_rs_dma_reg_insert(
         return false;
     }
     let slots = unsafe { &mut *ptr::addr_of_mut!(DMA_MAP_SLOTS) };
-    if DmaMapLedger::find(
-        slots.as_slice(),
-        alloc_ptr as usize,
-        gpu_id,
-        dev_ptr as usize,
-    ) != 0
-    {
-        return false;
+    let count = unsafe { &mut *ptr::addr_of_mut!(DMA_MAP_COUNT) };
+    // Keep the table at most half full; if it cannot grow, a free slot is still used.
+    if (*count + 1) * 2 > slots.len() {
+        let _ = dma_map_grow(slots);
     }
-    if DmaMapLedger::insert(
+    let inserted = DmaMapLedger::insert(
         slots.as_mut_slice(),
         alloc_ptr as usize,
         gpu_id,
         dev_ptr as usize,
         dm_ptr as usize,
-    ) {
-        return true;
-    }
-    if slots.push(None).is_none() {
-        return false;
-    }
-    DmaMapLedger::insert(
-        slots.as_mut_slice(),
-        alloc_ptr as usize,
-        gpu_id,
-        dev_ptr as usize,
-        dm_ptr as usize,
-    )
+    );
+    *count += usize::from(inserted);
+    inserted
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nv_rs_dma_reg_pop_for_alloc(alloc_ptr: *mut c_void) -> *mut c_void {
     let slots = unsafe { &mut *ptr::addr_of_mut!(DMA_MAP_SLOTS) };
-    DmaMapLedger::pop_for_alloc(slots.as_mut_slice(), alloc_ptr as usize) as *mut c_void
+    let dm = DmaMapLedger::pop_for_alloc(slots.as_mut_slice(), alloc_ptr as usize);
+    unsafe { DMA_MAP_COUNT -= usize::from(dm != 0) };
+    dm as *mut c_void
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nv_rs_dma_reg_pop_for_dev(dev_ptr: *mut c_void) -> *mut c_void {
     let slots = unsafe { &mut *ptr::addr_of_mut!(DMA_MAP_SLOTS) };
-    DmaMapLedger::pop_for_dev(slots.as_mut_slice(), dev_ptr as usize) as *mut c_void
+    let dm = DmaMapLedger::pop_for_dev(slots.as_mut_slice(), dev_ptr as usize);
+    unsafe { DMA_MAP_COUNT -= usize::from(dm != 0) };
+    dm as *mut c_void
 }
 
 fn insert_file_map(

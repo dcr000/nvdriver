@@ -207,13 +207,13 @@ pub struct ExternalHostMapFailure {
     pub mapped_bytes: u64,
 }
 
-/// Map an aligned external host allocation one 4 KiB page at a time. Keep the
-/// original RM status and count only successful PTE writes on this GPU so callers
-/// can roll back `[base, base + failure.mapped_bytes)` and flush the GPU TLB.
-#[inline]
+/// Fetch DMA addresses for up to 64 consecutive 4 KiB pages per batch. Write one
+/// PTE per page after a successful lookup. On failure, report the RM status and
+/// the bytes already mapped on this GPU for rollback and TLB invalidation.
+#[inline(never)]
 pub fn map_external_host_pages(
     length: u64,
-    mut page_dma: impl FnMut(u64) -> Option<u64>,
+    mut page_dma_batch: impl FnMut(u64, &mut [u64]) -> bool,
     mut write_pte: impl FnMut(u64, u64) -> bool,
 ) -> Result<(), ExternalHostMapFailure> {
     if !length.is_multiple_of(PAGE_SIZE_4K) {
@@ -223,23 +223,29 @@ pub fn map_external_host_pages(
             mapped_bytes: 0,
         });
     }
+    // Initialize the kernel stack buffer without emitting a bulk memset.
+    let mut dmas = [core::hint::black_box(0u64); 64];
     let mut done = 0;
     while done < length {
-        let Some(dma) = page_dma(done / PAGE_SIZE_4K) else {
+        let count = ((length - done) / PAGE_SIZE_4K).min(dmas.len() as u64) as usize;
+        let batch = &mut dmas[..count];
+        if !page_dma_batch(done / PAGE_SIZE_4K, batch) {
             return Err(ExternalHostMapFailure {
                 status: status::INVALID_ARGUMENT,
                 stage: c"host-dma",
                 mapped_bytes: done,
             });
-        };
-        if !write_pte(done, dma) {
-            return Err(ExternalHostMapFailure {
-                status: status::NO_MEMORY,
-                stage: c"host-pte",
-                mapped_bytes: done,
-            });
         }
-        done += PAGE_SIZE_4K;
+        for &dma in batch.iter() {
+            if !write_pte(done, dma) {
+                return Err(ExternalHostMapFailure {
+                    status: status::NO_MEMORY,
+                    stage: c"host-pte",
+                    mapped_bytes: done,
+                });
+            }
+            done += PAGE_SIZE_4K;
+        }
     }
     Ok(())
 }

@@ -3170,15 +3170,41 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_csl_sign(
 pub unsafe extern "C" fn nv_rs_uvm_iface_access_bits_buf_alloc(
     device: u64,
     handle_out: *mut u64,
+    dirty_out: *mut u8,
+    granularity_out: *mut u32,
+    enabled_mask_out: *mut u64,
 ) -> u32 {
     unsafe {
         if handle_out.is_null() {
             return NvStatus::INVALID_ARGUMENT.0;
         }
         let _guard = LockGuard::acquire();
-        match iface_mut().access_bits_buf_alloc(device) {
+        let iface = iface_mut();
+        match iface.access_bits_buf_alloc(device) {
             Ok(h) => {
                 *handle_out = h;
+                if !dirty_out.is_null() || !granularity_out.is_null() || !enabled_mask_out.is_null()
+                {
+                    let mut dirty = false;
+                    let mut gran = 0u32;
+                    if !enabled_mask_out.is_null() {
+                        let mask_ref =
+                            &mut *(enabled_mask_out as *mut [u64; nv_rs_core::uvm::interface_dispatch::UVM_ACCESS_BITS_WORDS]);
+                        let _ = iface.access_bits_buf_get_info(
+                            device,
+                            h,
+                            &mut dirty,
+                            &mut gran,
+                            mask_ref,
+                        );
+                    }
+                    if !dirty_out.is_null() {
+                        *dirty_out = u8::from(dirty);
+                    }
+                    if !granularity_out.is_null() {
+                        *granularity_out = gran;
+                    }
+                }
                 NvStatus::OK.0
             }
             Err(st) => st.0,
@@ -3200,11 +3226,21 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_access_bits_buf_free(device: u64, handl
 pub unsafe extern "C" fn nv_rs_uvm_iface_access_bits_buf_dump(
     device: u64,
     handle: u64,
+    mode: u32,
+    current_bits_out: *mut u64,
     count_out: *mut u32,
 ) -> u32 {
     unsafe {
         let _guard = LockGuard::acquire();
-        match iface_mut().access_bits_buf_dump(device, handle) {
+        let out_opt = if current_bits_out.is_null() {
+            None
+        } else {
+            Some(
+                &mut *(current_bits_out
+                    as *mut [u64; nv_rs_core::uvm::interface_dispatch::UVM_ACCESS_BITS_WORDS]),
+            )
+        };
+        match iface_mut().access_bits_buf_dump(device, handle, mode, out_opt) {
             Ok(n) => {
                 if !count_out.is_null() {
                     *count_out = n;
@@ -3213,6 +3249,22 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_access_bits_buf_dump(
             }
             Err(st) => st.0,
         }
+    }
+}
+
+#[unsafe(no_mangle)]
+#[inline(never)]
+pub unsafe extern "C" fn nv_rs_uvm_iface_access_bits_buf_push_hw_word(
+    device: u64,
+    handle: u64,
+    word_idx: u32,
+    bits: u64,
+) -> u32 {
+    unsafe {
+        let _guard = LockGuard::acquire();
+        iface_mut()
+            .access_bits_buf_set_live_word(device, handle, word_idx as usize, bits)
+            .0
     }
 }
 

@@ -1594,6 +1594,90 @@ struct VblankSemEntry {
     accelerated: bool,
 }
 
+/// Decoded CRC32 notifier values matching stock 580.178.04 `nvkms-dma.c:nvEvoReadCRC32Notifier`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Crc32Snapshot {
+    pub valid: bool,
+    pub compositor_crc32: u32,
+    pub raster_generator_crc32: u32,
+    pub output_crc32: u32,
+}
+
+/// Bitfield descriptor `(word_offset, base_bit, extent_bit)` matching `CRC32NotifierEntryRec`.
+#[derive(Debug, Clone, Copy)]
+pub struct Crc32BitField {
+    pub word_offset: usize,
+    pub base_bit: u32,
+    pub extent_bit: u32,
+}
+
+impl Crc32BitField {
+    pub const fn extract(&self, word: u32) -> u32 {
+        if self.base_bit > self.extent_bit || self.extent_bit >= 32 {
+            return 0;
+        }
+        let width = self.extent_bit - self.base_bit + 1;
+        let mask = if width >= 32 {
+            u32::MAX
+        } else {
+            (1u32 << width) - 1
+        };
+        (word >> self.base_bit) & mask
+    }
+}
+
+/// Exact clean-room port of stock 580.178.04 `nvkms-dma.c:394-458` (`nvEvoReadCRC32Notifier`).
+///
+/// Reads `count` and `overflow` flags from `words[status_offset]`; if `overflow != 0`, aborts
+/// and returns `Ok((0, None))` (matching stock `NVEvoCrc32NotifierFlagCrcOverflow`). Otherwise
+/// clamps `count` to `entry_count` and extracts the latest frame's `(compositor, rg, output)`
+/// CRC32 values from the notifier ring.
+#[allow(clippy::too_many_arguments)]
+pub fn decode_crc32_notifier(
+    words: &[u32],
+    entry_stride: usize,
+    entry_count: usize,
+    status_offset: usize,
+    count_field: Crc32BitField,
+    overflow_field: Crc32BitField,
+    comp_field: Crc32BitField,
+    rg_field: Crc32BitField,
+    out_field: Crc32BitField,
+) -> Result<(u32, Option<Crc32Snapshot>), i32> {
+    if entry_stride == 0 || entry_count == 0 || status_offset >= words.len() {
+        return Err(EINVAL);
+    }
+    let status_word = words[status_offset];
+    if overflow_field.extract(status_word) != 0 {
+        return Ok((0, None));
+    }
+    let mut count = count_field.extract(status_word) as usize;
+    if count > entry_count {
+        count = entry_count;
+    }
+    if count == 0 {
+        return Ok((0, None));
+    }
+    let last_base = (count - 1).saturating_mul(entry_stride);
+    let comp_idx = last_base
+        .checked_add(comp_field.word_offset)
+        .ok_or(EINVAL)?;
+    let rg_idx = last_base.checked_add(rg_field.word_offset).ok_or(EINVAL)?;
+    let out_idx = last_base.checked_add(out_field.word_offset).ok_or(EINVAL)?;
+    if comp_idx >= words.len() || rg_idx >= words.len() || out_idx >= words.len() {
+        return Err(EINVAL);
+    }
+    Ok((
+        count as u32,
+        Some(Crc32Snapshot {
+            valid: true,
+            compositor_crc32: comp_field.extract(words[comp_idx]),
+            raster_generator_crc32: rg_field.extract(words[rg_idx]),
+            output_crc32: out_field.extract(words[out_idx]),
+        }),
+    ))
+}
+
 pub struct DisplayControlState {
     dpy_attrs: [DpyAttrOverride; 64],
     disp_attrs: [DispAttrOverride; 32],
@@ -2230,5 +2314,60 @@ mod tests {
         assert!(!st.is_cmd64_marked(0, 5));
         assert_eq!(st.mark_cmd64_slot(0, 5), Ok(()));
         assert!(st.is_cmd64_marked(0, 5));
+    }
+
+    #[test]
+    fn crc32_notifier_decoder_matches_stock_580_nvkms_dma() {
+        let count_f = Crc32BitField {
+            word_offset: 0,
+            base_bit: 0,
+            extent_bit: 7,
+        };
+        let overflow_f = Crc32BitField {
+            word_offset: 0,
+            base_bit: 8,
+            extent_bit: 8,
+        };
+        let comp_f = Crc32BitField {
+            word_offset: 1,
+            base_bit: 0,
+            extent_bit: 31,
+        };
+        let rg_f = Crc32BitField {
+            word_offset: 2,
+            base_bit: 0,
+            extent_bit: 31,
+        };
+        let out_f = Crc32BitField {
+            word_offset: 3,
+            base_bit: 0,
+            extent_bit: 31,
+        };
+        let words = [0x0000_0001u32, 0x1122_3344, 0x5566_7788, 0x99aa_bbcc];
+        let (cnt, snap) =
+            decode_crc32_notifier(&words, 4, 1, 0, count_f, overflow_f, comp_f, rg_f, out_f)
+                .unwrap();
+        assert_eq!(cnt, 1);
+        let snap = snap.unwrap();
+        assert_eq!(snap.compositor_crc32, 0x1122_3344);
+        assert_eq!(snap.raster_generator_crc32, 0x5566_7788);
+        assert_eq!(snap.output_crc32, 0x99aa_bbcc);
+
+        // Overflow flag aborts readout with count=0, matching nvkms-dma.c:428-438.
+        let overflow_words = [0x0000_0102u32, 1, 2, 3];
+        assert_eq!(
+            decode_crc32_notifier(
+                &overflow_words,
+                4,
+                1,
+                0,
+                count_f,
+                overflow_f,
+                comp_f,
+                rg_f,
+                out_f,
+            ),
+            Ok((0, None))
+        );
     }
 }

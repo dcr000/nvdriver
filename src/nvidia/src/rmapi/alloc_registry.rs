@@ -30,11 +30,24 @@ pub struct ReleaseResult {
 ///
 /// Storage is owned by the caller (e.g. a growable `KernelVec<Option<AllocRecord>>`
 /// in kernel mode or a fixed array in host unit tests).
+///
+/// A token is `(sequence << 32) | (slot + 1)`: lookups by token go straight to the slot, and the
+/// full-token compare there rejects a stale token whose slot was reused (issue #412). Tokens stay
+/// inside the kernel (C <-> Rust) and are never 0.
+///
+/// Token ceiling: the sequence part is 32 bits and counts every insert in the ledger, so a stale
+/// token can match a record that reuses its slot only when a multiple of 2^32 inserts lie between
+/// the two inserts at that slot. Every free path except the module-exit drain (`pop_any`) runs
+/// after [`AllocLedger::mark_freed_and_put`] has marked the record `freed` (`put_ptr` reaches zero
+/// users only after that call has dropped the RM-object use), so a stale token is refused by
+/// the `freed` check or the empty slot until the slot is reused, and by the token compare after.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct AllocLedger {
     next_token: u64,
     total_pages: u64,
     user_pinned_pages: u64,
+    /// Every slot below this index is occupied; the next free slot is at or above it.
+    free_hint: usize,
 }
 
 impl AllocLedger {
@@ -43,6 +56,7 @@ impl AllocLedger {
             next_token: 0,
             total_pages: 0,
             user_pinned_pages: 0,
+            free_hint: 0,
         }
     }
 
@@ -99,24 +113,14 @@ impl AllocLedger {
         if ptr == 0 || count == 0 {
             return None;
         }
-        let free_idx = slots.iter().position(|s| s.is_none())?;
-        // Advance next_token past 0 and past any still-live token in case of u64 wrap.
-        let mut token = self.next_token;
-        let mut unique = false;
-        for _ in 0..=slots.len() {
-            token = token.wrapping_add(1);
-            if token == 0 {
-                token = 1;
-            }
-            if !slots.iter().flatten().any(|r| r.token == token) {
-                unique = true;
-                break;
-            }
-        }
-        if !unique {
-            return None;
-        }
-        self.next_token = token;
+        // A free below the hint moves it back, so a long-lived hole pattern can rescan; a free
+        // list would avoid the rescan if a profile shows it.
+        let start = self.free_hint.min(slots.len());
+        let free_idx = start + slots[start..].iter().position(|s| s.is_none())?;
+        // Unique among live records by the slot bits; never 0 because slot + 1 >= 1.
+        let token = (self.next_token << 32) | u64::from(u32::try_from(free_idx + 1).ok()?);
+        self.next_token = self.next_token.wrapping_add(1);
+        self.free_hint = free_idx + 1;
         slots[free_idx] = Some(AllocRecord {
             token,
             ptr,
@@ -132,35 +136,33 @@ impl AllocLedger {
         Some(token)
     }
 
+    /// The slot index a token names, if any.
+    #[inline]
+    fn slot_of(token: u64) -> Option<usize> {
+        (token as u32 as usize).checked_sub(1)
+    }
+
     /// Looks up a live (`!freed`) allocation by `token`, returning its C pointer.
     pub fn find_live(&self, slots: &[Option<AllocRecord>], token: u64) -> usize {
-        if token == 0 {
-            return 0;
+        match Self::slot_of(token).and_then(|i| slots.get(i)) {
+            Some(Some(rec)) if !rec.freed && rec.token == token => rec.ptr,
+            _ => 0,
         }
-        for rec in slots.iter().flatten() {
-            if !rec.freed && rec.token == token {
-                return rec.ptr;
-            }
-        }
-        0
     }
 
     /// Retains a file-context reference on a live (`!freed`) allocation by `token`.
     /// Returns its C pointer on success, or `0` if absent, freed, or refcount saturated.
     pub fn retain_live(&self, slots: &mut [Option<AllocRecord>], token: u64) -> usize {
-        if token == 0 {
-            return 0;
-        }
-        for rec in slots.iter_mut().flatten() {
-            if !rec.freed && rec.token == token {
+        match Self::slot_of(token).and_then(|i| slots.get_mut(i)) {
+            Some(Some(rec)) if !rec.freed && rec.token == token => {
                 let Some(next) = rec.users.checked_add(1) else {
                     return 0;
                 };
                 rec.users = next;
-                return rec.ptr;
+                rec.ptr
             }
+            _ => 0,
         }
-        0
     }
 
     /// Retains a use of the allocation whose C pointer is `ptr`, freed by its RM object or not, for a range of user
@@ -168,6 +170,7 @@ impl AllocLedger {
     /// the pages' cache attribute and their place outside the page pool, until the record is destroyed
     /// ([`AllocLedger::put_ptr`]). The caller knows the record exists because the user mapping holds its file, whose
     /// mapping context holds a use. `false` if no record has `ptr` or its count is saturated.
+    /// Linear in the record count; it runs on the pin and teardown paths, not per page.
     pub fn retain_ptr(&self, slots: &mut [Option<AllocRecord>], ptr: usize) -> bool {
         if ptr == 0 {
             return false;
@@ -191,47 +194,46 @@ impl AllocLedger {
         slots: &mut [Option<AllocRecord>],
         token: u64,
     ) -> ReleaseResult {
-        if token == 0 {
-            return ReleaseResult {
-                ptr: 0,
-                destroy: false,
-            };
-        }
-        for slot in slots.iter_mut() {
-            let Some(rec) = slot else {
-                continue;
-            };
-            if rec.freed || rec.token != token {
-                continue;
-            }
-            rec.freed = true;
-            let ptr = rec.ptr;
-            if rec.users <= 1 {
-                let count = rec.count;
-                let user_pinned = rec.user_pinned;
-                *slot = None;
-                self.account_remove(count, user_pinned);
-                return ReleaseResult { ptr, destroy: true };
-            }
-            rec.users -= 1;
-            return ReleaseResult {
-                ptr,
-                destroy: false,
-            };
-        }
-        ReleaseResult {
+        let none = ReleaseResult {
             ptr: 0,
+            destroy: false,
+        };
+        let Some(idx) = Self::slot_of(token) else {
+            return none;
+        };
+        let Some(slot) = slots.get_mut(idx) else {
+            return none;
+        };
+        let Some(rec) = slot else {
+            return none;
+        };
+        if rec.freed || rec.token != token {
+            return none;
+        }
+        rec.freed = true;
+        let ptr = rec.ptr;
+        if rec.users <= 1 {
+            let count = rec.count;
+            let user_pinned = rec.user_pinned;
+            *slot = None;
+            self.free_hint = self.free_hint.min(idx);
+            self.account_remove(count, user_pinned);
+            return ReleaseResult { ptr, destroy: true };
+        }
+        rec.users -= 1;
+        ReleaseResult {
+            ptr,
             destroy: false,
         }
     }
 
     /// Drops one file-context reference for `ptr`. Returns `true` iff `users` reached 0
-    /// and the caller must destroy `ptr`.
+    /// and the caller must destroy `ptr`. Linear like [`AllocLedger::retain_ptr`].
     pub fn put_ptr(&mut self, slots: &mut [Option<AllocRecord>], ptr: usize) -> bool {
         if ptr == 0 {
             return false;
         }
-        for slot in slots.iter_mut() {
+        for (idx, slot) in slots.iter_mut().enumerate() {
             let Some(rec) = slot else {
                 continue;
             };
@@ -242,6 +244,7 @@ impl AllocLedger {
                 let count = rec.count;
                 let user_pinned = rec.user_pinned;
                 *slot = None;
+                self.free_hint = self.free_hint.min(idx);
                 self.account_remove(count, user_pinned);
                 return true;
             }
@@ -253,8 +256,9 @@ impl AllocLedger {
 
     /// Drains one remaining record (for module exit cleanup), returning its C pointer.
     pub fn pop_any(&mut self, slots: &mut [Option<AllocRecord>]) -> usize {
-        for slot in slots.iter_mut() {
+        for (idx, slot) in slots.iter_mut().enumerate() {
             if let Some(rec) = slot.take() {
+                self.free_hint = self.free_hint.min(idx);
                 self.account_remove(rec.count, rec.user_pinned);
                 return rec.ptr;
             }
@@ -282,9 +286,29 @@ pub struct DmaMapRecord {
 }
 
 /// Pure slice-backed DMA-map registry keyed by `(alloc_ptr, gpu_id, dev_ptr)`.
+///
+/// The slots are an open-addressing table with linear probing, keyed by `alloc_ptr`, so the
+/// maps of one allocation sit together and a find or a miss stops at the first empty slot
+/// (issue #412). The caller keeps the table at most half full and moves the records with
+/// [`DmaMapLedger::rehash`] when it changes the slot count.
 pub struct DmaMapLedger;
 
 impl DmaMapLedger {
+    #[inline]
+    fn home(len: usize, alloc_ptr: usize) -> usize {
+        ((alloc_ptr as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 32) as usize % len
+    }
+
+    /// Slots from the home of `alloc_ptr` up to (not including) the first empty slot.
+    fn probe(len: usize, alloc_ptr: usize) -> impl Iterator<Item = usize> {
+        let home = if len == 0 {
+            0
+        } else {
+            Self::home(len, alloc_ptr)
+        };
+        (0..len).map(move |i| (home + i) % len)
+    }
+
     pub fn find(
         slots: &[Option<DmaMapRecord>],
         alloc_ptr: usize,
@@ -294,7 +318,10 @@ impl DmaMapLedger {
         if alloc_ptr == 0 || dev_ptr == 0 {
             return 0;
         }
-        for rec in slots.iter().flatten() {
+        for i in Self::probe(slots.len(), alloc_ptr) {
+            let Some(rec) = slots[i] else {
+                return 0;
+            };
             if rec.alloc_ptr == alloc_ptr && rec.gpu_id == gpu_id && rec.dev_ptr == dev_ptr {
                 return rec.dm_ptr;
             }
@@ -312,43 +339,82 @@ impl DmaMapLedger {
         if alloc_ptr == 0 || dev_ptr == 0 || dm_ptr == 0 {
             return false;
         }
-        if Self::find(slots, alloc_ptr, gpu_id, dev_ptr) != 0 {
-            return false;
+        for i in Self::probe(slots.len(), alloc_ptr) {
+            match slots[i] {
+                None => {
+                    slots[i] = Some(DmaMapRecord {
+                        alloc_ptr,
+                        gpu_id,
+                        dev_ptr,
+                        dm_ptr,
+                    });
+                    return true;
+                }
+                Some(rec)
+                    if rec.alloc_ptr == alloc_ptr
+                        && rec.gpu_id == gpu_id
+                        && rec.dev_ptr == dev_ptr =>
+                {
+                    return false;
+                }
+                Some(_) => {}
+            }
         }
-        let Some(slot) = slots.iter_mut().find(|s| s.is_none()) else {
-            return false;
-        };
-        *slot = Some(DmaMapRecord {
-            alloc_ptr,
-            gpu_id,
-            dev_ptr,
-            dm_ptr,
-        });
-        true
+        false
+    }
+
+    /// Moves every record of `old` into the empty table `new`. `false` if `new` is too small.
+    pub fn rehash(old: &[Option<DmaMapRecord>], new: &mut [Option<DmaMapRecord>]) -> bool {
+        old.iter()
+            .flatten()
+            .all(|r| Self::insert(new, r.alloc_ptr, r.gpu_id, r.dev_ptr, r.dm_ptr))
+    }
+
+    /// Empties slot `hole` and moves later records of its probe run back, so every record stays
+    /// reachable from its home without tombstones.
+    fn remove_at(slots: &mut [Option<DmaMapRecord>], mut hole: usize) -> usize {
+        let len = slots.len();
+        let dm = slots[hole].take().map_or(0, |r| r.dm_ptr);
+        let mut j = hole;
+        loop {
+            j = (j + 1) % len;
+            let Some(rec) = slots[j] else {
+                return dm;
+            };
+            let home = Self::home(len, rec.alloc_ptr);
+            if (hole + len - home) % len < (j + len - home) % len {
+                slots[hole] = slots[j].take();
+                hole = j;
+            }
+        }
     }
 
     pub fn pop_for_alloc(slots: &mut [Option<DmaMapRecord>], alloc_ptr: usize) -> usize {
         if alloc_ptr == 0 {
             return 0;
         }
-        for slot in slots.iter_mut() {
-            if slot.is_some_and(|r| r.alloc_ptr == alloc_ptr) {
-                return slot.take().map_or(0, |r| r.dm_ptr);
+        for i in Self::probe(slots.len(), alloc_ptr) {
+            match slots[i] {
+                None => return 0,
+                Some(rec) if rec.alloc_ptr == alloc_ptr => return Self::remove_at(slots, i),
+                Some(_) => {}
             }
         }
         0
     }
 
+    /// Linear in the slot count; it runs only when a device goes away.
     pub fn pop_for_dev(slots: &mut [Option<DmaMapRecord>], dev_ptr: usize) -> usize {
         if dev_ptr == 0 {
             return 0;
         }
-        for slot in slots.iter_mut() {
-            if slot.is_some_and(|r| r.dev_ptr == dev_ptr) {
-                return slot.take().map_or(0, |r| r.dm_ptr);
-            }
+        match slots
+            .iter()
+            .position(|s| s.is_some_and(|r| r.dev_ptr == dev_ptr))
+        {
+            Some(i) => Self::remove_at(slots, i),
+            None => 0,
         }
-        0
     }
 }
 
@@ -491,8 +557,13 @@ mod tests {
         assert_eq!(DmaMapLedger::find(&slots, 0x1000, 2, 0xd2), 0xa2);
 
         // Hot-unplug of device 0xd1 drains both allocations' maps for 0xd1 without touching 0xd2.
-        assert_eq!(DmaMapLedger::pop_for_dev(&mut slots, 0xd1), 0xa1);
-        assert_eq!(DmaMapLedger::pop_for_dev(&mut slots, 0xd1), 0xb1);
+        // The order is the table's; the caller drains until 0.
+        let mut popped = [
+            DmaMapLedger::pop_for_dev(&mut slots, 0xd1),
+            DmaMapLedger::pop_for_dev(&mut slots, 0xd1),
+        ];
+        popped.sort_unstable();
+        assert_eq!(popped, [0xa1, 0xb1]);
         assert_eq!(DmaMapLedger::pop_for_dev(&mut slots, 0xd1), 0);
         assert_eq!(DmaMapLedger::find(&slots, 0x1000, 1, 0xd1), 0);
         assert_eq!(DmaMapLedger::find(&slots, 0x1000, 2, 0xd2), 0xa2);
@@ -988,7 +1059,183 @@ mod tests {
         assert_eq!(t1, 1);
         alloc.next_token = u64::MAX;
         let t2 = alloc.insert(&mut slots, 0x2000, 1, false).unwrap();
-        assert_eq!(t2, 2);
+        assert!(t2 != 0 && t2 != t1);
+        assert_eq!(alloc.find_live(&slots, t1), 0x1000);
+        assert_eq!(alloc.find_live(&slots, t2), 0x2000);
+    }
+
+    #[test]
+    fn stale_token_never_names_the_record_that_reuses_its_slot() {
+        let mut ledger = AllocLedger::new();
+        let mut slots = [None; 2];
+        let old = ledger.insert(&mut slots, 0x1000, 1, false).unwrap();
+        assert!(ledger.mark_freed_and_put(&mut slots, old).destroy);
+        let new = ledger.insert(&mut slots, 0x2000, 1, false).unwrap();
+        assert!(new != 0 && new != old);
+        assert_eq!(ledger.find_live(&slots, old), 0);
+        assert_eq!(ledger.retain_live(&mut slots, old), 0);
+        assert_eq!(ledger.mark_freed_and_put(&mut slots, old).ptr, 0);
+        assert_eq!(ledger.find_live(&slots, new), 0x2000);
+        // Tokens that name no slot are refused.
+        assert_eq!(ledger.find_live(&slots, 0), 0);
+        assert_eq!(ledger.find_live(&slots, u64::MAX), 0);
+    }
+
+    #[test]
+    fn dma_maps_of_one_allocation_stay_reachable_after_removals() {
+        let mut slots = [None; 8];
+        for gpu in 1..=4 {
+            assert!(DmaMapLedger::insert(
+                &mut slots,
+                0x1000,
+                gpu,
+                0xd0 + gpu as usize,
+                0xa0 + gpu as usize
+            ));
+        }
+        assert!(DmaMapLedger::insert(&mut slots, 0x2000, 1, 0xd1, 0xb1));
+        assert_eq!(DmaMapLedger::pop_for_dev(&mut slots, 0xd2), 0xa2);
+        assert_eq!(DmaMapLedger::find(&slots, 0x1000, 3, 0xd3), 0xa3);
+        assert_eq!(DmaMapLedger::find(&slots, 0x1000, 4, 0xd4), 0xa4);
+        assert_eq!(DmaMapLedger::find(&slots, 0x2000, 1, 0xd1), 0xb1);
+        let mut popped = [0; 3];
+        for p in &mut popped {
+            *p = DmaMapLedger::pop_for_alloc(&mut slots, 0x1000);
+        }
+        popped.sort_unstable();
+        assert_eq!(popped, [0xa1, 0xa3, 0xa4]);
+        assert_eq!(DmaMapLedger::pop_for_alloc(&mut slots, 0x1000), 0);
+        assert_eq!(DmaMapLedger::find(&slots, 0x2000, 1, 0xd1), 0xb1);
+    }
+
+    #[test]
+    fn dma_map_rehash_into_a_doubled_table_keeps_every_record() {
+        // Fill a 64-slot table past half (the kernel wrapper grows at half), then double it.
+        let ptr = |i: usize| 0x1000 * (i + 1);
+        let mut old = [None; 64];
+        for i in 0..40 {
+            assert!(DmaMapLedger::insert(
+                &mut old,
+                ptr(i),
+                (i % 3) as u32,
+                0xd1,
+                ptr(i) + 1
+            ));
+        }
+        let mut new = [None; 128];
+        assert!(DmaMapLedger::rehash(&old, &mut new));
+        assert_eq!(new.iter().flatten().count(), 40);
+        for i in 0..40 {
+            assert_eq!(
+                DmaMapLedger::find(&new, ptr(i), (i % 3) as u32, 0xd1),
+                ptr(i) + 1
+            );
+        }
+        assert_eq!(DmaMapLedger::find(&new, ptr(40), 0, 0xd1), 0);
+        // A table too small for the records is refused.
+        let mut small = [None; 32];
+        assert!(!DmaMapLedger::rehash(&old, &mut small));
+    }
+
+    #[test]
+    fn dma_map_full_table_refuses_insert_and_every_walk_ends() {
+        // No empty slot: insert must refuse, and find, pop_for_alloc and remove_at must end.
+        let ptr = |i: usize| 0x1000 * (i + 1);
+        let mut slots = [None; 8];
+        for i in 0..8 {
+            assert!(DmaMapLedger::insert(
+                &mut slots,
+                ptr(i),
+                1,
+                0xd1,
+                ptr(i) + 1
+            ));
+        }
+        assert!(!DmaMapLedger::insert(
+            &mut slots,
+            ptr(8),
+            1,
+            0xd1,
+            ptr(8) + 1
+        ));
+        assert_eq!(DmaMapLedger::find(&slots, ptr(8), 1, 0xd1), 0);
+        assert_eq!(DmaMapLedger::pop_for_alloc(&mut slots, ptr(8)), 0);
+        for i in 0..8 {
+            assert_eq!(DmaMapLedger::find(&slots, ptr(i), 1, 0xd1), ptr(i) + 1);
+        }
+        assert_eq!(DmaMapLedger::pop_for_alloc(&mut slots, ptr(3)), ptr(3) + 1);
+        for i in (0..8).filter(|&i| i != 3) {
+            assert_eq!(DmaMapLedger::find(&slots, ptr(i), 1, 0xd1), ptr(i) + 1);
+        }
+        assert_ne!(DmaMapLedger::pop_for_dev(&mut slots, 0xd1), 0);
+        assert_eq!(slots.iter().flatten().count(), 6);
+    }
+
+    /// Issue #412: one RM host allocation and one DMA map per 1 MiB buffer, 9,000 of them. A lookup
+    /// must not walk every record, so 10x the records may not cost 4x the time per insert or find.
+    /// Wall-clock timing is not reliable on a loaded runner, so run it on its own:
+    /// `cargo test -p nv-rs-core --release --lib insert_and_find_cost -- --ignored`.
+    #[test]
+    #[ignore = "wall-clock timing; run with --ignored"]
+    fn insert_and_find_cost_does_not_grow_with_the_record_count() {
+        extern crate std;
+        use std::time::{Duration, Instant};
+        use std::vec;
+        use std::vec::Vec;
+        const OPS: usize = 1000;
+        fn best(mut f: impl FnMut()) -> Duration {
+            (0..5)
+                .map(|_| {
+                    let t = Instant::now();
+                    f();
+                    t.elapsed()
+                })
+                .min()
+                .unwrap()
+        }
+        let ptr = |i: usize| 0x1_0000_0000 + i * 0x40;
+        let measure = |n: usize| {
+            let mut ledger = AllocLedger::new();
+            let mut slots = vec![None; n + OPS];
+            let mut dmas = vec![None; 2 * (n + OPS)];
+            let tokens: Vec<u64> = (0..n)
+                .map(|i| {
+                    assert!(DmaMapLedger::insert(&mut dmas, ptr(i), 1, 0xd1, ptr(i) + 1));
+                    ledger.insert(&mut slots, ptr(i), 256, false).unwrap()
+                })
+                .collect();
+            // Copies are made and dropped outside the timed part, which is O(n) by itself.
+            let mut copies: Vec<_> = (0..5)
+                .map(|_| (ledger, slots.clone(), dmas.clone()))
+                .collect();
+            let mut used = Vec::new();
+            let insert = best(|| {
+                let (mut l, mut s, mut d) = copies.pop().unwrap();
+                for i in n..n + OPS {
+                    assert!(l.insert(&mut s, ptr(i), 256, false).is_some());
+                    assert!(DmaMapLedger::insert(&mut d, ptr(i), 1, 0xd1, ptr(i) + 1));
+                }
+                used.push((s, d));
+            });
+            let find = best(|| {
+                for k in 0..OPS {
+                    let i = k * 7919 % n;
+                    assert_eq!(ledger.find_live(&slots, tokens[i]), ptr(i));
+                    assert_eq!(DmaMapLedger::find(&dmas, ptr(i), 1, 0xd1), ptr(i) + 1);
+                    assert_eq!(DmaMapLedger::find(&dmas, ptr(n + k), 1, 0xd1), 0);
+                }
+            });
+            (insert, find)
+        };
+        let (small_insert, small_find) = measure(1000);
+        let (large_insert, large_find) = measure(10_000);
+        let ratio = |large: Duration, small: Duration| large.as_secs_f64() / small.as_secs_f64();
+        let (ri, rf) = (
+            ratio(large_insert, small_insert),
+            ratio(large_find, small_find),
+        );
+        std::println!("1,000 -> 10,000 records: insert x{ri:.2} ({small_insert:?} -> {large_insert:?}), find x{rf:.2} ({small_find:?} -> {large_find:?})");
+        assert!(ri < 4.0 && rf < 4.0, "insert x{ri:.2}, find x{rf:.2}");
     }
 }
 

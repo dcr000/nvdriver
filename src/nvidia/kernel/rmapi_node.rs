@@ -2326,11 +2326,12 @@ pub(crate) unsafe fn activate_legacy_runtime(
         if gpu_id == u32::MAX {
             return Err(-19);
         }
-        let raw_vram = if vram_bytes >= 256 * 1024 * 1024 {
-            vram_bytes
-        } else {
-            16 * 1024 * 1024 * 1024
-        };
+        // GP100 sizes arrive from the caller already admitted (physical probe
+        // present, at least 256 MiB) and clamped; they are passed through
+        // unchanged - the synthetic 16 GiB fallback must never re-promote an
+        // admitted GP100 size. Other legacy chips keep the historical
+        // fallback for sizes below 256 MiB.
+        let raw_vram = nv_rs_core::mmu::vram::legacy_raw_vram(profile.id, vram_bytes);
         let total_vram = nv_rs_core::mmu::vram::clamp_vram_bytes(
             raw_vram,
             crate::adapter_start::effective_vram_limit_mb(pci),
@@ -2381,10 +2382,79 @@ pub(crate) unsafe fn activate_legacy_runtime(
             if let Some((bver, oem)) = nv_rs_core::rmapi::nvml_ctrl::read_prom_bios_version(&rd) {
                 facts.bios_version = bver;
                 facts.bios_oem_version = oem;
+                facts.vbios_clocks = nv_rs_core::rmapi::nvml_ctrl::read_prom_vbios_p0_clocks(&rd);
+                facts.vbios_ecc_capable =
+                    nv_rs_core::rmapi::nvml_ctrl::read_prom_vbios_ecc_capable(&rd);
+            } else {
+                // Keep BAR0 P0 clock and ECC facts when `read_prom_bios_version(&rd)` fails
+                // (their BIT tokens do not require the `0x42` version token) unless the ACPI
+                // `_ROM` fallback succeeds and provides them.
+                let mut acpi_ok = false;
+                if let Some(mut page) = crate::devinit_bringup::HeapBuf::alloc(4096) {
+                    unsafe extern "C" {
+                        fn nv_rs_rom_acpi_read(
+                            pci: *mut core::ffi::c_void,
+                            offset: u32,
+                            bytes: u32,
+                            destination: *mut core::ffi::c_void,
+                            status: *mut u32,
+                        ) -> i32;
+                    }
+                    let mut acpi_cache =
+                        nv_rs_core::rmapi::nvml_ctrl::CachedPromPage::new(page.as_mut_slice());
+                    let acpi_fetch = |pg: u32, dst: &mut [u8]| {
+                        let mut st = 0xffffu32;
+                        let rc = nv_rs_rom_acpi_read(
+                            pci,
+                            pg,
+                            4096,
+                            dst.as_mut_ptr().cast(),
+                            &mut st,
+                        );
+                        rc == 0 && st == 0
+                    };
+                    let acpi_bver = nv_rs_core::rmapi::nvml_ctrl::read_prom_bios_version(|addr| {
+                        acpi_cache.read32(addr, acpi_fetch)
+                    });
+                    if !acpi_cache.take_read_failure()
+                        && let Some((bver, oem)) = acpi_bver
+                    {
+                        facts.bios_version = bver;
+                        facts.bios_oem_version = oem;
+                        let acpi_clocks =
+                            nv_rs_core::rmapi::nvml_ctrl::read_prom_vbios_p0_clocks(|addr| {
+                                acpi_cache.read32(addr, acpi_fetch)
+                            });
+                        let acpi_clocks = if acpi_cache.take_read_failure() {
+                            None
+                        } else {
+                            acpi_clocks
+                        };
+                        facts.vbios_clocks = acpi_clocks.or_else(|| {
+                            nv_rs_core::rmapi::nvml_ctrl::read_prom_vbios_p0_clocks(&rd)
+                        });
+                        let acpi_ecc =
+                            nv_rs_core::rmapi::nvml_ctrl::read_prom_vbios_ecc_capable(|addr| {
+                                acpi_cache.read32(addr, acpi_fetch)
+                            });
+                        let acpi_ecc = if acpi_cache.take_read_failure() {
+                            None
+                        } else {
+                            acpi_ecc
+                        };
+                        facts.vbios_ecc_capable = acpi_ecc.or_else(|| {
+                            nv_rs_core::rmapi::nvml_ctrl::read_prom_vbios_ecc_capable(&rd)
+                        });
+                        acpi_ok = true;
+                    }
+                }
+                if !acpi_ok {
+                    facts.vbios_clocks =
+                        nv_rs_core::rmapi::nvml_ctrl::read_prom_vbios_p0_clocks(&rd);
+                    facts.vbios_ecc_capable =
+                        nv_rs_core::rmapi::nvml_ctrl::read_prom_vbios_ecc_capable(&rd);
+                }
             }
-            facts.vbios_clocks = nv_rs_core::rmapi::nvml_ctrl::read_prom_vbios_p0_clocks(&rd);
-            facts.vbios_ecc_capable =
-                nv_rs_core::rmapi::nvml_ctrl::read_prom_vbios_ecc_capable(&rd);
             if facts.is_gp100() {
                 if let Some(sku) = nv_rs_core::rmapi::nvml_ctrl::read_prom_chip_sku(&rd) {
                     facts.vbios_chip_sku = sku;
@@ -4606,6 +4676,12 @@ pub unsafe extern "C" fn nv_rs_rmapi_execute(
                                 set_gpu_power_limit_mw(gid, f.power_limit_mw);
                                 unsafe extern "C" {
                                     fn nv_rs_rmapi_set_power_cap_mw(gpu_id: u32, power_cap_mw: u32);
+                                    fn nv_rs_hwmon_set_limits(
+                                        gpu_id: u32,
+                                        power_cap_mw: u32,
+                                        temp_max_c: u32,
+                                        temp_crit_c: u32,
+                                    );
                                 }
                                 nv_rs_rmapi_set_power_cap_mw(gid, f.power_limit_mw);
                                 // GP100: nothing enforces it (no PMU power loop, no clock
@@ -4616,6 +4692,9 @@ pub unsafe extern "C" fn nv_rs_rmapi_execute(
                                     }
                                     nv_rs_gp100_power_limit_log(gid, f.power_limit_mw);
                                 }
+                                // GPUs without a live telemetry poll never refresh `power1_cap`, so
+                                // publish the accepted (or reset-to-default) limit here as well.
+                                nv_rs_hwmon_set_limits(gid, f.power_limit_mw, 0, 0);
                             }
                         } else if (cmd & 0xffff_0000) == 0xa06f_0000
                             || (cmd & 0xffff_0000) == 0xc36f_0000

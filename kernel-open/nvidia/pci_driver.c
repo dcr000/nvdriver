@@ -142,11 +142,13 @@ static void nv_rs_remove(struct pci_dev *pdev)
 {
     struct nv_rs_gpu_owner *owner = pci_get_drvdata(pdev);
     if (!owner) return;
+    nv_rs_open_trace("remove-enter");
     nv_rs_gpu_owner_begin_remove(owner);
     nv_rs_hwmon_unregister(pdev);
     nv_rs_rmapi_node_gpu_remove(pdev);
     pci_set_drvdata(pdev, NULL);
     nv_rs_gpu_owner_remove(owner);
+    nv_rs_open_trace("remove-exit");
 }
 
 #ifdef CONFIG_PM

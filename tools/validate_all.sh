@@ -51,10 +51,17 @@ step test_kernel_module_gate python3 tests/kernel-module-gate/test_gate_cases.py
 step test_symbol_conformance python3 tests/kernel-module-gate/test_symbol_conformance.py
 step test_kernel_archive python3 tests/kernel-module-gate/test_kernel_archive.py
 step test_first_open_verdict python3 tests/first-open-verdict/test_runner.py
+step test_parity_ledger python3 tests/parity-ledger/test_ledger_integrity.py
 for t in gpu_firmware_owner lsf_image_owner; do step test_$t bash tools/test_$t.sh; done
 step modules make modules
 step audit make -C src/nvidia audit-codegen
 step native_codegen python3 tools/check_native_codegen.py
+STOCK_KMODS_DIR=${NV_RS_STOCK_KMODS_DIR:-target/stock-580-kmods}
+if [ -f "$STOCK_KMODS_DIR/nvidia/nv-kernel.o_binary" ]; then
+    step parity_ledger_strict python3 tools/build_parity_ledger.py --strict --check
+else
+    echo "SKIP parity_ledger_strict (stock 580.178.04 binaries not present in $STOCK_KMODS_DIR)"
+fi
 optional_step gsp_620_headers python3 tools/oracle_gsp_620.py
 optional_step gp106_oracles bash tools/gp106/check.sh all
 skip_step() {
