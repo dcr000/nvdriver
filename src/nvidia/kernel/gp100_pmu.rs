@@ -613,6 +613,14 @@ pub(crate) mod note {
     /// moves up in a row, which the lift keeps (`MAX_UP_FAILURES` in a row stop the moves up
     /// for good; a stop never expires).
     pub const LIMIT_EXPIRED: u32 = 0x4c47_0459;
+    /// Right after `RUNG_ARRIVAL` of a move that arrived by the samples a busy node lock let
+    /// through (`gp100_move_watch::Watch::starved_on_target`: at least one gap over
+    /// `GAP_MAX_MS`, and at the watch's end the last run of samples within 0.2 % spans at least
+    /// `ARRIVAL_STABLE_MS` with nothing off target after it), 3 values: the ms from the run's
+    /// first sample to the arrival, the gaps over `GAP_MAX_MS`, the longest gap (ms). The
+    /// move then goes on as an arrival (its voltage request, `POINT_RAILS`). `RUNG_ARRIVAL`'s
+    /// ms is then the watch's end.
+    pub const RUNG_GAPS: u32 = 0x4c47_045a;
 }
 
 /// The halt dump as notes (`note::HALT_*`). Process context.
@@ -3607,6 +3615,10 @@ impl Rtos {
         if !arrived {
             for value in self.pending.watch.watch_notes() {
                 note(pci, note::RUNG_WATCH, value);
+            }
+        } else if self.pending.watch.gapped() {
+            for value in self.pending.watch.gap_notes() {
+                note(pci, note::RUNG_GAPS, value);
             }
         }
         let (target, order) = (self.pending.target, self.pending.order);

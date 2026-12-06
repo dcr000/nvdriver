@@ -18,11 +18,18 @@
 //!   stretch is still seen;
 //! - the `ARRIVAL_MS` deadline counts watched time only (a long gap counts as one normal
 //!   pass), so a busy lock does not turn into a failed move and a lowered ceiling; a watch
-//!   ends not arrived after `WATCH_LIMIT_MS` whatever happens.
+//!   ends after `WATCH_LIMIT_MS` whatever happens.
+//!
+//! A lock busy for many seconds at a time (a CUDA context made and freed about once a second:
+//! card 09 got 4 samples in 34 s, the longest gap 18 s) still keeps `Arrival`'s 1.3 s stretch
+//! from ever completing, because every long gap starts it again. So a watch that had such gaps
+//! is judged at its end by what it saw (`Watch::starved_on_target`): the last run of samples
+//! within 0.2 % spanning at least `ARRIVAL_STABLE_MS`, with nothing off target or 0 after its
+//! first sample, is an arrival, flagged (`Watch::gapped`, note `RUNG_GAPS`).
 
 use super::gp100_app_clock::{after_limit_move, rung_after_failed_back, AfterLimitMove};
 use super::gp100_ladder::{
-    hold_after_fallback, within, Arrival, Outcome, ARRIVAL_GAP_MS, ARRIVAL_MS,
+    hold_after_fallback, within, Arrival, Outcome, ARRIVAL_GAP_MS, ARRIVAL_MS, ARRIVAL_STABLE_MS,
 };
 
 /// The longest gap between two samples that keeps the stable stretch (ms): half a counter
@@ -53,7 +60,13 @@ pub struct Watch {
     /// Watched time (ms): gaps up to `GAP_MAX_MS` as they were, longer ones as one pass.
     counted_ms: u32,
     arrival: Arrival,
-    samples: u32,
+    /// The first sample of the current run of samples within 0.2 % of the clock (any sample
+    /// outside it, or a 0, ends the run; long gaps do not), ms after the start (`NO_RUN`:
+    /// none): the evidence `feed` judges a starved watch by at its end.
+    run_since: u32,
+    samples: u16,
+    /// The watch arrived by that evidence (`gapped`), not by `Arrival`.
+    gapped: bool,
     khz: u32,
     /// The lowest and highest sample within 1 % of the clock (0 / 0: none).
     low: u32,
@@ -63,11 +76,14 @@ pub struct Watch {
     /// For `RUNG_WATCH`: non-zero samples outside 0.2 % of the clock (`gp100_ladder::within`),
     /// the lowest non-zero sample (`u32::MAX`: none), the gaps over `GAP_MAX_MS` between two
     /// samples (or the start and the first), and the longest gap (ms).
-    off: u32,
+    off: u16,
+    gaps: u16,
     lowest: u32,
-    gaps: u32,
     longest_ms: u32,
 }
+
+/// No run of samples on target (`Watch::run_since`).
+const NO_RUN: u32 = u32::MAX;
 
 impl Watch {
     /// A watch of `clock` (kHz) started at `now_ms` (the clock request answered).
@@ -78,7 +94,9 @@ impl Watch {
             last_ms: 0,
             counted_ms: 0,
             arrival: Arrival::new(),
+            run_since: NO_RUN,
             samples: 0,
+            gapped: false,
             khz: 0,
             low: u32::MAX,
             high: 0,
@@ -104,19 +122,26 @@ impl Watch {
         let gap = elapsed.saturating_sub(self.last_ms);
         self.longest_ms = self.longest_ms.max(gap);
         if gap > GAP_MAX_MS {
-            self.gaps += 1;
+            self.gaps = self.gaps.saturating_add(1);
             self.arrival = Arrival::new();
             self.counted_ms = self.counted_ms.saturating_add(ARRIVAL_GAP_MS);
         } else {
             self.counted_ms = self.counted_ms.saturating_add(gap);
         }
         self.last_ms = elapsed;
-        self.samples += 1;
+        self.samples = self.samples.saturating_add(1);
         self.khz = khz;
         let clock = self.clock;
         if khz != 0 {
             self.lowest = self.lowest.min(khz);
-            self.off += u32::from(!within(clock, khz));
+            self.off = self.off.saturating_add(u16::from(!within(clock, khz)));
+        }
+        if khz != 0 && within(clock, khz) {
+            if self.run_since == NO_RUN {
+                self.run_since = elapsed;
+            }
+        } else {
+            self.run_since = NO_RUN;
         }
         if khz != 0 && u64::from(khz.abs_diff(clock)) * 100 <= u64::from(clock) {
             self.low = self.low.min(khz);
@@ -127,17 +152,50 @@ impl Watch {
             return Step::Arrived;
         }
         if self.counted_ms >= ARRIVAL_MS || elapsed >= WATCH_LIMIT_MS {
+            if self.starved_on_target(elapsed) {
+                self.at = elapsed;
+                self.gapped = true;
+                return Step::Arrived;
+            }
             Step::NotArrived
         } else {
             Step::Wait
         }
     }
 
+    /// At the end of a watch that a busy node lock starved (at least one gap over
+    /// `GAP_MAX_MS`, so `Arrival`'s stretch kept starting again): the samples seen show the
+    /// clock arrived when the last run of samples within 0.2 % spans at least
+    /// `ARRIVAL_STABLE_MS` in real time (so at least two of them) and nothing outside 0.2 %
+    /// (and no 0) came after its first sample. A dip later is hold sampling's to see
+    /// (`SAMPLE_LOW`). No such run: not arrived, as before.
+    fn starved_on_target(&self, elapsed: u32) -> bool {
+        self.gaps > 0
+            && self.run_since != NO_RUN
+            && elapsed.saturating_sub(self.run_since) >= ARRIVAL_STABLE_MS
+    }
+
+    /// The watch arrived by `starved_on_target`, not by `Arrival` (`RUNG_GAPS`).
+    pub const fn gapped(&self) -> bool {
+        self.gapped
+    }
+
+    /// `RUNG_GAPS`' values: the ms from the first sample of the run on target to the
+    /// arrival, the gaps over `GAP_MAX_MS`, the longest gap (ms).
+    pub const fn gap_notes(&self) -> [u32; 3] {
+        let run = if self.run_since == NO_RUN || self.at == u32::MAX {
+            0
+        } else {
+            self.at - self.run_since
+        };
+        [run, self.gaps as u32, self.longest_ms]
+    }
+
     /// `RUNG_ARRIVAL`'s values after the rung: ms to the arrival (`u32::MAX`: none), the last
     /// sample, the samples taken, the lowest and highest within 1 % (0 / 0: none).
     pub const fn notes(&self) -> [u32; 5] {
         let low = if self.high == 0 { 0 } else { self.low };
-        [self.at, self.khz, self.samples, low, self.high]
+        [self.at, self.khz, self.samples as u32, low, self.high]
     }
 
     /// `RUNG_WATCH`'s values (noted only for a move that did not arrive): the non-zero samples
@@ -149,7 +207,7 @@ impl Watch {
         } else {
             self.lowest
         };
-        [self.off, lowest, self.gaps, self.longest_ms]
+        [self.off as u32, lowest, self.gaps as u32, self.longest_ms]
     }
 }
 

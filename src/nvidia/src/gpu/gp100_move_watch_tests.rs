@@ -567,3 +567,87 @@ fn a_move_up_held_low_holds_the_rung_without_the_way_back() {
     // Never the way back, never the failure path, never `ArrivedUp` (the count stays).
     assert_ne!(after_leg(up, LegEnd::HeldLow).then, Then::ArrivedUp);
 }
+
+/// Card 09 on the cards (2026-12-06 11:12, a CUDA context made and freed about once a second):
+/// a move up from idle to rung 0x2e (2657000 kHz) got 4 samples in 34 s, every one after the
+/// first on target, 3 gaps, the longest 18221 ms. It ended not arrived at `WATCH_LIMIT_MS`, went
+/// the way back and lowered the ceiling. By the samples seen it had arrived.
+#[test]
+fn a_starved_watch_on_target_arrives_with_gaps() {
+    const TARGET: u32 = 0x0028_8ae8;
+    assert_eq!(TARGET, 2_657_000);
+    let start = 40_000u64;
+    let samples = [
+        (3u64, 0x0007_6976u32),
+        (8_000, 0x0028_8e0e),
+        (15_943, 0x0028_8e12),
+        (34_164, 0x0028_8e15),
+    ];
+    let feed = |samples: &[(u64, u32)]| {
+        let mut watch = Watch::new(TARGET, start);
+        let mut last = Step::Wait;
+        for &(now, khz) in samples {
+            assert_eq!(last, Step::Wait);
+            last = watch.feed(start + now, khz);
+        }
+        (last, watch)
+    };
+    let (step, watch) = feed(&samples);
+    assert_eq!(step, Step::Arrived);
+    assert!(watch.gapped());
+    let [at, last, count, low, high] = watch.notes();
+    assert_eq!(
+        (at, last, count, low, high),
+        (34_164, 0x0028_8e15, 4, 0x0028_8e0e, 0x0028_8e15)
+    );
+    assert_eq!(watch.gap_notes(), [34_164 - 8_000, 3, 18_221]);
+    assert_eq!(watch.watch_notes(), [1, 0x0007_6976, 3, 18_221]);
+    // Only the last sample on target: no evidence, not arrived (as before).
+    let mut one = samples;
+    one[1].1 = 0x0007_6976;
+    one[2].1 = 0x0007_6976;
+    let (step, watch) = feed(&one);
+    assert_eq!(step, Step::NotArrived);
+    assert!(!watch.gapped());
+    // Two on target but the last one off target: not arrived.
+    let mut off = samples;
+    off[3].1 = 2_640_000;
+    assert_eq!(feed(&off).0, Step::NotArrived);
+    // A sample without a reading after the run: not arrived.
+    let mut zero = samples;
+    zero[3].1 = 0;
+    assert_eq!(feed(&zero).0, Step::NotArrived);
+    // Two on target less than `ARRIVAL_STABLE_MS` apart at the very end: not arrived.
+    let close = [
+        (3u64, 0x0007_6976u32),
+        (15_943, 0x0007_6976),
+        (31_000, 0x0028_8e12),
+        (31_000 + u64::from(ARRIVAL_STABLE_MS) - 1, 0x0028_8e15),
+    ];
+    assert_eq!(feed(&close).0, Step::NotArrived);
+    let mut far = close;
+    far[3].0 += 1;
+    assert_eq!(feed(&far).0, Step::Arrived);
+}
+
+/// Without gaps the end of a watch is judged as before: `Arrival` alone.
+#[test]
+fn a_watch_without_gaps_is_judged_as_before() {
+    let start = 5u64;
+    let mut watch = Watch::new(CLOCK, start);
+    // On target, but each window flips outside 0.2 % just before 1.3 s: never arrives.
+    let mut now = 0u64;
+    let step = loop {
+        let khz = if (now / 100) % 12 == 11 {
+            CLOCK - 10_000
+        } else {
+            CLOCK
+        };
+        match watch.feed(start + now, khz) {
+            Step::Wait => now += 100,
+            step => break step,
+        }
+    };
+    assert_eq!(step, Step::NotArrived);
+    assert!(!watch.gapped());
+}
