@@ -7842,6 +7842,11 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             }
             CMD_THERMAL_EVENT_STATS => crate::rmapi::nvml_ctrl::thermal_event_stats(params),
             CMD_THERMAL_EVENT_TEMP => crate::rmapi::nvml_ctrl::thermal_event_temp(params),
+            // GP100: stock's clock domain list and the tables NVML reads by its order (the
+            // doubled domains of `0x20809064`), `nvml_ctrl::clk_domains_info_gp100` [O].
+            CMD_CLK_DOMAINS_GET_INFO if gpu.is_gp100() => {
+                crate::rmapi::nvml_ctrl::clk_domains_info_gp100(params)
+            }
             CMD_CLK_DOMAINS_GET_INFO => crate::rmapi::nvml_ctrl::clk_domains_info(params),
             CMD_PERF_GET_PERF_DECREASE_INFO_A014 => {
                 crate::rmapi::nvml_ctrl::perf_get_perf_decrease_info_a014(params)
@@ -7849,6 +7854,18 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             CMD_PERF_GET_PSTATES20_BOOST => crate::rmapi::nvml_ctrl::perf_pstates20_boost(params),
             CMD_PERF_GET_CLOCKS_THROTTLE_REASONS_COUNTERS => {
                 crate::rmapi::nvml_ctrl::perf_clocks_throttle_reasons_counters(params)
+            }
+            CMD_PERF_VPSTATES_GET_INFO if gpu.is_gp100() => {
+                crate::rmapi::nvml_ctrl::perf_vpstates_info_gp100(params)
+            }
+            CMD_PERF_VPSTATES_GET_CONTROL if gpu.is_gp100() => {
+                crate::rmapi::nvml_ctrl::perf_vpstates_control_gp100(params)
+            }
+            CMD_PERF_PSTATES_GET_INFO if gpu.is_gp100() => {
+                crate::rmapi::nvml_ctrl::perf_pstates_info_gp100(params)
+            }
+            CMD_PERF_PSTATES_GET_STATUS if gpu.is_gp100() => {
+                crate::rmapi::nvml_ctrl::perf_pstates_status_gp100(params)
             }
             CMD_PERF_VPSTATES_GET_INFO => crate::rmapi::nvml_ctrl::perf_vpstates_info(params),
             CMD_PERF_VPSTATES_GET_CONTROL => crate::rmapi::nvml_ctrl::perf_vpstates_control(params),

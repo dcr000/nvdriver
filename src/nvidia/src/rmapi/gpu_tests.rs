@@ -9606,6 +9606,77 @@ fn gp100_answers_the_doubled_clock_domains() {
     }
 }
 
+/// GP100's clock tables: NVML finds a domain's P0 entry (`0x2080a0a7` / `0x2080a0a8`) and its
+/// vpstate slot (`0x2080a0a4` / `0x2080a0a6`) by the domain's position in `0x20809019`, then
+/// scales by `0x20809064`. On a P100 node GPC2CLK is entry 0 and MCLK entry 3, and the values
+/// there are stock's: max 2657000 / 715000 kHz (Max Clocks 1328 / 715 MHz), vpstate 0 2379 /
+/// 715 MHz (Applications Clocks 1189 / 715), boost vpstates 2657 [O]. GV100 and GP102 keep
+/// the shared tables byte for byte.
+#[test]
+fn gp100_answers_the_clock_tables_nvidia_smi_reads() {
+    let read = |sub: &mut Gp100Subdevice, cmd: u32, len: usize, default: bool| {
+        let mut p = std::vec![0u8; len];
+        if default {
+            p[0x24] = 1;
+        }
+        assert_eq!(sub.control(cmd, &mut p), 0, "{cmd:#x}");
+        p
+    };
+    let half = |p: &[u8], at: usize| u16::from_le_bytes([p[at], p[at + 1]]);
+
+    let mut p100 = Gp100Subdevice::new();
+    let domains = read(&mut p100, CMD_CLK_DOMAINS_GET_INFO, 10800, false);
+    let order: Vec<u32> = (0..10).map(|i| word(&domains, 0x34 + 0x150 * i)).collect();
+    let gpc2 = order.iter().position(|&d| d == 0x1000).unwrap();
+    let mclk = order.iter().position(|&d| d == 0x10).unwrap();
+    let sys2 = order.iter().position(|&d| d == 0x8000).unwrap();
+    assert_eq!((gpc2, mclk, sys2), (0, 3, 4));
+    assert_eq!(word(&domains, 0x0c), 0x39_f050);
+
+    let info = read(&mut p100, CMD_PERF_PSTATES_GET_INFO, 14988, false);
+    let status = read(&mut p100, CMD_PERF_PSTATES_GET_STATUS, 19724, false);
+    for (index, max_khz) in [(gpc2, 2_657_000), (mclk, 715_000), (sys2, 2_657_000)] {
+        assert_eq!(word(&info, 0x59c + 0x1c * index + 12), max_khz);
+        assert_eq!(word(&status, 0x74c + 0x1c * index + 12), max_khz);
+    }
+    assert_eq!(word(&status, 0x74c + 0x1c * 4 + 16), 2_379_000);
+    assert_eq!(word(&status, 0x74c + 0x1c * 3 + 16), 0);
+
+    let vp_info = read(&mut p100, CMD_PERF_VPSTATES_GET_INFO, 67396, false);
+    assert_eq!(word(&vp_info, 0x3c), 0x0302_0001);
+    for (vpstate, mhz) in [(0, 2379), (2, 2657), (3, 2657)] {
+        assert_eq!(half(&vp_info, 0x4c + 0x108 * vpstate + 6), mhz);
+    }
+    for default in [false, true] {
+        let control = read(&mut p100, CMD_PERF_VPSTATES_GET_CONTROL, 34720, default);
+        assert_eq!(word(&control, 0), if default { 0xff } else { 0x3 });
+        assert_eq!(word(&control, 0x24), u32::from(default));
+        assert_eq!(half(&control, 0x28 + 6 + 4 * gpc2), 2379);
+        assert_eq!(half(&control, 0x28 + 6 + 4 * mclk), 715);
+    }
+
+    use crate::rmapi::nvml_ctrl as shared_tables;
+    #[rustfmt::skip]
+    let shared: [(u32, usize, fn(&mut [u8]) -> nv_rs_abi::NvStatus); 5] = [
+        (CMD_CLK_DOMAINS_GET_INFO, 10800, shared_tables::clk_domains_info),
+        (CMD_PERF_PSTATES_GET_INFO, 14988, shared_tables::perf_pstates_info),
+        (CMD_PERF_PSTATES_GET_STATUS, 19724, shared_tables::perf_pstates_status),
+        (CMD_PERF_VPSTATES_GET_INFO, 67396, shared_tables::perf_vpstates_info),
+        (CMD_PERF_VPSTATES_GET_CONTROL, 34720, shared_tables::perf_vpstates_control),
+    ];
+    for (boot0, pci) in [(0x1400_00a1, 0x1db5_10de), (0x1320_00a1, 0x1b06_10de)] {
+        let mut other = Gp100Subdevice::with_chip(boot0, pci);
+        for &(cmd, len, expected) in &shared {
+            let mut want = std::vec![0u8; len];
+            assert_eq!(expected(&mut want), status::OK);
+            assert!(
+                read(&mut other, cmd, len, false) == want,
+                "{boot0:#x} {cmd:#x}"
+            );
+        }
+    }
+}
+
 /// GP100: stock 580.178.04 shows "GPU Max Operating Temp", "Memory Max Operating Temp" and
 /// "Memory Current Temp" N/A on a Tesla P100 [O]. The thermal policy controls (0x2080852a,
 /// 0x2080852c) are not supported and the channel info (0x2080853a) lists GPU_AVG and GPU_MAX
