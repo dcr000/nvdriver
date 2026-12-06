@@ -48,6 +48,9 @@ struct Mock {
     /// destroyed with the GPU VA space unless kept, with what unconfirmed stops made of it and
     /// the VA ranges mapped in it (external mappings and managed memory only).
     trees: Vec<MockTree>,
+    /// Optional GPU VA space token whose `destroy_gpu_va_space` simulates a failed L2 eviction
+    /// (retaining the tree as `TreeHold::Unstopped` and returning `Unavailable`).
+    fail_destroy_token: Option<u64>,
 }
 
 struct MockTree {
@@ -137,6 +140,14 @@ impl Backend for Mock {
     }
     fn destroy_gpu_va_space(&mut self, token: u64) -> Result<(), Unavailable> {
         self.log.push(format!("destroy_gpu_va_space {token:x}"));
+        if self.fail_destroy_token == Some(token) {
+            if let Some(tree) = self.tree(token) {
+                if tree.hold == TreeHold::Normal {
+                    tree.hold = TreeHold::Unstopped;
+                }
+            }
+            return Err(Unavailable("GPU L2 sysmem eviction failed"));
+        }
         self.trees.retain(|tree| tree.token != token);
         Ok(())
     }
@@ -4639,4 +4650,80 @@ fn ranges_stay_sorted_through_a_managed_split_and_vma_close() {
         checked_ranges(&file),
         [(0x3000_0000, 0x3000_0fff), (0x4010_0000, 0x4010_0fff)]
     );
+}
+
+#[test]
+fn release_completes_remaining_gpu_teardown_after_eviction_failure() {
+    let (mut file, mut mock) = ready();
+    assert_eq!(register_gpu(&mut file, &mut mock, &UUID_B).0, 0);
+    assert_eq!(register_va_space(&mut file, &mut mock, &UUID_B), 0);
+    let buffers = vec![resource(0, 0x1000, 0x2000, 0x1000)];
+    mock.channels = vec![(0x60, Some(5), buffers.clone()), (0x72, Some(6), buffers)];
+    assert_eq!(
+        register_channel(
+            &mut file,
+            &mut mock,
+            &UUID_A,
+            0x60,
+            0x2_0560_0000,
+            0x10_0000
+        ),
+        0
+    );
+    assert_eq!(
+        register_channel(
+            &mut file,
+            &mut mock,
+            &UUID_B,
+            0x72,
+            0x2_0560_0000,
+            0x10_0000
+        ),
+        0
+    );
+    assert_eq!(pool(&mut file, &mut mock, 0x20_0000, 0x1000, &[], 0), 0);
+    mock.taken();
+
+    // Inject an L2 eviction failure on GPU A (token 0x101); GPU B (token 0x102) must still
+    // stop its channel, destroy its tree, disown the semaphore pool, and release both GPUs.
+    mock.fail_destroy_token = Some(0x101);
+    let err = file.release(&mut mock).unwrap_err();
+    assert_eq!(err.0, "GPU L2 sysmem eviction failed");
+    let log = mock.taken();
+    assert!(log.iter().any(|l| l == "stop_channel 9060"), "{log:?}");
+    assert!(
+        log.iter().any(|l| l == "destroy_gpu_va_space 101"),
+        "{log:?}"
+    );
+    assert!(log.iter().any(|l| l == "stop_channel 9072"), "{log:?}");
+    assert!(log.iter().any(|l| l == "release_channel 9072"), "{log:?}");
+    assert!(
+        log.iter().any(|l| l == "destroy_gpu_va_space 102"),
+        "{log:?}"
+    );
+    assert!(log.iter().any(|l| l == "pool_disown 200000"), "{log:?}");
+    assert!(!log.iter().any(|l| l == "pool_free 200000"), "{log:?}");
+    assert!(log.iter().any(|l| l == "release_gpu 0"), "{log:?}");
+    assert!(log.iter().any(|l| l == "release_gpu 1"), "{log:?}");
+    assert_eq!(mock.trees.len(), 1);
+    assert_eq!(mock.trees[0].token, 0x101);
+    assert_eq!(mock.trees[0].hold, TreeHold::Unstopped);
+}
+
+#[test]
+fn unregister_gpu_va_space_still_propagates_eviction_failure() {
+    let (mut file, mut mock) = ready();
+    mock.fail_destroy_token = Some(0x101);
+    let mut block = [0u8; 20];
+    block[..16].copy_from_slice(&UUID_A);
+    let err = file
+        .ioctl(
+            &ENV,
+            &mut mock,
+            ioctl::UVM_UNREGISTER_GPU_VASPACE,
+            &mut block,
+            MmTarget::NotUvm,
+        )
+        .unwrap_err();
+    assert_eq!(err.0, "GPU L2 sysmem eviction failed");
 }

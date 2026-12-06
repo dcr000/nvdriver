@@ -1198,12 +1198,15 @@ impl Backend for KernelUvmBackend {
         base: u64,
         length: u64,
     ) -> Result<(), Unavailable> {
-        if let Some(tree) = find_tree(gpu_va_space) {
+        if let Some(tree) = find_tree_mut(gpu_va_space) {
             let had_cached_sysmem = tree.unmap_range(base, length);
             unsafe { rmapi_node::flush_gpu_tlb(tree.gpu_id, tree.root_phys) };
             if had_cached_sysmem {
                 let st = unsafe { rmapi_node::flush_gpu_l2_sysmem(tree.gpu_id) };
                 if st != status::OK {
+                    if tree.hold == TreeHold::Normal {
+                        tree.hold = TreeHold::Unstopped;
+                    }
                     return Err(Unavailable("GPU L2 sysmem eviction failed"));
                 }
             }
@@ -2269,12 +2272,15 @@ pub unsafe extern "C" fn nv_rs_uvm_file_release(file: *mut UvmFile) {
         }
         // managed pages go only once unmapped from every tree of the file, a kept one included
         free_managed_ranges_for_owner(owner, true);
-        if kept {
-            let trees = &mut *ptr::addr_of_mut!(PAGE_TREES);
-            for tree in trees.iter_mut() {
-                if tree.active && tree.hold == TreeHold::Kept && tree.owner == owner {
-                    tree.owner = KEPT_OWNER;
-                }
+        // Permanently quarantine every surviving tree of this file (whether kept for an unstopped
+        // channel or retained after a failed UNSET/L2 eviction) before C frees the file state, so
+        // no tree retains the freed owner address or an active token.
+        let trees = &mut *ptr::addr_of_mut!(PAGE_TREES);
+        for tree in trees.iter_mut() {
+            if tree.active && tree.owner == owner {
+                tree.token = 0;
+                tree.hold = TreeHold::Kept;
+                tree.owner = KEPT_OWNER;
             }
         }
         drain_deferred_tlb_and_frees(true);
