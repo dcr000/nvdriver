@@ -89,6 +89,7 @@ pub mod gp100_ladder;
 pub mod gp100_move_watch;
 pub mod gp100_nonstall;
 pub mod gp100_operating_point;
+pub mod gp100_park_lock;
 pub mod gp100_perf_tables;
 pub mod gp100_plan_default;
 pub mod gp100_pmgr;
