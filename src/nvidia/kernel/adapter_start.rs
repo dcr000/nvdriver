@@ -2265,6 +2265,59 @@ pub extern "C" fn nv_rs_gp107_runtime_quarantined(_pci: *mut core::ffi::c_void) 
     }
 }
 
+/// GP100 park loop lock (`gp100_park_lock`): the mode at the start, 1 blocking or 0 trying.
+#[cfg(not(nv_rs_edu_guest))]
+const NOTE_PARK_LOCK_MODE: u32 = 0x4c47_0484;
+/// A 60 s window of the park loop's node mutex use that saw contention (a wait of 10 ms or
+/// more, or a gap of 1.5 s or more between once-a-second ticks), 4 values: locks taken, the
+/// longest wait (ms), the longest hold (us), the longest gap between ticks that got the mutex
+/// (ms). `gp100_park_lock::Stats::window_end`.
+#[cfg(not(nv_rs_edu_guest))]
+const NOTE_PARK_LOCK: u32 = 0x4c47_0485;
+/// The same 4 values over the whole run, when the park loop ends.
+#[cfg(not(nv_rs_edu_guest))]
+const NOTE_PARK_LOCK_END: u32 = 0x4c47_0486;
+
+#[cfg(not(nv_rs_edu_guest))]
+unsafe extern "C" {
+    fn nv_rs_rmapi_node_lock();
+    fn nv_rs_rmapi_node_trylock() -> i32;
+    fn nv_rs_rmapi_node_unlock();
+}
+
+/// The park loop takes the node mutex: waiting for it (`mutex_lock`) or only trying. Returns
+/// when it was taken (monotonic ns); None: tried and busy.
+#[cfg(not(nv_rs_edu_guest))]
+fn park_node_lock(
+    block: bool,
+    stats: &mut nv_rs_core::gpu::gp100_park_lock::Stats,
+) -> Option<u64> {
+    let start = crate::ga10x_gsp::now_ns();
+    unsafe {
+        if block {
+            nv_rs_rmapi_node_lock();
+        } else if nv_rs_rmapi_node_trylock() == 0 {
+            return None;
+        }
+    }
+    let now = crate::ga10x_gsp::now_ns();
+    stats.locked(now.saturating_sub(start));
+    Some(now)
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+fn park_node_unlock(taken: u64, stats: &mut nv_rs_core::gpu::gp100_park_lock::Stats) {
+    unsafe { nv_rs_rmapi_node_unlock() };
+    stats.unlocked(crate::ga10x_gsp::now_ns().saturating_sub(taken));
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+fn note_park_lock(pci: *mut core::ffi::c_void, code: u32, values: [u32; 4]) {
+    for value in values {
+        unsafe { nv_rs_bringup_note(pci, code, value) };
+    }
+}
+
 #[cfg(not(nv_rs_edu_guest))]
 #[inline(never)]
 fn park_legacy_runtime(
@@ -2273,22 +2326,36 @@ fn park_legacy_runtime(
     mut hold: Option<&mut crate::gp107_firmware::Gp100Hold<'_, '_>>,
     mut power: Option<&mut crate::gp100_power::Gp100Power>,
 ) -> bool {
+    use nv_rs_core::gpu::gp100_park_lock::{self as park_lock, Mode, Stats};
     unsafe extern "C" {
         fn nv_rs_runtime_park_wait(pci: *mut core::ffi::c_void) -> i32;
         fn nv_rs_runtime_gr_reset_complete(pci: *mut core::ffi::c_void, rc: i32);
         fn nv_rs_runtime_hshub_complete(pci: *mut core::ffi::c_void, rc: i32);
-        fn nv_rs_rmapi_node_trylock() -> i32;
-        fn nv_rs_rmapi_node_unlock();
         fn nv_rs_runtime_set_clock_available(pci: *mut core::ffi::c_void, available: bool);
         fn nv_rs_runtime_clock_tick_due(pci: *mut core::ffi::c_void) -> bool;
         fn nv_rs_runtime_get_clock_request(pci: *mut core::ffi::c_void, args: *mut u32) -> bool;
         fn nv_rs_runtime_complete_clock_request(pci: *mut core::ffi::c_void, status: u32);
         fn nv_rs_runtime_set_park_ms(pci: *mut core::ffi::c_void, ms: u32);
+        fn nv_rs_runtime_refuse_requests(pci: *mut core::ffi::c_void);
+        fn nv_rs_gp100_park_lock() -> u32;
     }
     unsafe {
         if clock.is_some() {
             nv_rs_runtime_set_clock_available(pci, true);
         }
+        // How the node mutex is taken (`gp100_park_lock`). Waiting for it is safe only when no
+        // holder can wait for this thread: with no clock control there is no clock request to
+        // serve, and the GR reset and HSHUB requests (answered -95 here anyway) are answered
+        // by their submitters from before the first park on.
+        let mode = park_lock::mode(nv_rs_gp100_park_lock(), clock.is_some(), hold.is_some());
+        let block = mode == Mode::Block;
+        if block {
+            nv_rs_runtime_refuse_requests(pci);
+        }
+        if hold.is_some() {
+            nv_rs_bringup_note(pci, NOTE_PARK_LOCK_MODE, u32::from(block));
+        }
+        let mut stats = Stats::new(crate::ga10x_gsp::now_ns());
         // GP100 idle clocks (`gp100_pmu_idle_s`): wake every 100 ms while the plan holds, to
         // look for work (park event 6 between the once-a-second wakes).
         let mut park_ms = 0;
@@ -2303,32 +2370,40 @@ fn park_legacy_runtime(
         loop {
             let event = nv_rs_runtime_park_wait(pci);
             if event == 6 {
-                // A short wake: one look for work, under the node mutex when it is free (a
-                // full tick at once when the idle state changed, or for the next sample of a
-                // limit move's arrival watch); nothing else.
+                // A short wake: one look for work under the node mutex (a full tick at once
+                // when the idle state changed, or for the next sample of a limit move's arrival
+                // watch); nothing else. The mutex is only tried, except for a watch's samples
+                // with `Mode::Block`.
                 if let Some(hold) = hold.as_deref_mut() {
-                    if hold.holding() && nv_rs_rmapi_node_trylock() != 0 {
-                        if hold.poll(crate::rmapi_node::gp100_clock_limit(pci)) {
-                            crate::rmapi_node::gp100_plan_state(pci, true, hold.held_clocks());
+                    let wait = park_lock::short_wake_blocks(mode, hold.watching());
+                    if hold.holding() {
+                        if let Some(taken) = park_node_lock(wait, &mut stats) {
+                            if hold.poll(crate::rmapi_node::gp100_clock_limit(pci)) {
+                                crate::rmapi_node::gp100_plan_state(pci, true, hold.held_clocks());
+                            }
+                            park_node_unlock(taken, &mut stats);
                         }
-                        nv_rs_rmapi_node_unlock();
                     }
                 }
                 set_park_ms(hold.as_deref());
                 continue;
             }
+            // The node mutex, once taken in this wake, is kept until its end.
+            let mut taken = None;
             match event {
                 1 => nv_rs_runtime_gr_reset_complete(pci, -95),
                 2 => {
                     // GP100 board power (`gp100_pwr_sensor`): the I2C reads run here, before the
-                    // node mutex is tried and with no lock held.
+                    // node mutex is taken and with no lock held.
                     let power_mw = power.as_deref_mut().and_then(|power| power.tick());
                     // The thermal ceiling (`gp100_thermal`): a sensor read with no lock, every
                     // second even while an ioctl stream holds the node mutex.
                     if let Some(hold) = hold.as_deref_mut() {
                         hold.thermal();
                     }
-                    if nv_rs_rmapi_node_trylock() != 0 {
+                    taken = park_node_lock(block, &mut stats);
+                    if taken.is_some() {
+                        stats.tick(crate::ga10x_gsp::now_ns());
                         // Or from NVIDIA's firmware (`gp100_pmgr`): one status GET while the plan
                         // holds, under the node mutex (it also guards the PRAMIN window).
                         let cap_mw = crate::rmapi_node::gp100_power_cap(pci);
@@ -2344,7 +2419,6 @@ fn park_legacy_runtime(
                             power_mw,
                             None,
                         );
-                        nv_rs_rmapi_node_unlock();
                     } else {
                         // An ioctl holds the node mutex (a CUDA program start holds it for
                         // seconds). The facts wait for the next tick, but hwmon serves a
@@ -2371,18 +2445,27 @@ fn park_legacy_runtime(
                     };
                     nv_rs_runtime_complete_clock_request(pci, status);
                 }
+                5 | 0 if hold.is_some() => {
+                    note_park_lock(
+                        pci,
+                        NOTE_PARK_LOCK_END,
+                        stats.totals(crate::ga10x_gsp::now_ns()),
+                    );
+                    return event != 5;
+                }
                 5 => return false,
                 _ => return true,
             }
             if let Some(clock) = clock.as_deref_mut() {
                 // The node mutex also protects the PRAMIN window used by RM and UVM.
                 // An ioctl can hold it while waiting for its clock request, so a
-                // periodic tick must leave the deadline pending when the node is busy.
-                if nv_rs_rmapi_node_trylock() != 0 {
-                    if nv_rs_runtime_clock_tick_due(pci) {
-                        let _ = clock.service(None);
-                    }
-                    nv_rs_rmapi_node_unlock();
+                // periodic tick must leave the deadline pending when the node is busy
+                // (with a clock control the mode is always `Mode::Try`).
+                if taken.is_none() {
+                    taken = park_node_lock(false, &mut stats);
+                }
+                if taken.is_some() && nv_rs_runtime_clock_tick_due(pci) {
+                    let _ = clock.service(None);
                 }
             }
             // GP100 step 15: the held rung's time limit and guard latch, and the application
@@ -2390,10 +2473,22 @@ fn park_legacy_runtime(
             // once a second), under the node mutex that also guards the PRAMIN window. The
             // facts then show the rung held (graphics clock; N/A once the hold ended).
             if let Some(hold) = hold.as_deref_mut() {
-                if hold.holding() && nv_rs_rmapi_node_trylock() != 0 {
-                    hold.tick(crate::rmapi_node::gp100_clock_limit(pci));
-                    crate::rmapi_node::gp100_plan_state(pci, true, hold.held_clocks());
-                    nv_rs_rmapi_node_unlock();
+                if hold.holding() {
+                    if taken.is_none() {
+                        taken = park_node_lock(block, &mut stats);
+                    }
+                    if taken.is_some() {
+                        hold.tick(crate::rmapi_node::gp100_clock_limit(pci));
+                        crate::rmapi_node::gp100_plan_state(pci, true, hold.held_clocks());
+                    }
+                }
+            }
+            if let Some(taken) = taken {
+                park_node_unlock(taken, &mut stats);
+            }
+            if let Some(values) = stats.window_end(crate::ga10x_gsp::now_ns()) {
+                if hold.is_some() {
+                    note_park_lock(pci, NOTE_PARK_LOCK, values);
                 }
             }
             set_park_ms(hold.as_deref());

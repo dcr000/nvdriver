@@ -4590,7 +4590,7 @@ impl Rtos {
     }
 
     /// A limit move is in its watch (`watch_step`).
-    fn watching(&self) -> bool {
+    pub(crate) fn watching(&self) -> bool {
         !self.watch_buffer.is_null()
     }
 

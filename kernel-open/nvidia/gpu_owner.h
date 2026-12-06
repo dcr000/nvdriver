@@ -101,6 +101,7 @@ unsigned int nv_rs_gp100_pmgr(void);
 unsigned int nv_rs_gp100_pwr_cap(void);
 unsigned int nv_rs_gp100_util(void);
 unsigned int nv_rs_gp100_thermal_c(void);
+unsigned int nv_rs_gp100_park_lock(void);
 unsigned int nv_rs_gp100_pmu_margin(void);
 unsigned int nv_rs_gp100_pmu_perf(void);
 unsigned int nv_rs_gp100_pmu_plan_top(void);

@@ -2238,6 +2238,12 @@ impl Gp100Hold<'_, '_> {
         self.rtos.held_clocks()
     }
 
+    /// A limit move is in its arrival watch (`Rtos::watching`): the park loop's short wakes
+    /// then wait for the node mutex (`gp100_park_lock::short_wake_blocks`).
+    pub(crate) fn watching(&self) -> bool {
+        self.holding() && self.rtos.watching()
+    }
+
     /// The park loop's period (ms; 0: once a second): `Rtos::idle_poll_ms`.
     pub(crate) fn poll_ms(&self) -> u32 {
         if !self.holding() {

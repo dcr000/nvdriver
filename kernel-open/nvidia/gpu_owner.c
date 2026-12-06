@@ -192,6 +192,11 @@ module_param(gp100_thermal_c, uint, 0400);
 MODULE_PARM_DESC(gp100_thermal_c, "Tesla P100 with the card's built-in clock plan held: the host's thermal ceiling is always on: 3 one-second readings in a row of the GPU temperature (the sensor nvidia-smi shows) at or above the threshold move the card to the lowest clock limit point (the highest point at or below 797 MHz: 784 MHz on the card at 0a, 759 MHz at 09; idle may still drop it lower) through the application clock limit's checked move, released after 30 s with every reading 5 C or more under the threshold. The threshold is NVIDIA's GPU Slowdown Temp for the P100, 82 C; this parameter can only lower it, for a test: 50..82 = that value in C, anything else = 82 (default: 0, i.e. 82)");
 unsigned int nv_rs_gp100_thermal_c(void) { return gp100_thermal_c; }
 
+static unsigned int gp100_park_lock = 1;
+module_param(gp100_park_lock, uint, 0400);
+MODULE_PARM_DESC(gp100_park_lock, "Tesla P100 with the card's built-in clock plan held: 1 = the runtime thread waits for the RM API lock once a second (and for every sample of a clock move's watch) instead of only trying it, so the clock plan's tick, the power reading and power cap, utilization and the thermal ceiling's clock drop keep running while a client makes ioctls back to back; that thread then serves no request an ioctl could wait for (GR reset and HSHUB requests are answered -EOPNOTSUPP at once, as that thread answered them). 0 = only try the lock, as before (default: 1)");
+unsigned int nv_rs_gp100_park_lock(void) { return gp100_park_lock; }
+
 static unsigned int gp100_pmu_margin;
 module_param(gp100_pmu_margin, uint, 0400);
 MODULE_PARM_DESC(gp100_pmu_margin, "With gp100_pmu_step=15 only, steps of 6.25 mV added to both voltage targets of every rung (0..3, default 0; more is refused). The guard window (gp100_pmu_pwm_cap, gp100_pmu_vid_floor) still bounds every target.");
