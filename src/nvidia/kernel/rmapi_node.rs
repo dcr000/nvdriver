@@ -339,6 +339,7 @@ pub(crate) unsafe fn ga10x_publish_telemetry(
         }
         if let Some(khz) = mclk_khz {
             f.live_mclk_khz = khz;
+            f.live_mclk_observed = true;
         }
         if let Some(pct) = gpu_util_pct {
             f.live_gpu_util_pct = pct;
@@ -1947,10 +1948,12 @@ pub(crate) unsafe fn activate_runtime(
             let uuid = nv_rs_core::rmapi::gpu::try_compute_gpu_uuid_from_fuses(try_rd)
                 .unwrap_or(f.uuid);
             f.uuid = uuid;
+            refresh_live_fb_geometry(f, &rd);
             if let Some((bver, oem)) = nv_rs_core::rmapi::nvml_ctrl::read_prom_bios_version(&rd) {
                 f.bios_version = bver;
                 f.bios_oem_version = oem;
             }
+            f.vbios_clocks = nv_rs_core::rmapi::nvml_ctrl::read_prom_vbios_p0_clocks(&rd);
             populate_live_inforom(pci, &mut f.props);
             unsafe extern "C" {
                 fn nv_rs_pci_pdev(pci: *mut core::ffi::c_void) -> *mut core::ffi::c_void;
@@ -2217,6 +2220,7 @@ pub(crate) unsafe fn update_live_telemetry(
         }
         if mclk_khz >= 400_000 {
             f.live_mclk_khz = mclk_khz;
+            f.live_mclk_observed = true;
         } else if mclk_khz == 0 {
             // On GP100 (Tesla P100), sample live HBM2 PLL COEFF at FBPA site 2
             // (`0x901250 + 2 * 0x4000 = 0x909250`, 580.178.04 `_nv020152rm`) and convert it
@@ -2227,6 +2231,7 @@ pub(crate) unsafe fn update_live_telemetry(
                 use nv_rs_core::gpu::hbm_clock::{gp100_live_mclk_khz, GP100_TELEMETRY_COEFF_REG};
                 if let Some(khz) = gp100_live_mclk_khz(rd(u64::from(GP100_TELEMETRY_COEFF_REG))) {
                     f.live_mclk_khz = khz;
+                    f.live_mclk_observed = true;
                 }
             }
         }
@@ -2372,6 +2377,7 @@ pub(crate) unsafe fn activate_legacy_runtime(
                 facts.bios_version = bver;
                 facts.bios_oem_version = oem;
             }
+            facts.vbios_clocks = nv_rs_core::rmapi::nvml_ctrl::read_prom_vbios_p0_clocks(&rd);
             facts.vbios_ecc_capable =
                 nv_rs_core::rmapi::nvml_ctrl::read_prom_vbios_ecc_capable(&rd);
             if facts.is_gp100() {
@@ -2414,6 +2420,7 @@ pub(crate) unsafe fn activate_legacy_runtime(
                     facts.ecc_enabled = (ecc_ctl & 1) != 0;
                 }
             }
+            refresh_live_fb_geometry(facts, &rd);
             populate_live_inforom(pci, &mut facts.props);
             legacy_uuid = facts.uuid;
             legacy_pci_dev_id = facts.pci_device_id;
@@ -3341,6 +3348,23 @@ pub unsafe extern "C" fn nv_rs_rmapi_gpu_add(node: *mut Node, gpu: *const RmapiG
             }
             Err(error) => error,
         }
+    }
+}
+
+/// Refreshes pre-GSP framebuffer, L2 cache, and DRAM bus geometry from BAR0 after Devinit/POST.
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+fn refresh_live_fb_geometry(facts: &mut GpuFacts, rd: &impl Fn(u64) -> u32) {
+    let mut words = [0u32; nv_rs_core::rmapi::gpu::FbGeometry::REGISTERS.len()];
+    for (dst, &reg) in words
+        .iter_mut()
+        .zip(nv_rs_core::rmapi::gpu::FbGeometry::REGISTERS.iter())
+    {
+        *dst = rd(u64::from(reg));
+    }
+    if let Some(geo) = nv_rs_core::rmapi::gpu::FbGeometry::from_registers(facts.boot0, &words) {
+        facts.fb_geo = Some(geo);
+        facts.props.l2_cache.total_l2_bytes = geo.l2_cache_bytes;
     }
 }
 
@@ -4875,10 +4899,12 @@ pub unsafe extern "C" fn nv_rs_rmapi_gpu_attach_registers(
         if !valid(node) || values.is_null() || count as usize != ATTACH_REGISTERS.len() {
             return EINVAL;
         }
-        let mut words = [0u32; ATTACH_REGISTERS.len()];
-        for (index, word) in words.iter_mut().enumerate() {
-            *word = values.add(index).read();
+        let mut words = core::mem::MaybeUninit::<[u32; ATTACH_REGISTERS.len()]>::uninit();
+        let dst = words.as_mut_ptr().cast::<u32>();
+        for index in 0..ATTACH_REGISTERS.len() {
+            dst.add(index).write_volatile(values.add(index).read());
         }
+        let mut words = words.assume_init();
         #[cfg(not(test))]
         {
             unsafe extern "C" {
