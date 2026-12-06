@@ -8896,6 +8896,13 @@ fn fb_geometry_decodes_gp100_tesla_p100_as_hbm2() {
     // The HBM2 case is GP100's alone: another Pascal chip with DDR_MODE 0xb stays HBM1.
     let gp102 = FbGeometry::from_registers(0x1320_00a1, &p100_words).unwrap();
     assert_eq!(gp102.ram_type, 0x0e);
+    // A zero FBIO broadcast (before cold POST) or an unknown DDR_MODE is still rejected on
+    // GP100: the HBM2 answer never stands in for a register that was not valid.
+    for fbio in [0u32, 0xd02] {
+        let mut words = p100_words;
+        words[9] = fbio;
+        assert_eq!(FbGeometry::from_registers(0x1300_00a1, &words), None);
+    }
 }
 
 #[test]
