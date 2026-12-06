@@ -628,7 +628,7 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_unset_page_directory(va_space: u64) -> 
         let _guard = LockGuard::acquire();
         let iface = iface_mut();
         #[cfg(not(nv_rs_edu_guest))]
-        let evict_gpu = iface.vas_cached_sysmem_gpu(va_space);
+        let evict = iface.vas_cached_sysmem_snapshot(va_space);
         if let Some((user_client, user_va_space)) = iface.vas_user_handles(va_space) {
             let _ = crate::rmapi_node::set_vaspace_page_directory_full(
                 user_client,
@@ -642,13 +642,13 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_unset_page_directory(va_space: u64) -> 
         drop(_guard);
         #[cfg(not(nv_rs_edu_guest))]
         if st == NvStatus::OK {
-            if let Some(gpu_id) = evict_gpu {
+            if let Some((gpu_id, mark_gen)) = evict {
                 let flush_st = flush_gpu_l2_sysmem_unlocked(gpu_id);
                 if flush_st != NvStatus::OK {
                     return flush_st.0;
                 }
                 let _guard = LockGuard::acquire();
-                iface_mut().clear_vas_cached_sysmem(va_space);
+                iface_mut().clear_vas_cached_sysmem(va_space, mark_gen);
             }
         }
         st.0

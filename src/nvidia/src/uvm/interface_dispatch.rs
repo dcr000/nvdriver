@@ -176,6 +176,7 @@ struct AddressSpaceSlot {
     user_client: u32,
     user_va_space: u32,
     has_cached_sysmem: bool,
+    cached_sysmem_gen: u64,
 }
 
 #[allow(dead_code)]
@@ -740,6 +741,7 @@ impl UvmInterfaceRegistry {
                     user_client: 0,
                     user_va_space: 0,
                     has_cached_sysmem: false,
+                    cached_sysmem_gen: 0,
                 });
                 let (time0_offset, time1_offset) = if g.bar0_vaddr != 0 {
                     // Exact Maxwell–Blackwell NV_USERMODE_TIME_0 / TIME_1 (REA _nv029315rm).
@@ -1417,6 +1419,7 @@ impl UvmInterfaceRegistry {
         for slot in self.address_spaces.iter_mut().flatten() {
             if slot.handle == va_space {
                 slot.has_cached_sysmem = true;
+                slot.cached_sysmem_gen = slot.cached_sysmem_gen.wrapping_add(1);
                 break;
             }
         }
@@ -1437,25 +1440,37 @@ impl UvmInterfaceRegistry {
             .and_then(|h| h.cached_sysmem_gpu)
     }
 
-    /// Returns the GPU ID whose L2 must be evicted when `va_space` is torn down, if it ever
-    /// built cached system-memory PTEs.
-    pub fn vas_cached_sysmem_gpu(&self, va_space: u64) -> Option<u32> {
+    /// Returns `(gpu_id, generation)` for `va_space` when it has mapped cached system memory.
+    /// Pass `generation` back to [`Self::clear_vas_cached_sysmem`] after an unlocked L2 flush so a
+    /// concurrent mapping that arrived during the flush is not erased.
+    pub fn vas_cached_sysmem_snapshot(&self, va_space: u64) -> Option<(u32, u64)> {
         let vas = self
             .address_spaces
             .iter()
             .flatten()
             .find(|s| s.handle == va_space && s.has_cached_sysmem)?;
-        Some(
+        Some((
             self.device_hw_ids(vas.device_handle)
                 .map_or(0, |(gid, _)| gid),
-        )
+            vas.cached_sysmem_gen,
+        ))
     }
 
-    /// Clears `has_cached_sysmem` on `va_space` once its GPU L2 eviction has completed.
-    pub fn clear_vas_cached_sysmem(&mut self, va_space: u64) {
+    /// Returns the GPU ID whose L2 must be evicted when `va_space` is torn down, if it ever
+    /// built cached system-memory PTEs.
+    pub fn vas_cached_sysmem_gpu(&self, va_space: u64) -> Option<u32> {
+        self.vas_cached_sysmem_snapshot(va_space)
+            .map(|(gpu_id, _)| gpu_id)
+    }
+
+    /// Clears `has_cached_sysmem` on `va_space` once its GPU L2 eviction has completed, unless a
+    /// newer mapping advanced `cached_sysmem_gen` since the snapshot.
+    pub fn clear_vas_cached_sysmem(&mut self, va_space: u64, expected_gen: u64) {
         for slot in self.address_spaces.iter_mut().flatten() {
             if slot.handle == va_space {
-                slot.has_cached_sysmem = false;
+                if slot.cached_sysmem_gen == expected_gen {
+                    slot.has_cached_sysmem = false;
+                }
                 return;
             }
         }
@@ -3142,7 +3157,41 @@ mod tests {
         assert_eq!(reg.free_duped_handle(dev_b, dup_b), NvStatus::OK);
         assert_eq!(reg.duped_handle_cached_sysmem_gpu(dev_b, dup_b), None);
 
-        reg.clear_vas_cached_sysmem(vas_b);
+        let (gpu_id, mark_gen) = reg.vas_cached_sysmem_snapshot(vas_b).unwrap();
+        assert_eq!(gpu_id, 0x2200);
+        reg.clear_vas_cached_sysmem(vas_b, mark_gen);
         assert_eq!(reg.vas_cached_sysmem_gpu(vas_b), None);
+    }
+
+    #[test]
+    fn clear_vas_cached_sysmem_preserves_mark_added_after_snapshot() {
+        let mut reg = UvmInterfaceRegistry::new(false, false);
+        let mut gpu = UvmGpuDescriptor::tesla_v100_32gb([0xc3; 16]);
+        gpu.gpu_id = 0x3300;
+        reg.add_probed_gpu(gpu).unwrap();
+
+        let (sess, _) = reg.session_create().unwrap();
+        let dev = reg.device_create(sess, &[0xc3; 16]).unwrap();
+        let (vas, _) = reg
+            .address_space_create(dev, 0x1000_0000, 0x1000_0000, false)
+            .unwrap();
+        let dup = reg.dup_memory(dev, 0xc1d0_0001, 0x4001).unwrap();
+
+        reg.mark_cached_sysmem_mapping(vas, dup, 0x3300);
+        let (gpu_id, gen1) = reg.vas_cached_sysmem_snapshot(vas).unwrap();
+        assert_eq!(gpu_id, 0x3300);
+
+        // A concurrent mapping marks the VAS while the unlocked L2 flush is in flight.
+        reg.mark_cached_sysmem_mapping(vas, dup, 0x3300);
+        let (_, gen2) = reg.vas_cached_sysmem_snapshot(vas).unwrap();
+        assert_ne!(gen1, gen2);
+
+        // Stale clear from the earlier flush must not erase the newer mark.
+        reg.clear_vas_cached_sysmem(vas, gen1);
+        assert_eq!(reg.vas_cached_sysmem_gpu(vas), Some(0x3300));
+
+        // Clearing with the current generation succeeds.
+        reg.clear_vas_cached_sysmem(vas, gen2);
+        assert_eq!(reg.vas_cached_sysmem_gpu(vas), None);
     }
 }
