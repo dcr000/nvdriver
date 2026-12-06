@@ -2347,6 +2347,11 @@ pub(crate) unsafe fn activate_legacy_runtime(
         )?;
         let (_legacy_cursor, _legacy_floor, legacy_video_last) =
             nv_rs_core::mmu::vram::legacy_vram_window(total_vram);
+        // The user heap ends right below the arena the engine really uses (GP100
+        // `gp100_vram_reserve` moves it; elsewhere this is the window's floor above).
+        let legacy_video_last = (&*ptr::addr_of!(LIVE_ENGINES))
+            .by_gpu(gpu_id)
+            .map_or(legacy_video_last, |engine| engine.vram_floor.saturating_sub(1));
         let mut legacy_uuid = [0u8; 16];
         let mut legacy_pci_dev_id = 0u32;
         if let Some(facts) = node.gpus.facts_mut(gpu_id) {

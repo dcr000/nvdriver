@@ -2805,8 +2805,17 @@ fn try_gp100_signed_runtime(
         };
         return Err(-19);
     }
-    let shadow = fb_bytes.checked_sub(0x0800_0000).ok_or(-19)?;
-    let (_, runtime_floor, _) = nv_rs_core::mmu::vram::legacy_vram_window(fb_bytes);
+    // gp100_vram_reserve (default 0: shadow at fb - 128 MiB, arena floor from
+    // legacy_vram_window, as before the parameter). activate_legacy reads the same layout.
+    let reserve = gp100_vram_reserve();
+    let layout = nv_rs_core::mmu::vram::gp100_vram_layout(fb_bytes, reserve);
+    if reserve != 0 {
+        // 0x4c47_040b: setting << 16 | reserved MiB (only for a setting other than 0).
+        let value = reserve << 16 | (layout.reserved >> 20) as u32 & 0xffff;
+        unsafe { nv_rs_bringup_note(pci, 0x4c47_040b, value) };
+    }
+    let shadow = layout.shadow;
+    let runtime_floor = layout.arena_floor;
     if shadow <= runtime_floor {
         let mib = |bytes: u64| (bytes >> 20) as u32;
         return gp100_runtime_fallback(
@@ -3213,6 +3222,21 @@ fn boot_maxwell_pascal_pre_gsp_inner(
     } else {
         Err(-95)
     }
+}
+
+/// `gp100_vram_reserve` (module parameter, read-only after load), normalised: 0, 1 or 2
+/// (`nv_rs_core::mmu::vram::gp100_vram_reserve_setting`; the shim logs a bad value once).
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) fn gp100_vram_reserve() -> u32 {
+    unsafe extern "C" {
+        fn nv_rs_gp100_vram_reserve() -> u32;
+    }
+    nv_rs_core::mmu::vram::gp100_vram_reserve_setting(unsafe { nv_rs_gp100_vram_reserve() })
+}
+
+#[cfg(nv_rs_edu_guest)]
+pub(crate) fn gp100_vram_reserve() -> u32 {
+    0
 }
 
 /// Resolves the effective opt-in downward VRAM ceiling (MiB) for `pci`, honoring

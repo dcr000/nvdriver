@@ -114,6 +114,15 @@ static unsigned int gp100_gating;
 module_param(gp100_gating, uint, 0400);
 MODULE_PARM_DESC(gp100_gating, "Tesla P100 (10de:15f8) only: write the clock-gating words NVIDIA's driver writes at every start and this driver otherwise never does (second- and block-level gating as nvgpu's Pascal lists name them, NVIDIA's own values; report 40), once per start right after the graphics init. Bit mask: 1 = FB, HSHUB, L2 and crossbar (23 words), 2 = the two FBPA broadcast words (write only), 4 = bus, copy engines, FIFO, THERM, chiplet, PRI ring, perf (14 words), 8 = the graphics engine (105 words), 0x10 = turn the display engine off in PMC_ENABLE (bit 30) as NVIDIA does, 0x80 = read and log only. No clock source, divider, PLL or voltage register. Every readable word is checked first; one unexpected value skips its whole group (default: 0)");
 unsigned int nv_rs_gp100_gating(void) { return gp100_gating; }
+static unsigned int gp100_vram_reserve;
+module_param(gp100_vram_reserve, uint, 0400);
+MODULE_PARM_DESC(gp100_vram_reserve, "Tesla P100 (10de:15f8) signed runtime only: how much of the top of VRAM the driver keeps for itself (nvidia-smi Reserved; the rest is the CUDA heap). 0 = 512 MiB, the layout from before this parameter (internal arena 384 MiB at [fb - 512 MiB, fb - 128 MiB), WPR shadow at fb - 128 MiB); 1 = 192 MiB (arena 64 MiB right below the shadow at fb - 128 MiB); 2 = about 96 MiB (shadow at fb - 32 MiB, arena 64 MiB right below it). Any other value is taken as 0 with one kernel warning. Other GPUs keep their layout (default: 0)");
+unsigned int nv_rs_gp100_vram_reserve(void)
+{
+    if (gp100_vram_reserve > 2)
+        pr_warn_once("nvidia_rs: gp100_vram_reserve=%u is not 0, 1 or 2; using 0\n", gp100_vram_reserve);
+    return gp100_vram_reserve;
+}
 static unsigned int gp100_events = 3;
 module_param(gp100_events, uint, 0444);
 MODULE_PARM_DESC(gp100_events, "Tesla P100 (GP100) runtime interrupts on an MSI vector of its own: bit 0 the engines' non-stall interrupts become the RM events libcuda waits on, bit 1 the PGRAPH stall interrupt is serviced from the IRQ thread (default: 3; 0 = no interrupts, as before)");

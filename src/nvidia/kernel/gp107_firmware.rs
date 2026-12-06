@@ -641,6 +641,21 @@ impl ScratchLayout {
             + USERD_POOL_BYTES
     }
 }
+/// The most a GP100 start places from the WPR shadow up: with the PMU RTOS a 1 MiB shadow and
+/// a 1 MiB protected region, the ACR code, the ACR instance pages, the PMU instance pages and
+/// super surface, then the scratch graphics area (`prepare`; about 15.8 MiB). `prepare` refuses a
+/// start whose end passes the framebuffer; `gp100_vram_reserve=2` puts the shadow
+/// `GP100_SHADOW_TOP_SMALL_BYTES` (32 MiB) below the top, so this must fit there with room to
+/// spare (8 MiB, checked at build time).
+const GP100_ABOVE_SHADOW_MAX: u64 = 2 * nv_rs_core::gpu::gp100_rtos::REGION_BYTES as u64
+    + ACR_CODE_BYTES as u64
+    + gm200::rtos::INSTANCE_PAGES as u64 * PAGE
+    + nv_rs_core::gpu::gp107_pmu_init::INSTANCE_BYTES
+    + (nv_rs_core::gpu::gp107_pmu_init::SURFACE_BYTES as u64).div_ceil(PAGE) * PAGE
+    + ScratchLayout::Gp100.scratch_bytes() as u64;
+const _: () = assert!(
+    GP100_ABOVE_SHADOW_MAX + 0x80_0000 <= nv_rs_core::mmu::vram::GP100_SHADOW_TOP_SMALL_BYTES
+);
 const BAR1_BLOCK: u32 = 0x1704;
 const BAR_BIND_STATUS: u32 = 0x1710;
 const FIFO_USERD_BAR: u32 = 0x2254;

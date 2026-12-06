@@ -264,6 +264,71 @@ pub const fn legacy_vram_window(vram_bytes: u64) -> (u64, u64, u64) {
     (cursor, floor, floor.saturating_sub(1))
 }
 
+/// `gp100_vram_reserve` (module parameter): how much of the top of a Tesla P100's VRAM the
+/// signed runtime keeps for itself. 0, the default, is the layout from before the parameter.
+/// Any other value than 0, 1 or 2 is taken as 0 (the shim logs it once).
+pub const fn gp100_vram_reserve_setting(raw: u32) -> u32 {
+    if raw <= 2 {
+        raw
+    } else {
+        0
+    }
+}
+
+/// Arena size for `gp100_vram_reserve` 1 and 2.
+pub const GP100_SMALL_ARENA_BYTES: u64 = 64 * 1024 * 1024;
+/// Distance of the WPR shadow from the top of VRAM: today's (settings 0 and 1) and the small one
+/// (setting 2). Everything a GP100 start places from the shadow up (at most about 15.8 MiB with
+/// the PMU RTOS) must end at or below the top; the kernel checks that at build time and the
+/// firmware preparation refuses a start whose end passes the top.
+pub const GP100_SHADOW_TOP_BYTES: u64 = 0x0800_0000;
+pub const GP100_SHADOW_TOP_SMALL_BYTES: u64 = 0x0200_0000;
+
+/// The top of VRAM on the GP100 signed runtime, for usable VRAM `fb` (`0x100ce0`, after
+/// `vram_limit_mb`) and a `gp100_vram_reserve` setting (normalised with
+/// [`gp100_vram_reserve_setting`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Gp100VramLayout {
+    /// Lowest byte of the internal arena; the RM user heap is `[0, arena_floor)`.
+    pub arena_floor: u64,
+    /// The arena's first cursor (it grows down from here): the arena is `[arena_floor, arena_top)`.
+    pub arena_top: u64,
+    /// WPR shadow: the firmware and scratch area start here.
+    pub shadow: u64,
+    /// `fb - arena_floor`: what nvidia-smi shows as reserved.
+    pub reserved: u64,
+}
+
+/// The layout for `fb` and `setting`:
+/// - 0: [`legacy_vram_window`] (arena floor `fb - min(fb / 8, 512 MiB)`), shadow `fb - 128 MiB`,
+///   arena top the lower of the window's cursor and the shadow. Bit for bit the layout from
+///   before `gp100_vram_reserve`.
+/// - 1: shadow `fb - 128 MiB` as in 0, arena the 64 MiB right below it (reserved 192 MiB).
+/// - 2: shadow `fb - 32 MiB`, arena the 64 MiB right below it (reserved 96 MiB).
+///
+/// The caller refuses the start when `shadow <= arena_floor` (VRAM too small), as before.
+pub const fn gp100_vram_layout(fb: u64, setting: u32) -> Gp100VramLayout {
+    let (cursor, window_floor, _) = legacy_vram_window(fb);
+    let top = if fb == 0 { 16 * 1024 * 1024 * 1024 } else { fb };
+    let setting = gp100_vram_reserve_setting(setting);
+    let shadow = top.saturating_sub(if setting == 2 {
+        GP100_SHADOW_TOP_SMALL_BYTES
+    } else {
+        GP100_SHADOW_TOP_BYTES
+    });
+    let (arena_floor, arena_top) = if setting == 0 {
+        (window_floor, if cursor < shadow { cursor } else { shadow })
+    } else {
+        (shadow.saturating_sub(GP100_SMALL_ARENA_BYTES), shadow)
+    };
+    Gp100VramLayout {
+        arena_floor,
+        arena_top,
+        shadow,
+        reserved: top.saturating_sub(arena_floor),
+    }
+}
+
 #[derive(Default)]
 pub struct Probe {
     wpr_selector: Option<u32>,
@@ -871,6 +936,73 @@ mod tests {
             assert!(floor < cursor, "legacy mb={mb}");
             assert!(cursor < limit, "legacy mb={mb}");
         }
+    }
+
+    #[test]
+    fn gp100_layout_for_16_gib_and_the_default() {
+        let mib = 1024 * 1024u64;
+        let fb = 16 * 1024 * mib;
+        // 0: the layout from before the parameter, the same window every legacy GPU gets.
+        let (cursor, floor, video_last) = legacy_vram_window(fb);
+        let zero = gp100_vram_layout(fb, 0);
+        assert_eq!(zero.arena_floor, floor);
+        assert_eq!(zero.arena_floor, video_last + 1);
+        assert_eq!(zero.shadow, fb - 0x0800_0000);
+        assert_eq!(zero.arena_top, cursor.min(fb - 0x0800_0000));
+        assert_eq!(
+            zero,
+            Gp100VramLayout {
+                arena_floor: 0x3_e000_0000,
+                arena_top: 0x3_f800_0000,
+                shadow: 0x3_f800_0000,
+                reserved: 512 * mib,
+            }
+        );
+        assert_eq!(
+            gp100_vram_layout(fb, 1),
+            Gp100VramLayout {
+                arena_floor: 0x3_f400_0000,
+                arena_top: 0x3_f800_0000,
+                shadow: 0x3_f800_0000,
+                reserved: 192 * mib,
+            }
+        );
+        assert_eq!(
+            gp100_vram_layout(fb, 2),
+            Gp100VramLayout {
+                arena_floor: 0x3_fa00_0000,
+                arena_top: 0x3_fe00_0000,
+                shadow: 0x3_fe00_0000,
+                reserved: 96 * mib,
+            }
+        );
+        // Unknown settings are 0.
+        for raw in [3, 7, u32::MAX] {
+            assert_eq!(gp100_vram_reserve_setting(raw), 0);
+            assert_eq!(gp100_vram_layout(fb, raw), zero);
+        }
+        for raw in 0..=2 {
+            assert_eq!(gp100_vram_reserve_setting(raw), raw);
+        }
+        // Every setting: heap below the arena, arena below the shadow, the shadow 256 KiB
+        // aligned, and room above the shadow for the RTOS firmware and scratch area (15.8 MiB)
+        // with 8 MiB to spare.
+        for fb in [16 * 1024 * mib, 12 * 1024 * mib, 4 * 1024 * mib] {
+            for setting in 0..=2 {
+                let l = gp100_vram_layout(fb, setting);
+                assert!(l.arena_floor < l.arena_top, "{fb:x} {setting}");
+                assert!(l.arena_top <= l.shadow, "{fb:x} {setting}");
+                assert_eq!(l.shadow & 0x3_ffff, 0, "{fb:x} {setting}");
+                assert!(l.shadow + 24 * mib <= fb, "{fb:x} {setting}");
+                assert_eq!(l.reserved, fb - l.arena_floor);
+            }
+        }
+        // 1 GiB at setting 0: the window floor reaches the shadow, so the start refuses
+        // (`shadow <= arena_floor`), as before.
+        let small = gp100_vram_layout(1024 * mib, 0);
+        assert!(small.shadow <= small.arena_floor);
+        // At 1 and 2 a 1 GiB card keeps a 64 MiB arena below the shadow.
+        assert_eq!(gp100_vram_layout(1024 * mib, 2).reserved, 96 * mib);
     }
 
     #[test]

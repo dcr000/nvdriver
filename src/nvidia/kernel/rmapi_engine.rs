@@ -567,6 +567,10 @@ pub struct LiveEngine {
     /// Top-down internal VRAM allocator (instance blocks, dummy page, runlists).
     pub vram_cursor: u64,
     pub vram_floor: u64,
+    /// End of what `flush_tlb` takes as video memory: `[vram_floor, vram_end)` holds the arena
+    /// and everything above it up to the top of VRAM (legacy: the usable VRAM size; GV100: the
+    /// 512 MiB window from the floor, as before).
+    pub vram_end: u64,
     pub dummy_page: u64,
     /// Lazily-allocated GV100 MMU v2 root page directory (`PDE3`) for the RM-managed
     /// default VA space (used by `libnvcuvid.so.1` / `libnvidia-encode.so.1` channels).
@@ -655,9 +659,6 @@ pub struct LiveEngine {
 /// Source of [`LiveEngine::uvm_pt_epoch`]; 0 is never handed out.
 static UVM_PT_EPOCH: AtomicU32 = AtomicU32::new(0);
 
-/// `uvm_pt_vidmem` page-table pages live inside the window `flush_tlb` takes as video memory.
-const UVM_PT_VRAM_WINDOW: u64 = 512 * 1024 * 1024;
-
 impl LiveEngine {
     pub const fn new() -> Self {
         Self {
@@ -670,6 +671,7 @@ impl LiveEngine {
             num_channels: 0x1000,
             vram_cursor: 0x7_fd00_0000,
             vram_floor: 0x7_e000_0000,
+            vram_end: 0x8_0000_0000,
             dummy_page: 0,
             rm_default_pdb: 0,
             runlist_bufs: [[0; 2]; MAX_RUNLISTS],
@@ -2162,6 +2164,7 @@ impl LiveEngine {
         let (vram_cursor, vram_floor, _) = gv100_vram_window(vram_usable);
         self.vram_cursor = vram_cursor;
         self.vram_floor = vram_floor;
+        self.vram_end = vram_floor.saturating_add(512 * 1024 * 1024);
         self.arena_pages.close();
         self.disarm_pgraph_irq();
         self.used_runlists = 0;
@@ -3349,8 +3352,7 @@ impl LiveEngine {
         if !self.active || pdb_phys == 0 {
             return false;
         }
-        let pdb_in_vram = pdb_phys >= self.vram_floor
-            && pdb_phys < self.vram_floor.saturating_add(512 * 1024 * 1024);
+        let pdb_in_vram = pdb_phys >= self.vram_floor && pdb_phys < self.vram_end;
         let pdb_is_sysmem = !pdb_in_vram;
         match self.arch_mode {
             EngineArchMode::Maxwell(_) => {
@@ -3752,13 +3754,14 @@ impl LiveEngine {
     }
 
     /// `uvm_pt_vidmem`: one 4 KiB page of video memory for a UVM client page table, from the
-    /// internal top-down allocator, inside the window `flush_tlb` treats as video memory.
+    /// internal top-down allocator, inside `[vram_floor, vram_end)`, which `flush_tlb` treats
+    /// as video memory.
     /// Not zeroed here: the caller writes the whole page before anything points at it.
     pub fn alloc_uvm_pt_page(&mut self) -> Option<u64> {
         self.uvm_pt_vidmem_epoch()?;
         let cursor = self.vram_cursor;
         let page = self.alloc_vram(0x1000, 0x1000)?;
-        if page < self.vram_floor || page >= self.vram_floor.saturating_add(UVM_PT_VRAM_WINDOW) {
+        if page < self.vram_floor || page >= self.vram_end {
             self.vram_cursor = cursor;
             return None;
         }
@@ -4122,8 +4125,29 @@ impl LiveEngine {
             EngineArchMode::Pascal(profile.id)
         };
         self.num_channels = profile.max_channels;
-        let (cursor, floor, _video_last) = nv_rs_core::mmu::vram::legacy_vram_window(vram_bytes);
+        let (mut cursor, mut floor, _video_last) =
+            nv_rs_core::mmu::vram::legacy_vram_window(vram_bytes);
+        // GP100 signed runtime with `gp100_vram_reserve` 1 or 2: the smaller arena below the
+        // shadow the firmware was placed at (`adapter_start::try_gp100_signed_runtime` read the
+        // same layout). 0 keeps the window above, bit for bit.
+        let reserve = crate::adapter_start::gp100_vram_reserve();
+        if let Some(saved) = graphics.filter(|_| profile.id == ChipId::Gp100 && reserve != 0) {
+            let layout = nv_rs_core::mmu::vram::gp100_vram_layout(vram_bytes, reserve);
+            if layout.shadow != saved.vram_limit {
+                // The two reads disagree: refuse rather than place the arena by guess.
+                self.pci = core::ptr::null_mut();
+                self.gpu_id = 0;
+                return Err(-22);
+            }
+            cursor = layout.arena_top;
+            floor = layout.arena_floor;
+        }
         self.vram_floor = floor;
+        self.vram_end = if vram_bytes == 0 {
+            16 * 1024 * 1024 * 1024
+        } else {
+            vram_bytes
+        };
         self.vram_cursor = graphics.map_or(cursor, |saved| cursor.min(saved.vram_limit));
         // Closed until this activation is published below: no page of an earlier arena.
         self.arena_pages.close();
