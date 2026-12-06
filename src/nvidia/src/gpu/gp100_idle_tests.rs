@@ -120,3 +120,52 @@ fn idle_holds_rung_0_on_both_cards() {
         }
     }
 }
+
+/// A CUDA context creation allocates a channel group and GPFIFO channels (classes 0xa06c and
+/// 0xc06f in the recorded program start); nvidia-smi's classes (0x41, 0x80, 0x2080, 0xc640)
+/// and the context's other objects are not starts.
+#[test]
+fn only_channel_group_and_gpfifo_allocations_are_client_starts() {
+    for class in [0xa06c, 0xc06f, 0xb06f, 0xa06f] {
+        assert!(client_start_class(class), "{class:#x}");
+    }
+    for class in [
+        0x41, 0x80, 0x2080, 0x2081, 0xc640, 0x90f1, 0xc0c0, 0xc0b5, 0x3e, 0x40, 0x83de,
+    ] {
+        assert!(!client_start_class(class), "{class:#x}");
+    }
+}
+
+/// The first look takes the count; a changed count (also across the wrap) is a start once.
+#[test]
+fn a_changed_start_count_is_one_start() {
+    let mut watch = StartWatch::NEW;
+    assert!(!watch.sample(5));
+    assert!(!watch.sample(5));
+    assert!(watch.sample(7));
+    assert!(!watch.sample(7));
+    let mut watch = StartWatch::NEW;
+    assert!(!watch.sample(u32::MAX));
+    assert!(watch.sample(0));
+}
+
+/// A start while idle wakes the card like an engine seen busy, and restarts the idle time.
+#[test]
+fn a_start_wakes_and_restarts_the_idle_time() {
+    let mut watch = IdleWatch::NEW;
+    let mut starts = StartWatch::NEW;
+    let mut look = |now: u64, engines_idle: bool, count: u32| {
+        let started = starts.sample(count);
+        watch.sample(now, engines_idle && !started, 30_000)
+    };
+    assert_eq!(look(0, true, 0), Change::None);
+    assert_eq!(look(30_000, true, 0), Change::WentIdle(30_000));
+    assert_eq!(look(40_000, true, 1), Change::Woke(10_000));
+    assert_eq!(look(40_100, true, 1), Change::None);
+    assert_eq!(look(69_000, true, 1), Change::None);
+    // A start 29 s into the idle time: it begins again from the next quiet look.
+    assert_eq!(look(70_000, true, 2), Change::None);
+    assert_eq!(look(70_100, true, 2), Change::None);
+    assert_eq!(look(100_000, true, 2), Change::None);
+    assert_eq!(look(100_100, true, 2), Change::WentIdle(30_000));
+}

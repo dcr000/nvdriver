@@ -2074,6 +2074,13 @@ pub(crate) unsafe fn gp100_clock_limit(pci: *mut core::ffi::c_void) -> Option<u3
     }
 }
 
+/// GP100 idle clocks: the compute client starts counted for the GPU at `pci`
+/// (`GpuFacts::gp100_client_starts`; 0 without facts). The caller holds the RM API node's lock.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn gp100_client_starts(pci: *mut core::ffi::c_void) -> u32 {
+    unsafe { facts_of(pci).map_or(0, |facts| facts.gp100_client_starts) }
+}
+
 /// GP100 power cap (`gp100_pwr_cap`): the power limit `nvidia-smi -pl` set for the GPU at
 /// `pci` when it is below the board's default (`gp100_power_cap::active_cap`); None otherwise,
 /// or when the plan is not marked held. The caller holds the RM API node's lock.
@@ -4725,6 +4732,14 @@ pub unsafe extern "C" fn nv_rs_rmapi_execute(
                 let client = u32::from_le_bytes([top[0], top[1], top[2], top[3]]);
                 let parent = u32::from_le_bytes([top[4], top[5], top[6], top[7]]);
                 let handle = u32::from_le_bytes([top[8], top[9], top[10], top[11]]);
+                // A compute client starts on the GPU: GP100 idle clocks count it as work
+                // (`gp100_idle_wake_alloc`).
+                if nv_rs_core::gpu::gp100_idle::client_start_class(class) {
+                    let target = (&*node).escape_target_gpu_id(escape, top, &[]);
+                    if let Some(facts) = target.and_then(|gid| (&mut *node).gpus.facts_mut(gid)) {
+                        facts.gp100_client_starts = facts.gp100_client_starts.wrapping_add(1);
+                    }
+                }
                 if class == 0xa06c {
                     if let Some(gpu_id) = (&*node)
                         .classes

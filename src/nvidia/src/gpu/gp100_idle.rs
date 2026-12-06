@@ -157,6 +157,37 @@ impl IdleWatch {
     }
 }
 
+/// `WOKE`'s "what saw the work" when a compute client start woke the card
+/// (`gp100_idle_wake_alloc`), not an engine (bit 31 is GR).
+pub const WOKE_BY_START: u32 = 1 << 30;
+
+/// An allocation class that starts a compute client on a GPU: `KEPLER_CHANNEL_GROUP_A` and
+/// the GPFIFO channel classes up to Pascal's (`cl*06f.h` in NVIDIA's open-gpu-kernel-modules).
+/// Every CUDA context creation allocates them; nvidia-smi allocates none.
+pub const fn client_start_class(class: u32) -> bool {
+    matches!(class, 0xa06c | 0xa06f | 0xa16f | 0xb06f | 0xc06f)
+}
+
+/// Compute client starts seen by the hold: the count the allocation path keeps per GPU
+/// (wrapping), compared with the count at the last look.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StartWatch {
+    /// The count at the last look (None: no look yet).
+    last: Option<u32>,
+}
+
+impl StartWatch {
+    pub const NEW: Self = Self { last: None };
+
+    /// One look at `count`: true when it changed since the last look. The first look only
+    /// takes the count (starts before the hold are not work for it).
+    pub fn sample(&mut self, count: u32) -> bool {
+        let started = self.last.is_some_and(|last| last != count);
+        self.last = Some(count);
+        started
+    }
+}
+
 /// The limit the hold follows: the application clock limit, or, while idle, the lower of it
 /// and `idle_khz` (rung 0's GPC clock).
 pub fn target_limit(clock_limit: Option<u32>, idle: bool, idle_khz: u32) -> Option<u32> {

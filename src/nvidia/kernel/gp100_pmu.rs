@@ -90,6 +90,7 @@ unsafe extern "C" {
     fn nv_rs_gp100_pmu_point() -> u32;
     fn nv_rs_gp100_pmu_hold_s() -> u32;
     fn nv_rs_gp100_pmu_idle_s() -> u32;
+    fn nv_rs_gp100_idle_wake_alloc() -> u32;
     fn nv_rs_gp100_pwr_cap() -> u32;
     fn nv_rs_gp100_util() -> u32;
     fn nv_rs_gp100_thermal_c() -> u32;
@@ -581,8 +582,10 @@ pub(crate) mod note {
     pub const IDLE: u32 = 0x4c47_03da;
     /// Idle clocks: work seen while idle, the target is the application clock limit's again
     /// (`LIMIT_MOVE` and `LIMIT_DONE` follow at once; their ms is the move back), 4 values:
-    /// the ms the target was rung 0, what saw the work (bit 31: GR status; else the engine's
-    /// `ENGINE_STATUS` index), its word, the rung held.
+    /// the ms the target was rung 0, what saw the work (bit 31: GR status; bit 30
+    /// (`gp100_idle::WOKE_BY_START`): a compute client start, `gp100_idle_wake_alloc`; else the
+    /// engine's `ENGINE_STATUS` index), its word (for bit 30: the looks in this hold that saw a
+    /// start, this one included), the rung held.
     pub const WOKE: u32 = 0x4c47_03db;
     /// Idle clocks stay off for this hold (once), 2 values: why (1 no engine in the device
     /// info, 2 a device info read failed, 3 the idle drop to rung 0 did not arrive and the card
@@ -1248,6 +1251,14 @@ pub(crate) struct Rtos {
     idle_watch: IdleWatch,
     /// `IDLE_OFF` noted.
     idle_off_noted: bool,
+    /// `gp100_idle_wake_alloc`: compute client starts count as work.
+    wake_on_start: bool,
+    /// The GPU's compute client start count, as the park loop last passed it.
+    client_starts: u32,
+    /// Starts at the looks (`gp100_idle::StartWatch`).
+    start_watch: gp100_idle::StartWatch,
+    /// The looks in this hold that saw a start (wrapping).
+    start_looks: u32,
     /// Failed limit moves up in this hold: the lowered ceiling and the count
     /// (`gp100_app_clock::UpFailures`), until the application clock limit changes (the
     /// ceiling also lifts after `gp100_app_clock::COOLDOWN_MS`).
@@ -1426,6 +1437,10 @@ impl RtosStorage {
             (&raw mut (*rtos).idle_engines).write(NO_ENGINES);
             (&raw mut (*rtos).idle_watch).write(IdleWatch::NEW);
             (&raw mut (*rtos).idle_off_noted).write(false);
+            (&raw mut (*rtos).wake_on_start).write(nv_rs_gp100_idle_wake_alloc() != 0);
+            (&raw mut (*rtos).client_starts).write(0);
+            (&raw mut (*rtos).start_watch).write(gp100_idle::StartWatch::NEW);
+            (&raw mut (*rtos).start_looks).write(0);
             (&raw mut (*rtos).up_failures).write(gp100_app_clock::UpFailures::NONE);
             (&raw mut (*rtos).cap_on).write(plan.is_some() && nv_rs_gp100_pwr_cap() != 0);
             (&raw mut (*rtos).governor).write(gp100_power_cap::Governor::NEW);
@@ -3863,6 +3878,11 @@ impl Rtos {
         self.clock_limit = khz;
     }
 
+    /// The GPU's compute client start count for the next look (`gp100_idle_wake_alloc`).
+    pub(crate) fn set_client_starts(&mut self, count: u32) {
+        self.client_starts = count;
+    }
+
     /// The clocks of the rung held (kHz of the doubled clocks, `DOMAINS` order: GPC2, XBAR2,
     /// LTC2, SYS2; None: not holding).
     pub(crate) fn held_clocks(&self) -> Option<[u32; 4]> {
@@ -4015,7 +4035,8 @@ impl Rtos {
     }
 
     /// One look for work (`gp100_idle::look`: GR status, then `ENGINE_STATUS` of every engine
-    /// in the device info; reads only), with idle clocks on and the plan held. Notes `IDLE`
+    /// in the device info; reads only; with `gp100_idle_wake_alloc` a compute client start since
+    /// the last look counts as work too), with idle clocks on and the plan held. Notes `IDLE`
     /// and `WOKE` when the state changes; true then.
     #[inline(never)]
     fn idle_look(&mut self, guard: &mut LockedGpuRegisters) -> bool {
@@ -4052,8 +4073,12 @@ impl Rtos {
             let offset = gp100_idle::ENGINE_STATUS + gp100_idle::ENGINE_STATUS_STRIDE * id;
             guard.read(offset).ok()
         });
+        let started = self.wake_on_start && self.start_watch.sample(self.client_starts);
+        if started {
+            self.start_looks = self.start_looks.wrapping_add(1);
+        }
         let now_ms = LinuxClock.monotonic_ns() / 1_000_000;
-        match self.idle_watch.sample(now_ms, seen.idle(), self.idle_after_ms) {
+        match self.idle_watch.sample(now_ms, seen.idle() && !started, self.idle_after_ms) {
             Change::None => false,
             Change::WentIdle(quiet_ms) => {
                 let quiet = quiet_ms.min(u64::from(u32::MAX)) as u32;
@@ -4063,7 +4088,11 @@ impl Rtos {
                 true
             }
             Change::Woke(idle_ms) => {
-                let (who, word) = seen.code();
+                let (who, word) = if seen.idle() {
+                    (gp100_idle::WOKE_BY_START, self.start_looks)
+                } else {
+                    seen.code()
+                };
                 let idle = idle_ms.min(u64::from(u32::MAX)) as u32;
                 for value in [idle, who, word, self.rung] {
                     note(self.pci, note::WOKE, value);

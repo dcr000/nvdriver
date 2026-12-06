@@ -2244,6 +2244,12 @@ impl Gp100Hold<'_, '_> {
         self.holding() && self.rtos.watching()
     }
 
+    /// The GPU's compute client start count (`rmapi_node::gp100_client_starts`) for the next
+    /// look for work (`gp100_idle_wake_alloc`).
+    pub(crate) fn set_client_starts(&mut self, count: u32) {
+        self.rtos.set_client_starts(count);
+    }
+
     /// The park loop's period (ms; 0: once a second): `Rtos::idle_poll_ms`.
     pub(crate) fn poll_ms(&self) -> u32 {
         if !self.holding() {

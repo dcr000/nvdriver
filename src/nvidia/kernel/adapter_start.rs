@@ -2378,6 +2378,7 @@ fn park_legacy_runtime(
                     let wait = park_lock::short_wake_blocks(mode, hold.watching());
                     if hold.holding() {
                         if let Some(taken) = park_node_lock(wait, &mut stats) {
+                            hold.set_client_starts(crate::rmapi_node::gp100_client_starts(pci));
                             if hold.poll(crate::rmapi_node::gp100_clock_limit(pci)) {
                                 crate::rmapi_node::gp100_plan_state(pci, true, hold.held_clocks());
                             }
@@ -2478,6 +2479,7 @@ fn park_legacy_runtime(
                         taken = park_node_lock(block, &mut stats);
                     }
                     if taken.is_some() {
+                        hold.set_client_starts(crate::rmapi_node::gp100_client_starts(pci));
                         hold.tick(crate::rmapi_node::gp100_clock_limit(pci));
                         crate::rmapi_node::gp100_plan_state(pci, true, hold.held_clocks());
                     }

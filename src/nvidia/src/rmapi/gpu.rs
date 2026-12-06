@@ -2713,6 +2713,10 @@ pub struct GpuFacts {
     /// GP100: the application clock the vpstate controls set (`0x2080e0a6`, `0x2080e086`);
     /// the hold tick moves the plan to it. Kept across runtime cycles of the same facts.
     pub gp100_app_clock: crate::gpu::gp100_app_clock::AppClock,
+    /// Compute client starts on this GPU (`gp100_idle::client_start_class` allocations,
+    /// wrapping), counted by the allocation path; GP100 idle clocks read it
+    /// (`gp100_idle_wake_alloc`).
+    pub gp100_client_starts: u32,
     /// Per-board P0 / Boost clock ratings parsed from PROM VBIOS (`BIT 'C'` + `BIT 'P'`).
     pub vbios_clocks: Option<crate::rmapi::nvml_ctrl::VbiosP0Clocks>,
     /// The VBIOS ECC gate (OBJVBIOS+0x2c2 / +0x53c bit 0 in 580.178.04): `Some(bit)` from
@@ -3005,6 +3009,7 @@ impl GpuFacts {
             },
             gp100_plan: false,
             gp100_app_clock: crate::gpu::gp100_app_clock::AppClock::DEFAULT,
+            gp100_client_starts: 0,
             vbios_clocks: None,
             vbios_ecc_capable: None,
             live_gpc_khz: base_gpc_khz,
