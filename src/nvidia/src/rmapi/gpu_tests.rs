@@ -9184,6 +9184,39 @@ fn gp100_gpc_clock_and_vpstates_are_na_other_chips_unchanged() {
     }
 }
 
+/// libcuda's clock query on the Tesla P100 PCIe 16 GB (`0x2080a026`, parity3 recording of
+/// 580.178.04): virtualPstate 0x400 with GPC2CLK and MCLK answers index 2, flags 0x4, P0, and
+/// 2 657 000 / 715 000 kHz. Upstream's VBIOS P0 clocks and live-MCLK rule (#633, #636) do not
+/// change it: not with a VBIOS rating present, nor with the live 715.5 MHz HBM2 clock observed.
+#[test]
+fn gp100_virtual_pstate_answer_ignores_vbios_clocks_and_live_mclk() {
+    let mut p100 = Gp100Subdevice::new();
+    {
+        let f = p100.facts();
+        f.vbios_clocks = Some(super::nvml_ctrl::VbiosP0Clocks {
+            base_gpc_khz: 1_190_000,
+            boost_gpc_khz: 1_329_000,
+            cuda_max_gpc_khz: 1_329_000,
+            p0_mclk_khz: 715_000,
+        });
+        f.live_mclk_khz = 715_500;
+        f.live_mclk_observed = true;
+    }
+    let mut virt = std::vec![0u8; 532];
+    virt[0..4].copy_from_slice(&0x400u32.to_le_bytes());
+    virt[16..20].copy_from_slice(&2u32.to_le_bytes());
+    virt[20..24].copy_from_slice(&0x1000u32.to_le_bytes());
+    virt[36..40].copy_from_slice(&0x10u32.to_le_bytes());
+    assert_eq!(p100.control(CMD_PERF_GET_VIRTUAL_PSTATE_INFO, &mut virt), 0);
+    let words: [u32; 5] = core::array::from_fn(|i| word(&virt, 4 * i));
+    assert_eq!(words, [0x400, 2, 0x4, 0x1, 2]);
+    assert_eq!((word(&virt, 28), word(&virt, 44)), (2_657_000, 715_000));
+    // The rated GPC clocks stay those of `arch_clock_defaults`, not the VBIOS rating.
+    virt[20..24].copy_from_slice(&0x1u32.to_le_bytes());
+    assert_eq!(p100.control(CMD_PERF_GET_VIRTUAL_PSTATE_INFO, &mut virt), 0);
+    assert_eq!((word(&virt, 28), word(&virt, 44)), (1_328_000, 715_000));
+}
+
 #[test]
 fn gp100_clock_samples_are_na_gv100_keeps_invalid_state() {
     let mut p100 = Gp100Subdevice::new();
