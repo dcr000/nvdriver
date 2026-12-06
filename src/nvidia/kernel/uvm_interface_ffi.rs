@@ -19,6 +19,8 @@ use nv_rs_core::uvm::interface_abi::{
     UvmGpuFbInfo, UvmGpuInfo, UvmGpuNvlinkInfo, UvmGpuP2PCapsParams,
     UvmGpuPagingChannelAllocParams, UvmGpuTsgAllocParams, UvmLinkType, UvmPlatformInfo,
 };
+#[cfg(not(nv_rs_edu_guest))]
+use nv_rs_core::uvm::interface_dispatch::MAX_UVM_GPUS;
 use nv_rs_core::uvm::interface_dispatch::{
     UvmGpuDescriptor, UvmGpuPlatformInfo, UvmInterfaceRegistry, NV_ERR_NOT_SUPPORTED,
 };
@@ -1147,19 +1149,28 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_dup_memory(
 #[inline(never)]
 pub unsafe extern "C" fn nv_rs_uvm_iface_free_duped_handle(device: u64, duped_handle: u32) -> u32 {
     unsafe {
+        #[cfg(not(nv_rs_edu_guest))]
+        let mut evict_gpus = [0u32; MAX_UVM_GPUS];
         let _guard = LockGuard::acquire();
         let iface = iface_mut();
         #[cfg(not(nv_rs_edu_guest))]
-        let evict_gpu = iface.duped_handle_cached_sysmem_gpu(device, duped_handle);
+        let evict_count =
+            iface.duped_handle_cached_sysmem_gpus(device, duped_handle, &mut evict_gpus);
         let st = iface.free_duped_handle(device, duped_handle);
         drop(_guard);
         #[cfg(not(nv_rs_edu_guest))]
         if st == NvStatus::OK {
-            if let Some(gpu_id) = evict_gpu {
-                let flush_st = flush_gpu_l2_sysmem_unlocked(gpu_id);
-                if flush_st != NvStatus::OK {
-                    return flush_st.0;
+            let mut first_err = NvStatus::OK;
+            let mut i = 0usize;
+            while i < evict_count {
+                let flush_st = flush_gpu_l2_sysmem_unlocked(evict_gpus[i]);
+                if flush_st != NvStatus::OK && first_err == NvStatus::OK {
+                    first_err = flush_st;
                 }
+                i += 1;
+            }
+            if first_err != NvStatus::OK {
+                return first_err.0;
             }
         }
         st.0

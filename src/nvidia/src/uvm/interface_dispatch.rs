@@ -24,6 +24,7 @@ pub const NV_ERR_INSUFFICIENT_RESOURCES: NvStatus = NvStatus(0x1a);
 pub const NV_ERR_NOT_SUPPORTED: NvStatus = NvStatus(0x56);
 
 pub const MAX_UVM_GPUS: usize = 16;
+const _: () = assert!(MAX_UVM_GPUS <= u16::BITS as usize);
 pub const MAX_UVM_SESSIONS: usize = 32;
 pub const MAX_UVM_DEVICES: usize = 64;
 pub const MAX_UVM_ADDRESS_SPACES: usize = 64;
@@ -252,7 +253,9 @@ struct DupedHandleSlot {
     device_handle: u64,
     user_client: u32,
     user_object: u32,
-    cached_sysmem_gpu: Option<u32>,
+    /// Bitmask of `self.gpus` slot indices (`0..MAX_UVM_GPUS`) that have mapped GPU-cacheable
+    /// system memory through this duplicated handle.
+    cached_sysmem_gpu_mask: u16,
 }
 
 #[allow(dead_code)]
@@ -1414,30 +1417,71 @@ impl UvmInterfaceRegistry {
 
     /// Records that `va_space` / `duped_handle` mapped GPU-cacheable system memory on `gpu_id`
     /// so unmap (`free_duped_handle`) and teardown (`unset_page_directory` /
-    /// `address_space_destroy`) evict that GPU's L2 before the backing pages are released.
+    /// `address_space_destroy`) evict every mapped GPU's L2 before the backing pages are released.
     pub fn mark_cached_sysmem_mapping(&mut self, va_space: u64, duped_handle: u32, gpu_id: u32) {
+        let mut vas_device = None;
         for slot in self.address_spaces.iter_mut().flatten() {
             if slot.handle == va_space {
                 slot.has_cached_sysmem = true;
                 slot.cached_sysmem_gen = slot.cached_sysmem_gen.wrapping_add(1);
+                vas_device = Some(slot.device_handle);
                 break;
             }
         }
-        for slot in self.duped_handles.iter_mut().flatten() {
-            if slot.handle == duped_handle {
-                slot.cached_sysmem_gpu = Some(gpu_id);
-                break;
+        let gpu_idx = if gpu_id != 0 {
+            self.gpus
+                .iter()
+                .position(|g| g.is_some_and(|g| g.desc.gpu_id == gpu_id))
+        } else {
+            None
+        }
+        .or_else(|| {
+            let dev_h = vas_device?;
+            self.devices
+                .iter()
+                .flatten()
+                .find(|d| d.handle == dev_h)
+                .map(|d| d.gpu_index)
+        });
+        if let Some(idx) = gpu_idx {
+            for slot in self.duped_handles.iter_mut().flatten() {
+                if slot.handle == duped_handle {
+                    slot.cached_sysmem_gpu_mask |= 1u16 << idx;
+                    break;
+                }
             }
         }
     }
 
-    /// Returns the GPU ID whose L2 must be evicted when `duped_handle` is freed, if any.
-    pub fn duped_handle_cached_sysmem_gpu(&self, device: u64, duped_handle: u32) -> Option<u32> {
-        self.duped_handles
+    /// Collects every GPU ID whose L2 must be evicted when `duped_handle` is freed into `out`,
+    /// returning the number of entries written (at most `MAX_UVM_GPUS`).
+    pub fn duped_handle_cached_sysmem_gpus(
+        &self,
+        device: u64,
+        duped_handle: u32,
+        out: &mut [u32; MAX_UVM_GPUS],
+    ) -> usize {
+        let Some(mask) = self
+            .duped_handles
             .iter()
             .flatten()
             .find(|h| h.device_handle == device && h.handle == duped_handle)
-            .and_then(|h| h.cached_sysmem_gpu)
+            .map(|h| h.cached_sysmem_gpu_mask)
+        else {
+            return 0;
+        };
+        let mut count = 0usize;
+        let mut idx = 0usize;
+        while idx < MAX_UVM_GPUS {
+            if (mask & (1u16 << idx)) != 0 {
+                if let Some(gpu) = self.gpus[idx].as_ref() {
+                    out[count] = gpu.desc.gpu_id;
+                    count += 1;
+                }
+            }
+            idx += 1;
+        }
+        count
     }
 
     /// Returns `(gpu_id, generation)` for `va_space` when it has mapped cached system memory.
@@ -1546,7 +1590,7 @@ impl UvmInterfaceRegistry {
                     device_handle: device,
                     user_client,
                     user_object: user_memory,
-                    cached_sysmem_gpu: None,
+                    cached_sysmem_gpu_mask: 0,
                 });
                 return Ok(handle);
             }
@@ -3142,20 +3186,34 @@ mod tests {
             .unwrap();
         let dup_b = reg.dup_memory(dev_b, 0xc1d0_0001, 0x4001).unwrap();
 
-        assert_eq!(reg.duped_handle_cached_sysmem_gpu(dev_b, dup_b), None);
+        let mut gpus = [0u32; MAX_UVM_GPUS];
+        assert_eq!(
+            reg.duped_handle_cached_sysmem_gpus(dev_b, dup_b, &mut gpus),
+            0
+        );
         assert_eq!(reg.vas_cached_sysmem_gpu(vas_b), None);
         assert_eq!(reg.vas_cached_sysmem_gpu(vas_a), None);
 
         reg.mark_cached_sysmem_mapping(vas_b, dup_b, 0x2200);
-        assert_eq!(
-            reg.duped_handle_cached_sysmem_gpu(dev_b, dup_b),
-            Some(0x2200)
-        );
+        let n = reg.duped_handle_cached_sysmem_gpus(dev_b, dup_b, &mut gpus);
+        assert_eq!(&gpus[..n], &[0x2200]);
         assert_eq!(reg.vas_cached_sysmem_gpu(vas_b), Some(0x2200));
         assert_eq!(reg.vas_cached_sysmem_gpu(vas_a), None);
 
+        // Mapping the same duped handle cached on a second GPU keeps both eviction targets
+        // and deduplicates repeated marks.
+        reg.mark_cached_sysmem_mapping(vas_a, dup_b, 0x1100);
+        reg.mark_cached_sysmem_mapping(vas_b, dup_b, 0x2200);
+        let n = reg.duped_handle_cached_sysmem_gpus(dev_b, dup_b, &mut gpus);
+        assert_eq!(&gpus[..n], &[0x1100, 0x2200]);
+        assert_eq!(reg.vas_cached_sysmem_gpu(vas_a), Some(0x1100));
+        assert_eq!(reg.vas_cached_sysmem_gpu(vas_b), Some(0x2200));
+
         assert_eq!(reg.free_duped_handle(dev_b, dup_b), NvStatus::OK);
-        assert_eq!(reg.duped_handle_cached_sysmem_gpu(dev_b, dup_b), None);
+        assert_eq!(
+            reg.duped_handle_cached_sysmem_gpus(dev_b, dup_b, &mut gpus),
+            0
+        );
 
         let (gpu_id, mark_gen) = reg.vas_cached_sysmem_snapshot(vas_b).unwrap();
         assert_eq!(gpu_id, 0x2200);
