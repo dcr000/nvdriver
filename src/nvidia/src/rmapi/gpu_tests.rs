@@ -9306,3 +9306,113 @@ fn userspace_and_non_linux_controls_match_stock_580_not_supported() {
         "subdevice control 0x20801321 must return NOT_SUPPORTED like stock 580"
     );
 }
+
+/// A Tesla P100 PCIe (`GP100`, 10de:15f8) node with one client and subdevice.
+struct Gp100Subdevice {
+    node: Box<Node>,
+    who: Caller,
+    client: u32,
+    subdevice: u32,
+}
+
+impl Gp100Subdevice {
+    const GPU_ID: u32 = 0xb300;
+
+    fn new() -> Self {
+        Self::with_chip(0x1300_00a1, 0x15f8_10de)
+    }
+
+    /// The same node for another chip (`boot0`, PCI device/vendor word), for the
+    /// "other chips unchanged" checks.
+    fn with_chip(boot0: u32, pci: u32) -> Self {
+        const BAD: u32 = 0xbadf_5040;
+        let mut node = Box::new(Node::new());
+        let mut gpu = v100(0);
+        gpu.card.pci_info.device_id = (pci >> 16) as u16;
+        gpu.facts = Some(GpuFacts::new(boot0, pci, 0x118f_10de, 0xa1));
+        node.gpus.add(gpu).unwrap();
+        node.gpu_open(0).unwrap();
+        let mut values = [BAD; super::node::ATTACH_REGISTERS.len()];
+        values[0] = 0xa;
+        values[1] = 1;
+        node.gpu_attach_registers(0, &values).unwrap();
+        let who = caller(0, true, 1);
+        let client = root(&mut node, &who);
+        let (rc, device) = alloc(&mut node, &who, client, CLASS_DEVICE, &device_block(client));
+        assert_eq!(rc, 0);
+        let (rc, subdevice) = alloc(&mut node, &who, device, CLASS_SUBDEVICE, &[0; 4]);
+        assert_eq!(rc, 0);
+        Self {
+            node,
+            who,
+            client,
+            subdevice,
+        }
+    }
+
+    fn facts(&mut self) -> &mut GpuFacts {
+        self.node.gpus.facts_mut(Self::GPU_ID).unwrap()
+    }
+
+    /// Runs one subdevice control; returns its RM status.
+    fn control(&mut self, cmd: u32, params: &mut Vec<u8>) -> u32 {
+        let mut request = [0u8; 0x20];
+        request[0..4].copy_from_slice(&self.client.to_le_bytes());
+        request[4..8].copy_from_slice(&self.subdevice.to_le_bytes());
+        request[8..12].copy_from_slice(&cmd.to_le_bytes());
+        request[16..24].copy_from_slice(&0x1000u64.to_le_bytes());
+        request[24..28].copy_from_slice(&(params.len() as u32).to_le_bytes());
+        let call = Call {
+            caller: self.who,
+            escape: escape::RM_CONTROL,
+            control_node: true,
+        };
+        let (rc, reply) = escape_call(&mut self.node, &call, &request, params);
+        assert_eq!(rc, 0);
+        word(&reply, 28)
+    }
+}
+
+/// `0x2080a097` on GP100: nvidia-smi 580.178.04 asks a Tesla P100 for utilization.gpu as
+/// domain 0x1000 and utilization.memory as 0x10. Stock answers each with the percentage and
+/// two more words (40, 20 and 58, 29), and the tail `samplingPeriodUs` 167000, `bValid` 0
+/// [O]. Domain 1 is still answered. GV100 keeps 0 for domain 0x1000 and its own tail.
+#[test]
+fn gp100_utilization_v2_answers_the_domains_nvidia_smi_asks() {
+    let query = |sub: &mut Gp100Subdevice| {
+        let mut util = std::vec![0u8; 1168];
+        util[0] = 2;
+        util[4..8].copy_from_slice(&0x1000u32.to_le_bytes());
+        util[20..24].copy_from_slice(&0x10u32.to_le_bytes());
+        assert_eq!(sub.control(CMD_PERF_GET_UTILIZATION_V2, &mut util), 0);
+        util
+    };
+    let entry = |util: &[u8], at: usize| {
+        (
+            word(util, at),
+            word(util, at + 4),
+            word(util, at + 8),
+            word(util, at + 12),
+        )
+    };
+    let mut p100 = Gp100Subdevice::new();
+    p100.facts().live_gpu_util_pct = 99;
+    p100.facts().live_mem_util_pct = 61;
+    let util = query(&mut p100);
+    assert_eq!(entry(&util, 4), (0x1000, 99, 40, 20));
+    assert_eq!(entry(&util, 20), (0x10, 61, 58, 29));
+    assert_eq!((word(&util, 0x488), word(&util, 0x48c)), (167_000, 0));
+    let mut gr = std::vec![0u8; 1168];
+    gr[0] = 1;
+    gr[4] = 1;
+    assert_eq!(p100.control(CMD_PERF_GET_UTILIZATION_V2, &mut gr), 0);
+    assert_eq!((word(&gr, 8), word(&gr, 12)), (99, 0));
+
+    let mut v100 = Gp100Subdevice::with_chip(0x1400_00a1, 0x1db5_10de);
+    v100.facts().live_gpu_util_pct = 99;
+    v100.facts().live_mem_util_pct = 61;
+    let util = query(&mut v100);
+    assert_eq!(entry(&util, 4), (0x1000, 0, 0, 0));
+    assert_eq!(entry(&util, 20), (0x10, 61, 0, 0));
+    assert_eq!((word(&util, 0x488), word(&util, 0x48c)), (166_667, 1));
+}

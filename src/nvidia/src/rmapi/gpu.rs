@@ -3052,6 +3052,11 @@ impl GpuFacts {
         let [architecture, implementation, _] = self.arch();
         (architecture, implementation) == (0x140, 0)
     }
+    /// Tesla P100 (`GP100`, `0x130:0`).
+    pub fn is_gp100(&self) -> bool {
+        let [architecture, implementation, _] = self.arch();
+        (architecture, implementation) == (0x130, 0)
+    }
     /// Any pre-GSP GPU (Maxwell GM10x/GM20x, Pascal GP100..GP108, Volta GV100, Xavier GV11B).
     pub fn is_pre_gsp(&self) -> bool {
         matches!(self.arch()[0], 0x110 | 0x120 | 0x130 | 0x140) || self.is_gv11b()
@@ -3167,6 +3172,16 @@ fn physical_pre_gsp_without_kernel_nvlink(gpu: &GpuFacts) -> bool {
         && !gpu.props.is_virtual
         && crate::gpu::nvlink::pre_gsp_kernel_nvlink_present(architecture, implementation)
             == Some(false)
+}
+
+/// `0x2080a097` on GP100: the two words stock 580.178.04 puts after a domain's percentage on a
+/// Tesla P100 (recorded under a compute load, the same on two boards). No public header names them.
+const fn gp100_utilization_v2_extra(domain: u32) -> Option<(u32, u32)> {
+    match domain {
+        0x1000 => Some((40, 20)),
+        0x10 => Some((58, 29)),
+        _ => None,
+    }
 }
 
 /// 0x800289 `NV0080_CTRL_CMD_GPU_GET_VIRTUALIZATION_MODE` (8 bytes): mode word and the GRID
@@ -8379,18 +8394,33 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 if num_domains == 0 || num_domains > 32 || num_clk_samples > 32 {
                     return status::INVALID_ARGUMENT;
                 }
+                // GP100: nvidia-smi 580.178.04 asks a Tesla P100 for utilization.gpu as domain
+                // 0x1000 (and utilization.memory as 0x10). Stock answers it with the GPU
+                // utilization, two more words per domain and its own tail [O].
+                let gp100 = gpu.is_gp100();
                 for i in 0..num_domains {
                     let dom = get(params, 4 + 16 * i);
                     let pct = match dom {
                         0x1 => gpu.live_gpu_util_pct.min(100),
                         0x10 => gpu.live_mem_util_pct.min(100),
+                        0x1000 if gp100 => gpu.live_gpu_util_pct.min(100),
                         0x20 | 0x1000 | 0x10_0000 => 0,
                         _ => return status::INVALID_ARGUMENT,
                     };
                     put(params, 8 + 16 * i, pct);
+                    if let Some((first, second)) = gp100_utilization_v2_extra(dom).filter(|_| gp100)
+                    {
+                        put(params, 12 + 16 * i, first);
+                        put(params, 16 + 16 * i, second);
+                    }
                 }
-                put(params, 0x488, 166_667); // samplingPeriodUs
-                put(params, 0x48c, 1); // bValid
+                if gp100 {
+                    put(params, 0x488, 167_000); // samplingPeriodUs
+                    put(params, 0x48c, 0); // bValid
+                } else {
+                    put(params, 0x488, 166_667); // samplingPeriodUs
+                    put(params, 0x48c, 1); // bValid
+                }
                 status::OK
             }
             // 0x20800513 `_nv058657rm` [A]: NV2080_CTRL_CMD_THERMAL_SYSTEM_EXECUTE_V2 (1432 bytes).
