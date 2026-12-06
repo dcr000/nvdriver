@@ -217,6 +217,10 @@ pub(crate) mod note {
     /// then the power monitors' I2C port words as `gp100_halt::PORT` (CNTL 0xd040, override
     /// 0xd054, 0xd7a8, 0xd7d0, 0xd794, 0xd798).
     pub const PMGR_PORT: u32 = 0x4c47_0452;
+    /// `gp100_pmgr`: the bring-up's early status GET (`Rtos::pmgr_first_read`) not answered 0:
+    /// its status (as `PMGR`), or the error code (negative) when it failed. PMGR goes on;
+    /// the tick reads.
+    pub const PMGR_FIRST_REFUSED: u32 = 0x4c47_0457;
     /// `gp100_pwr_cap`, every governor decision (`gp100_power_cap::Decision`), 5 values: kind
     /// (1 down, 2 up, 3 released, 4 held at the floor, 5 reading lost), the mean of the
     /// window (mW; 0 when not known), the cap (mW; 0 cleared), the rung from (held, or

@@ -164,7 +164,8 @@ impl Rtos {
         };
         let scratch = usize::from(request.scratch);
         let status = self.query_on(aperture, transport, bytes, scratch, &mut summary, plain)?;
-        let status = if status == 0 && summary.stopped { 0x2_0000 } else { status };
+        let stopped = status == 0 && summary.stopped;
+        let status = if stopped { pg::STATUS_TRANSPORT_STOPPED } else { status };
         let get = request.stock == pg::STATUS.stock && status == 0;
         if !get || self.pmgr_gets < GETS_NOTED {
             note(self.pci, note::PMGR, u32::from(request.stock) << 24 | status & 0xff_ffff);
@@ -377,9 +378,10 @@ impl Rtos {
     /// The first reading, taken by the bring-up as soon as the plan holds (`climb`), so
     /// that the first telemetry sample (`Gp100Hold::first_power`) has board power before the
     /// first client is let in. The tick's status GET a second early, with its checks (except
-    /// the transport pointer: the bring-up's own transport is used). A failed or refused read
-    /// changes nothing for the bring-up: no reading, and the tick tries again as before (a
-    /// refusal stops PMGR as it does from the tick).
+    /// the transport pointer: the bring-up's own transport is used). Status 0 goes on exactly
+    /// as the tick's (`pmgr_answered`, the reading, its one-time log lines). Any other answer
+    /// or an error changes nothing (`pg::first_read`): no reading, the PMGR state untouched,
+    /// one `note::PMGR_FIRST_REFUSED` (none when the transport stopped); the tick tries again.
     pub(super) fn pmgr_first_read(
         &mut self,
         aperture: &mut Aperture<'_>,
@@ -395,8 +397,27 @@ impl Rtos {
         if !transport.is_ready() || transport.has_failed() {
             return;
         }
-        let read = self.pmgr_read(aperture, transport, buffer);
-        self.pmgr_last_mw = read.ok().flatten();
+        let status = match self.pmgr_status_get(aperture, transport, buffer) {
+            Ok(Some(status)) => status,
+            Ok(None) => return,
+            Err(code) => {
+                note(self.pci, note::PMGR_FIRST_REFUSED, code as u32);
+                return;
+            }
+        };
+        match pg::first_read(status) {
+            pg::FirstRead::Answered => {}
+            pg::FirstRead::TransportStopped => return,
+            pg::FirstRead::Refused => {
+                note(self.pci, note::PMGR_FIRST_REFUSED, status);
+                return;
+            }
+        }
+        self.pmgr_answered(&pg::STATUS, status);
+        match self.pmgr_status_reading(aperture) {
+            Ok(reading) => self.pmgr_last_mw = reading,
+            Err(code) => note(self.pci, note::PMGR_FIRST_REFUSED, code as u32),
+        }
     }
 
     /// The last reading (mW; `pmgr_power`, `pmgr_first_read`), with nothing sent; None while
@@ -405,7 +426,27 @@ impl Rtos {
         self.pmgr_last_mw.filter(|_| self.pmgr.loaded())
     }
 
+    /// The tick's status GET: `pmgr_status_get`, its answer moving `pmgr` on as every PMGR
+    /// request's does, then the reading.
     fn pmgr_read(
+        &mut self,
+        aperture: &mut Aperture<'_>,
+        transport: &mut pmu_fbq::Transport,
+        buffer: &mut [u8; gp100_replay::MAX_REQUEST],
+    ) -> Result<Option<u32>, i32> {
+        let Some(status) = self.pmgr_status_get(aperture, transport, buffer)? else {
+            return Ok(None);
+        };
+        self.pmgr_answered(&pg::STATUS, status);
+        if status != 0 {
+            return Ok(None);
+        }
+        self.pmgr_status_reading(aperture)
+    }
+
+    /// The status GET's region written and the GET posted (`pmgr_post`); its status, with
+    /// `pmgr` not moved on. None when the GET has no region (nothing sent).
+    fn pmgr_status_get(
         &mut self,
         aperture: &mut Aperture<'_>,
         transport: &mut pmu_fbq::Transport,
@@ -422,9 +463,15 @@ impl Rtos {
         };
         self.write_member(aperture, &member)?;
         let request = pg::build(&pg::STATUS, buffer);
-        if !self.pmgr_query(aperture, transport, &pg::STATUS, request)? {
+        self.pmgr_post(aperture, transport, &pg::STATUS, request).map(Some)
+    }
+
+    /// Board power from the status GET's region after an answer 0; the first reading and the
+    /// first one outside the window are noted and logged once each (`pmgr_noted`).
+    fn pmgr_status_reading(&mut self, aperture: &mut Aperture<'_>) -> Result<Option<u32>, i32> {
+        let Source::Get { offset, .. } = pg::STATUS.source else {
             return Ok(None);
-        }
+        };
         let base = self.surface + u64::from(offset);
         let mask = aperture.read(base + u64::from(pg::STATUS_MASK_AT))?;
         let channel = base + u64::from(pg::CHANNEL_AT);

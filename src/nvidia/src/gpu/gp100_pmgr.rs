@@ -178,6 +178,30 @@ pub fn board_mw(mask: u32, first: u32, power_mw: u32) -> Option<u32> {
     (mask & 1 != 0 && first & 0xff != 0 && power_mw <= MAX_BOARD_MW).then_some(power_mw)
 }
 
+/// `note::PMGR` status of a request whose transport stopped while it was out.
+pub const STATUS_TRANSPORT_STOPPED: u32 = 0x2_0000;
+
+/// What the bring-up's early status GET (the first reading, kernel `pmgr_first_read`) does with
+/// its answer. Unlike the tick's GET, only status 0 moves the sequence (`Pmgr::answered`); any
+/// other answer leaves it as it was, so the tick tries again as before.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FirstRead {
+    /// Status 0: as the tick's GET, then the reading.
+    Answered,
+    /// The transport stopped: no reading, nothing noted, state untouched.
+    TransportStopped,
+    /// Any other status: no reading, one note, state untouched.
+    Refused,
+}
+
+pub fn first_read(status: u32) -> FirstRead {
+    match status {
+        0 => FirstRead::Answered,
+        STATUS_TRANSPORT_STOPPED => FirstRead::TransportStopped,
+        _ => FirstRead::Refused,
+    }
+}
+
 /// Where the PMGR sequence is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Pmgr {
@@ -415,6 +439,17 @@ mod tests {
         assert_eq!(&status[..3], &[0x00, 0x18, 0x00]);
         assert_eq!(&status[0x10..], &[0x28, 0x01, 0x00, 0x00]);
         assert_eq!(STATUS.scratch, 96);
+    }
+
+    #[test]
+    fn first_read_moves_on_only_at_status_0() {
+        assert_eq!(first_read(0), FirstRead::Answered);
+        let stopped = first_read(STATUS_TRANSPORT_STOPPED);
+        assert_eq!(stopped, FirstRead::TransportStopped);
+        let refused = [1, 0x1f, 0x1_0000, 0x1_0003, 0x2_0001, 0x3_0005, 0x4_0000];
+        for status in refused.into_iter().chain([u32::MAX]) {
+            assert_eq!(first_read(status), FirstRead::Refused, "{status:#x}");
+        }
     }
 
     #[test]
