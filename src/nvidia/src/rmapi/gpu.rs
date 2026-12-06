@@ -8014,7 +8014,16 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 {
                     return status::NOT_SUPPORTED;
                 }
-                if gpu.ecc_enabled && params.len() >= 0xf4 {
+                let p100_pcie_16gb = gpu.is_gp100() && gpu.pci_device_id >> 16 == 0x15f8;
+                if gpu.ecc_enabled && p100_pcie_16gb && params.len() >= 0x144 {
+                    // Tesla P100 PCIe 16 GB (10de:15f8): stock 580.178.04 flags the unit
+                    // records 0, 1, 3, 7 and 8 (offsets 0x00, 0x28, 0x78, 0x118, 0x140) and
+                    // leaves every other record and all counts 0 [O]. Other GP100 boards
+                    // (not observed) keep the list below.
+                    for &off in &[0x00usize, 0x28, 0x78, 0x118, 0x140] {
+                        put(params, off, 0x0001_0101);
+                    }
+                } else if gpu.ecc_enabled && params.len() >= 0xf4 {
                     // NV2080_CTRL_GPU_QUERY_ECC_UNIT_STATUS: enabled(1), scrubComplete(1), supported(1)
                     // for units 0 (FBPA), 1 (L2), 3 (L1), 4 (RF), 5 (CBU), 6 (TEX), matching 580.178.04.
                     for &off in &[0x00usize, 0x28, 0x78, 0xa0, 0xc8, 0xf0] {

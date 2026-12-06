@@ -1889,6 +1889,44 @@ fn ecc_status_keeps_prior_reply_without_a_clear_vbios_ecc_gate() {
     }
 }
 
+/// `0x2080012f` on the Tesla P100 PCIe 16 GB (10de:15f8) with ECC on: stock 580.178.04 flags
+/// the unit records 0, 1, 3, 7 and 8 and nothing else in the 1464-byte reply [O]. With ECC
+/// off nothing is flagged; the 12 GB board (10de:15f7, not observed) and GV100 keep the
+/// six records 0, 1, 3, 4, 5, 6.
+#[test]
+fn gp100_pcie_16gb_ecc_status_flags_units_0_1_3_7_8() {
+    let flagged = |reply: &[u8]| {
+        (0..reply.len())
+            .step_by(4)
+            .filter(|&off| word(reply, off) != 0)
+            .collect::<Vec<_>>()
+    };
+    let gp100 = |device_id: u16, ecc_enabled: bool| {
+        ecc_status_reply(0x1300_00a1, device_id, |f| {
+            f.ecc_enabled = ecc_enabled;
+            f.vbios_ecc_capable = Some(true);
+        })
+    };
+
+    let (st, reply) = gp100(0x15f8, true);
+    assert_eq!(st, 0);
+    assert_eq!(flagged(&reply), [0x00, 0x28, 0x78, 0x118, 0x140]);
+    for off in flagged(&reply) {
+        assert_eq!(word(&reply, off), 0x0001_0101);
+    }
+    let (st, reply) = gp100(0x15f8, false);
+    assert_eq!(st, 0);
+    assert!(flagged(&reply).is_empty());
+
+    let prior = [0x00, 0x28, 0x78, 0xa0, 0xc8, 0xf0];
+    let (st, reply) = gp100(0x15f7, true);
+    assert_eq!(st, 0);
+    assert_eq!(flagged(&reply), prior);
+    let (st, reply) = ecc_status_reply(0x1400_00a1, 0x1db5, |f| f.ecc_enabled = true);
+    assert_eq!(st, 0);
+    assert_eq!(flagged(&reply), prior);
+}
+
 #[test]
 fn nvml_client_escapes_and_rm_controls() {
     use crate::rmapi::client;
