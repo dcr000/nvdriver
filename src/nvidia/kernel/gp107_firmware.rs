@@ -2290,6 +2290,16 @@ impl Gp100Hold<'_, '_> {
         power
     }
 
+    /// The board power reading the bring-up took when the plan started to hold
+    /// (`Rtos::pmgr_first_read`), for the first telemetry sample; nothing is sent. None when
+    /// not holding or there is no reading.
+    pub(crate) fn first_power(&self) -> Option<u32> {
+        if !self.holding() {
+            return None;
+        }
+        self.rtos.pmgr_reading()
+    }
+
     /// utilization.gpu and utilization.memory (percent) from the PMU idle counters
     /// (`gp100_util`, `Rtos::util_tick`) under the register lock; None when off or not known
     /// this second.

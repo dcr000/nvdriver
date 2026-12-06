@@ -2427,9 +2427,12 @@ fn serve_gp107_runtime(
         drop(golden);
         // GP100: take the first telemetry sample (HBM2 PLL clock, temperature) before the first
         // client is let in, as the unsigned legacy path does, so the first nvidia-smi does not
-        // see the pre-runtime N/A. The park loop refreshes it every second.
+        // see the pre-runtime N/A. The park loop refreshes it every second. With `gp100_pmgr`
+        // board power too: the reading the bring-up took when the plan started to hold (no
+        // PMU traffic here); without one, power stays N/A until the first tick, as before.
         if profile.id == nv_rs_core::gpu::legacy_hal::chip::ChipId::Gp100 {
-            crate::rmapi_node::update_live_telemetry(pci, 0, None, None, None);
+            let power_mw = hold.as_deref().and_then(|hold| hold.first_power());
+            crate::rmapi_node::update_live_telemetry(pci, 0, None, power_mw, None);
         }
         nv_rs_bringup_note(pci, NOTE_LEGACY_STAGE, 3);
         let gp100 = profile.id == nv_rs_core::gpu::legacy_hal::chip::ChipId::Gp100;

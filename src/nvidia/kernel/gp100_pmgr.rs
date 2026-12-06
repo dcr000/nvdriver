@@ -374,6 +374,37 @@ impl Rtos {
         self.pmgr_last_mw
     }
 
+    /// The first reading, taken by the bring-up as soon as the plan holds (`climb`), so
+    /// that the first telemetry sample (`Gp100Hold::first_power`) has board power before the
+    /// first client is let in. The tick's status GET a second early, with its checks (except
+    /// the transport pointer: the bring-up's own transport is used). A failed or refused read
+    /// changes nothing for the bring-up: no reading, and the tick tries again as before (a
+    /// refusal stops PMGR as it does from the tick).
+    pub(super) fn pmgr_first_read(
+        &mut self,
+        aperture: &mut Aperture<'_>,
+        transport: &mut pmu_fbq::Transport,
+        buffer: &mut [u8; gp100_replay::MAX_REQUEST],
+    ) {
+        if !self.holding || !self.pmgr.loaded() || !self.pmgr_options.reads() {
+            return;
+        }
+        if self.tripped() || self.watching() {
+            return;
+        }
+        if !transport.is_ready() || transport.has_failed() {
+            return;
+        }
+        let read = self.pmgr_read(aperture, transport, buffer);
+        self.pmgr_last_mw = read.ok().flatten();
+    }
+
+    /// The last reading (mW; `pmgr_power`, `pmgr_first_read`), with nothing sent; None while
+    /// PMGR is not loaded.
+    pub(crate) fn pmgr_reading(&self) -> Option<u32> {
+        self.pmgr_last_mw.filter(|_| self.pmgr.loaded())
+    }
+
     fn pmgr_read(
         &mut self,
         aperture: &mut Aperture<'_>,

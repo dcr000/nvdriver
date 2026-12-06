@@ -3196,6 +3196,9 @@ impl Rtos {
             note(pci, note::HOLD, self.rung);
             note(pci, note::HOLD, self.hold_limit_s);
             self.ctrl_start(aperture, transport, buffer)?;
+            // `gp100_pmgr`: the first board power reading now, not at the park loop's first
+            // once-a-second wake, which comes after the first client was let in.
+            self.pmgr_first_read(aperture, transport, buffer);
             return Ok(true);
         }
         if let Some(rung) = from {
