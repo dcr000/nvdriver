@@ -157,10 +157,14 @@ impl Rtos {
         bytes: &mut [u8],
     ) -> Result<u32, i32> {
         let mut summary = Summary::default();
+        // The status GET (class 0x28, the 1 Hz board power reading) reads only: it may go
+        // out at the slow pace. Every other PMGR request (SETs, LOAD, UNLOAD, THERM) is taken
+        // as one that can move a clock or a rail.
         let plain = Posting {
             queue: pmu_fbq::Queue::Low,
             short: false,
             expect: 0,
+            moves: request.stock != pg::STATUS.stock,
         };
         let scratch = usize::from(request.scratch);
         let status = self.query_on(aperture, transport, bytes, scratch, &mut summary, plain)?;

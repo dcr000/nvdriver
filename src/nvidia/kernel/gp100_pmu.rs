@@ -98,6 +98,7 @@ unsafe extern "C" {
     fn nv_rs_gp100_pmu_hub() -> u32;
     fn nv_rs_gp100_pmu_guard_test() -> u32;
     fn nv_rs_gp100_pmu_guard_test_rail() -> u32;
+    fn nv_rs_gp100_pmu_guard_idle_ms() -> u32;
     fn nv_rs_gp100_pmu_pwm_cap() -> u32;
     fn nv_rs_gp100_pmu_vid_floor() -> u32;
     fn nv_rs_copy_owned(destination: *mut c_void, source: *const c_void, bytes: usize);
@@ -316,6 +317,20 @@ pub(crate) mod note {
     /// Last guard note: the final state bits, then 0 (timer closed) or the close errno (timer,
     /// its lease and data leaked).
     pub const GUARD_END: u32 = 0x4c47_039f;
+    /// Guard pace (`gp100_pmu_guard_idle_ms`), when the guard is retired with the parameter
+    /// set, right after `GUARD_PASSES` (whose gap then counts fast passes only): passes that
+    /// followed a slow re-arm, the longest gap before such a pass in microseconds, the times
+    /// the pace went slow, the parameter (ms).
+    pub const GUARD_PACE: u32 = 0x4c47_0480;
+    /// The pace may go slow: the card arrived at the plan's idle point (rung 0) through a
+    /// verified idle move. The parameter (ms), then the guard's pass count.
+    pub const GUARD_SLOW: u32 = 0x4c47_0481;
+    /// The pace went back to 1 ms before a request: microseconds the hand-shake took, then the
+    /// passes completed meanwhile (at least 2).
+    pub const GUARD_FAST: u32 = 0x4c47_0482;
+    /// The hand-shake failed and the request was not sent: 1 timeout, 2 the guard latched, 3
+    /// the timer refused the re-arm (closing); then microseconds waited, then passes seen.
+    pub const GUARD_PACE_FAILED: u32 = 0x4c47_0483;
     /// At arm, with the PWM snapshot: the seven VID line registers (0xd610, 0xd614, 0xd618,
     /// 0xd628, 0xd62c, 0xd638, 0xd67c), then the GPIO-VID code (0xffffffff: a line not driven).
     pub const VID_SNAPSHOT: u32 = 0x4c47_03a0;
@@ -1605,6 +1620,12 @@ impl Rtos {
             self.guard_test_rail,
             // Stage 3 policy: a halted PMU is a full trip (both regulators restored).
             self.mode == 4,
+            // The slow pace at the idle point only exists with idle clocks under the plan.
+            if self.plan.is_some() && self.idle_after_ms > 0 {
+                unsafe { nv_rs_gp100_pmu_guard_idle_ms() }
+            } else {
+                0
+            },
         )?;
         self.guard = Some(started);
         Ok(())
@@ -1915,6 +1936,10 @@ impl Rtos {
             local = pmu_fbq::Transport::for_gp107();
             &mut local
         };
+        // The pace is fast this early (no idle arrival yet); proven anyway before the requests.
+        if let Err(error) = self.pace_fast() {
+            return Err(self.fail(11, error));
+        }
         let latch = self.latch();
         let mut io = FbqIo {
             aperture,
@@ -1926,6 +1951,9 @@ impl Rtos {
             clock: LinuxClock,
         };
         let result = Self::requests(&mut io, transport);
+        if let Some(guard) = self.guard.as_ref() {
+            guard.request_done();
+        }
         if self.mode == 2 || result.is_err() || io.tripped.is_some() {
             transport.shut_down();
         }
@@ -2256,15 +2284,65 @@ impl Rtos {
             queue: pmu_fbq::Queue::Low,
             short: false,
             expect: 0,
+            moves: true,
         };
         self.query_on(aperture, transport, request, scratch, summary, plain)
     }
 
     /// `query` on either queue, with the short-reply form for flag-2 requests
     /// (`Transport::execute_short_reply`); a status equal to `posting.expect` (an `NvStatus`
-    /// value) is not counted as a refusal.
-    #[inline(never)]
+    /// value) is not counted as a refusal. A request that can move a clock or a rail
+    /// (`posting.moves`) goes out only after the guard's pace is back at 1 ms (`pace_fast`);
+    /// otherwise it is not sent and fails as a failed guard check does (phase 14, -5).
     fn query_on(
+        &mut self,
+        aperture: &mut Aperture<'_>,
+        transport: &mut pmu_fbq::Transport,
+        request: &mut [u8],
+        scratch: usize,
+        summary: &mut Summary,
+        posting: Posting,
+    ) -> Result<u32, i32> {
+        if posting.moves {
+            if let Err(error) = self.pace_fast() {
+                return Err(self.fail(14, error));
+            }
+        }
+        let result = self.query_send(aperture, transport, request, scratch, summary, posting);
+        if posting.moves {
+            self.pace_done();
+        }
+        result
+    }
+
+    /// The guard's pace back at 1 ms with a whole pass at 1 ms completed since
+    /// (`Guard::fast_now`), before anything that can move a clock or a rail. Ok at once with
+    /// `gp100_pmu_guard_idle_ms` off or no guard running.
+    fn pace_fast(&mut self) -> Result<(), i32> {
+        self.guard.as_ref().map_or(Ok(()), Guard::fast_now)
+    }
+
+    /// The request `pace_fast` allowed has finished; the pace stays at 1 ms until the next
+    /// verified idle arrival (`pace_idle`).
+    fn pace_done(&mut self) {
+        if let Some(guard) = self.guard.as_ref() {
+            guard.request_done();
+        }
+    }
+
+    /// The plan held and the card arrived at its idle point (rung 0) through a verified idle
+    /// move (clocks arrived, rails read back): the guard may slow down (`Guard::idle_point`).
+    fn pace_idle(&mut self) {
+        if !self.holding || self.plan.is_none() || self.rung != 0 {
+            return;
+        }
+        if let Some(guard) = self.guard.as_ref() {
+            guard.idle_point();
+        }
+    }
+
+    #[inline(never)]
+    fn query_send(
         &mut self,
         aperture: &mut Aperture<'_>,
         transport: &mut pmu_fbq::Transport,
@@ -2523,6 +2601,7 @@ impl Rtos {
                 },
                 short: request.flags & 3 == 2,
                 expect: pmu_reply::firmware_status(request.expect).0,
+                moves: true,
             };
             let status = self.query_on(
                 aperture,
@@ -4251,6 +4330,17 @@ impl Rtos {
         for value in [to as u32, code, elapsed_ms(started_ns), self.rung] {
             note(self.pci, code_note, value);
         }
+        // A verified idle move down to rung 0 (clocks arrived, rails read back): the guard's
+        // pace may go slow (`gp100_pmu_guard_idle_ms`).
+        let idle_arrival = leg.leg == Leg::Limit
+            && leg.idle
+            && to == 0
+            && to < from
+            && matches!(end, LegEnd::Arrived)
+            && then == Then::Hold;
+        if idle_arrival {
+            self.pace_idle();
+        }
         if let (Then::Back, Some(point)) = (then, point) {
             // Sent: the card is taken as at `to` until the way back arrives.
             return self.leg_begin(aperture, plan, leg.back(), &point, started_ns, raw);
@@ -4711,6 +4801,10 @@ impl Rtos {
         if !self.holding {
             return;
         }
+        // The guard back at 1 ms before the walk down and the divider (each request is gated
+        // again in `query_on`; the walk down goes on even if this fails: it only lowers).
+        let _ = self.pace_fast();
+        self.pace_done();
         // A limit move in its watch ends first (`settle_watch`).
         self.settle_watch(aperture);
         self.holding = false;
@@ -4863,6 +4957,10 @@ impl Rtos {
     /// Idempotent.
     #[inline(never)]
     pub(crate) fn stop(&mut self, guard: &mut LockedGpuRegisters) -> Result<(), i32> {
+        // The guard back at 1 ms first (best effort: teardown goes on either way, it only
+        // stops the PMU and puts the divider back).
+        let _ = self.pace_fast();
+        self.pace_done();
         // Teardown: a divider still at this driver's `HUB_P0` goes back first (a plain host
         // write, whatever the PMU or the transport are doing).
         self.hub_restore(guard, hub_at::TEARDOWN);
@@ -4992,6 +5090,9 @@ struct Posting {
     queue: pmu_fbq::Queue,
     short: bool,
     expect: u32,
+    /// The request can move a clock or a rail (every request unless it is known to be a pure
+    /// status read): the guard's pace goes back to 1 ms first (`Rtos::pace_fast`).
+    moves: bool,
 }
 
 /// HPQ head/tail, LPQ head/tail, MSGQ head/tail (Nouveau gm200/gp102 PMU `cmdq {0x4a0, 0x4b0,

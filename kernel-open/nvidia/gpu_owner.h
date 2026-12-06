@@ -104,6 +104,7 @@ unsigned int nv_rs_gp100_pmu_ctrl(void);
 unsigned int nv_rs_gp100_pmu_hub(void);
 unsigned int nv_rs_gp100_pmu_guard_test(void);
 unsigned int nv_rs_gp100_pmu_guard_test_rail(void);
+unsigned int nv_rs_gp100_pmu_guard_idle_ms(void);
 unsigned int nv_rs_gp100_pmu_pwm_cap(void);
 unsigned int nv_rs_gp100_pmu_vid_floor(void);
 void nv_rs_runtime_set_clock_available(struct nv_rs_pci *pci, bool available);

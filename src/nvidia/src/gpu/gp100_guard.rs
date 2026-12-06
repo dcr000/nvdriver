@@ -583,6 +583,50 @@ pub mod state {
     pub const LATCHED: u32 = TRIPPED | HALTED | LOST;
 }
 
+/// The guard's pace (`gp100_pmu_guard_idle_ms`): the always-on guard's period between passes.
+/// The fast period (`FAST_NS`, 1 ms) is the default and the only period whenever anything may
+/// move a clock or a rail; the slow period is allowed only while the card sits verified at the
+/// plan's idle point with nothing in flight.
+pub mod pace {
+    /// The fast period (the guard's `PERIOD_NS`).
+    pub const FAST_NS: u64 = 1_000_000;
+    /// `gp100_pmu_guard_idle_ms` accepted range (ms); anything else is off (0).
+    pub const MIN_MS: u32 = 2;
+    pub const MAX_MS: u32 = 100;
+
+    /// The parameter as a slow period in ns; `None` when 0 (off) or outside `MIN_MS..=MAX_MS`.
+    pub fn slow_ns(parameter_ms: u32) -> Option<u64> {
+        (MIN_MS..=MAX_MS)
+            .contains(&parameter_ms)
+            .then(|| u64::from(parameter_ms) * 1_000_000)
+    }
+
+    /// True when the parameter is set but outside the accepted range (one kernel line).
+    pub fn rejected(parameter_ms: u32) -> bool {
+        parameter_ms != 0 && slow_ns(parameter_ms).is_none()
+    }
+
+    /// The period of the next pass (ns). The slow period only when the parameter is valid, the
+    /// card is at the plan's idle point with the idle move's read-backs verified (`at_idle`),
+    /// no host request that can move a clock or a rail is in flight or about to be sent
+    /// (`request_pending`), no state bit is set (any bit, not only the latched ones: an unknown
+    /// bit is treated as unclean) and no trip test is pending (`test_pending`). Otherwise
+    /// `FAST_NS`.
+    pub fn period_ns(
+        parameter_ms: u32,
+        at_idle: bool,
+        request_pending: bool,
+        bits: u32,
+        test_pending: bool,
+    ) -> u64 {
+        let clean = bits == 0;
+        match slow_ns(parameter_ms) {
+            Some(slow) if at_idle && !request_pending && clean && !test_pending => slow,
+            _ => FAST_NS,
+        }
+    }
+}
+
 /// PMU CPUCTL halted bit (Nouveau nvkm_falcon_v1_wait_for_halt tests 0x100 bit 4).
 pub const CPUCTL_HALTED: u32 = 0x10;
 
@@ -1033,5 +1077,77 @@ mod tests {
         }
         assert!(!window.push(extra, None));
         assert_eq!(Window::default().check(&[1, 2, 3]), None);
+    }
+
+    #[test]
+    fn pace_parameter_zero_is_always_fast() {
+        for at_idle in [false, true] {
+            for pending in [false, true] {
+                for bits in [0, state::TRIPPED, state::HALTED, state::LOST, 8] {
+                    for test in [false, true] {
+                        assert_eq!(
+                            pace::period_ns(0, at_idle, pending, bits, test),
+                            pace::FAST_NS
+                        );
+                    }
+                }
+            }
+        }
+        assert_eq!(pace::FAST_NS, 1_000_000);
+    }
+
+    #[test]
+    fn pace_slow_only_when_everything_holds() {
+        assert_eq!(pace::period_ns(10, true, false, 0, false), 10_000_000);
+        assert_eq!(pace::period_ns(2, true, false, 0, false), 2_000_000);
+        assert_eq!(pace::period_ns(100, true, false, 0, false), 100_000_000);
+    }
+
+    #[test]
+    fn pace_each_input_forces_fast() {
+        let fast = pace::FAST_NS;
+        assert_eq!(
+            pace::period_ns(10, false, false, 0, false),
+            fast,
+            "not at idle"
+        );
+        assert_eq!(
+            pace::period_ns(10, true, true, 0, false),
+            fast,
+            "request pending"
+        );
+        assert_eq!(
+            pace::period_ns(10, true, false, state::TRIPPED, false),
+            fast
+        );
+        assert_eq!(pace::period_ns(10, true, false, state::HALTED, false), fast);
+        assert_eq!(pace::period_ns(10, true, false, state::LOST, false), fast);
+        assert_eq!(
+            pace::period_ns(10, true, false, state::LATCHED, false),
+            fast
+        );
+        assert_eq!(
+            pace::period_ns(10, true, false, 8, false),
+            fast,
+            "unknown bit"
+        );
+        assert_eq!(
+            pace::period_ns(10, true, false, 0, true),
+            fast,
+            "trip test pending"
+        );
+    }
+
+    #[test]
+    fn pace_parameter_outside_range_is_off() {
+        for ms in [1, 101, 1000, u32::MAX] {
+            assert_eq!(pace::slow_ns(ms), None);
+            assert!(pace::rejected(ms));
+            assert_eq!(pace::period_ns(ms, true, false, 0, false), pace::FAST_NS);
+        }
+        assert!(!pace::rejected(0));
+        assert!(!pace::rejected(2));
+        assert!(!pace::rejected(100));
+        assert_eq!(pace::slow_ns(0), None);
     }
 }

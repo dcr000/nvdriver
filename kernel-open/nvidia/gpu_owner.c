@@ -204,6 +204,18 @@ static unsigned int gp100_pmu_guard_test_rail;
 module_param(gp100_pmu_guard_test_rail, uint, 0400);
 MODULE_PARM_DESC(gp100_pmu_guard_test_rail, "With gp100_pmu_guard_test, which regulator's window the trip test tightens: 0 = the PWM duty cap one below the duty, 1 = the GPIO-VID code floor one above the code; both regulators are restored either way (default: 0)");
 unsigned int nv_rs_gp100_pmu_guard_test_rail(void) { return gp100_pmu_guard_test_rail; }
+static unsigned int gp100_pmu_guard_idle_ms;
+module_param(gp100_pmu_guard_idle_ms, uint, 0400);
+MODULE_PARM_DESC(gp100_pmu_guard_idle_ms, "With gp100_pmu_idle_s only, the voltage guard's period (ms) while the card sits at the plan's idle point after a verified idle move, with no request that can move a clock or a rail in flight, the guard clean and no trip test pending; the guard goes back to 1 ms and completes a pass at 1 ms before any such request is sent (or the request is not sent); 0 = off, the guard always runs every 1 ms; 2 to 100, anything else is off (default: 0)");
+unsigned int nv_rs_gp100_pmu_guard_idle_ms(void)
+{
+    if (gp100_pmu_guard_idle_ms != 0 && (gp100_pmu_guard_idle_ms < 2 || gp100_pmu_guard_idle_ms > 100)) {
+        pr_warn_once("nvidia_rs: gp100_pmu_guard_idle_ms=%u is outside 2..100; it is off, the guard runs every 1 ms\n",
+                     gp100_pmu_guard_idle_ms);
+        return 0;
+    }
+    return gp100_pmu_guard_idle_ms;
+}
 static unsigned int gp100_pmu_pwm_cap;
 module_param(gp100_pmu_pwm_cap, uint, 0400);
 MODULE_PARM_DESC(gp100_pmu_pwm_cap, "With gp100_pmu_rtos only, the highest PWM duty (0x2034c) the guard allows: 0 = the per-card table (62 on 0a, 68 on 09); never above 112 (1.0 V) whatever the value (default: 0)");

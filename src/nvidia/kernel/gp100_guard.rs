@@ -33,7 +33,7 @@ use core::{
 
 use nv_rs_abi::NvStatus;
 use nv_rs_core::gpu::{
-    gp100_guard::{self, state, Breach, Restored, Window, CPUCTL_HALTED, MAX_WATCHED},
+    gp100_guard::{self, pace, state, Breach, Restored, Window, CPUCTL_HALTED, MAX_WATCHED},
     gp100_halt,
     registers::RegisterIo,
 };
@@ -58,6 +58,11 @@ unsafe extern "C" {
 
 /// Requested time between two passes (the timer is re-armed at the end of each pass).
 pub(crate) const PERIOD_NS: u64 = 1_000_000;
+/// The hand-shake's bound (`Guard::fast_now`): the pace back at `PERIOD_NS` with two passes
+/// completed after the switch, or the request is not sent.
+const PACE_WAIT_NS: u64 = 5_000_000;
+/// The hand-shake re-arms the timer for an immediate pass at most this often.
+const PACE_KICK_NS: u64 = 200_000;
 /// Trip code of a halt handled as a full trip (`restore_on_halt`).
 const CODE_HALTED: u32 = 0x20;
 
@@ -65,8 +70,16 @@ const CODE_HALTED: u32 = 0x20;
 /// `close` has joined it.
 struct Record {
     passes: u32,
+    /// The longest gap before a pass that followed a fast re-arm (`PERIOD_NS`).
     max_gap_ns: u64,
     last_ns: u64,
+    /// The period of the last re-arm (0 before the first: the start was at `PERIOD_NS`).
+    last_period_ns: u64,
+    /// Passes that followed a slow re-arm, and the longest gap before one.
+    slow_passes: u32,
+    slow_max_gap_ns: u64,
+    /// Times a re-arm went from the fast to the slow period.
+    slow_entries: u32,
     breach_index: u32,
     breach_code: u32,
     breach_pass: u32,
@@ -104,6 +117,14 @@ struct Data {
     test_at_ns: u64,
     restore_on_halt: bool,
     started_ns: u64,
+    /// `gp100_pmu_guard_idle_ms` (0: off, the pace is always `PERIOD_NS`).
+    idle_ms: u32,
+    /// Process context: the card is at the plan's idle point through a verified idle move.
+    at_idle: AtomicBool,
+    /// Process context: a request that can move a clock or a rail is about to go or in flight.
+    request: AtomicBool,
+    /// Passes that completed every check and re-armed the timer (the hand-shake's evidence).
+    done: AtomicU32,
     /// Set (Release) once the halt dump is complete; the dump is never written again.
     dumped: AtomicBool,
     record: UnsafeCell<Record>,
@@ -163,7 +184,13 @@ unsafe impl nano_timer::Callback for Shared {
         let pci = data.pci;
         let now = now_ns();
         record.passes = record.passes.wrapping_add(1);
-        record.max_gap_ns = record.max_gap_ns.max(now.wrapping_sub(record.last_ns));
+        let gap = now.wrapping_sub(record.last_ns);
+        if record.last_period_ns > PERIOD_NS {
+            record.slow_passes = record.slow_passes.wrapping_add(1);
+            record.slow_max_gap_ns = record.slow_max_gap_ns.max(gap);
+        } else {
+            record.max_gap_ns = record.max_gap_ns.max(gap);
+        }
         record.last_ns = now;
         let test = data.test_at_ns != 0 && now >= data.test_at_ns;
         let window = if test { &data.test_window } else { &data.window };
@@ -200,10 +227,25 @@ unsafe impl nano_timer::Callback for Shared {
                 return trip(data, record, breach, false, &values, now);
             }
         }
+        // The next period: `PERIOD_NS` unless every condition of the slow pace holds now
+        // (`pace::period_ns`; parameter 0 always gives `PERIOD_NS`).
+        let period = pace::period_ns(
+            data.idle_ms,
+            data.at_idle.load(Ordering::SeqCst),
+            data.request.load(Ordering::SeqCst),
+            data.state.load(Ordering::SeqCst),
+            data.test_at_ns != 0,
+        );
+        if period > PERIOD_NS && record.last_period_ns <= PERIOD_NS {
+            record.slow_entries = record.slow_entries.wrapping_add(1);
+        }
+        record.last_period_ns = period;
         let timer = data.timer.load(Ordering::Acquire);
         if !timer.is_null() {
+            // Every check of this pass is done: the evidence for `Guard::fast_now`.
+            data.done.fetch_add(1, Ordering::SeqCst);
             // Refused (non-zero) once cancel or close began: the passes end.
-            let _ = unsafe { nv_rs_nano_start(timer, PERIOD_NS) };
+            let _ = unsafe { nv_rs_nano_start(timer, period) };
         }
     }
 }
@@ -292,6 +334,7 @@ impl Guard {
         test_ms: u32,
         test_rail: u32,
         restore_on_halt: bool,
+        idle_ms: u32,
     ) -> Result<Self, i32> {
         let raw = unsafe { nv_rs_rom_buffer_alloc(core::mem::size_of::<Data>()) };
         let data = NonNull::new(raw.cast::<Data>()).ok_or(-12)?;
@@ -319,6 +362,7 @@ impl Guard {
             }
             (&raw mut (*d).restore_on_halt).write(restore_on_halt);
             (&raw mut (*d).started_ns).write(started);
+            (&raw mut (*d).idle_ms).write(idle_ms);
             (*(*d).record.get()).last_ns = started;
         }
         let mut timer = match unsafe { NanoTimer::create(lease, Shared(data)) } {
@@ -349,6 +393,84 @@ impl Guard {
 
     pub(crate) fn latch(&self) -> Latch {
         Latch(Some(self.data))
+    }
+
+    /// The card arrived at the plan's idle point through a verified idle move: the pace may go
+    /// slow (`pace::period_ns` decides in every pass). Notes `GUARD_SLOW` on the change. No-op
+    /// with the parameter off. Process context.
+    pub(crate) fn idle_point(&self) {
+        let data = unsafe { self.data.as_ref() };
+        if data.idle_ms == 0 {
+            return;
+        }
+        data.request.store(false, Ordering::SeqCst);
+        if !data.at_idle.swap(true, Ordering::SeqCst) {
+            let done = data.done.load(Ordering::SeqCst);
+            unsafe { nv_rs_bringup_note(data.pci, note::GUARD_SLOW, data.idle_ms) };
+            unsafe { nv_rs_bringup_note(data.pci, note::GUARD_SLOW, done) };
+        }
+    }
+
+    /// The request that `fast_now` allowed has finished (sent or not). The pace stays fast
+    /// until the next `idle_point`. Process context.
+    pub(crate) fn request_done(&self) {
+        let data = unsafe { self.data.as_ref() };
+        data.request.store(false, Ordering::SeqCst);
+    }
+
+    /// The hand-shake before a request that can move a clock or a rail: the pace back to
+    /// `PERIOD_NS` (`request` set, `at_idle` cleared), the timer re-armed for an immediate pass,
+    /// then a bounded wait (`PACE_WAIT_NS`) until two passes completed after the switch, so at
+    /// least one whole pass began after it, saw the request and re-armed at `PERIOD_NS`. The
+    /// re-arm is repeated (`PACE_KICK_NS`): a pass running during the switch may have re-armed
+    /// at the slow period after the first one. Err (the request must not be sent) on a
+    /// timeout, a latched guard or a refused re-arm. With the parameter off: Ok at once,
+    /// nothing changes. Process context (busy wait, no sleep).
+    pub(crate) fn fast_now(&self) -> Result<(), i32> {
+        let data = unsafe { self.data.as_ref() };
+        if data.idle_ms == 0 {
+            return Ok(());
+        }
+        data.request.store(true, Ordering::SeqCst);
+        let was_idle = data.at_idle.swap(false, Ordering::SeqCst);
+        let start = data.done.load(Ordering::SeqCst);
+        let begun = now_ns();
+        let timer = data.timer.load(Ordering::Acquire);
+        let mut kicked: Option<u64> = None;
+        let failure = loop {
+            let seen = data.done.load(Ordering::SeqCst).wrapping_sub(start);
+            if data.state.load(Ordering::SeqCst) & state::LATCHED != 0 {
+                break (2, seen);
+            }
+            if seen >= 2 {
+                if was_idle {
+                    let us = (now_ns().wrapping_sub(begun) / 1000) as u32;
+                    unsafe { nv_rs_bringup_note(data.pci, note::GUARD_FAST, us) };
+                    unsafe { nv_rs_bringup_note(data.pci, note::GUARD_FAST, seen) };
+                }
+                return Ok(());
+            }
+            let now = now_ns();
+            if now.wrapping_sub(begun) >= PACE_WAIT_NS {
+                break (1, seen);
+            }
+            if kicked.is_none_or(|at| now.wrapping_sub(at) >= PACE_KICK_NS) {
+                // `nv_rs_nano_start` takes the timer's state lock with interrupts off and
+                // restarts the armed hrtimer (hrtimer_start removes and re-queues it); refused
+                // once cancel or close began.
+                if timer.is_null() || unsafe { nv_rs_nano_start(timer, 0) } != 0 {
+                    break (3, seen);
+                }
+                kicked = Some(now);
+            }
+            core::hint::spin_loop();
+        };
+        let (code, seen) = failure;
+        let us = (now_ns().wrapping_sub(begun) / 1000) as u32;
+        unsafe { nv_rs_bringup_note(data.pci, note::GUARD_PACE_FAILED, code) };
+        unsafe { nv_rs_bringup_note(data.pci, note::GUARD_PACE_FAILED, us) };
+        unsafe { nv_rs_bringup_note(data.pci, note::GUARD_PACE_FAILED, seen) };
+        Err(-5)
     }
 
     /// Stops the passes (cancel joins a running callback), notes what the guard saw, frees it.
@@ -413,6 +535,12 @@ fn note_end(data: &Data) {
         note::GUARD_PASSES,
         (record.last_ns.wrapping_sub(data.started_ns) / 1_000_000) as u32,
     );
+    if data.idle_ms != 0 {
+        emit(note::GUARD_PACE, record.slow_passes);
+        emit(note::GUARD_PACE, us(record.slow_max_gap_ns));
+        emit(note::GUARD_PACE, record.slow_entries);
+        emit(note::GUARD_PACE, data.idle_ms);
+    }
     if bits & state::TRIPPED != 0 {
         emit(
             note::GUARD_TRIP,
