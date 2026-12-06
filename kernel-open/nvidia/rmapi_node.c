@@ -747,7 +747,7 @@ static unsigned long nv_rs_rmapi_gpu_cache_flush_skips;
 module_param_named(gpu_cache_flushes, nv_rs_rmapi_gpu_cache_flushes, ulong, 0444);
 MODULE_PARM_DESC(gpu_cache_flushes, "Count of completed GPU L2 cache flush/evict requests (every requested register polled clear on at least one GPU, none failed)");
 module_param_named(gpu_cache_flush_skips, nv_rs_rmapi_gpu_cache_flush_skips, ulong, 0444);
-MODULE_PARM_DESC(gpu_cache_flush_skips, "Count of GPU L2 cache flush/evict requests that touched no register (empty mask, or no matching live GPU)");
+MODULE_PARM_DESC(gpu_cache_flush_skips, "Count of GPU L2 cache flush/evict requests that touched no register (empty mask, or broadcast with no live GPUs)");
 module_param_named(gpu_cache_flush_errors, nv_rs_rmapi_gpu_cache_flush_errors, ulong, 0444);
 MODULE_PARM_DESC(gpu_cache_flush_errors, "Count of failed or timed-out GPU L2 cache flush/evict requests");
 static atomic64_t nv_rs_rmapi_kvalloc_live = ATOMIC64_INIT(0);
@@ -3844,6 +3844,7 @@ static int nv_rs_rmapi_flush_one_gpu(struct nv_rs_rmapi_gpu_node *node, u32 op_m
 int nv_rs_rmapi_os_flush_gpu_cache(u32 gpu_id, u32 op_mask)
 {
     int i, first_err = 0;
+    bool matched = false;
     bool completed = false;
 
     if (!(op_mask & 0x1fu)) {
@@ -3858,6 +3859,7 @@ int nv_rs_rmapi_os_flush_gpu_cache(u32 gpu_id, u32 op_mask)
             continue;
         if (gpu_id != 0 && node->gpu_id != gpu_id)
             continue;
+        matched = true;
         err = nv_rs_rmapi_flush_one_gpu(node, op_mask);
         if (err > 0)
             completed = true;
@@ -3865,6 +3867,15 @@ int nv_rs_rmapi_os_flush_gpu_cache(u32 gpu_id, u32 op_mask)
             first_err = err;
         if (gpu_id != 0)
             break;
+    }
+    if (!first_err && gpu_id != 0 && !matched) {
+        /* Fail closed: a targeted flush for a GPU with no live node cannot verify that
+         * its L2 was evicted or powered down (removal clears `live` before runtime stop
+         * completes and unbind does not reset the GPU). Returning -ENODEV causes release
+         * paths to retain GPU-cacheable pages instead of freeing them. */
+        pr_err_ratelimited("nvidia_rs: GPU 0x%x L2 flush requested with no live node\n",
+                           gpu_id);
+        first_err = -ENODEV;
     }
     if (first_err) {
         /* One failed request counts once, however many GPUs it failed on. */

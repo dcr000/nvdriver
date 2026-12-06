@@ -258,6 +258,7 @@ impl OsMemory for KernelOs {
         unsafe { nv_rs_rmapi_os_retain_unevicted_pages(pages) }
     }
     /// Executes the requested BAR0 `NV_UFLUSH_*` operations (`op_mask`) with bounded polling.
+    /// A targeted flush (`gpu != 0`) with no live GPU node fails closed with `GPU_IS_LOST`.
     fn flush_gpu_cache_op(&mut self, gpu: u32, op_mask: u32) -> NvStatus {
         // SAFETY: node mutex held by caller; C helper validates live GPU slot and BAR0 lease.
         match unsafe { nv_rs_rmapi_os_flush_gpu_cache(gpu, op_mask) } {

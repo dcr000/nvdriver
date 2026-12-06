@@ -9314,6 +9314,31 @@ fn fb_flush_gpu_cache_control_and_cacheable_sysmem_teardown_flush() {
     assert_eq!(os.flushes, std::vec![(0xb300, l2_flush::OP_EVICT_SYSMEM)]);
     assert!(os.freed.is_empty());
     assert_eq!(os.retained, std::vec![(0xb300, 0x999, 2)]);
+
+    // When a targeted GPU is no longer live (os maps -ENODEV -> GPU_IS_LOST), release fails
+    // closed and retains GPU-cacheable pages while non-cacheable System pages are still freed.
+    os.flushes.clear();
+    os.freed.clear();
+    os.retained.clear();
+    os.op_status = status::GPU_IS_LOST;
+    memory::release(&obj, &mut os);
+    assert_eq!(os.flushes, std::vec![(0xb300, l2_flush::OP_EVICT_SYSMEM)]);
+    assert!(os.freed.is_empty());
+    assert_eq!(os.retained, std::vec![(0xb300, 0x999, 2)]);
+
+    let non_cacheable = memory::Object {
+        backing: memory::Backing::System {
+            pages: 0xaaa,
+            contiguous: false,
+            cache: 0,
+            gpu_cacheable: false,
+            kernel_mapped: false,
+        },
+        ..obj
+    };
+    memory::release(&non_cacheable, &mut os);
+    assert_eq!(os.freed, std::vec![0xaaa]);
+    assert_eq!(os.retained, std::vec![(0xb300, 0x999, 2)]);
 }
 
 #[test]

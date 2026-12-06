@@ -3592,7 +3592,8 @@ pub fn release(object: &Object, os: &mut dyn OsMemory) {
                 os.kernel_unmap(object.gpu, pages);
             }
             if gpu_cacheable && os.flush_gpu_cache(object.gpu) != status::OK {
-                // GPU L2 may still hold dirty lines for these pages: retain (leak) the backing
+                // Fail closed: GPU L2 eviction did not complete (including when the GPU is no
+                // longer live and its L2 cannot be verified gone), so retain (leak) the backing
                 // pages rather than returning them to the allocator.
                 os.retain_unevicted_pages(object.gpu, pages, object.size / PAGE_4K);
                 return;
