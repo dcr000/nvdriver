@@ -2305,6 +2305,14 @@ impl Gp100Hold<'_, '_> {
         power
     }
 
+    /// The thermal ceiling's reading (`Rtos::thermal_tick`), once a second; reads the sensor
+    /// only, without the node lock.
+    pub(crate) fn thermal(&mut self) {
+        if self.holding() {
+            self.rtos.thermal_tick();
+        }
+    }
+
     /// The board power reading the bring-up took when the plan started to hold
     /// (`Rtos::pmgr_first_read`), for the first telemetry sample; nothing is sent. None when
     /// not holding or there is no reading.

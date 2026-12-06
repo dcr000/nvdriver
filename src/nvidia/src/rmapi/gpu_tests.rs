@@ -9312,20 +9312,33 @@ fn gp100_thermal_has_no_policy_and_no_memory_channel_gv100_unchanged() {
 }
 
 #[test]
-fn gp100_thermal_event_thresholds_are_na_gv100_keeps_its_own() {
+fn gp100_thermal_event_thresholds_are_nvidias_gv100_keeps_its_own() {
     let mut p100 = Gp100Subdevice::new();
     let mut v100 = Gp100Subdevice::with_chip(0x1400_00a1, 0x1db5_10de);
     for event in [0x0du8, 0x16] {
+        // NVIDIA's driver on both P100s: GPU Slowdown Temp 82 C, GPU Shutdown Temp 85 C.
         let mut params = std::vec![0u8; 24];
         params[0] = event;
+        assert_eq!(p100.control(0x2080_8546, &mut params), status::OK.0);
         assert_eq!(
-            p100.control(0x2080_8546, &mut params),
-            status::NOT_SUPPORTED.0
+            word(&params, 4),
+            if event == 0x0d { 82 << 8 } else { 85 << 8 }
         );
+        assert_eq!(params[0x14], 0x7);
         let mut params = std::vec![0u8; 24];
         params[0] = event;
         assert_eq!(v100.control(0x2080_8546, &mut params), status::OK.0);
         assert_eq!(word(&params, 4) >> 8, if event == 0x0d { 87 } else { 90 });
+    }
+    // Every other event stays N/A on the P100 (GV100 answers 0x0a and 0x0c).
+    for event in [0x0au8, 0x0c, 0x12, 0x13, 0x08] {
+        let mut params = std::vec![0u8; 24];
+        params[0] = event;
+        assert_eq!(
+            p100.control(0x2080_8546, &mut params),
+            status::NOT_SUPPORTED.0,
+            "{event:#x}"
+        );
     }
 }
 

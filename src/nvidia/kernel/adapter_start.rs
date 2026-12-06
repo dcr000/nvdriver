@@ -2323,6 +2323,11 @@ fn park_legacy_runtime(
                     // GP100 board power (`gp100_pwr_sensor`): the I2C reads run here, before the
                     // node mutex is tried and with no lock held.
                     let power_mw = power.as_deref_mut().and_then(|power| power.tick());
+                    // The thermal ceiling (`gp100_thermal`): a sensor read with no lock, every
+                    // second even while an ioctl stream holds the node mutex.
+                    if let Some(hold) = hold.as_deref_mut() {
+                        hold.thermal();
+                    }
                     if nv_rs_rmapi_node_trylock() != 0 {
                         // Or from NVIDIA's firmware (`gp100_pmgr`): one status GET while the plan
                         // holds, under the node mutex (it also guards the PRAMIN window).

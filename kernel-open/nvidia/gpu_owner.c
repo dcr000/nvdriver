@@ -183,6 +183,11 @@ module_param(gp100_util, uint, 0400);
 MODULE_PARM_DESC(gp100_util, "Tesla P100 with the card's built-in clock plan only, and not with the perfmon INIT (gp100_pmu_step bit 256): 1 = utilization.gpu from the PMU's hardware idle counters, read by the host once a second (GR and copy engine busy counts over NVIDIA's reference counter), after the 15 counter writes NVIDIA's driver makes at every start; also answers nvidia-smi's GPUMON utilization samples. utilization.memory is unchanged. 0 = as before (default: 0)");
 unsigned int nv_rs_gp100_util(void) { return gp100_util; }
 
+static unsigned int gp100_thermal_c;
+module_param(gp100_thermal_c, uint, 0400);
+MODULE_PARM_DESC(gp100_thermal_c, "Tesla P100 with the card's built-in clock plan held: the host's thermal ceiling is always on: 3 one-second readings in a row of the GPU temperature (the sensor nvidia-smi shows) at or above the threshold move the card to the lowest clock limit point (the highest point at or below 797 MHz: 784 MHz on the card at 0a, 759 MHz at 09; idle may still drop it lower) through the application clock limit's checked move, released after 30 s with every reading 5 C or more under the threshold. The threshold is NVIDIA's GPU Slowdown Temp for the P100, 82 C; this parameter can only lower it, for a test: 50..82 = that value in C, anything else = 82 (default: 0, i.e. 82)");
+unsigned int nv_rs_gp100_thermal_c(void) { return gp100_thermal_c; }
+
 static unsigned int gp100_pmu_margin;
 module_param(gp100_pmu_margin, uint, 0400);
 MODULE_PARM_DESC(gp100_pmu_margin, "With gp100_pmu_step=15 only, steps of 6.25 mV added to both voltage targets of every rung (0..3, default 0; more is refused). The guard window (gp100_pmu_pwm_cap, gp100_pmu_vid_floor) still bounds every target.");
@@ -1906,7 +1911,7 @@ void nv_rs_gp100_limit_log(struct nv_rs_pci *pci, u32 event, u32 a, u32 b, u32 c
                  a, b);
         break;
     case 2:
-        dev_warn(device, "GP100 clock plan: after %u MHz failed, clock moves now go to at most %u MHz until the application clock limit is set to a different value (nvidia-smi -ac with another clock, or -rac; the same value sent again, idle and wake keep it) or the module is reloaded; holding %u MHz, the next tick moves to the highest point at or below that the limit and idle allow\n",
+        dev_warn(device, "GP100 clock plan: after %u MHz failed, clock moves now go to at most %u MHz for 10 minutes, or until the application clock limit is set to a different value (nvidia-smi -ac with another clock, or -rac; the same value sent again, idle and wake keep it) or the module is reloaded; holding %u MHz, the next tick moves to the highest point at or below that the limit and idle allow\n",
                  a, c, b);
         break;
     case 3:
@@ -1914,7 +1919,7 @@ void nv_rs_gp100_limit_log(struct nv_rs_pci *pci, u32 event, u32 a, u32 b, u32 c
                  c, a, b);
         break;
     case 4:
-        dev_warn(device, "GP100 clock plan: the move down to %u MHz did not settle; the card went back to %u MHz (its voltage had not been lowered yet) and holds it; that point is not tried again until the application clock limit is set to a different value (nvidia-smi -ac with another clock, or -rac; the same value sent again, idle and wake keep it)\n",
+        dev_warn(device, "GP100 clock plan: the move down to %u MHz did not settle; the card went back to %u MHz (its voltage had not been lowered yet) and holds it; that point is not tried again for 10 minutes, or until the application clock limit is set to a different value (nvidia-smi -ac with another clock, or -rac; the same value sent again, idle and wake keep it)\n",
                  a, b);
         break;
     case 5:
@@ -1932,6 +1937,14 @@ void nv_rs_gp100_limit_log(struct nv_rs_pci *pci, u32 event, u32 a, u32 b, u32 c
     case 8:
         dev_warn(device, "GP100 clock plan: this card is not one the plan was made for: its rail limit evaluation is missing or unlike the ladder card's (code %#x, %u uV); no voltage or clock request was sent, the card keeps its boot clocks and boot voltage\n",
                  a, b);
+        break;
+    case 9:
+        dev_warn(device, "GP100 clock plan: GPU temperature %u C, at or above the thermal threshold %u C for 3 readings in a row; clock moves now go to at most %u MHz until it stays 5 C under the threshold for 30 s\n",
+                 a, b, c);
+        break;
+    case 10:
+        dev_warn(device, "GP100 clock plan: GPU temperature %u C, 5 C or more under the thermal threshold %u C for 30 s; the thermal ceiling is released (it held for %u s)\n",
+                 a, b, c);
         break;
     default:
         dev_warn(device, "GP100 clock plan: limit move event %u (%u, %u, %u MHz)\n", event, a, b, c);

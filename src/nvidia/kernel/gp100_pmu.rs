@@ -29,7 +29,8 @@
 //! `gp100_app_clock`) from the hold tick: one checked plan move to the rung the limit allows and
 //! back when it is lifted (`Rtos::follow_limit`).
 //!
-//! Child module of `gm200` (gm200_acr.rs). Notes 0x4c47_0360..0x4c47_03dd (`note`).
+//! Child module of `gm200` (gm200_acr.rs). Notes 0x4c47_0360..0x4c47_03de and
+//! 0x4c47_0450..0x4c47_045d (`note`).
 use core::ffi::c_void;
 
 use nv_rs_abi::NvStatus;
@@ -51,6 +52,7 @@ use nv_rs_core::gpu::{
     gp100_pmgr::Pmgr,
     gp100_power_cap,
     gp100_replay,
+    gp100_thermal,
     gp100_util,
     gp100_rtos::{self, Framing, Pwm, PWM},
     gp107_acr::AcrFirmware,
@@ -90,6 +92,8 @@ unsafe extern "C" {
     fn nv_rs_gp100_pmu_idle_s() -> u32;
     fn nv_rs_gp100_pwr_cap() -> u32;
     fn nv_rs_gp100_util() -> u32;
+    fn nv_rs_gp100_thermal_c() -> u32;
+    fn nv_rs_pci_read32(pci: *mut c_void, offset: u64, value: *mut u32) -> i32;
     fn nv_rs_gp100_cap_log(pci: *mut c_void, kind: u32, a: u32, b: u32, c: u32);
     fn nv_rs_gp100_pmu_margin() -> u32;
     fn nv_rs_gp100_pmu_perf() -> u32;
@@ -636,6 +640,16 @@ pub(crate) mod note {
     /// (kHz), the GPU temperature (°C as in `MOVE_MISSED`; u32::MAX: no reading), the change's
     /// number in the hold.
     pub const SAMPLE_EDGE: u32 = 0x4c47_045c;
+    /// The host's thermal ceiling (`gp100_thermal`, `Rtos::thermal_tick`, once a second from
+    /// the park loop while the plan holds), at every change, 5 values: the kind (1 engaged:
+    /// `TRIP_READINGS` = 3 readings in a row at or above the threshold; 2 released: every
+    /// reading `RELEASE_BELOW_C` = 5 C or more under it for `RELEASE_MS` = 30 s; 3 a reading
+    /// that is not a temperature, once per run of them, neither trips nor releases), the GPU
+    /// temperature (°C; u32::MAX for 3), the threshold (°C: 82, or `gp100_thermal_c` 50..82),
+    /// the rung held, the rung limit moves now go to at most (the floor rung for 1; u32::MAX:
+    /// no thermal ceiling). For 1 the move down follows at the next hold tick that gets the
+    /// node lock (`LIMIT_MOVE`, `LIMIT_DONE`), for 2 the move back up.
+    pub const THERMAL: u32 = 0x4c47_045d;
 }
 
 /// The halt dump as notes (`note::HALT_*`). Process context.
@@ -1250,6 +1264,9 @@ pub(crate) struct Rtos {
     /// ceiling the limit moves use (`follow_limit`).
     cap_on: bool,
     governor: gp100_power_cap::Governor,
+    /// The host's thermal ceiling (`gp100_thermal::Ceiling`, threshold from
+    /// `gp100_thermal_c`), fed once a second by `thermal_tick`, applied by `follow_limit`.
+    thermal: gp100_thermal::Ceiling,
     /// `gp100_util`: on (plan held, perfmon #15 not sent: its task would reset the counters),
     /// and the idle counter reader (`gp100_util::Reader`).
     util_on: bool,
@@ -1412,6 +1429,7 @@ impl RtosStorage {
             (&raw mut (*rtos).up_failures).write(gp100_app_clock::UpFailures::NONE);
             (&raw mut (*rtos).cap_on).write(plan.is_some() && nv_rs_gp100_pwr_cap() != 0);
             (&raw mut (*rtos).governor).write(gp100_power_cap::Governor::NEW);
+            (&raw mut (*rtos).thermal).write(gp100_thermal::Ceiling::new(nv_rs_gp100_thermal_c()));
             let perfmon = gp100_replay::steps(settings.step)
                 .is_none_or(|steps| steps.extra & gp100_replay::EXTRA_PERFMON != 0);
             (&raw mut (*rtos).util_on).write(plan.is_some() && !perfmon && nv_rs_gp100_util() != 0);
@@ -4182,6 +4200,48 @@ impl Rtos {
         }
     }
 
+    /// The thermal ceiling (`gp100_thermal::Ceiling`): one reading of the GPU temperature
+    /// sensor, once a second from the park loop while the plan holds. Read only, without the
+    /// node lock or the register lock (as `publish_temperature_only`), so a busy ioctl stream
+    /// cannot starve it; only the move it asks for waits for the next hold tick
+    /// (`follow_limit`). Every change is noted (`THERMAL`) with a kernel line.
+    #[inline(never)]
+    pub(crate) fn thermal_tick(&mut self) {
+        let Some(plan) = self.plan else {
+            return;
+        };
+        if !self.holding || self.rung == NO_RUNG {
+            return;
+        }
+        let mut raw = 0u32;
+        let read =
+            unsafe { nv_rs_pci_read32(self.pci, u64::from(gp100_thermal::SENSOR), &mut raw) };
+        let celsius = (read == 0)
+            .then_some(raw)
+            .and_then(nv_rs_core::gpu::hwmon_telemetry::sensor_celsius);
+        let decision = self.thermal.reading(celsius, now_ms());
+        let floor = gp100_app_clock::floor_rung(plan.rungs);
+        let threshold = self.thermal.threshold();
+        let (kind, shown, ceiling, line) = match decision {
+            gp100_thermal::Decision::None => return,
+            gp100_thermal::Decision::Engaged { celsius } => {
+                let mhz = plan.rungs.get(floor).map_or(0, |rung| rung.clocks[0] / 2000);
+                (1, celsius, floor as u32, Some((9, celsius, mhz)))
+            }
+            gp100_thermal::Decision::Released { celsius, ms, .. } => {
+                let seconds = (ms / 1000).min(u64::from(u32::MAX)) as u32;
+                (2, celsius, u32::MAX, Some((10, celsius, seconds)))
+            }
+            gp100_thermal::Decision::Lost => (3, u32::MAX, u32::MAX, None),
+        };
+        for value in [kind, shown, threshold, self.rung, ceiling] {
+            note(self.pci, note::THERMAL, value);
+        }
+        if let Some((event, a, c)) = line {
+            unsafe { nv_rs_gp100_limit_log(self.pci, event, a, threshold, c) };
+        }
+    }
+
     /// `gp100_util`: utilization.gpu from the PMU idle counters, once a second while the plan
     /// holds, under the register lock (`Gp100Hold::utilization`). The first call programs the
     /// counters with stock's 15 writes (`gp100_replay::PMU_IDLE`, PMU registers only) and sets
@@ -4297,8 +4357,10 @@ impl Rtos {
         // The lower of the application clock limit and, while idle, rung 0's clock.
         let idle = self.idle_watch.idle() && !stopped;
         let target = gp100_idle::target_limit(self.clock_limit, idle, plan.rungs[0].clocks[0]);
-        // The power cap governor's ceiling too (`gp100_pwr_cap`), never above the others.
+        // The power cap governor's ceiling too (`gp100_pwr_cap`), never above the others, and
+        // the thermal ceiling (`gp100_thermal`: the floor rung while hot).
         let lowered = self.governor.apply(self.up_failures.ceiling(ceiling));
+        let lowered = self.thermal.apply(lowered, gp100_app_clock::floor_rung(plan.rungs));
         // Not below the floor rung (`LIMIT_FLOOR_KHZ`), except for the idle drop.
         let to = gp100_app_clock::target_rung(plan.rungs, lowered, target, idle);
         if stopped && to > from {

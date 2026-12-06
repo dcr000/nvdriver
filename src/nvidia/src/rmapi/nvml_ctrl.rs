@@ -1305,6 +1305,30 @@ pub fn thermal_event_temp(params: &mut [u8]) -> NvStatus {
     status::OK
 }
 
+/// 0x20808546 on GP100 (Tesla P100): NVIDIA's own thresholds for these cards, as its 580
+/// driver answers `nvidia-smi -q` on both P100s (GPU Shutdown Temp 85 C, GPU Slowdown Temp
+/// 82 C; `gp100_thermal::SHUTDOWN_C`, `SLOWDOWN_C`). Only those two events; every other one
+/// (and GPU/Memory Max Operating Temp, the thermal policy) stays N/A, as NVIDIA's driver
+/// shows them. The answer's layout is the GV100 one above (24.8 °C at 0x04, the factors and
+/// flags as GV100 answers its own two events): the P100 answer was not recorded word by word.
+#[inline(never)]
+pub fn thermal_event_temp_gp100(params: &mut [u8]) -> NvStatus {
+    use crate::gpu::gp100_thermal::{SHUTDOWN_C, SLOWDOWN_C};
+    if params.len() < 24 {
+        return status::INVALID_PARAM_STRUCT;
+    }
+    let (celsius, factor_a, factor_b) = match params[0] {
+        0x0d => (SLOWDOWN_C, 0x80, 0x100),
+        0x16 => (SHUTDOWN_C, 0x1, 0x1),
+        _ => return status::NOT_SUPPORTED,
+    };
+    put(params, 0x04, celsius << 8);
+    put(params, 0x0c, factor_a);
+    put(params, 0x10, factor_b);
+    params[0x14] = 0x7;
+    status::OK
+}
+
 /// 0x2080852a `_nv058653rm` (`NV2080_CTRL_CMD_THERMAL_POLICY_GET_INFO`, 1784 bytes):
 /// GPU Max Operating Temp (83 C = 0x5300) and Memory Max Operating Temp (85 C = 0x5500).
 #[inline(never)]
