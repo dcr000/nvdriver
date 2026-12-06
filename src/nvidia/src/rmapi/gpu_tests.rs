@@ -10601,6 +10601,38 @@ fn fb_geometry_decodes_pascal_p40_and_1080ti_half_fbpa() {
 }
 
 #[test]
+fn fb_geometry_decodes_gp100_tesla_p100_as_hbm2() {
+    // Tesla P100 PCIe 16 GB (GP100, 0x130 impl 0): the registers 580.178.04 reads at start on
+    // both recorded cards. [2..4] are the full-chip fuse values (no FBP, FBIO or half-FBPA
+    // fused off); [8] and [10] are not read by NVIDIA's driver on GP100.
+    let p100_words: [u32; 11] = [
+        8,           // 0x22438: 8 FBPs
+        0x10,        // 0x2243c: 16 FBPAs
+        0,           // 0x21d38
+        0,           // 0x21c14
+        0,           // 0x21c00
+        0x10,        // 0x12006c: 16 LTCs
+        0x221b_0118, // 0x17e480
+        0x0002_0080, // 0x14058c: 2 slices/LTC, 128 KiB/slice
+        0,           // 0x17e58c
+        0xd0b,       // 0x9a0590: DDR_MODE 0xb (HBM1 in the table), HBM2 on every GP100
+        0xbadf_0000, // 0x10f590
+    ];
+    let p100 = FbGeometry::from_registers(0x1300_00a1, &p100_words).unwrap();
+    // FB_GET_INFO_V2 as 580.178.04 answers it on both cards.
+    assert_eq!(p100.bus_width, 0x1000);
+    assert_eq!(p100.ram_type, 0x0f);
+    assert_eq!(p100.fbp_count, 8);
+    assert_eq!(p100.fbp_mask, 0xff);
+    assert_eq!(p100.l2_cache_bytes, 0x40_0000);
+    assert_eq!(p100.ltc_count, 0x10);
+    assert_eq!(p100.lts_count, 0x20);
+    // The HBM2 case is GP100's alone: another Pascal chip with DDR_MODE 0xb stays HBM1.
+    let gp102 = FbGeometry::from_registers(0x1320_00a1, &p100_words).unwrap();
+    assert_eq!(gp102.ram_type, 0x0e);
+}
+
+#[test]
 fn fb_geometry_decodes_maxwell_gm107_m10_and_gm204() {
     // Tesla M10 (GM107, 0x117, 2 FBPs, 2 GDDR5 FBPAs = 128-bit, 2 LTCs * 4 slices * 256 KiB = 2 MiB L2).
     let m10_words: [u32; 11] = [

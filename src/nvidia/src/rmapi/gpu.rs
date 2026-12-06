@@ -2557,6 +2557,14 @@ impl FbGeometry {
         let ram_type =
             crate::gpu::gddr5x_timings::DramType::from_fbio_ddr_mode((fbio_bc & 0x0f) as u8)
                 .nv2080_ram_type();
+        // GP100 (arch 0x130, impl 0) is HBM2 on every board, but its FBIO broadcast reads
+        // DDR_MODE 0xb (0x9a0590 = 0xd0b on two Tesla P100 PCIe 16 GB), which the table above
+        // maps to HBM1; 580.178.04 answers NV2080_CTRL_FB_INFO_RAM_TYPE_HBM2 (0xf) there.
+        let ram_type = if arch == 0x130 && ((boot0 >> 20) & 0xf) == 0 {
+            0x0f
+        } else {
+            ram_type
+        };
         if ram_type == 0 {
             return None;
         }
