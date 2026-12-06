@@ -3414,6 +3414,23 @@ mod tests {
     }
 
     #[test]
+    fn gp100_live_mclk_reads_the_memory_clock_not_the_vco() {
+        // Word held by two Tesla P100-PCIE-16GB (10de:15f8): PLDIV=1, NDIV=53, MDIV=1.
+        // Plain `HbmCoeff::khz` gives the 1431 MHz VCO; the memory clock is half of it.
+        assert_eq!(HbmCoeff(0x0001_3501).khz(), 1_431_000);
+        assert_eq!(gp100_live_mclk_khz(0x0001_3501), Some(715_500));
+        // The MDIV=2 form of the same clock.
+        assert_eq!(gp100_live_mclk_khz(0x0001_3502), Some(715_500));
+        // One overclock step is 13.5 MHz: NDIV 62 is 837 MHz.
+        assert_eq!(gp100_live_mclk_khz(0x0001_3e01), Some(837_000));
+        // Unreadable words and out-of-range results are not published.
+        assert_eq!(gp100_live_mclk_khz(0), None);
+        assert_eq!(gp100_live_mclk_khz(u32::MAX), None);
+        assert_eq!(gp100_live_mclk_khz(0xbadf_1100), None);
+        assert_eq!(gp100_live_mclk_khz(0x0001_0a01), None);
+    }
+
+    #[test]
     fn gp100_accepts_independently_captured_mdiv1_coeff_0x00013501_and_rejects_mdiv3() {
         // Independently captured GP100 stock register value: PLDIV=1, NDIV=53 (0x35), MDIV=1.
         let mut mock = MockMultiGenHbm::new(0x1300_00a1, &PROFILE_GP100, GP100_STOCK_NDIV, 0);
