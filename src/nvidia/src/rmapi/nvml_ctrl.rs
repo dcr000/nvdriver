@@ -187,37 +187,6 @@ pub fn read_prom_bios_version(mut rd32: impl FnMut(u64) -> u32) -> Option<(u32, 
     None
 }
 
-/// The chip SKU in the VBIOS: the first three characters of the 12-byte string at BIT `i`
-/// (v2) + 0x30 (envytools `envy_bios_parse_bit_i`, field `unk30`). On a Tesla P100 the string
-/// reads `<chip SKU 3><SKU mod 1><project 4><project SKU 4>` (chip SKU, then the project that
-/// also names the InfoROM image, e.g. "H400"), the field order of
-/// `NV2080_CTRL_BIOS_GET_SKU_INFO_PARAMS`, and the chip SKU is what
-/// `NV2080_CTRL_CMD_GPU_GET_CHIP_DETAILS` puts between the device id and the revision. Returns
-/// the SKU NUL-terminated (`NV2080_MAX_CHIP_SKU_LENGTH` = 4), or None unless the three
-/// characters are ASCII alphanumerics.
-pub fn chip_sku_from_bit_i(info: &[u8]) -> Option<[u8; 4]> {
-    let sku = info.get(0x30..0x33)?;
-    if !sku.iter().all(u8::is_ascii_alphanumeric) {
-        return None;
-    }
-    Some([sku[0], sku[1], sku[2], 0])
-}
-
-/// Reads the chip SKU (`chip_sku_from_bit_i`) through the BAR0 PROM window (`0x300000`): BIT
-/// in the first 4 KiB, token `i` version 2 of at least 0x33 bytes.
-pub fn read_prom_chip_sku(mut rd32: impl FnMut(u64) -> u32) -> Option<[u8; 4]> {
-    let mut rd_u8 = |off: u32| prom_byte(&mut rd32, off);
-    let (data, size) = prom_bit_token(&mut rd_u8, b'i', 2)?;
-    if size < 0x33 || data == 0 {
-        return None;
-    }
-    let mut info = [0u8; 0x33];
-    for (j, byte) in info.iter_mut().enumerate().skip(0x30) {
-        *byte = rd_u8(data + j as u32)?;
-    }
-    chip_sku_from_bit_i(&info)
-}
-
 /// One byte of the VBIOS through the PROM window (BAR0 0x300000); `None` on a PRI error.
 fn prom_byte(rd32: &mut impl FnMut(u64) -> u32, off: u32) -> Option<u8> {
     const PROM_BASE: u64 = 0x30_0000;
@@ -346,27 +315,6 @@ pub fn read_prom_gp100_p0_max_khz(mut rd32: impl FnMut(u64) -> u32, domain: u32)
     None
 }
 
-/// 0x208001a4 `NV2080_CTRL_CMD_GPU_GET_CHIP_DETAILS` from known parts: PCI device id, the
-/// VBIOS chip SKU and the chip major/minor revision (`GPU_PART_NUMBER_FMT` "%04X-%s-%X%X").
-#[inline(never)]
-pub fn gpu_chip_details(
-    device_id: u16,
-    chip_sku: [u8; 4],
-    major: u32,
-    minor: u32,
-    params: &mut [u8],
-) -> NvStatus {
-    if params.len() < 16 {
-        return status::INVALID_PARAM_STRUCT;
-    }
-    zero_slice(params);
-    put(params, 0x00, u32::from(device_id));
-    params[0x04..0x08].copy_from_slice(&chip_sku);
-    put(params, 0x08, major);
-    put(params, 0x0c, minor);
-    status::OK
-}
-
 /// The VBIOS ECC gate of 580.178.04, read from the PROM BIT `'i'` (`0x69`) tokens: bit 0 of
 /// data byte `0x43`, as `Some(bit)`, or `None` where stock leaves the gate unset.
 ///
@@ -430,6 +378,50 @@ pub fn read_prom_vbios_ecc_capable(mut rd32: impl FnMut(u64) -> u32) -> Option<b
     } else {
         None
     }
+}
+
+/// The chip SKU in the VBIOS: the first three characters of the 12-byte string at BIT `'i'`
+/// data + 0x30 (envytools `envy_bios_parse_bit_i`, field `unk30`). It is the `chipSku` that
+/// `NV2080_CTRL_CMD_GPU_GET_CHIP_DETAILS` puts between the PCI device id and the chip revision
+/// (`GPU_PART_NUMBER_FMT` "%04X-%s-%X%X", `NV2080_MAX_CHIP_SKU_LENGTH` = 4). Returns the SKU
+/// NUL-terminated, or `None` unless the three characters are ASCII alphanumerics (a blank
+/// field, or bytes of a PRI error word).
+pub fn chip_sku_from_bit_i(info: &[u8]) -> Option<[u8; 4]> {
+    let sku = info.get(0x30..0x33)?;
+    if !sku.iter().all(u8::is_ascii_alphanumeric) {
+        return None;
+    }
+    Some([sku[0], sku[1], sku[2], 0])
+}
+
+/// Reads the chip SKU ([`chip_sku_from_bit_i`]) through the PROM window: the first BIT `'i'`
+/// token with data version 2 and at least 0x33 data bytes.
+#[inline(never)]
+pub fn read_prom_chip_sku(mut rd32: impl FnMut(u64) -> u32) -> Option<[u8; 4]> {
+    const TOKEN_INFO: u8 = 0x69;
+    const SKU_END: u32 = 0x33;
+    let (bit_off, hdr_sz, tok_sz, tok_cnt) = prom_bit_header(&mut rd32)?;
+    let mut i = 0u32;
+    while i < tok_cnt {
+        let p = bit_off + hdr_sz + i * tok_sz;
+        i += 1;
+        if prom_u8(&mut rd32, p) != TOKEN_INFO || prom_u8(&mut rd32, p + 1) != 2 {
+            continue;
+        }
+        let size = u32::from(prom_u16(&mut rd32, p + 2));
+        let dptr = prom_bit_token_pointer(&mut rd32, p, tok_sz);
+        if size < SKU_END || dptr == 0 || dptr >= PROM_BYTES - SKU_END {
+            return None;
+        }
+        let mut info = [0u8; SKU_END as usize];
+        let mut j = 0x30u32;
+        while j < SKU_END {
+            info[j as usize] = prom_u8(&mut rd32, dptr + j);
+            j += 1;
+        }
+        return chip_sku_from_bit_i(&info);
+    }
+    None
 }
 
 /// Finds the BIT header (`ff b8 "BIT" 00`) in the first 4 KiB of the PROM and returns
@@ -881,12 +873,18 @@ pub fn gpu_oem_board_info(params: &mut [u8]) -> NvStatus {
 /// GPU part number, 16 bytes): `"1DB5-896-A1"`.
 #[inline(never)]
 pub fn gpu_part_number(device_id: u16, params: &mut [u8]) -> NvStatus {
+    gpu_part_number_with_sku(device_id, *b"896\0", params)
+}
+
+/// 0x208001a4 with the chip SKU given (`chipSku`, NUL-terminated), revision A1.
+#[inline(never)]
+pub fn gpu_part_number_with_sku(device_id: u16, chip_sku: [u8; 4], params: &mut [u8]) -> NvStatus {
     if params.len() < 16 {
         return status::INVALID_PARAM_STRUCT;
     }
     zero_slice(params);
     put(params, 0x00, u32::from(device_id));
-    put(params, 0x04, 0x0036_3938); // "896\0"
+    params[0x04..0x08].copy_from_slice(&chip_sku);
     put(params, 0x08, 0x0000_000a); // major rev A
     put(params, 0x0c, 0x0000_0001); // minor rev 1
     status::OK
@@ -3098,22 +3096,6 @@ mod tests {
         let empty = std::vec![0u8; 0x1000];
         assert_eq!(read_prom_chip_sku(prom_reader(&empty)), None);
         assert_eq!(read_prom_chip_sku(|_| 0xbadf_1100), None);
-    }
-
-    #[test]
-    fn gp100_chip_details_format_fields() {
-        let mut params = [0xffu8; 16];
-        assert_eq!(
-            gpu_chip_details(0x15f8, *b"892\0", 0xa, 1, &mut params),
-            status::OK
-        );
-        assert_eq!(get(&params, 0), 0x15f8);
-        assert_eq!(&params[4..8], b"892\0");
-        assert_eq!((get(&params, 8), get(&params, 12)), (0xa, 1));
-        assert_eq!(
-            gpu_chip_details(0x15f8, *b"892\0", 0xa, 1, &mut [0u8; 15]),
-            status::INVALID_PARAM_STRUCT
-        );
     }
 
     #[test]

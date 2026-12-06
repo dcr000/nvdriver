@@ -10269,20 +10269,18 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 clear(params);
                 status::OK
             }
-            // GP100: device id, the VBIOS chip SKU and the PMC_BOOT_0 revision ("15F8-892-A1"
-            // on a P100 PCIe 16 GB), not GV100's "896"; N/A while the SKU is unknown.
-            CMD_GPU_GET_PART_NUMBER if gpu.is_gp100() => {
-                if gpu.vbios_chip_sku[0] == 0 {
-                    status::NOT_SUPPORTED
-                } else {
-                    crate::rmapi::nvml_ctrl::gpu_chip_details(
-                        (gpu.pci_device_id >> 16) as u16,
-                        gpu.vbios_chip_sku,
-                        (gpu.boot0 >> 4) & 0xf,
-                        gpu.boot0 & 0xf,
-                        params,
-                    )
-                }
+            // Tesla P100 PCIe 16 GB: the chip SKU from its VBIOS ("15F8-892-A1"), not GV100's
+            // "896". Other chips, and a P100 whose SKU was not read, keep the answer below.
+            CMD_GPU_GET_PART_NUMBER
+                if gpu.is_gp100()
+                    && gpu.pci_device_id >> 16 == 0x15f8
+                    && gpu.vbios_chip_sku[0] != 0 =>
+            {
+                crate::rmapi::nvml_ctrl::gpu_part_number_with_sku(
+                    0x15f8,
+                    gpu.vbios_chip_sku,
+                    params,
+                )
             }
             CMD_GPU_GET_PART_NUMBER => {
                 let dev_id = (gpu.pci_device_id >> 16) as u16;
