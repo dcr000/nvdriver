@@ -62,6 +62,8 @@ struct nv_rs_gpu_owner {
     atomic_t runtime_starting;
     struct task_struct *runtime_task;
     bool gp107;
+    /* Tesla P100 (chip 0x130): its runtime stop ends with a VRAM restore of up to 16 MiB. */
+    bool gp100;
     bool runtime_started;
     bool runtime_parked;
     bool runtime_stop_req;
@@ -1466,6 +1468,18 @@ static void request_runtime_stop(struct nv_rs_gpu_owner *owner)
     complete(&owner->runtime_stop);
 }
 
+/* The runtime stop's wait on GP100 (nv_rs_core::gpu::gp100_restore::STOP_WAIT_MS, which a test
+ * compares with this line): the 10 s of every other GPU plus the VRAM snapshot restore at the end
+ * of the stop (16 MiB written, sparse read back: 4201470 register accesses) at 8 us per access with
+ * a quarter on top. Behind a slow root complex the restore alone took 25 to 28 s before the read
+ * back became sparse (issue 141). */
+#define NV_RS_GP100_RUNTIME_STOP_WAIT_MS 53000
+
+static unsigned int runtime_stop_wait_ms(const struct nv_rs_gpu_owner *owner)
+{
+    return owner->gp100 ? NV_RS_GP100_RUNTIME_STOP_WAIT_MS : 10000;
+}
+
 /* runtime_lock owns the task reference until kthread_stop() joins it. */
 static int stop_runtime_locked(struct nv_rs_gpu_owner *owner, unsigned long deadline,
                                bool wait_forever, bool interruptible)
@@ -1479,7 +1493,7 @@ static int stop_runtime_locked(struct nv_rs_gpu_owner *owner, unsigned long dead
     request_runtime_stop(owner);
     if (wait_forever) {
         while (!wait_for_completion_timeout(&owner->runtime_stopped,
-                                            msecs_to_jiffies(10000)))
+                                            msecs_to_jiffies(runtime_stop_wait_ms(owner))))
             sched_show_task(task);
     } else {
         unsigned long now = jiffies;
@@ -1546,6 +1560,9 @@ void nv_rs_gpu_owner_runtime_stop(struct nv_rs_gpu_owner *owner)
 
 bool nv_rs_gpu_owner_runtime_stop_bounded(struct nv_rs_gpu_owner *owner, unsigned int timeout_ms)
 {
+    /* A GP100 stop gets at least the time its VRAM restore can take; still a bounded wait. */
+    if (owner && owner->gp100 && timeout_ms < NV_RS_GP100_RUNTIME_STOP_WAIT_MS)
+        timeout_ms = NV_RS_GP100_RUNTIME_STOP_WAIT_MS;
     return nv_rs_gpu_owner_runtime_stop_impl(owner, timeout_ms, false);
 }
 
@@ -1564,7 +1581,8 @@ bool nv_rs_gpu_owner_stop_lost_runtime(struct nv_rs_gpu_owner *owner)
     smp_store_release(&owner->runtime_draining, true);
     WRITE_ONCE(owner->runtime_lost, true);
     WRITE_ONCE(owner->runtime_abandon, true);
-    stop_runtime_locked(owner, jiffies + msecs_to_jiffies(10000), false, false);
+    stop_runtime_locked(owner, jiffies + msecs_to_jiffies(runtime_stop_wait_ms(owner)), false,
+                        false);
     /* Suspend only needs the worker gone and the DMA fence verified.
      * Quarantined firmware remains pinned and resume still refuses reuse. */
     dma_quiesced = nv_rs_gpu_owner_quiesce_retained_dma(owner);
@@ -1574,7 +1592,7 @@ bool nv_rs_gpu_owner_stop_lost_runtime(struct nv_rs_gpu_owner *owner)
 
 bool nv_rs_gpu_owner_stop_frozen_runtime(struct nv_rs_gpu_owner *owner, bool permanent)
 {
-    unsigned long deadline = jiffies + msecs_to_jiffies(10000);
+    unsigned long deadline = jiffies + msecs_to_jiffies(runtime_stop_wait_ms(owner));
     bool stopped;
 
     if (!runtime_lock_until(owner, deadline))
@@ -1617,7 +1635,8 @@ int nv_rs_gpu_owner_prepare_remove(struct nv_rs_gpu_owner *owner)
      * Firmware and DMA ownership stay in place if the caller is interrupted
      * or the worker misses the deadline. A later preflight can retry. */
     smp_store_release(&owner->runtime_draining, true);
-    status = stop_runtime_locked(owner, jiffies + msecs_to_jiffies(10000), false, true);
+    status = stop_runtime_locked(owner, jiffies + msecs_to_jiffies(runtime_stop_wait_ms(owner)),
+                                 false, true);
     if (!status && !nv_rs_gpu_owner_gp107_runtime_retired(owner))
         status = -EIO;
     mutex_unlock(&owner->runtime_lock);
@@ -2101,6 +2120,7 @@ int nv_rs_gpu_owner_create(struct nv_rs_pci *pci, const struct nv_rs_probe_info 
      * runs on GP107 and, with the gm200 ACR on the PMU, on GP100. */
     owner->gp107 = ((info->boot0 >> 20) & 0x1ff) == 0x137 ||
                    ((info->boot0 >> 20) & 0x1ff) == 0x130;
+    owner->gp100 = ((info->boot0 >> 20) & 0x1ff) == 0x130;
     mutex_init(&owner->operation);
     mutex_init(&owner->runtime_lock);
     mutex_init(&owner->diagnostic_open_lock);

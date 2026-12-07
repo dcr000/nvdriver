@@ -656,6 +656,10 @@ const GP100_ABOVE_SHADOW_MAX: u64 = 2 * nv_rs_core::gpu::gp100_rtos::REGION_BYTE
 const _: () = assert!(
     GP100_ABOVE_SHADOW_MAX + 0x80_0000 <= nv_rs_core::mmu::vram::GP100_SHADOW_TOP_SMALL_BYTES
 );
+// The runtime stop's GP100 wait (`gp100_restore::STOP_WAIT_MS`) is sized for a snapshot of at most
+// this many bytes; a GP100 snapshot spans `ActiveAcrCycle::prepare`'s shadow..end, which is at
+// most `GP100_ABOVE_SHADOW_MAX`.
+const _: () = assert!(GP100_ABOVE_SHADOW_MAX <= nv_rs_core::gpu::gp100_restore::SNAPSHOT_BYTES_MAX);
 const BAR1_BLOCK: u32 = 0x1704;
 const BAR_BIND_STATUS: u32 = 0x1710;
 const FIFO_USERD_BAR: u32 = 0x2254;
@@ -850,6 +854,22 @@ fn check_image(aperture: &mut Aperture<'_>, address: u64, bytes: &[u8]) -> Resul
         }
     }
     Ok(())
+}
+
+/// `check_image` reduced to the words of `gp100_restore::sparse_words` (all of them under 64 KiB);
+/// returns how many words it compared. Only for the GP100 snapshot restore, where every word was
+/// just written and the read back is the cost (issue 141).
+fn check_image_sparse(aperture: &mut Aperture<'_>, address: u64, bytes: &[u8]) -> Result<u32, i32> {
+    let mut checked = 0u32;
+    for index in nv_rs_core::gpu::gp100_restore::sparse_words(bytes.len()) {
+        let at = index * 4;
+        let word = bytes.get(at..at + 4).ok_or(-22)?;
+        if aperture.read(address + at as u64)? != get_word(word) {
+            return Err(-5);
+        }
+        checked += 1;
+    }
+    Ok(checked)
 }
 
 const PMU: u32 = 0x10_a000;
@@ -3260,7 +3280,15 @@ fn restore_acr_transaction(
     // restored and read back.
     if state.touched_vram {
         write_image(aperture, shadow, original.bytes())?;
-        check_image(aperture, shadow, original.bytes())?;
+        if gm200 {
+            // GP100: every word written (0x4c47034c), the read back sparse (0x4c47034d, words
+            // compared): a read is the slow access behind a slow root complex (issue 141).
+            unsafe { nv_rs_bringup_note(pci, 0x4c47_034c, (original.size / 4) as u32) };
+            let checked = check_image_sparse(aperture, shadow, original.bytes())?;
+            unsafe { nv_rs_bringup_note(pci, 0x4c47_034d, checked) };
+        } else {
+            check_image(aperture, shadow, original.bytes())?;
+        }
         unsafe { nv_rs_bringup_note(pci, 0x4c47_006b, 1) };
     }
     Ok(())
