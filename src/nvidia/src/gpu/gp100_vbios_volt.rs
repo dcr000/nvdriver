@@ -308,6 +308,31 @@ mod tests {
         assert_eq!(out[8 + 26 + VID_VSEL_MAX], 0x7f);
     }
 
+    /// A board with an alternate-reliability-limit equation (Quadro GP100
+    /// shape) parses, and the rail payload carries the index.
+    #[test]
+    fn rail_with_alternate_limit_parses() {
+        let mut image = Image::new();
+        super::super::gp100_voltage::tests::install_alt_rel(&mut image);
+        let out = volt_rail_set(&image.rom).unwrap();
+        assert_eq!(out[8 + 3], 2, "alt-rel slot carries the index");
+    }
+
+    /// A board with VID PWM GPIO entries (PH402-variant shape, both 0x81
+    /// and 0x82 tags) parses; the first PWM entry is recorded and the
+    /// device payload still builds.
+    #[test]
+    fn gpio_with_vid_pwm_parses() {
+        let mut image = Image::new();
+        super::super::gp100_voltage::tests::install_vid_pwm(&mut image);
+        let rom = super::super::gp100_vbios_tables::Gp100Rom::new(&image.rom).unwrap();
+        let gpio = super::super::gp100_voltage::gpio_voltage(&rom).unwrap();
+        assert_eq!(gpio.pwm.map(|p| p.func), Some(0x81));
+        assert_eq!(gpio.vid_mask, 0x03);
+        let out = volt_device_set(&image.rom).unwrap();
+        assert_eq!(out[8 + 26 + VID_VSEL_MAX], 0x7f);
+    }
+
     /// A save layout with image 0 at a nonzero offset (an nvflash-style
     /// header before the PCI image, as on the owner VBIOS save) builds the
     /// same payloads as the zero-based PROM-window layout: all BIT pointers
@@ -336,6 +361,47 @@ mod tests {
         assert_eq!(before, after);
     }
 
+    /// Offline corpus probe: parses every ROM in `GP100_VOLT_ROM_DIR` and
+    /// prints, per file, the BIT, GPIO and full-table parse results, so a
+    /// corpus sweep shows exactly which parser stage rejects which image.
+    /// Ignored by default; never writes GPU state.
+    #[test]
+    #[ignore]
+    fn probe_rom_directory() {
+        let dir = std::env::var("GP100_VOLT_ROM_DIR").expect("GP100_VOLT_ROM_DIR");
+        let mut names: std::vec::Vec<_> = std::fs::read_dir(&dir)
+            .expect("read dir")
+            .filter_map(|e| e.ok())
+            .map(|e| e.path())
+            .filter(|p| p.extension().is_some_and(|e| e == "rom" || e == "bin"))
+            .collect();
+        names.sort();
+        for path in names {
+            let rom = match std::fs::read(&path) {
+                Ok(r) => r,
+                Err(e) => {
+                    std::eprintln!("{:?}: unreadable {e:?}", path.file_name().unwrap());
+                    continue;
+                }
+            };
+            let parsed = super::super::gp100_vbios_tables::Gp100Rom::new(&rom); use std::format; use std::string::String;
+            let (gpio, tables) = match &parsed {
+                Ok(p) => (
+                    format!(
+                        "{:?}",
+                        super::super::gp100_voltage::gpio_voltage(p).map(|_| ())
+                    ),
+                    format!(
+                        "{:?}",
+                        super::super::gp100_vbios_tables::Gp100Tables::from_rom(p).map(|_| ())
+                    ),
+                ),
+                Err(e) => (format!("-"), format!("{e:?}")),
+            };
+            std::eprintln!("{:?}: BIT {:?} | gpio {gpio} | tables {tables}", path.file_name().unwrap(), parsed.map(|_| ()));
+        }
+    }
+
     /// Offline diagnostic: builds the three payloads from the ROM path in
     /// `GP100_VOLT_ROM` and writes them to `GP100_VOLT_OUT_DIR` for byte
     /// comparison against a recorded R580 capture. Also reports the
@@ -350,7 +416,7 @@ mod tests {
         let out_dir = std::env::var("GP100_VOLT_OUT_DIR").expect("GP100_VOLT_OUT_DIR");
         std::fs::create_dir_all(&out_dir).expect("output directory");
         let rom = std::fs::read(&rom_path).expect("read ROM");
-        let parsed = super::super::gp100_vbios_tables::Gp100Rom::new(&rom);
+        let parsed = super::super::gp100_vbios_tables::Gp100Rom::new(&rom); use std::format; use std::string::String;
         match &parsed {
             Ok(parsed) => {
                 std::eprintln!("gpio parse: {:?}", super::super::gp100_voltage::gpio_voltage(parsed).map(|_| ()));

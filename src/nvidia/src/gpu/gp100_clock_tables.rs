@@ -99,8 +99,11 @@ impl ClockDomains {
         {
             let bad = Error::Record(table, index as u8);
             let usage = record[0] & 0x1f;
-            // flags0 bits 7:5 and param2 bits 15:8 are clear on both images.
-            if record[0] >> 5 != 0 || record[8] != 0 {
+            // flags0 bits 7:5 are clear on every image seen so far. The
+            // param2 byte (record[8]) is not validated: it is clear on the
+            // reference images and populated on the Quadro GP100, and no
+            // research decoder documents its encoding.
+            if record[0] >> 5 != 0 {
                 return Err(bad);
             }
             let range = (record[1], record[2]);
