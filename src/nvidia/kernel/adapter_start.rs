@@ -2793,6 +2793,36 @@ fn note_gp100_copy_engines(pci: *mut core::ffi::c_void, guard: &mut LockedGpuReg
     }
 }
 
+/// The legacy runtime is up. A GP100 gets here only after its signed runtime fell back
+/// (`gp100_runtime_fallback`): its own stage value and, once per device and bind, a warning,
+/// never "runtime up". Out of line to keep the caller's frame as it was.
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+fn note_legacy_runtime_up(
+    lease: &GpuLease,
+    profile: &'static nv_rs_core::gpu::legacy_hal::chip::ChipProfile,
+) {
+    use nv_rs_core::gpu::gp100_fallback as fallback;
+    unsafe extern "C" {
+        fn nv_rs_gp100_runtime_fallback_log(
+            pci: *mut core::ffi::c_void,
+            reason: u32,
+            a: u32,
+            b: u32,
+            c: u32,
+            name: *const u8,
+        );
+    }
+    let pci = lease.pci_token();
+    let gp100 = profile.id == nv_rs_core::gpu::legacy_hal::chip::ChipId::Gp100;
+    let stage = fallback::legacy_runtime_up_stage(gp100);
+    unsafe { nv_rs_bringup_note(pci, NOTE_LEGACY_STAGE, stage) };
+    if gp100 && lease.first_gp100_fallback_warning(fallback::LEGACY_UP_BIT) {
+        let reason = fallback::LEGACY_UP_LOG_REASON;
+        unsafe { nv_rs_gp100_runtime_fallback_log(pci, reason, 0, 0, 0, core::ptr::null()) };
+    }
+}
+
 /// The GP100 signed runtime was not taken and the caller falls back to the legacy Pascal path,
 /// on which FECS/GPCCS never start. Always the reason's bring-up note
 /// (`nv_rs_core::gpu::gp100_fallback::note`); once per device and bind a kernel warning with the
@@ -2828,11 +2858,7 @@ fn gp100_runtime_fallback(
             if let Some(file) = survey.first_name() {
                 name = file.as_ptr();
             }
-            detail = [
-                survey.missing,
-                FIRMWARE.len() as u32,
-                u32::from(survey.directory_missing()),
-            ];
+            detail = [survey.missing, FIRMWARE.len() as u32, survey.log_flags()];
             survey.note_value()
         }
     };
@@ -3286,7 +3312,7 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                 None,
             )?;
             crate::rmapi_node::update_live_telemetry(pci, 0, None, None, None);
-            nv_rs_bringup_note(pci, NOTE_LEGACY_STAGE, 3);
+            note_legacy_runtime_up(lease, profile);
             park_legacy_runtime(pci, None, None, None);
             let mut restore_err: Option<i32> = None;
             if profile.id.is_pascal() {

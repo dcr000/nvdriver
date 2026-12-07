@@ -1793,8 +1793,9 @@ void nv_rs_gp100_plan_default_log(struct nv_rs_pci *pci, u32 reason, u32 a, u32 
 /* The GP100 signed runtime was not taken (adapter_start.rs gp100_runtime_fallback; reasons and
  * notes in nv_rs_core::gpu::gp100_fallback). Rust calls this once per reason per device and
  * bind. reason 2: a usable VRAM, b WPR shadow, c legacy window floor (MiB). reasons 3 and 4:
- * a files missing, b files probed, c 1 when none was found; name the first missing file or
- * NULL. */
+ * a files missing, b files probed, c bit 0 when none was found, bit 1 fecs_bl.bin missing,
+ * bit 2 gpccs_bl.bin missing (gp100_fallback::Survey::log_flags); name the first missing file
+ * or NULL. reason 5: the legacy runtime is up on the GP100 after one of those fallbacks. */
 void nv_rs_gp100_runtime_fallback_log(struct nv_rs_pci *pci, u32 reason, u32 a, u32 b, u32 c,
                                       const char *name)
 {
@@ -1813,7 +1814,7 @@ void nv_rs_gp100_runtime_fallback_log(struct nv_rs_pci *pci, u32 reason, u32 a, 
         break;
     case 3:
     case 4:
-        if (c)
+        if (c & 1)
             dev_warn(device, "GP100 runtime path not taken: firmware directory nvidia/gp100 is missing or empty (none of its %u files found, %s step); install linux-firmware's nvidia/gp100 files and reload nvidia_rs; legacy Pascal path instead, FECS/GPCCS will not start and CUDA work will hang\n",
                      b, step);
         else if (name)
@@ -1822,6 +1823,14 @@ void nv_rs_gp100_runtime_fallback_log(struct nv_rs_pci *pci, u32 reason, u32 a, 
         else
             dev_warn(device, "GP100 runtime path not taken: an nvidia/gp100 firmware request failed with ENOENT (%s step), but all %u files load now; check linux-firmware's nvidia/gp100 files and reload nvidia_rs; legacy Pascal path instead, FECS/GPCCS will not start and CUDA work will hang\n",
                      step, b);
+        if (c & 6)
+            dev_warn(device, "GP100 firmware missing: %s%s%s; in linux-firmware nvidia/gp100/gr/fecs_bl.bin and nvidia/gp100/gr/gpccs_bl.bin are links to files in nvidia/gm200/gr/, so both the nvidia/gp100 and the nvidia/gm200 directories must be installed\n",
+                     (c & 2) ? "nvidia/gp100/gr/fecs_bl.bin" : "",
+                     (c & 6) == 6 ? " and " : "",
+                     (c & 4) ? "nvidia/gp100/gr/gpccs_bl.bin" : "");
+        break;
+    case 5:
+        dev_warn(device, "GP100 runtime did NOT start: this GPU runs on the legacy Pascal fallback path (see the \"GP100 runtime path not taken\" warning above); FECS/GPCCS are not running and CUDA will not work on this path\n");
         break;
     default:
         dev_warn(device, "GP100 runtime path not taken (reason %u); legacy Pascal path instead, FECS/GPCCS will not start and CUDA work will hang\n",
