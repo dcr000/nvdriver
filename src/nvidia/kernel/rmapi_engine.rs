@@ -4537,7 +4537,7 @@ impl LiveEngine {
         self.num_channels = profile.max_channels;
         let (mut cursor, mut floor, _video_last) =
             nv_rs_core::mmu::vram::legacy_vram_window(vram_bytes);
-        // GP100 signed runtime with `gp100_vram_reserve` 1 or 2: the smaller arena below the
+        // GP100 signed runtime with `gp100_vram_reserve` 1, 2 or 3: the smaller arena below the
         // shadow the firmware was placed at (`adapter_start::try_gp100_signed_runtime` read the
         // same layout). 0 keeps the window above, bit for bit.
         let reserve = crate::adapter_start::gp100_vram_reserve();

@@ -125,11 +125,11 @@ MODULE_PARM_DESC(gp100_gating, "Tesla P100 (10de:15f8) only: write the clock-gat
 unsigned int nv_rs_gp100_gating(void) { return gp100_gating; }
 static unsigned int gp100_vram_reserve;
 module_param(gp100_vram_reserve, uint, 0400);
-MODULE_PARM_DESC(gp100_vram_reserve, "Tesla P100 (10de:15f8) signed runtime only: how much of the top of VRAM the driver keeps for itself (nvidia-smi Reserved; the rest is the CUDA heap). 0 = 512 MiB, the layout from before this parameter (internal arena 384 MiB at [fb - 512 MiB, fb - 128 MiB), WPR shadow at fb - 128 MiB); 1 = 192 MiB (arena 64 MiB right below the shadow at fb - 128 MiB); 2 = about 96 MiB (shadow at fb - 32 MiB, arena 64 MiB right below it). Any other value is taken as 0 with one kernel warning. Other GPUs keep their layout (default: 0)");
+MODULE_PARM_DESC(gp100_vram_reserve, "Tesla P100 (10de:15f8) signed runtime only: how much of the top of VRAM the driver keeps for itself (nvidia-smi Reserved; the rest is the CUDA heap). 0 = 512 MiB, the layout from before this parameter (internal arena 384 MiB at [fb - 512 MiB, fb - 128 MiB), WPR shadow at fb - 128 MiB); 1 = 192 MiB (arena 64 MiB right below the shadow at fb - 128 MiB); 2 = about 96 MiB (shadow at fb - 32 MiB, arena 64 MiB right below it); 3 = 114.75 MiB, as NVIDIA's driver (shadow as in 2, arena 82.75 MiB below it; cuDeviceTotalMem 17059545088 on a 16 GB card). Any other value is taken as 0 with one kernel warning. Other GPUs keep their layout (default: 0)");
 unsigned int nv_rs_gp100_vram_reserve(void)
 {
-    if (gp100_vram_reserve > 2)
-        pr_warn_once("nvidia_rs: gp100_vram_reserve=%u is not 0, 1 or 2; using 0\n", gp100_vram_reserve);
+    if (gp100_vram_reserve > 3)
+        pr_warn_once("nvidia_rs: gp100_vram_reserve=%u is not 0, 1, 2 or 3; using 0\n", gp100_vram_reserve);
     return gp100_vram_reserve;
 }
 static unsigned int gp100_events = 3;

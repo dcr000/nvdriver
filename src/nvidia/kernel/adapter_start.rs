@@ -3399,7 +3399,7 @@ fn boot_maxwell_pascal_pre_gsp_inner(
     }
 }
 
-/// `gp100_vram_reserve` (module parameter, read-only after load), normalised: 0, 1 or 2
+/// `gp100_vram_reserve` (module parameter, read-only after load), normalised: 0, 1, 2 or 3
 /// (`nv_rs_core::mmu::vram::gp100_vram_reserve_setting`; the shim logs a bad value once).
 #[cfg(not(nv_rs_edu_guest))]
 pub(crate) fn gp100_vram_reserve() -> u32 {
