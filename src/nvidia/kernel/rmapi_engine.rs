@@ -1292,6 +1292,11 @@ impl LiveEngine {
     }
 
     fn pramin_zero(&self, phys: u64, bytes: u64) {
+        if matches!(self.arch_mode, EngineArchMode::Pascal(_))
+            && self.pramin_zero_fill(phys, bytes)
+        {
+            return;
+        }
         let saved = self.rd32(PRAMIN_WIN_REG);
         let mut off = 0u64;
         let mut cur_win = u32::MAX;
@@ -1306,6 +1311,29 @@ impl LiveEngine {
             off += 4;
         }
         self.wr32(PRAMIN_WIN_REG, saved);
+    }
+
+    /// `pramin_zero` on Pascal: the same zero stores in the same order, one block fill
+    /// (`nv_rs_pci_bar0_fill32`, a `writel` loop under the same lock) per 64 KiB window in
+    /// place of one call per word. False, with nothing written, when the range cannot be
+    /// split into window spans; the word loop then does it. A failed fill is redone word by
+    /// word, as the word loop would have written it.
+    fn pramin_zero_fill(&self, phys: u64, bytes: u64) -> bool {
+        let Ok(spans) = nv_rs_core::gpu::pramin_plan::PraminWindowSpanIter::new(phys, bytes) else {
+            return false;
+        };
+        let saved = self.rd32(PRAMIN_WIN_REG);
+        for span in spans {
+            self.wr32(PRAMIN_WIN_REG, span.window);
+            let base = PRAMIN_BASE + u64::from(span.win_offset);
+            if self.fill_pascal_bar0(base, 0, span.word_count).is_err() {
+                for index in 0..u64::from(span.word_count) {
+                    self.wr32(base + index * 4, 0);
+                }
+            }
+        }
+        self.wr32(PRAMIN_WIN_REG, saved);
+        true
     }
 
     fn pramin_write64(&self, phys: u64, val: u64) {
@@ -4153,6 +4181,31 @@ impl LiveEngine {
         )
     }
 
+    /// The check after `clear_pascal_userd_block` zeroed and flushed a USERD page: the first,
+    /// the last and one moving word of each 512-byte slot (24 of 1024 words), through the same
+    /// checked window select and restore as the full check, which it falls back to for a page
+    /// that is not a whole number of slots. The fill's own status, the window read back and
+    /// the flush are checked before it; every slot is zeroed again, flushed and checked at its
+    /// first and last word by `userd_clear` before a channel uses it.
+    fn pramin_verify_zero_userd_page(&self, page: u64, bytes: u64) -> Result<(), i32> {
+        use nv_rs_core::gpu::pramin_plan::{userd_page_check_offsets, verify_zero_words_pascal_with};
+
+        let slot = nv_rs_core::fifo::USERD_BYTES as u32;
+        let Some(offsets) = u32::try_from(bytes)
+            .ok()
+            .and_then(|bytes| userd_page_check_offsets(bytes, slot))
+        else {
+            return self.pramin_verify_zero_pascal_checked(page, bytes);
+        };
+        verify_zero_words_pascal_with(
+            page,
+            offsets,
+            || self.read_pascal_register(PRAMIN_WIN_REG as u32),
+            |window| self.write_pascal_register(PRAMIN_WIN_REG, window),
+            |win_offset| self.read_pci_checked(PRAMIN_BASE + u64::from(win_offset)),
+        )
+    }
+
     /// `uvm_pt_vidmem`: the activation number when this engine can hold UVM client page tables
     /// in video memory (a live Pascal engine), else `None`.
     pub fn uvm_pt_vidmem_epoch(&self) -> Option<u32> {
@@ -5675,9 +5728,7 @@ impl Engine for LiveEngine {
         }
         if self.pramin_zero_pascal_checked(page, Span::PAGE).is_err()
             || self.flush_pascal_bar1().is_err()
-            || self
-                .pramin_verify_zero_pascal_checked(page, Span::PAGE)
-                .is_err()
+            || self.pramin_verify_zero_userd_page(page, Span::PAGE).is_err()
         {
             return status::INVALID_STATE;
         }

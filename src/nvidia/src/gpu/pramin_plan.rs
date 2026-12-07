@@ -243,6 +243,81 @@ where
     result
 }
 
+/// The byte offsets, from the start of a page of `page_bytes` split into USERD slots of
+/// `slot_bytes`, that the sparse check after a page zero reads: in each slot its first word,
+/// one word between that moves with the slot index, and its last word, in ascending order,
+/// each once. `None` when the page is not a whole number of slots or a slot has fewer than
+/// three words; the caller then checks every word.
+///
+/// For the 4 KiB Pascal USERD page of eight 512-byte slots this is 24 reads in place of 1024.
+/// The first and last word of every slot are the two words `userd_clear` checks on a slot.
+pub fn userd_page_check_offsets(
+    page_bytes: u32,
+    slot_bytes: u32,
+) -> Option<impl Iterator<Item = u32> + Clone> {
+    if slot_bytes < 12
+        || !slot_bytes.is_multiple_of(4)
+        || page_bytes == 0
+        || !page_bytes.is_multiple_of(slot_bytes)
+    {
+        return None;
+    }
+    let slot_words = slot_bytes / 4;
+    Some((0..page_bytes / slot_bytes).flat_map(move |slot| {
+        let base = slot * slot_bytes;
+        let middle = 1 + (slot * 37) % (slot_words - 2);
+        [base, base + 4 * middle, base + slot_bytes - 4]
+    }))
+}
+
+/// Like [`verify_zero_pascal_with`], but reads only the words at byte offsets `offsets`
+/// (ascending) from `phys`: saves `NV_PBUS_BAR0_WINDOW` once, selects (with readback) each
+/// window the offsets reach once, and restores and verifies the saved window at the end, also
+/// after a failed check.
+pub fn verify_zero_words_pascal_with<RWin, WWin, RData>(
+    phys: u64,
+    offsets: impl IntoIterator<Item = u32>,
+    mut read_window: RWin,
+    mut write_window: WWin,
+    mut read_data: RData,
+) -> Result<(), i32>
+where
+    RWin: FnMut() -> Option<u32>,
+    WWin: FnMut(u32) -> Result<(), i32>,
+    RData: FnMut(u32) -> Option<u32>,
+{
+    if phys & 3 != 0 {
+        return Err(-22);
+    }
+    let saved = read_window().ok_or(-5)?;
+    let result = (|| {
+        let mut current = None;
+        for offset in offsets {
+            let address = phys.checked_add(u64::from(offset)).ok_or(-22)?;
+            if address & 3 != 0 {
+                return Err(-22);
+            }
+            let window = u32::try_from(address >> 16).map_err(|_| -22)?;
+            if current != Some(window) {
+                write_window(window)?;
+                if read_window() != Some(window) {
+                    return Err(-5);
+                }
+                current = Some(window);
+            }
+            if read_data((address & PRAMIN_WINDOW_MASK) as u32) != Some(0) {
+                return Err(-5);
+            }
+        }
+        Ok(())
+    })();
+    write_window(saved)?;
+    if read_window() != Some(saved) {
+        return Err(-5);
+    }
+    result
+}
+
 #[cfg(test)]
 mod tests {
     extern crate alloc;
@@ -731,5 +806,129 @@ mod tests {
             assert_eq!(res, Err(-5));
             assert_eq!(writes, 0);
         }
+    }
+
+    #[test]
+    fn userd_page_check_offsets_cover_every_slot_edge() {
+        let offsets: Vec<u32> = userd_page_check_offsets(0x1000, 0x200).unwrap().collect();
+        assert_eq!(offsets.len(), 24);
+        assert!(offsets.windows(2).all(|pair| pair[0] < pair[1]));
+        for slot in 0..8u32 {
+            let base = slot * 0x200;
+            let in_slot: Vec<u32> = offsets
+                .iter()
+                .copied()
+                .filter(|&o| o >= base && o < base + 0x200)
+                .collect();
+            assert_eq!(in_slot.len(), 3);
+            assert_eq!(in_slot[0], base);
+            assert_eq!(in_slot[2], base + 0x1fc);
+            assert!(in_slot[1] > base && in_slot[1] < base + 0x1fc);
+            assert_eq!(in_slot[1] % 4, 0);
+        }
+        // The middle word moves: no two slots check the same position.
+        let mut middles: Vec<u32> = offsets
+            .iter()
+            .skip(1)
+            .step_by(3)
+            .map(|o| o % 0x200)
+            .collect();
+        middles.sort_unstable();
+        middles.dedup();
+        assert_eq!(middles.len(), 8);
+    }
+
+    #[test]
+    fn userd_page_check_offsets_refuse_odd_shapes() {
+        assert!(userd_page_check_offsets(0x1000, 0x300).is_none());
+        assert!(userd_page_check_offsets(0x1000, 8).is_none());
+        assert!(userd_page_check_offsets(0x1000, 0x1fe).is_none());
+        assert!(userd_page_check_offsets(0, 0x200).is_none());
+        // One slot of three words: every word.
+        let all: Vec<u32> = userd_page_check_offsets(12, 12).unwrap().collect();
+        assert_eq!(all, vec![0, 4, 8]);
+    }
+
+    #[test]
+    fn verify_zero_words_selects_once_reads_only_offsets_and_restores() {
+        use core::cell::Cell;
+        let saved_win = 0x55u32;
+        let cur_win = Cell::new(saved_win);
+        let mut selects = Vec::new();
+        let mut reads = Vec::new();
+        let page = 0x2_b700_3000u64;
+        let res = verify_zero_words_pascal_with(
+            page,
+            userd_page_check_offsets(0x1000, 0x200).unwrap(),
+            || Some(cur_win.get()),
+            |w| {
+                selects.push(w);
+                cur_win.set(w);
+                Ok(())
+            },
+            |off| {
+                reads.push(off);
+                Some(0)
+            },
+        );
+        assert_eq!(res, Ok(()));
+        assert_eq!(selects, vec![(page >> 16) as u32, saved_win]);
+        assert_eq!(reads.len(), 24);
+        assert_eq!(reads[0], 0x3000);
+        assert_eq!(*reads.last().unwrap(), 0x3ffc);
+    }
+
+    #[test]
+    fn verify_zero_words_fails_on_non_zero_and_still_restores() {
+        use core::cell::Cell;
+        let cur_win = Cell::new(7u32);
+        let mut selects = Vec::new();
+        let res = verify_zero_words_pascal_with(
+            0x1_0000,
+            [0u32, 0x1fc, 0x200],
+            || Some(cur_win.get()),
+            |w| {
+                selects.push(w);
+                cur_win.set(w);
+                Ok(())
+            },
+            |off| Some(if off == 0x1fc { 1 } else { 0 }),
+        );
+        assert_eq!(res, Err(-5));
+        assert_eq!(selects, vec![1, 7]);
+        // A window that does not hold fails the check before any data read.
+        let mut data_reads = 0;
+        let res = verify_zero_words_pascal_with(
+            0x1_0000,
+            [0u32],
+            || Some(3),
+            |_| Ok(()),
+            |_| {
+                data_reads += 1;
+                Some(0)
+            },
+        );
+        assert_eq!(res, Err(-5));
+        assert_eq!(data_reads, 0);
+        // A window crossing: one select per window.
+        let cur_win = Cell::new(9u32);
+        let mut selects = Vec::new();
+        let res = verify_zero_words_pascal_with(
+            0xfff8,
+            [0u32, 4, 8],
+            || Some(cur_win.get()),
+            |w| {
+                selects.push(w);
+                cur_win.set(w);
+                Ok(())
+            },
+            |_| Some(0),
+        );
+        assert_eq!(res, Ok(()));
+        assert_eq!(selects, vec![0, 1, 9]);
+        assert_eq!(
+            verify_zero_words_pascal_with(2, [0u32], || Some(0), |_| Ok(()), |_| Some(0)),
+            Err(-22)
+        );
     }
 }
