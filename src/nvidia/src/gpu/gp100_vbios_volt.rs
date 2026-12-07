@@ -68,7 +68,12 @@ fn put_i32(out: &mut [u8], at: usize, value: i32) {
     out[at..at + 4].copy_from_slice(&value.to_le_bytes());
 }
 
-fn device_object(out: &mut [u8], at: usize, device: &VoltageDevice, gpio: &super::gp100_voltage::GpioVoltage) {
+fn device_object(
+    out: &mut [u8],
+    at: usize,
+    device: &VoltageDevice,
+    gpio: Option<&super::gp100_voltage::GpioVoltage>,
+) {
     out[at] = VOLT_DEVICE_CLASS;
     out[at + 1] = device.index;
     put_u32(out, at + 2, u32::from(device.settle_time_us));
@@ -83,11 +88,15 @@ fn device_object(out: &mut [u8], at: usize, device: &VoltageDevice, gpio: &super
             put_i32(out, at + 22, device.scale_uv);
             // PROVISIONAL: gpio_pin indexed by VSEL, filled from the DCB VID
             // line numbers; the R580 ordering of the seven lines into this
-            // array is not observed.
+            // array is not observed. With no parsed GPIO table (e.g. a ROM
+            // whose DCB pointer this parser does not resolve) the pins stay
+            // 0xff and only the VID mask is filled.
             out[at + 26..at + 26 + VID_VSEL_MAX].fill(0xff);
-            for (vid, slot) in gpio.vids.iter().enumerate() {
-                if let Some(entry) = slot {
-                    out[at + 26 + vid] = entry.line;
+            if let Some(gpio) = gpio {
+                for (vid, slot) in gpio.vids.iter().enumerate() {
+                    if let Some(entry) = slot {
+                        out[at + 26 + vid] = entry.line;
+                    }
                 }
             }
             out[at + 26 + VID_VSEL_MAX] = device.vid_mask().unwrap_or(0);
@@ -155,7 +164,7 @@ fn policy_object(out: &mut [u8], at: usize, tables: &VoltageTables) {
 /// Builds the 0x810-byte voltage-device SET payload from the card's VBIOS.
 pub fn volt_device_set(rom: &[u8]) -> Result<Vec<u8>> {
     let rom = Gp100Rom::new(rom)?;
-    let gpio = gpio_voltage(&rom)?;
+    let gpio = gpio_voltage(&rom).ok();
     let tables = VoltageTables::from_rom(&rom)?;
     let mut out = Vec::new();
     out.resize(DEVICE_SET_BYTES, 0);
@@ -172,7 +181,7 @@ pub fn volt_device_set(rom: &[u8]) -> Result<Vec<u8>> {
                 device.index,
             ));
         }
-        device_object(&mut out, at, device, &gpio);
+        device_object(&mut out, at, device, gpio.as_ref());
         at += size;
     }
     Ok(out)
@@ -287,12 +296,50 @@ mod tests {
         );
     }
 
+    /// A ROM whose GPIO table does not parse still builds the device payload:
+    /// the pins stay 0xff and only the VID mask is filled.
+    #[test]
+    fn device_payload_builds_without_gpio() {
+        let mut image = image();
+        image.gpio(0);
+        let out = volt_device_set(&image.rom).unwrap();
+        assert_eq!(&out[0..4], &[GROUP_TYPE_SET, 0xff, VOLT_DEVICE_CLASS, 2]);
+        assert!(out[8 + 26..8 + 26 + VID_VSEL_MAX].iter().all(|&b| b == 0xff));
+        assert_eq!(out[8 + 26 + VID_VSEL_MAX], 0x7f);
+    }
+
+    /// A board with an alternate-reliability-limit equation (Quadro GP100
+    /// shape) parses, and the rail payload carries the index.
+    #[test]
+    fn rail_with_alternate_limit_parses() {
+        let mut image = Image::new();
+        super::super::gp100_voltage::tests::install_alt_rel(&mut image);
+        let out = volt_rail_set(&image.rom).unwrap();
+        assert_eq!(out[8 + 3], 2, "alt-rel slot carries the index");
+    }
+
+    /// A board with VID PWM GPIO entries (PH402-variant shape, both 0x81
+    /// and 0x82 tags) parses; the first PWM entry is recorded and the
+    /// device payload still builds.
+    #[test]
+    fn gpio_with_vid_pwm_parses() {
+        let mut image = Image::new();
+        super::super::gp100_voltage::tests::install_vid_pwm(&mut image);
+        let rom = super::super::gp100_vbios_tables::Gp100Rom::new(&image.rom).unwrap();
+        let gpio = super::super::gp100_voltage::gpio_voltage(&rom).unwrap();
+        assert_eq!(gpio.pwm.map(|p| p.func), Some(0x81));
+        assert_eq!(gpio.vid_mask, 0x03);
+        let out = volt_device_set(&image.rom).unwrap();
+        assert_eq!(out[8 + 26 + VID_VSEL_MAX], 0x7f);
+    }
+
     /// A save layout with image 0 at a nonzero offset (an nvflash-style
     /// header before the PCI image, as on the owner VBIOS save) builds the
     /// same payloads as the zero-based PROM-window layout: all BIT pointers
     /// are image-relative and the base translation is generic.
     #[test]
-    fn image0_relocated_builds_identical_payloads() {        let image = image();
+    fn image0_relocated_builds_identical_payloads() {
+        let image = image();
         let before = [
             volt_device_set(&image.rom).unwrap(),
             volt_rail_set(&image.rom).unwrap(),
@@ -312,5 +359,92 @@ mod tests {
             volt_policy_set(&relocated).unwrap(),
         ];
         assert_eq!(before, after);
+    }
+
+    /// Offline corpus probe: parses every ROM in GP100_VOLT_ROM_DIR and
+    /// prints, per file, the BIT, GPIO and full-table parse results, so a
+    /// corpus sweep shows exactly which parser stage rejects which image.
+    /// Ignored by default; never writes GPU state.
+    #[test]
+    #[ignore]
+    fn probe_rom_directory() {
+        use std::format;
+        use std::string::String;
+        let dir = std::env::var("GP100_VOLT_ROM_DIR").expect("GP100_VOLT_ROM_DIR");
+        let mut names: std::vec::Vec<_> = std::fs::read_dir(&dir)
+            .expect("read dir")
+            .filter_map(|e| e.ok())
+            .map(|e| e.path())
+            .filter(|p| p.extension().is_some_and(|e| e == "rom" || e == "bin"))
+            .collect();
+        names.sort();
+        for path in names {
+            let rom = match std::fs::read(&path) {
+                Ok(r) => r,
+                Err(e) => {
+                    std::eprintln!("{:?}: unreadable {e:?}", path.file_name().unwrap());
+                    continue;
+                }
+            };
+            let parsed = super::super::gp100_vbios_tables::Gp100Rom::new(&rom);
+            let (gpio, tables) = match &parsed {
+                Ok(p) => (
+                    format!(
+                        "{:?}",
+                        super::super::gp100_voltage::gpio_voltage(p).map(|_| ())
+                    ),
+                    format!(
+                        "{:?}",
+                        super::super::gp100_vbios_tables::Gp100Tables::from_rom(p).map(|_| ())
+                    ),
+                ),
+                Err(e) => (format!("-"), format!("{e:?}")),
+            };
+            std::eprintln!(
+                "{:?}: BIT {:?} | gpio {gpio} | tables {tables}",
+                path.file_name().unwrap(),
+                parsed.map(|_| ())
+            );
+        }
+    }
+
+    /// Offline diagnostic: builds the three payloads from the ROM path in
+    /// GP100_VOLT_ROM and writes them to GP100_VOLT_OUT_DIR for byte
+    /// comparison against a recorded R580 capture. Also reports the
+    /// GPIO-table and full-table parse results. Ignored by default;
+    /// never writes GPU state.
+    #[test]
+    #[ignore]
+    fn emit_volt_payloads_from_rom() {
+        use std::format;
+        use std::string::String;
+        use std::io::Write;
+        let rom_path = std::env::var("GP100_VOLT_ROM").expect("GP100_VOLT_ROM");
+        let out_dir = std::env::var("GP100_VOLT_OUT_DIR").expect("GP100_VOLT_OUT_DIR");
+        std::fs::create_dir_all(&out_dir).expect("output directory");
+        let rom = std::fs::read(&rom_path).expect("read ROM");
+        let parsed = super::super::gp100_vbios_tables::Gp100Rom::new(&rom);
+        match &parsed {
+            Ok(parsed) => {
+                std::eprintln!(
+                    "gpio parse: {:?}",
+                    super::super::gp100_voltage::gpio_voltage(parsed).map(|_| ())
+                );
+                std::eprintln!(
+                    "full tables parse: {:?}",
+                    super::super::gp100_vbios_tables::Gp100Tables::from_rom(parsed).map(|_| ())
+                );
+            }
+            Err(e) => std::eprintln!("BIT parse failed: {e:?}"),
+        }
+        for (name, bytes) in [
+            ("volt-device-13.bin", volt_device_set(&rom).expect("device")),
+            ("volt-rail-12.bin", volt_rail_set(&rom).expect("rail")),
+            ("volt-policy-14.bin", volt_policy_set(&rom).expect("policy")),
+        ] {
+            let mut file = std::fs::File::create(std::path::Path::new(&out_dir).join(name))
+                .expect("create output");
+            file.write_all(&bytes).expect("write output");
+        }
     }
 }

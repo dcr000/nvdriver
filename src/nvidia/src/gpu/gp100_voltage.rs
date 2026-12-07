@@ -92,6 +92,11 @@ pub struct GpioVoltage {
     pub vid_mask: u8,
     /// VIDn entries, indexed by n.
     pub vids: [Option<GpioVid>; 8],
+    /// The VID PWM entry (DCB function 0x81 or 0x82), when the board has
+    /// one. The two reference P100 PCIe images have none; the PH402-class
+    /// variant 283731 carries both tags. Not consumed by the VOLT builders
+    /// yet; kept so a future PWM builder has the line.
+    pub pwm: Option<GpioVid>,
 }
 
 impl GpioVoltage {
@@ -107,10 +112,12 @@ impl GpioVoltage {
 }
 
 /// Read the DCB GPIO table: version 0x41, six-byte header, five-byte
-/// entries. Accept only boards without a VID PWM entry and with each VID
-/// function on at most one line, as on both P100 images. Each VID entry
-/// must be what both images have: a plain GPIO (select 0, byte 3 zero)
-/// on a distinct line below 32, driven low for 0 and high for 1.
+/// entries. Each VID function must be on at most one line, a plain GPIO
+/// (select 0, byte 3 zero) on a distinct line below 32, driven low for 0
+/// and high for 1, as on both reference images. A VID PWM entry (0x81 or
+/// 0x82) is accepted and recorded instead of rejected; PWM entries are
+/// validated only for line range and distinctness (their select/param
+/// encoding is board-specific and not asserted).
 pub fn gpio_voltage(rom: &Gp100Rom<'_>) -> Result<GpioVoltage> {
     let table = rom.gpio_table()?;
     let &[0x41, 6, count, 5, ..] = table else {
@@ -119,11 +126,29 @@ pub fn gpio_voltage(rom: &Gp100Rom<'_>) -> Result<GpioVoltage> {
     let rows = records(Table::Gpio, table, 6, 5, usize::from(count))?;
     let mut vid_mask = 0u8;
     let mut vids = [None; 8];
+    let mut pwm = None;
     let mut lines = 0u32;
     for (index, row) in rows.as_chunks::<5>().0.iter().enumerate() {
         let bad = Error::Record(Table::Gpio, index as u8);
-        if row[1] == GPIO_VID_PWM {
-            return Err(bad);
+        if row[1] == GPIO_VID_PWM || row[1] == 0x82 {
+            let entry = GpioVid {
+                func: row[1],
+                line: row[0] & 0x3f,
+                default_high: row[0] & 0x80 != 0,
+                select: row[2],
+                log: [(row[4] >> 4) & 3, row[4] >> 6],
+            };
+            if row[0] & 0x40 != 0
+                || entry.line >= GPIO_LINES
+                || lines & (1 << entry.line) != 0
+            {
+                return Err(bad);
+            }
+            lines |= 1 << entry.line;
+            if pwm.is_none() {
+                pwm = Some(entry);
+            }
+            continue;
         }
         let Some(vid) = GPIO_VID.iter().position(|func| *func == row[1]) else {
             continue;
@@ -149,7 +174,11 @@ pub fn gpio_voltage(rom: &Gp100Rom<'_>) -> Result<GpioVoltage> {
         vid_mask |= 1 << vid;
         vids[vid] = Some(entry);
     }
-    Ok(GpioVoltage { vid_mask, vids })
+    Ok(GpioVoltage {
+        vid_mask,
+        vids,
+        pwm,
+    })
 }
 
 /// A voltage device record (nvgpu `vbios_voltage_device_table_1x_entry`).
@@ -349,11 +378,14 @@ impl VoltageTables {
             .enumerate()
         {
             let boot_uv = u32_at(record, 0);
-            // Both images: no alternate reliability limit and no margin
-            // limit, every other index present.
+            // The reference images have no alternate reliability limit
+            // (0xff); the Quadro GP100 carries one. Byte 5 is 0xff-or-index
+            // and the VFE cross-check in Gp100Tables validates it. The
+            // margin limit (byte 10) is absent on every image seen so far
+            // and stays required-absent. The other indices are always
+            // present.
             if boot_uv == 0
                 || boot_uv > 0xff_ffff
-                || record[5] != 0xff
                 || record[10] != 0xff
                 || [4, 6, 7, 8, 9].iter().any(|&at| record[at] == 0xff)
             {
@@ -482,6 +514,21 @@ pub(super) mod tests {
     /// The P100 shape: a type-1 LOGIC device, a PSV SRAM device at 675 kHz,
     /// two rails and one split-rail policy.
     pub fn install(image: &mut Image) {
+        install_shape(image, false, false);
+    }
+
+    /// As [`install`], with an alternate-reliability-limit equation on
+    /// rail 0 (the Quadro GP100 shape).
+    pub fn install_alt_rel(image: &mut Image) {
+        install_shape(image, true, false);
+    }
+
+    /// As [`install`], with a VID PWM GPIO entry (the PH402-variant shape).
+    pub fn install_vid_pwm(image: &mut Image) {
+        install_shape(image, false, true);
+    }
+
+    fn install_shape(image: &mut Image, alt_rel: bool, vid_pwm: bool) {
         // A 7-bit VID mask in param0 and a -6.25 mV step, like both images.
         let mut logic = psv(
             DOMAIN_LOGIC,
@@ -500,6 +547,9 @@ pub(super) mod tests {
             let mut r = [0xffu8; 11];
             r[..4].copy_from_slice(&boot.to_le_bytes());
             r[4] = first;
+            if alt_rel {
+                r[5] = first + 2;
+            }
             r[6] = first + 1;
             r[7] = first / 2;
             r[8] = first;
@@ -515,14 +565,27 @@ pub(super) mod tests {
         let policy = table(&[0x10, 5, 9, 1, 0], &[&[2, 0, 1, 0, 1, 0x80, 0, 0, 0]]);
         let at = image.put(&policy);
         image.perf_pointer(POLICY_POINTER, at);
-        let gpio = table(
-            &[0x41, 6, 3, 5, 0, 0],
-            &[
-                &[0, 0x04, 0, 0, 0x4f],
-                &[1, 0x05, 0, 0, 0x4f],
-                &[2, 0x09, 0, 0, 0],
-            ],
-        );
+        let gpio = if vid_pwm {
+            table(
+                &[0x41, 6, 5, 5, 0, 0],
+                &[
+                    &[0, 0x04, 0, 0, 0x4f],
+                    &[1, 0x05, 0, 0, 0x4f],
+                    &[2, 0x09, 0, 0, 0],
+                    &[3, 0x81, 0, 0, 0x0f],
+                    &[4, 0x82, 0, 0, 0x0f],
+                ],
+            )
+        } else {
+            table(
+                &[0x41, 6, 3, 5, 0, 0],
+                &[
+                    &[0, 0x04, 0, 0, 0x4f],
+                    &[1, 0x05, 0, 0, 0x4f],
+                    &[2, 0x09, 0, 0, 0],
+                ],
+            )
+        };
         let at = image.put(&gpio);
         image.gpio(at);
     }
@@ -595,11 +658,13 @@ pub(super) mod tests {
                 },
                 Error::Header(Table::VoltRail),
             ),
-            // An alternate reliability limit equation.
+            // A missing over-voltage limit equation (the alternate and
+            // margin limits may be absent or present; the core indices may
+            // not be absent).
             (
                 &|i| {
                     let p = rail_at(i);
-                    i.rom[p + 5 + 5] = 3
+                    i.rom[p + 5 + 6] = 0xff
                 },
                 Error::Record(Table::VoltRail, 0),
             ),
@@ -653,16 +718,15 @@ pub(super) mod tests {
     }
 
     #[test]
-    fn gp100_gpio_rejects_vid_pwm() {
+    fn gp100_gpio_records_vid_pwm() {
         let mut image = Image::new();
         install(&mut image);
         let gpio = table(&[0x41, 6, 1, 5, 0, 0], &[&[0, 0x81, 0x5d, 0x80, 0]]);
         let at = image.put(&gpio);
         image.gpio(at);
-        assert_eq!(
-            gpio_voltage(&Gp100Rom::new(&image.rom).unwrap()).err(),
-            Some(Error::Record(Table::Gpio, 0))
-        );
+        let parsed = gpio_voltage(&Gp100Rom::new(&image.rom).unwrap()).unwrap();
+        assert_eq!(parsed.pwm.map(|p| p.func), Some(0x81));
+        assert_eq!(parsed.vid_mask, 0);
     }
 
     #[test]
