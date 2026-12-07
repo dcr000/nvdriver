@@ -23,6 +23,7 @@
 #include <linux/jiffies.h>
 #include <linux/sched/debug.h>
 #include <linux/sched/task.h>
+#include "firmware_store.h"
 #include "pci_adapter.h"
 #include "gpu_owner.h"
 struct nv_rs_gpu_owner {
@@ -1698,7 +1699,7 @@ int nv_rs_firmware_request(struct nv_rs_pci *pci, const char *name, const u8 **d
     if (!pci || !name || !data || !size || !handle)
         return -EINVAL;
     might_sleep();
-    error = request_firmware(&firmware, name, nv_rs_pci_device(pci));
+    error = nv_rs_request_gsp_firmware(&firmware, name, nv_rs_pci_device(pci));
     if (error)
         return error;
     *data = firmware->data;

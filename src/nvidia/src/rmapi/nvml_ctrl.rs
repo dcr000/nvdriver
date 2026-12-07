@@ -1492,10 +1492,11 @@ pub fn thermal_channel_info(params: &mut [u8]) -> NvStatus {
 }
 
 /// 0x2080853a on GP100 (Tesla P100): the GPU_AVG and GPU_MAX channels of the GV100 answer
-/// without its memory channel. The P100 VBIOS thermal channel table names no memory channel
-/// (header byte 7 = 0xff, both cards; `gp100_vbios_rom_tests`), and this driver has no memory
-/// temperature source on GP100: the channel status copies the GPU temperature into every
-/// channel, so a memory channel would show the GPU temperature as "Memory Current Temp".
+/// without its memory channel. Stock 580.178.04 shows "Memory Current Temp" N/A on a Tesla
+/// P100, whose VBIOS thermal channel table names no memory channel (header byte 7 = 0xff)
+/// [O]. This driver has no memory temperature source on GP100 either: the channel status
+/// copies the GPU temperature into every channel, so a memory channel would show the GPU
+/// temperature as "Memory Current Temp".
 #[inline(never)]
 pub fn thermal_channel_info_gp100(params: &mut [u8]) -> NvStatus {
     let rc = thermal_channel_info(params);
