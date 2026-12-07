@@ -173,9 +173,9 @@ static unsigned int gp100_idle_wake_alloc = 1;
 module_param(gp100_idle_wake_alloc, uint, 0400);
 MODULE_PARM_DESC(gp100_idle_wake_alloc, "With gp100_pmu_idle_s only: 1 = a compute client starting on the card (an allocation of a channel group or a GPFIFO channel on it, as every CUDA context creation makes; nvidia-smi makes none) counts as work, like an engine seen busy: the idle time starts again and a card at the idle point goes back up at the next look; 0 = only the engines count (default: 1)");
 unsigned int nv_rs_gp100_idle_wake_alloc(void) { return gp100_idle_wake_alloc; }
-static unsigned int pascal_tlb_ack;
+static unsigned int pascal_tlb_ack = 1;
 module_param(pascal_tlb_ack, uint, 0400);
-MODULE_PARM_DESC(pascal_tlb_ack, "Pascal only, the GPU TLB invalidate of client address spaces (UVM channel registration and mappings, RM default mappings): 1 = wait for room before the invalidate and for its completion after it as nouveau and NVIDIA's open RM do (MMU control PRI FIFO empty set), then the bus flush; the invalidate is then reported done; 0 = as before: the wait looks for the empty bit clear, which an idle MMU never shows, so each invalidate waits out 10000 register reads (about 8.7 ms) and is reported failed (default: 0)");
+MODULE_PARM_DESC(pascal_tlb_ack, "Pascal only, the GPU TLB invalidate of client address spaces (UVM channel registration and mappings, RM default mappings): 1 = wait for room before the invalidate and for its completion after it as nouveau and NVIDIA's open RM do (MMU control PRI FIFO empty set), then the bus flush; the invalidate is then reported done; 0 = the earlier wait, which looks for the empty bit clear, which an idle MMU never shows, so each invalidate waits out 10000 register reads (about 8.7 ms) and is reported failed (default: 1)");
 unsigned int nv_rs_pascal_tlb_ack(void) { return pascal_tlb_ack; }
 static unsigned int gp100_pwr_sensor;
 module_param(gp100_pwr_sensor, uint, 0400);
