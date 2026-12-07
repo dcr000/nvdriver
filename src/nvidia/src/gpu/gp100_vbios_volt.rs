@@ -68,7 +68,12 @@ fn put_i32(out: &mut [u8], at: usize, value: i32) {
     out[at..at + 4].copy_from_slice(&value.to_le_bytes());
 }
 
-fn device_object(out: &mut [u8], at: usize, device: &VoltageDevice, gpio: &super::gp100_voltage::GpioVoltage) {
+fn device_object(
+    out: &mut [u8],
+    at: usize,
+    device: &VoltageDevice,
+    gpio: Option<&super::gp100_voltage::GpioVoltage>,
+) {
     out[at] = VOLT_DEVICE_CLASS;
     out[at + 1] = device.index;
     put_u32(out, at + 2, u32::from(device.settle_time_us));
@@ -83,11 +88,15 @@ fn device_object(out: &mut [u8], at: usize, device: &VoltageDevice, gpio: &super
             put_i32(out, at + 22, device.scale_uv);
             // PROVISIONAL: gpio_pin indexed by VSEL, filled from the DCB VID
             // line numbers; the R580 ordering of the seven lines into this
-            // array is not observed.
+            // array is not observed. With no parsed GPIO table (e.g. a ROM
+            // whose DCB pointer this parser does not resolve) the pins stay
+            // 0xff and only the VID mask is filled.
             out[at + 26..at + 26 + VID_VSEL_MAX].fill(0xff);
-            for (vid, slot) in gpio.vids.iter().enumerate() {
-                if let Some(entry) = slot {
-                    out[at + 26 + vid] = entry.line;
+            if let Some(gpio) = gpio {
+                for (vid, slot) in gpio.vids.iter().enumerate() {
+                    if let Some(entry) = slot {
+                        out[at + 26 + vid] = entry.line;
+                    }
                 }
             }
             out[at + 26 + VID_VSEL_MAX] = device.vid_mask().unwrap_or(0);
@@ -155,7 +164,7 @@ fn policy_object(out: &mut [u8], at: usize, tables: &VoltageTables) {
 /// Builds the 0x810-byte voltage-device SET payload from the card's VBIOS.
 pub fn volt_device_set(rom: &[u8]) -> Result<Vec<u8>> {
     let rom = Gp100Rom::new(rom)?;
-    let gpio = gpio_voltage(&rom)?;
+    let gpio = gpio_voltage(&rom).ok();
     let tables = VoltageTables::from_rom(&rom)?;
     let mut out = Vec::new();
     out.resize(DEVICE_SET_BYTES, 0);
@@ -172,7 +181,7 @@ pub fn volt_device_set(rom: &[u8]) -> Result<Vec<u8>> {
                 device.index,
             ));
         }
-        device_object(&mut out, at, device, &gpio);
+        device_object(&mut out, at, device, gpio.as_ref());
         at += size;
     }
     Ok(out)
@@ -285,5 +294,40 @@ mod tests {
             u16::from_le_bytes(out[8 + 14..8 + 16].try_into().unwrap()),
             0x80
         );
+    }
+
+    /// A ROM whose GPIO table does not parse still builds the device payload:
+    /// the pins stay 0xff and only the VID mask is filled.
+    #[test]
+    fn device_payload_builds_without_gpio() {
+        let mut image = image();
+        image.gpio(0);
+        let out = volt_device_set(&image.rom).unwrap();
+        assert_eq!(&out[0..4], &[GROUP_TYPE_SET, 0xff, VOLT_DEVICE_CLASS, 2]);
+        assert!(out[8 + 26..8 + 26 + VID_VSEL_MAX].iter().all(|&b| b == 0xff));
+        assert_eq!(out[8 + 26 + VID_VSEL_MAX], 0x7f);
+    }
+
+    /// Offline diagnostic: builds the three payloads from the ROM path in
+    /// `GP100_VOLT_ROM` and writes them to `GP100_VOLT_OUT_DIR` for byte
+    /// comparison against a recorded R580 capture. Ignored by default;
+    /// never writes GPU state.
+    #[test]
+    #[ignore]
+    fn emit_volt_payloads_from_rom() {
+        use std::io::Write;
+        let rom_path = std::env::var("GP100_VOLT_ROM").expect("GP100_VOLT_ROM");
+        let out_dir = std::env::var("GP100_VOLT_OUT_DIR").expect("GP100_VOLT_OUT_DIR");
+        std::fs::create_dir_all(&out_dir).expect("output directory");
+        let rom = std::fs::read(&rom_path).expect("read ROM");
+        for (name, bytes) in [
+            ("volt-device-13.bin", volt_device_set(&rom).expect("device")),
+            ("volt-rail-12.bin", volt_rail_set(&rom).expect("rail")),
+            ("volt-policy-14.bin", volt_policy_set(&rom).expect("policy")),
+        ] {
+            let mut file = std::fs::File::create(std::path::Path::new(&out_dir).join(name))
+                .expect("create output");
+            file.write_all(&bytes).expect("write output");
+        }
     }
 }
