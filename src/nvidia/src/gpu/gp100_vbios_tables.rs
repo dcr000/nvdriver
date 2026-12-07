@@ -77,9 +77,35 @@ pub(super) fn u32_at(bytes: &[u8], at: usize) -> u32 {
 #[derive(Clone, Copy)]
 pub struct Gp100Rom<'a> {
     rom: &'a [u8],
+    /// Offset of image 0: the BIT token data pointers and the BIT table
+    /// pointers are image-relative in every P100 image seen so far (a
+    /// PROM-window dump starts image 0 at offset 0, an nvflash save carries
+    /// a header first). Zero for the PROM-window layout, so all additions
+    /// below are no-ops there.
+    base: usize,
     clock: &'a [u8],
     perf: &'a [u8],
     virt: &'a [u8],
+}
+
+/// The offset of image 0: the valid PCI image header (0x55aa with a
+/// readable `PCIR` signature) that contains the BIT directory, or 0 when
+/// the image holds no such header (a raw PROM-window dump whose image 0
+/// starts at offset 0). Later images (UEFI/expansion) sit after the BIT
+/// and are ignored.
+fn image0_base(rom: &[u8], bit_offset: usize) -> usize {
+    let mut base = 0usize;
+    let mut offset = 0usize;
+    while offset + 0x20 <= rom.len() {
+        if rom[offset] == 0x55 && rom[offset + 1] == 0xaa {
+            let pcir = usize::from(u16_at(rom, offset + 0x18));
+            if rom.get(offset + pcir..offset + pcir + 4) == Some(b"PCIR") && offset <= bit_offset {
+                base = offset;
+            }
+        }
+        offset += 1;
+    }
+    base
 }
 
 impl<'a> Gp100Rom<'a> {
@@ -89,6 +115,7 @@ impl<'a> Gp100Rom<'a> {
         if bit.status != nv_rs_abi::NvStatus::OK {
             return Err(Error::NoBit);
         }
+        let base = image0_base(rom, bit.offset as usize);
         let token = |id: rom_bit::BitTokenId, version: u8, min: u16| -> Result<&'a [u8]> {
             let entry = rom_bit::find_bit_token(rom, bit.offset, id)
                 .map_err(|_| Error::NoBit)?
@@ -96,12 +123,15 @@ impl<'a> Gp100Rom<'a> {
             if entry.data_version != version || entry.data_size < min {
                 return Err(Error::TokenVersion(id as u8, entry.data_version));
             }
-            let start = entry.data_ptr as usize;
+            let start = (entry.data_ptr as usize)
+                .checked_add(base)
+                .ok_or(Error::Truncated(Table::Bit))?;
             rom.get(start..start + usize::from(entry.data_size))
                 .ok_or(Error::Truncated(Table::Bit))
         };
         Ok(Self {
             rom,
+            base,
             // C v2 must reach the frequency-controller pointer at 0x18.
             clock: token(rom_bit::BitTokenId::Clock, 2, 0x1c)?,
             // P v2 must reach the voltage policy pointer at 0x70.
@@ -124,25 +154,57 @@ impl<'a> Gp100Rom<'a> {
 
     /// A table addressed by a 32-bit pointer in BIT `C` v2.
     pub(super) fn clock_table(&self, table: Table, pointer: usize) -> Result<&'a [u8]> {
-        self.at(table, u32_at(self.clock, pointer) as usize)
+        let raw = u32_at(self.clock, pointer) as usize;
+        if raw == 0 {
+            return Err(Error::NullPointer(table));
+        }
+        let address = raw
+            .checked_add(self.base)
+            .ok_or(Error::Truncated(table))?;
+        self.at(table, address)
     }
 
     /// A table addressed by a 32-bit pointer in BIT `P` v2.
     pub(super) fn perf_table(&self, table: Table, pointer: usize) -> Result<&'a [u8]> {
-        self.at(table, u32_at(self.perf, pointer) as usize)
+        let raw = u32_at(self.perf, pointer) as usize;
+        if raw == 0 {
+            return Err(Error::NullPointer(table));
+        }
+        let address = raw
+            .checked_add(self.base)
+            .ok_or(Error::Truncated(table))?;
+        self.at(table, address)
     }
 
     /// A table addressed by a 16-bit pointer in BIT `V` v1.
     pub(super) fn virtual_table(&self, table: Table, pointer: usize) -> Result<&'a [u8]> {
-        self.at(table, usize::from(u16_at(self.virt, pointer)))
+        let raw = usize::from(u16_at(self.virt, pointer));
+        if raw == 0 {
+            return Err(Error::NullPointer(table));
+        }
+        let address = raw
+            .checked_add(self.base)
+            .ok_or(Error::Truncated(table))?;
+        self.at(table, address)
     }
 
     /// The DCB GPIO table, through the DCB pointer at image offset 0x36.
     pub(super) fn gpio_table(&self) -> Result<&'a [u8]> {
-        let dcb = usize::from(u16_at(
-            self.rom.get(..0x38).ok_or(Error::Truncated(Table::Gpio))?,
-            0x36,
-        ));
+        let dcb_at = self
+            .base
+            .checked_add(0x36)
+            .ok_or(Error::Truncated(Table::Gpio))?;
+        let raw = self
+            .rom
+            .get(dcb_at..dcb_at.saturating_add(2))
+            .map(|w| usize::from(u16_at(w, 0)))
+            .ok_or(Error::Truncated(Table::Gpio))?;
+        if raw == 0 {
+            return Err(Error::NullPointer(Table::Gpio));
+        }
+        let dcb = raw
+            .checked_add(self.base)
+            .ok_or(Error::Truncated(Table::Gpio))?;
         let header = self
             .at(Table::Gpio, dcb)?
             .get(..12)
@@ -151,7 +213,14 @@ impl<'a> Gp100Rom<'a> {
         if header[0] != 0x41 || header[1] < 12 || header[6..10] != [0xcb, 0xbd, 0xdc, 0x4e] {
             return Err(Error::Header(Table::Gpio));
         }
-        self.at(Table::Gpio, usize::from(u16_at(header, 10)))
+        let raw_gpio = usize::from(u16_at(header, 10));
+        if raw_gpio == 0 {
+            return Err(Error::NullPointer(Table::Gpio));
+        }
+        let gpio = raw_gpio
+            .checked_add(self.base)
+            .ok_or(Error::Truncated(Table::Gpio))?;
+        self.at(Table::Gpio, gpio)
     }
 }
 
