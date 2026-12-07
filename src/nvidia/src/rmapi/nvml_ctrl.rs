@@ -410,7 +410,10 @@ pub fn read_prom_chip_sku(mut rd32: impl FnMut(u64) -> u32) -> Option<[u8; 4]> {
         }
         let size = u32::from(prom_u16(&mut rd32, p + 2));
         let dptr = prom_bit_token_pointer(&mut rd32, p, tok_sz);
-        if size < SKU_END || dptr == 0 || dptr >= PROM_BYTES - SKU_END {
+        if size < SKU_END {
+            continue;
+        }
+        if dptr == 0 || dptr > PROM_BYTES - SKU_END {
             return None;
         }
         let mut info = [0u8; SKU_END as usize];
