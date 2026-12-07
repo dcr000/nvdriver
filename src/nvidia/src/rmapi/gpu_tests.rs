@@ -11116,6 +11116,127 @@ impl Gp100Subdevice {
     }
 }
 
+/// A GP100 InfoROM as `gp100_inforom::read_into` leaves it (made-up values, no card data).
+fn gp100_test_inforom() -> &'static crate::gpu::gp100_inforom::Gp100InfoRom {
+    use crate::gpu::gp100_inforom::{Gp100InfoRom, ObjectVersion};
+    let mut ir = Gp100InfoRom::EMPTY;
+    ir.found = true;
+    ir.img[..8].copy_from_slice(&[b'I', b'M', b'G', 1, 0, 64, 0, 0]);
+    ir.img[8..23].copy_from_slice(b"T000.0000.00.01");
+    ir.img_valid = true;
+    ir.obd[..8].copy_from_slice(&[b'O', b'B', b'D', 1, 1, 128, 0, 0]);
+    ir.obd[8..12].copy_from_slice(&0x2001_0203u32.to_le_bytes());
+    ir.obd[12..19].copy_from_slice(b"Product");
+    ir.obd[36..41].copy_from_slice(b"SN123");
+    ir.obd[79..86].copy_from_slice(b"900-TST");
+    ir.obd[99..103].copy_from_slice(b"X01Y");
+    ir.obd[103..110].copy_from_slice(b"699-TST");
+    ir.obd_valid = true;
+    for (i, (tag, version, subversion)) in [(*b"OBD", 1, 1), (*b"ECC", 4, 1), (*b"EEN", 1, 0)]
+        .into_iter()
+        .enumerate()
+    {
+        ir.versions[i] = ObjectVersion {
+            tag,
+            version,
+            subversion,
+        };
+    }
+    ir.version_count = 3;
+    Box::leak(Box::new(ir))
+}
+
+/// `0x2080013f`, `0x20800156` and `0x2080014b` on a Tesla P100 PCIe 16 GB: stock 580.178.04
+/// prints the board part number, serial number, InfoROM image version and "ECC Object 4.1"
+/// from the InfoROM, which sits in a flash file system on these cards [O]; master printed
+/// N/A, N/A, N/A and 5.0. Answered from `GpuFacts::gp100_inforom` when it was read. A P100
+/// without it, the 12 GB board, GV100 and GP102 answer byte-identically to before.
+#[test]
+fn gp100_inforom_controls_come_from_the_flash_file_system_other_chips_unchanged() {
+    let answers = |sub: &mut Gp100Subdevice| {
+        let mut board = std::vec![0xa5u8; 136];
+        let board_rc = sub.control(CMD_GPU_GET_OEM_BOARD_INFO, &mut board);
+        let mut image = std::vec![0xa5u8; 16];
+        let image_rc = sub.control(CMD_GPU_GET_INFOROM_IMAGE_VERSION, &mut image);
+        let mut objects = std::vec::Vec::new();
+        for tag in [b"OBD", b"ECC", b"EEN", b"PBL", b"PWR"] {
+            let mut params = std::vec![tag[0], tag[1], tag[2], 0, 0];
+            let rc = sub.control(CMD_GPU_GET_INFOROM_OBJECT_VERSION, &mut params);
+            objects.push((rc, params));
+        }
+        (board_rc, board, image_rc, image, objects)
+    };
+    let object = |sub: &mut Gp100Subdevice, tag: &[u8; 3]| {
+        let mut params = std::vec![tag[0], tag[1], tag[2], 0, 0];
+        let rc = sub.control(CMD_GPU_GET_INFOROM_OBJECT_VERSION, &mut params);
+        (rc, params[3], params[4])
+    };
+
+    // A real node sets the facts at activation, before the first query (replies are cached),
+    // so every state gets its own node.
+    let with = |inforom: Option<&'static crate::gpu::gp100_inforom::Gp100InfoRom>| {
+        let mut sub = Gp100Subdevice::new();
+        sub.facts().gp100_inforom = inforom;
+        sub
+    };
+    let mut unread = with(None);
+    let before = answers(&mut unread);
+    assert_eq!(before.0, status::NOT_SUPPORTED.0);
+    assert_eq!(before.2, status::NOT_SUPPORTED.0);
+    assert_eq!(
+        object(&mut with(None), b"ECC"),
+        (status::OK.0, 5, 0),
+        "master's table"
+    );
+
+    let mut p100 = with(Some(gp100_test_inforom()));
+    let (rc, board, rc_image, image, _) = answers(&mut p100);
+    assert_eq!(rc, status::OK.0);
+    assert_eq!(word(&board, 0), 0x2001_0203); // buildDate
+    assert_eq!(&board[0x04..0x0c], b"Product\0");
+    assert_eq!(&board[0x1c..0x22], b"SN123\0");
+    assert_eq!(&board[0x47..0x4f], b"900-TST\0"); // productPartNumber
+    assert_eq!(&board[0x5b..0x5f], b"X01Y"); // boardRevision + boardType
+    assert_eq!(&board[0x5f..0x66], b"699-TST");
+    assert!(board[0x73..].iter().all(|&b| b == 0));
+    assert_eq!(rc_image, status::OK.0);
+    assert_eq!(&image[..], b"T000.0000.00.01\0");
+    let mut p100 = with(Some(gp100_test_inforom()));
+    assert_eq!(object(&mut p100, b"OBD"), (status::OK.0, 1, 1));
+    assert_eq!(object(&mut p100, b"ECC"), (status::OK.0, 4, 1));
+    assert_eq!(object(&mut p100, b"EEN"), (status::OK.0, 1, 0));
+    assert_eq!(object(&mut p100, b"PBL").0, status::OBJECT_NOT_FOUND.0);
+    assert_eq!(object(&mut p100, b"PWR").0, status::OBJECT_NOT_FOUND.0);
+
+    // Without IMG and OBD, the file system still gives the object versions.
+    let mut partial = *gp100_test_inforom();
+    partial.img_valid = false;
+    partial.obd_valid = false;
+    let partial: &'static _ = Box::leak(Box::new(partial));
+    let (rc, board, rc_image, image, _) = answers(&mut with(Some(partial)));
+    assert_eq!(
+        (rc, rc_image),
+        (status::NOT_SUPPORTED.0, status::NOT_SUPPORTED.0)
+    );
+    assert!(board.iter().chain(image.iter()).all(|&b| b == 0));
+    assert_eq!(
+        object(&mut with(Some(partial)), b"ECC"),
+        (status::OK.0, 4, 1)
+    );
+
+    // The 12 GB P100, GV100 and GP102 answer the same bytes with an InfoROM in their facts.
+    for (boot0, pci) in [
+        (0x1300_00a1, 0x15f7_10de),
+        (0x1400_00a1, 0x1db5_10de),
+        (0x1320_00a1, 0x1b06_10de),
+    ] {
+        let before = answers(&mut Gp100Subdevice::with_chip(boot0, pci));
+        let mut other = Gp100Subdevice::with_chip(boot0, pci);
+        other.facts().gp100_inforom = Some(gp100_test_inforom());
+        assert_eq!(answers(&mut other), before, "{pci:#x}");
+    }
+}
+
 /// `0x2080a097` on GP100: nvidia-smi 580.178.04 asks a Tesla P100 for utilization.gpu as
 /// domain 0x1000 and utilization.memory as 0x10. Stock answers each with the percentage and
 /// two more words (40, 20 and 58, 29), and the tail `samplingPeriodUs` 167000, `bValid` 0

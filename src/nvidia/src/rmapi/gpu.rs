@@ -2716,6 +2716,11 @@ pub struct GpuFacts {
     pub uuid: [u8; 16],
     /// Marketing GPU name populated from GSP-RM static config (NUL-terminated ASCII).
     pub gpu_name: [u8; 64],
+    /// Tesla P100 PCIe 16 GB (10de:15f8) only: the InfoROM read out of its flash file system
+    /// (`gpu::gp100_inforom`) by the Maxwell/Pascal activation; `None` elsewhere or when no
+    /// file system was found, which keeps the InfoROM answers of every other GPU. The object
+    /// lives in a per-GPU static of the kernel crate; the facts only hold the reference.
+    pub gp100_inforom: Option<&'static crate::gpu::gp100_inforom::Gp100InfoRom>,
     /// Live VBIOS revision from PROM BIT `'B'` (`BIOSDATA`) token (e.g. `0x8800_8000` + `0x01`).
     pub bios_version: u32,
     pub bios_oem_version: u8,
@@ -3002,6 +3007,7 @@ impl GpuFacts {
             gpu_initialized: false,
             uuid: [0; 16],
             gpu_name: [0; 64],
+            gp100_inforom: None,
             bios_version: 0x8800_4300,
             bios_oem_version: 0x03,
             vbios_clocks: None,
@@ -3118,6 +3124,14 @@ impl GpuFacts {
     pub fn is_gp100(&self) -> bool {
         let [architecture, implementation, _] = self.arch();
         (architecture, implementation) == (0x130, 0)
+    }
+    /// The InfoROM read from the flash file system, on a Tesla P100 PCIe 16 GB (GP100,
+    /// 10de:15f8) only; `None` on every other chip and board, or when it was not found.
+    pub fn gp100_pcie_16gb_inforom(
+        &self,
+    ) -> Option<&'static crate::gpu::gp100_inforom::Gp100InfoRom> {
+        self.gp100_inforom
+            .filter(|_| self.is_gp100() && self.pci_device_id >> 16 == 0x15f8)
     }
     /// The board's power policy envelope: VBIOS `PWR_POLICY` limits when captured,
     /// falling back to `nvml_ctrl::pwr_limits_for_board`.
@@ -10531,6 +10545,25 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             ),
             CMD_GPU_QUERY_ECC_CONFIGURATION => {
                 crate::rmapi::nvml_ctrl::gpu_query_ecc_configuration(gpu.ecc_enabled, params)
+            }
+            // Tesla P100 PCIe 16 GB: board info, InfoROM image and object versions from the
+            // InfoROM flash file system [O], which the flat-object scan below does not read.
+            // Other chips and boards, and a P100 whose file system was not found, keep the
+            // answers below.
+            CMD_GPU_GET_OEM_BOARD_INFO if gpu.gp100_pcie_16gb_inforom().is_some() => {
+                crate::rmapi::nvml_ctrl::gp100_oem_board_info(gpu.gp100_pcie_16gb_inforom(), params)
+            }
+            CMD_GPU_GET_INFOROM_OBJECT_VERSION if gpu.gp100_pcie_16gb_inforom().is_some() => {
+                crate::rmapi::nvml_ctrl::gp100_inforom_object_version(
+                    gpu.gp100_pcie_16gb_inforom(),
+                    params,
+                )
+            }
+            CMD_GPU_GET_INFOROM_IMAGE_VERSION if gpu.gp100_pcie_16gb_inforom().is_some() => {
+                crate::rmapi::nvml_ctrl::gp100_inforom_image_version(
+                    gpu.gp100_pcie_16gb_inforom(),
+                    params,
+                )
             }
             CMD_GPU_GET_OEM_BOARD_INFO => {
                 if params.len() < 136 {
