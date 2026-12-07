@@ -123,9 +123,12 @@ impl ClockDomains {
                     }
                     out.fixed_mhz = Some(param1 as u16);
                 }
-                // P100 masters have no factory OC delta (param1 zero).
+                // The reference images carry no factory OC delta (param1
+                // zero); the Quadro GP100 and CMP 100-100 carry a nonzero
+                // param1 here. Its encoding is not documented anywhere we
+                // examined, so it is kept raw, not interpreted.
                 MASTER => {
-                    if range.0 > range.1 || param1 != 0 {
+                    if range.0 > range.1 {
                         return Err(bad);
                     }
                     out.programs = Some(range);
