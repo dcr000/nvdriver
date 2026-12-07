@@ -286,4 +286,31 @@ mod tests {
             0x80
         );
     }
+
+    /// A save layout with image 0 at a nonzero offset (an nvflash-style
+    /// header before the PCI image, as on the owner VBIOS save) builds the
+    /// same payloads as the zero-based PROM-window layout: all BIT pointers
+    /// are image-relative and the base translation is generic.
+    #[test]
+    fn image0_relocated_builds_identical_payloads() {        let image = image();
+        let before = [
+            volt_device_set(&image.rom).unwrap(),
+            volt_rail_set(&image.rom).unwrap(),
+            volt_policy_set(&image.rom).unwrap(),
+        ];
+        const BASE: usize = 0xa00;
+        let mut relocated = std::vec![0u8; BASE];
+        relocated.extend_from_slice(&image.rom);
+        // A PCI image header at BASE with its PCIR signature in the unused
+        // space before the fixture's BIT table (0x30 is zero in the fixture).
+        relocated[BASE..BASE + 2].copy_from_slice(&[0x55, 0xaa]);
+        relocated[BASE + 0x18..BASE + 0x1a].copy_from_slice(&0x30u16.to_le_bytes());
+        relocated[BASE + 0x30..BASE + 0x34].copy_from_slice(b"PCIR");
+        let after = [
+            volt_device_set(&relocated).unwrap(),
+            volt_rail_set(&relocated).unwrap(),
+            volt_policy_set(&relocated).unwrap(),
+        ];
+        assert_eq!(before, after);
+    }
 }
