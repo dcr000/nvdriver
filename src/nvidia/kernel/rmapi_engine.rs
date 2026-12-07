@@ -460,6 +460,14 @@ impl EngineArchMode {
     pub const fn is_pascal(self) -> bool {
         matches!(self, Self::Pascal(_))
     }
+
+    /// GP100 brings up no video engine (`ChipId::rejects_video_engine`).
+    pub const fn gp100_rejects_video_engine(self, engine: u32) -> bool {
+        match self {
+            Self::Pascal(chip) => chip.rejects_video_engine(engine),
+            _ => false,
+        }
+    }
 }
 
 /// Computes `(vram_cursor, vram_floor, video_last)` from the GPU's real hardware usable VRAM
@@ -5297,6 +5305,8 @@ impl Engine for LiveEngine {
                 }
                 legacy_fifo::pascal_copy_runlists(words)?[lce as usize].map(u32::from)
             }
+            // GP100 has no video engine set up: refuse NVDEC and NVENC binds.
+            _ if self.arch_mode.gp100_rejects_video_engine(engine) => None,
             1 | 9 | 10 => Some(0),
             11..=17 => Some(engine - 5),
             0x13 => Some(1),

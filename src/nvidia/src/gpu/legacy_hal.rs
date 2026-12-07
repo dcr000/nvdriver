@@ -191,6 +191,14 @@ pub mod chip {
         pub const fn is_pascal(self) -> bool {
             !self.is_maxwell()
         }
+
+        /// GP100 brings up no video engine: no NVDEC (engine type `0x13`) or NVENC
+        /// (`0x1b..=0x1d`) firmware is loaded and no video context is set up. Its PTOP lists
+        /// those engines on runlists 1, 2, 4 and 5, so an engine bind would put a channel on a
+        /// runlist whose engine never runs it; `engine_runlist` refuses them instead.
+        pub const fn rejects_video_engine(self, engine: u32) -> bool {
+            matches!(self, Self::Gp100) && matches!(engine, 0x13 | 0x1b..=0x1d)
+        }
     }
 
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1960,6 +1968,36 @@ mod tests {
             let length = usize::from(width / 8);
             self.bytes[start..start + length].copy_from_slice(&value.to_le_bytes()[..length]);
             Ok(())
+        }
+    }
+
+    #[test]
+    fn gp100_rejects_every_video_engine() {
+        use super::chip::ChipId;
+        for engine in [0x13, 0x1b, 0x1c, 0x1d] {
+            assert!(
+                ChipId::Gp100.rejects_video_engine(engine),
+                "engine {engine:#x}"
+            );
+        }
+        // GR, the copy engines and SEC2 keep their runlists.
+        for engine in [0x01, 0x09, 0x0a, 0x0b, 0x11, 0x14, 0x1a, 0x1e, 0x26] {
+            assert!(
+                !ChipId::Gp100.rejects_video_engine(engine),
+                "engine {engine:#x}"
+            );
+        }
+        // Other chips are unchanged by this guard (GP107 has its own NVENC arm).
+        for chip in [
+            ChipId::Gm200,
+            ChipId::Gp102,
+            ChipId::Gp104,
+            ChipId::Gp106,
+            ChipId::Gp107,
+        ] {
+            for engine in [0x13, 0x1b, 0x1c, 0x1d] {
+                assert!(!chip.rejects_video_engine(engine), "{chip:?} {engine:#x}");
+            }
         }
     }
 
