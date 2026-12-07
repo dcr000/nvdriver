@@ -338,7 +338,9 @@ mod tests {
 
     /// Offline diagnostic: builds the three payloads from the ROM path in
     /// `GP100_VOLT_ROM` and writes them to `GP100_VOLT_OUT_DIR` for byte
-    /// comparison against a recorded R580 capture. Ignored by default;
+    /// comparison against a recorded R580 capture. Also reports the
+    /// GPIO-table and full-table parse results, so a third VBIOS revision
+    /// shows which parser paths still reject it. Ignored by default;
     /// never writes GPU state.
     #[test]
     #[ignore]
@@ -348,6 +350,14 @@ mod tests {
         let out_dir = std::env::var("GP100_VOLT_OUT_DIR").expect("GP100_VOLT_OUT_DIR");
         std::fs::create_dir_all(&out_dir).expect("output directory");
         let rom = std::fs::read(&rom_path).expect("read ROM");
+        let parsed = super::super::gp100_vbios_tables::Gp100Rom::new(&rom);
+        match &parsed {
+            Ok(parsed) => {
+                std::eprintln!("gpio parse: {:?}", super::super::gp100_voltage::gpio_voltage(parsed).map(|_| ()));
+                std::eprintln!("full tables parse: {:?}", super::super::gp100_vbios_tables::Gp100Tables::from_rom(parsed).map(|_| ()));
+            }
+            Err(e) => std::eprintln!("BIT parse failed: {e:?}"),
+        }
         for (name, bytes) in [
             ("volt-device-13.bin", volt_device_set(&rom).expect("device")),
             ("volt-rail-12.bin", volt_rail_set(&rom).expect("rail")),
