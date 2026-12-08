@@ -107,8 +107,9 @@ fn set_refusals() {
 
 #[test]
 fn the_info_layout() {
+    let info_gp100 = crate::rmapi::nvml_ctrl::perf_vpstates_info_gp100;
     let mut info = vec![0x5au8; INFO_BYTES];
-    assert!(vpstates_info(&mut info));
+    assert_eq!(info_gp100(&mut info), crate::rmapi::status::OK);
     assert_eq!((u32_at(&info, 0), u32_at(&info, 4)), (VERSION, MASK));
     assert_eq!((u32_at(&info, 0x24), u32_at(&info, 0x28)), (0x30, 0x0a));
     // The named-vpstate index bytes 0x38..0x3f: ff ff 04 06 01 00 02 03.
@@ -126,7 +127,7 @@ fn the_info_layout() {
     assert!(info[INFO_HEADER + VPSTATES * INFO_STRIDE..]
         .iter()
         .all(|&b| b == 0));
-    assert!(!vpstates_info(&mut [0u8; 64]));
+    assert_ne!(info_gp100(&mut [0u8; 64]), crate::rmapi::status::OK);
 }
 
 #[test]

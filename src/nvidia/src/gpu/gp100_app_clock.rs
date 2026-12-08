@@ -2,8 +2,9 @@
 //! card that holds the clock plan (`gp100_ladder::Plan`).
 //!
 //! What nvidia-smi sends, as NVIDIA's 580 driver answered it on both P100s (`-ac`, `-rac`):
-//! 1. `0x2080a0a4` (vpstates info, `vpstates_info`) and `0x2080a0a6` (vpstates control,
-//!    `vpstates_control`): the seven vpstates, the same on both cards;
+//! 1. `0x2080a0a4` (vpstates info, upstream's `nvml_ctrl::perf_vpstates_info_gp100`) and
+//!    `0x2080a0a6` (vpstates control, `vpstates_control`): the seven vpstates, the same on
+//!    both cards;
 //! 2. `0x2080e0a6` (vpstates control, set; 34720 bytes): the control as read, with vpstate 0's
 //!    GPC value (`APP_CLOCK_OFFSET`) replaced by the clock asked for, in MHz of the plan's
 //!    (doubled) GPC clock: `-ac 715,1113` sends 2227, `-rac` sends 2379 (`DEFAULT_MHZ2`, the
@@ -47,48 +48,12 @@ pub const INFO_BYTES: usize = 67396;
 pub const ENABLE_BYTES: usize = 3;
 pub const FREQUENCY_BYTES: usize = 2052;
 
-/// The vpstates as NVIDIA's driver reports them on both P100s: per vpstate, per slot, the four
-/// info values (the control carries the first two). 0: no value.
-#[rustfmt::skip]
-pub const VPSTATE_VALUES: [[[u16; 4]; SLOTS]; VPSTATES] = {
-    const Z: [u16; 4] = [0; 4];
-    const fn all(value: u16) -> [u16; 4] {
-        [value; 4]
-    }
-    [
-        [all(2379), Z, Z, all(715), Z, Z],
-        [all(2379), Z, Z, Z, Z, Z],
-        [all(2657), Z, Z, Z, Z, Z],
-        [all(2657), Z, Z, Z, Z, Z],
-        [Z, all(810), all(810), all(715), all(810), all(810)],
-        [Z, [1544, 1088, 1544, 1544], [1544, 1088, 1544, 1544], all(715),
-            [1670, 1215, 1670, 1670], all(1080)],
-        [Z, [1544, 1088, 1544, 1544], [1544, 1088, 1544, 1544], all(715),
-            [1670, 1215, 1670, 1670], all(1296)],
-    ]
-};
-
-/// The info header words other than the version and mask (offset, little-endian word): two
-/// counts and the vpstate index of each named vpstate (0xff: none).
-pub const INFO_HEADER_WORDS: [(usize, u32); 9] = [
-    (0x24, 0x30),
-    (0x28, 0x0a),
-    (0x2c, 0xffff_ffff),
-    (0x30, 0xffff_ffff),
-    (0x34, 0xffff_ffff),
-    (0x38, 0x0604_ffff),
-    (0x3c, 0x0302_0001),
-    (0x40, 0xffff_ffff),
-    (0x44, 0xffff_ffff),
-];
 /// Header word 0 of info and control, and the vpstate mask at byte 4.
 pub const VERSION: u32 = 3;
 /// The control's input word that asks for the default (1), and word 0 of that answer.
 pub const DEFAULT_FLAG_OFFSET: usize = 0x24;
 pub const DEFAULT_VERSION: u32 = 0xff;
 pub const MASK: u32 = 0x7f;
-/// Bytes 0 and 1 of every entry.
-pub const ENTRY_HEAD: u16 = 0x0303;
 
 /// `0x2080901a`: the GPC frequencies (MHz of the doubled clock) nvidia-smi offers.
 #[rustfmt::skip]
@@ -192,67 +157,25 @@ fn put32(out: &mut [u8], offset: usize, value: u32) {
     put16(out, offset + 2, (value >> 16) as u16);
 }
 
-/// The vpstates info (`0x2080a0a4`) into `out` (zeroed first). False when `out` is too short
-/// for the seven entries.
-pub fn vpstates_info(out: &mut [u8]) -> bool {
-    if out.len() < INFO_HEADER + VPSTATES * INFO_STRIDE {
-        return false;
-    }
-    zero(out);
-    put32(out, 0, VERSION);
-    put32(out, 4, MASK);
-    for &(offset, word) in &INFO_HEADER_WORDS {
-        put32(out, offset, word);
-    }
-    for (index, slots) in VPSTATE_VALUES.iter().enumerate() {
-        let entry = INFO_HEADER + index * INFO_STRIDE;
-        put16(out, entry, ENTRY_HEAD);
-        for (slot, values) in slots.iter().enumerate() {
-            for (k, &value) in values.iter().enumerate() {
-                put16(out, entry + SLOT_BASE + 8 * slot + 2 * k, value);
-            }
-        }
-    }
-    true
-}
-
-/// The vpstates control (`0x2080a0a6`) into `out` (zeroed first), vpstate 0's GPC value set to
-/// `requested_mhz2`. With `DEFAULT_FLAG_OFFSET` 1 in the input, NVIDIA's answer has word 0
-/// `DEFAULT_VERSION` and the flag kept (recorded, nvidia-smi `-q -d CLOCK`); that call is
-/// taken as the default applications clock's, so its GPC value is `DEFAULT_MHZ2`. (Recorded
-/// only with no limit set, when both are 2379: which value it carries after `-ac` is
-/// inferred.) False when `out` is too short for the seven entries.
+/// The vpstates control (`0x2080a0a6`) into `out`: upstream's GP100 answer
+/// (`nvml_ctrl::perf_vpstates_control_gp100`, NVIDIA's seven vpstates; with
+/// `DEFAULT_FLAG_OFFSET` 1 in the input word 0 is `DEFAULT_VERSION` and the flag kept), with
+/// vpstate 0's GPC value set to `requested_mhz2`. The default-flag call is taken as the default
+/// applications clock's, so its GPC value is `DEFAULT_MHZ2`. (Recorded only with no limit set,
+/// when both are 2379: which value it carries after `-ac` is inferred.) False when `out` is
+/// shorter than `CONTROL_BYTES`; `out` is then untouched.
 pub fn vpstates_control(out: &mut [u8], requested_mhz2: u16) -> bool {
-    if out.len() < CONTROL_HEADER + VPSTATES * CONTROL_STRIDE {
+    let default = out
+        .get(DEFAULT_FLAG_OFFSET..DEFAULT_FLAG_OFFSET + 4)
+        .is_some_and(|word| word == 1u32.to_le_bytes());
+    if crate::rmapi::nvml_ctrl::perf_vpstates_control_gp100(out) != crate::rmapi::status::OK {
         return false;
-    }
-    let default = u32::from_le_bytes([
-        out[DEFAULT_FLAG_OFFSET],
-        out[DEFAULT_FLAG_OFFSET + 1],
-        out[DEFAULT_FLAG_OFFSET + 2],
-        out[DEFAULT_FLAG_OFFSET + 3],
-    ]) == 1;
-    zero(out);
-    if default {
-        put32(out, 0, DEFAULT_VERSION);
-        put32(out, DEFAULT_FLAG_OFFSET, 1);
-    } else {
-        put32(out, 0, VERSION);
     }
     let requested_mhz2 = if default {
         DEFAULT_MHZ2
     } else {
         requested_mhz2
     };
-    put32(out, 4, MASK);
-    for (index, slots) in VPSTATE_VALUES.iter().enumerate() {
-        let entry = CONTROL_HEADER + index * CONTROL_STRIDE;
-        put16(out, entry, ENTRY_HEAD);
-        for (slot, values) in slots.iter().enumerate() {
-            put16(out, entry + SLOT_BASE + 4 * slot, values[0]);
-            put16(out, entry + SLOT_BASE + 4 * slot + 2, values[1]);
-        }
-    }
     put16(out, APP_CLOCK_OFFSET, requested_mhz2);
     true
 }

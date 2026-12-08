@@ -303,6 +303,11 @@ module_param(virtual_display, bool, 0444);
 MODULE_PARM_DESC(virtual_display,
 		 "Expose a virtual DP connector when no physical display is attached (default 1)");
 
+static unsigned int virtual_heads = 1;
+module_param(virtual_heads, uint, 0444);
+MODULE_PARM_DESC(virtual_heads,
+		 "Number of DisplayPort outputs on the virtual platform device (1-4, default 1)");
+
 static unsigned int max_alloc_mb = 512;
 module_param(max_alloc_mb, uint, 0644);
 MODULE_PARM_DESC(max_alloc_mb,
@@ -1330,9 +1335,9 @@ static int kms_open_device(u32 gpu_id, struct nv_rs_kms_device **out_dev)
 		/* Headless / QEMU platform fallback device. */
 		dev->caps.gpu_id = 0;
 		dev->caps.display_present = 1;
-		dev->caps.max_heads = 1;
-		dev->caps.max_sors = 1;
-		dev->caps.max_windows = 2;
+		dev->caps.max_heads = virtual_heads;
+		dev->caps.max_sors = virtual_heads;
+		dev->caps.max_windows = 2 * virtual_heads;
 		dev->caps.generic_page_kind = 0x06;
 		dev->caps.page_kind_generation = 2;
 		dev->caps.sector_layout = 1;
@@ -1529,6 +1534,15 @@ static u32 kms_map_nv0073_connector_type(u32 nv0073_type, u32 disp_type,
 	}
 }
 
+/* A registered GPU keeps its single headless fallback. Only the platform device
+ * exposes the configurable virtual topology. */
+static u32 kms_virtual_connector_count(const struct nv_rs_kms_device *dev)
+{
+	if (!virtual_display || dev->has_physical_connectors)
+		return 0;
+	return dev->gpu_id == 0 ? dev->num_heads : 1;
+}
+
 static int kms_query_connectors(struct nv_rs_kms_device *dev,
 				struct nv_rs_kms_connector_info *out_conns,
 				u32 max_conns, u32 *out_count)
@@ -1642,16 +1656,21 @@ static int kms_query_connectors(struct nv_rs_kms_device *dev,
 	}
 
 	/* Headless/VM virtual display fallback when no physical display connectors exist. */
-	if (count == 0 && !dev->has_physical_connectors && virtual_display && max_conns >= 1) {
-		memset(&out_conns[0], 0, sizeof(out_conns[0]));
-		out_conns[0].dpy_id = 1U;
-		out_conns[0].physical_index = 0;
-		out_conns[0].sor_index = 0;
-		out_conns[0].possible_heads = head_mask;
-		out_conns[0].type = NV_RS_KMS_CONN_DP;
-		out_conns[0].display_type = 2u; /* NV0073_CTRL_SPECIFIC_DISPLAY_TYPE_DFP */
-		out_conns[0].connected = 1;
-		count = 1;
+	if (count == 0) {
+		u32 virtual_count = min(max_conns, kms_virtual_connector_count(dev));
+
+		for (; count < virtual_count; count++) {
+			struct nv_rs_kms_connector_info *c = &out_conns[count];
+
+			memset(c, 0, sizeof(*c));
+			c->dpy_id = BIT(count);
+			c->physical_index = count;
+			c->sor_index = count;
+			c->possible_heads = head_mask;
+			c->type = NV_RS_KMS_CONN_DP;
+			c->display_type = 2u; /* NV0073_CTRL_SPECIFIC_DISPLAY_TYPE_DFP */
+			c->connected = 1;
+		}
 	}
 
 	*out_count = count;
@@ -1688,7 +1707,7 @@ static int kms_get_edid(struct nv_rs_kms_device *dev, u32 dpy_id,
 		return -ENODATA;
 	}
 
-	if (virtual_display && dpy_id == 1U) {
+	if (is_power_of_2(dpy_id) && dpy_id < BIT(kms_virtual_connector_count(dev))) {
 		memcpy(buf, nv_rs_virtual_edid, sizeof(nv_rs_virtual_edid));
 		*out_len = sizeof(nv_rs_virtual_edid);
 		return 0;
@@ -7740,6 +7759,12 @@ static int __init nv_rs_modeset_init(void)
 {
 	int ret;
 	u32 ops_st;
+
+	if (virtual_heads < 1 || virtual_heads > NV_RS_KMS_MAX_HEADS) {
+		pr_err("nvidia_rs_modeset: virtual_heads must be between 1 and %u\n",
+		       NV_RS_KMS_MAX_HEADS);
+		return -EINVAL;
+	}
 
 	/* Verify RM ops handshake with nvidia_rs.ko & register hotplug/PM callbacks (#466). */
 	memset(&nv_rs_rm_ops, 0, sizeof(nv_rs_rm_ops));

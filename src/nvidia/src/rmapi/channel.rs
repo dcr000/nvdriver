@@ -2007,6 +2007,10 @@ impl<A: RmAlloc> Table<A> {
 
     /// 0xc36f `NV_CHANNEL_ALLOC_PARAMS` (368 bytes). `owner_of` gives the isolation id of
     /// a client (the file it was allocated through).
+    ///
+    /// Not inlined: inlined into `Bound::construct` through `gpfifo_channel`, its frame gave
+    /// `construct` 1408 bytes of stack, over the kernel module check's 1024.
+    #[inline(never)]
     pub fn channel_alloc(
         &mut self,
         engine: &mut dyn Engine,

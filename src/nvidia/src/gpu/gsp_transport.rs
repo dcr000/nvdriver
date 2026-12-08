@@ -360,24 +360,18 @@ pub fn send_rpc_fragmented_620(
     gfid: u32,
     max_rpc_bytes: usize,
 ) -> Result<(u32, u32), NvStatus> {
-    let start_seq = indices.next_seq;
-    let mut splitter = ContinuationSplitter::new(function, payload, start_seq, gfid, max_rpc_bytes)
-        .map_err(|_| NvStatus::INVALID_ARGUMENT)?;
-    let mut packets = 0u32;
-    while let Some((hdr, chunk)) = splitter.next_chunk() {
-        let _ = send_rpc_620(
-            io,
-            indices,
-            queue_id,
-            cmdq_ring,
-            scratch,
-            hdr.function,
-            chunk,
-            gfid,
-        )?;
-        packets += 1;
-    }
-    Ok((start_seq, packets))
+    send_fragments(
+        send_rpc_620,
+        io,
+        indices,
+        queue_id,
+        cmdq_ring,
+        scratch,
+        function,
+        payload,
+        gfid,
+        max_rpc_bytes,
+    )
 }
 
 /// Sends an arbitrarily large RPC payload by automatically fragmenting across a primary packet
@@ -396,12 +390,50 @@ pub fn send_rpc_fragmented(
     gfid: u32,
     max_rpc_bytes: usize,
 ) -> Result<(u32, u32), NvStatus> {
+    send_fragments(
+        send_rpc,
+        io,
+        indices,
+        queue_id,
+        cmdq_ring,
+        scratch,
+        function,
+        payload,
+        gfid,
+        max_rpc_bytes,
+    )
+}
+
+/// The fragment loop of [`send_rpc_fragmented`] and [`send_rpc_fragmented_620`]: the primary packet and the
+/// `CONTINUATION_RECORD` (`0x47`) packets of `payload`, each sent with `send` (the release's single-RPC send).
+#[allow(clippy::too_many_arguments)]
+fn send_fragments<I: RegisterIo>(
+    send: impl Fn(
+        &mut I,
+        &mut RingIndices,
+        u32,
+        &mut [u8],
+        &mut [u8],
+        u32,
+        &[u8],
+        u32,
+    ) -> Result<u32, NvStatus>,
+    io: &mut I,
+    indices: &mut RingIndices,
+    queue_id: u32,
+    cmdq_ring: &mut [u8],
+    scratch: &mut [u8],
+    function: u32,
+    payload: &[u8],
+    gfid: u32,
+    max_rpc_bytes: usize,
+) -> Result<(u32, u32), NvStatus> {
     let start_seq = indices.next_seq;
     let mut splitter = ContinuationSplitter::new(function, payload, start_seq, gfid, max_rpc_bytes)
         .map_err(|_| NvStatus::INVALID_ARGUMENT)?;
     let mut packets = 0u32;
     while let Some((hdr, chunk)) = splitter.next_chunk() {
-        let _ = send_rpc(
+        let _ = send(
             io,
             indices,
             queue_id,

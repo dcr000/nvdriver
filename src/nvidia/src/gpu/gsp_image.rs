@@ -505,19 +505,7 @@ pub enum Error {
     MissingShstrtab,
 }
 
-fn bytes_eq(a: &[u8], b: &[u8]) -> bool {
-    if a.len() != b.len() {
-        return false;
-    }
-    let mut i = 0;
-    while i < a.len() {
-        if core::hint::black_box(a[i]) != b[i] {
-            return false;
-        }
-        i += 1;
-    }
-    true
-}
+use crate::le::idx::eq as bytes_eq;
 
 /// Bounds-checked borrowed view over an ELF64 GSP-RM firmware image.
 #[derive(Clone, Copy, Debug)]

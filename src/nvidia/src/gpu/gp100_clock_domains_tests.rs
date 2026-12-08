@@ -32,90 +32,62 @@ fn graphics_is_gpc2clk_at_half() {
     assert_eq!(virtual_pstate_index(0x800), None);
 }
 
-/// The domains info carries the same masks and the recorded words.
+/// Upstream's domains info (`nvml_ctrl::clk_domains_info_gp100`) carries the masks and the
+/// domain order this module's constants name.
 #[test]
-fn the_domains_info_is_the_recorded_answer() {
+fn the_domains_info_carries_these_domains() {
     let mut out = vec![0xa5u8; 10800];
-    assert!(domains_info(&mut out));
-    let word = |offset: usize| u32::from_le_bytes(out[offset..offset + 4].try_into().unwrap());
     assert_eq!(
-        (word(0x10), word(0x14)),
+        crate::rmapi::nvml_ctrl::clk_domains_info_gp100(&mut out),
+        crate::rmapi::status::OK
+    );
+    assert_eq!(
+        (word(&out, 0x10), word(&out, 0x14)),
         (DOMAINS_ALL, DOMAINS_PROGRAMMABLE)
     );
     assert_eq!(
-        (word(0x34), word(0x184), word(0x574)),
+        (word(&out, 0x34), word(&out, 0x184), word(&out, 0x574)),
         (GPC2CLK, XBAR2CLK, SYS2CLK)
     );
-    let nonzero = (0..10800)
-        .step_by(4)
-        .filter(|&offset| word(offset) != 0)
-        .count();
-    assert_eq!(nonzero, DOMAINS_INFO_WORDS.len());
-    assert!(DOMAINS_INFO_WORDS.iter().all(|&(offset, _)| offset < 4096));
-    assert!(!domains_info(&mut vec![0u8; 10799]));
 }
 
 fn word(out: &[u8], offset: usize) -> u32 {
     u32::from_le_bytes(out[offset..offset + 4].try_into().unwrap())
 }
 
-/// Nonzero words of `out`.
-fn nonzero(out: &[u8]) -> usize {
-    (0..out.len())
-        .step_by(4)
-        .filter(|&o| word(out, o) != 0)
-        .count()
-}
-
-/// The P0 entries follow the domain order of `0x20809019` (the domain word of each of its
-/// entries); the plan domains' status maxima are the highest clocks NVIDIA's points set.
+/// Upstream's P0 entries (`nvml_ctrl::perf_pstates_status_gp100`) follow the domain order of
+/// `0x20809019`; the plan domains' status maxima are the highest clocks NVIDIA's points set,
+/// and "Max Clocks" are half of 2657000 for graphics and video, 715000 for memory.
 #[test]
 fn the_pstate_entries_follow_the_domains_info() {
-    let domain = |index: usize| {
-        let (_, word) = DOMAINS_INFO_WORDS
-            .iter()
-            .copied()
-            .find(|&(offset, _)| offset == 0x34 + 0x150 * index)
-            .unwrap();
-        word
-    };
-    for (index, clock) in PSTATE_P0.iter().enumerate() {
-        assert_eq!(clock.domain, domain(index), "entry {index}");
-        assert!(clock.min_khz <= clock.nominal_khz && clock.nominal_khz <= clock.max_khz);
-        assert!(clock.status_max_khz <= clock.max_khz);
-    }
+    let mut domains = vec![0u8; 10800];
+    assert_eq!(
+        crate::rmapi::nvml_ctrl::clk_domains_info_gp100(&mut domains),
+        crate::rmapi::status::OK
+    );
+    let mut status = vec![0u8; 19724];
+    assert_eq!(
+        crate::rmapi::nvml_ctrl::perf_pstates_status_gp100(&mut status),
+        crate::rmapi::status::OK
+    );
+    let entry = |index: usize| 0x74c + index * 0x1c;
     let stock = crate::gpu::gp100_operating_point::STOCK_MAX_KHZ;
     let plan = crate::gpu::gp100_operating_point::DOMAINS;
     for (k, &dom) in plan.iter().enumerate() {
-        let clock = PSTATE_P0.iter().find(|clock| clock.domain == dom).unwrap();
-        assert_eq!(clock.status_max_khz, stock[k]);
+        let index = (0..10)
+            .find(|&i| word(&domains, 0x34 + 0x150 * i) == dom)
+            .unwrap();
+        assert_eq!(
+            word(&status, entry(index) + 16),
+            stock[k],
+            "domain {dom:#x}"
+        );
     }
-    // nvidia-smi's "Max Clocks": graphics and video half of 2657000, memory 715000.
-    assert_eq!(PSTATE_P0[0].max_khz / 2, 1_328_500);
-    assert_eq!(PSTATE_P0[3].max_khz, VPSTATE_MCLK_KHZ);
-    assert_eq!(PSTATE_P0[4].max_khz / 2, 1_328_500);
-}
-
-#[test]
-fn the_pstate_answers_carry_the_entries() {
-    let mut info = vec![0xa5u8; PSTATES_INFO_BYTES];
-    assert!(pstates_info(&mut info));
-    let mut status = vec![0xa5u8; PSTATES_STATUS_BYTES];
-    assert!(pstates_status(&mut status));
-    for (index, clock) in PSTATE_P0.iter().enumerate() {
-        let at = PSTATES_INFO_P0 + index * PSTATE_STRIDE;
-        assert_eq!(word(&info, at), clock.flags);
-        let max = (word(&info, at + 12), word(&info, at + 16));
-        assert_eq!(max, (clock.max_khz, clock.max_khz));
-        let at = PSTATES_STATUS_P0 + index * PSTATE_STRIDE;
-        let fixed = clock.flags == 3;
-        let second = if fixed { 0 } else { clock.status_max_khz };
-        let max = (word(&status, at + 12), word(&status, at + 16));
-        assert_eq!(max, (clock.max_khz, second));
-    }
-    assert_eq!(nonzero(&info), 8 + 10 * 7);
-    assert!(!pstates_info(&mut vec![0u8; PSTATES_INFO_BYTES - 1]));
-    assert!(!pstates_status(&mut vec![0u8; PSTATES_STATUS_BYTES - 1]));
+    let max = |index: usize| word(&status, entry(index) + 12);
+    assert_eq!(word(&domains, 0x34 + 0x150 * 3), MCLK);
+    assert_eq!(max(0) / 2, 1_328_500);
+    assert_eq!(max(3), VPSTATE_MCLK_KHZ);
+    assert_eq!(max(4) / 2, 1_328_500);
 }
 
 #[test]
