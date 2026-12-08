@@ -138,6 +138,10 @@ static unsigned int gp100_events = 3;
 module_param(gp100_events, uint, 0444);
 MODULE_PARM_DESC(gp100_events, "Tesla P100 (GP100) runtime interrupts on an MSI vector of its own: bit 0 the engines' non-stall interrupts become the RM events libcuda waits on, bit 1 the PGRAPH stall interrupt is serviced from the IRQ thread (default: 3; 0 = no interrupts, as before)");
 unsigned int nv_rs_gp100_events(void) { return gp100_events; }
+static unsigned int gp100_cilp;
+module_param(gp100_cilp, uint, 0400);
+MODULE_PARM_DESC(gp100_cilp, "Tesla P100 (GP100) signed runtime only: 1 = give CUDA contexts the compute preemption mode they ask for, CILP (instruction level), instead of CTA (thread block). The context's MAIN image gets compute mode 2 and its save counters are zeroed (as nvgpu does for gp10b); no buffer is added (nvgpu allocates the preemption buffers for graphics preemption only). A MAIN that does not take the word runs CTA (note 43490012). Each of the first 32 contexts of a start logs its save counters at teardown (notes 43490010 cilp<<16|cta and 43490011 mode<<16|wfi); a FECS CILP-save-done interrupt is cleared and counted (note 43490014). Other GPUs and 0 = CTA, as before (default: 0)");
+unsigned int nv_rs_gp100_cilp(void) { return gp100_cilp; }
 /* gp100_pmu_rtos, gp100_pmu_step, gp100_pmu_perf, gp100_pmu_hub: the default is "auto" (not
  * given, UINT_MAX; nv_rs_core::gpu::gp100_plan_default). With none of the four given, a P100 whose
  * private file nvidia-rs/gp100-replay-<bus>.bin passes its checks runs the clock plan (as 4, 15, 1,

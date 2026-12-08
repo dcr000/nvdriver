@@ -560,6 +560,12 @@ pub trait Engine {
         Err(status::NOT_SUPPORTED)
     }
 
+    /// Whether a CILP request may reach MAIN on this GPU (`gp100_cilp`, GP100 only;
+    /// `gpu::pascal_cilp`). False keeps the CILP to CTA fallback.
+    fn gp100_cilp(&self, _gpu: u32) -> bool {
+        false
+    }
+
     /// Changes the compute mode of a private GP107 MAIN image after the caller
     /// has stopped and preempted the resident TSG.
     fn gp107_write_compute_preemption(
@@ -3606,13 +3612,14 @@ impl<A: RmAlloc> Table<A> {
         let mode = if flags & 1 == 0 {
             group.compute_preemption
         } else {
-            match word(params, 12) {
-                0 => ComputePreemptMode::Wfi,
-                // Pascal CILP requires a per-context preemption save buffer in MAIN
-                // that this runtime does not allocate or bind; fall back to CTA
-                // (RMFailOnNoCILP=0) so FECS drains CTAs instead of wedging in CILP save.
-                1 | 2 => ComputePreemptMode::Cta,
-                _ => return status::INVALID_ARGUMENT,
+            // CILP falls back to CTA (RMFailOnNoCILP=0): PR 332 saw FECS wedge in CILP save
+            // on GP102. Only `gp100_cilp` on a GP100 lets CILP through (`gpu::pascal_cilp`).
+            match crate::gpu::pascal_cilp::requested_compute_mode(
+                word(params, 12),
+                engine.gp100_cilp(gpu),
+            ) {
+                Some(mode) => mode,
+                None => return status::INVALID_ARGUMENT,
             }
         };
 
@@ -5462,6 +5469,7 @@ mod unit_tests {
         preemption_mode: Option<ComputePreemptMode>,
         fail_preemption_writes: u8,
         preemption_ops: std::vec::Vec<PreemptionOp>,
+        cilp: bool,
         binds: u32,
         enables: u32,
         submits: u32,
@@ -5478,6 +5486,7 @@ mod unit_tests {
                 preemption_mode: None,
                 fail_preemption_writes: 0,
                 preemption_ops: std::vec::Vec::new(),
+                cilp: false,
                 binds: 0,
                 enables: 0,
                 submits: 0,
@@ -5609,6 +5618,9 @@ mod unit_tests {
                 return Err(status::NOT_SUPPORTED);
             }
             Ok(self.preemption_mode.is_some())
+        }
+        fn gp100_cilp(&self, _: u32) -> bool {
+            self.cilp
         }
         fn gp107_write_compute_preemption(
             &mut self,
@@ -5983,6 +5995,92 @@ mod unit_tests {
         assert!(!table.channel(client, channel).unwrap().enabled);
 
         // Out-of-range compute preemption modes still fail with INVALID_ARGUMENT.
+        engine.preemption_ops.clear();
+        put(&mut params, 12, 3);
+        assert_eq!(
+            table.set_gp107_compute_preemption(&mut engine, 0, client, &params),
+            status::INVALID_ARGUMENT
+        );
+        assert!(engine.preemption_ops.is_empty());
+    }
+
+    #[test]
+    fn gp107_compute_preemption_passes_cilp_with_gp100_cilp() {
+        use PreemptionOp::{Disable, Enable, Preempt, Write};
+        let (client, group, channel) = (0xc1d0_0001, 0xa06c_0001, 0xc06f_0001);
+        let mut table = Table::new();
+        seed_group_and_channel(&mut table, client, group, channel);
+        let slot = table.objects.alloc_slot().unwrap();
+        table.objects[slot] = Some(Object {
+            client,
+            handle: 0xc1c0_0001,
+            channel,
+            class: CLASS_COMPUTE_PASCAL_B,
+            engine_descriptor: ENGDESC_GR0,
+            engine: ENGINE_GR0,
+        });
+
+        let mut engine = ScheduleRetryEngine::new(None);
+        engine.preemption_owner_available = true;
+        engine.cilp = true;
+        let mut params = [0; 32];
+        put(&mut params, 0, 1);
+        put(&mut params, 4, group);
+
+        // Before MAIN exists: CILP is staged as CILP; MAIN gets it when it is made.
+        put(&mut params, 12, 2);
+        assert_eq!(
+            table.set_gp107_compute_preemption(&mut engine, 0, client, &params),
+            status::OK
+        );
+        assert_eq!(
+            table.gp107_compute_preemption(0, 1),
+            Some(ComputePreemptMode::Cilp)
+        );
+        assert!(engine.preemption_ops.is_empty());
+
+        put(&mut params, 12, 0);
+        assert_eq!(
+            table.set_gp107_compute_preemption(&mut engine, 0, client, &params),
+            status::OK
+        );
+        assert_eq!(
+            table.schedule(&mut engine, &DummyResolver, client, group, &[1, 0, 0]),
+            status::OK
+        );
+        engine.preemption_mode = table.gp107_compute_preemption(0, 1);
+
+        // A live change goes through the same stop, preempt, write and enable as CTA does.
+        put(&mut params, 12, 2);
+        assert_eq!(
+            table.set_gp107_compute_preemption(&mut engine, 0, client, &params),
+            status::OK
+        );
+        assert_eq!(
+            engine.preemption_ops,
+            [
+                Disable(2),
+                Preempt(1),
+                Write(1, ComputePreemptMode::Cilp),
+                Enable(2),
+            ]
+        );
+        assert_eq!(
+            table.gp107_compute_preemption(0, 1),
+            Some(ComputePreemptMode::Cilp)
+        );
+
+        // CTA and out-of-range words are unchanged by the parameter.
+        engine.preemption_ops.clear();
+        put(&mut params, 12, 1);
+        assert_eq!(
+            table.set_gp107_compute_preemption(&mut engine, 0, client, &params),
+            status::OK
+        );
+        assert_eq!(
+            table.gp107_compute_preemption(0, 1),
+            Some(ComputePreemptMode::Cta)
+        );
         engine.preemption_ops.clear();
         put(&mut params, 12, 3);
         assert_eq!(

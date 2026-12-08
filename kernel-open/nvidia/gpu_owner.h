@@ -90,6 +90,7 @@ unsigned int nv_rs_gp100_cold_fb(void);
 unsigned int nv_rs_gp100_gating(void);
 unsigned int nv_rs_gp100_vram_reserve(void);
 unsigned int nv_rs_gp100_events(void);
+unsigned int nv_rs_gp100_cilp(void);
 unsigned int nv_rs_gp100_pmu_rtos(void);
 unsigned int nv_rs_gp100_pmu_query(void);
 unsigned int nv_rs_gp100_pmu_step(void);
