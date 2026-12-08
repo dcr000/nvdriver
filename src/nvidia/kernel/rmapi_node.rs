@@ -2234,9 +2234,10 @@ pub(crate) unsafe fn activate_legacy_runtime(
                 }
             }
             if facts.is_gp100() && facts.pci_device_id >> 16 == 0x15f8 {
-                if let Some(sku) = nv_rs_core::rmapi::nvml_ctrl::read_prom_chip_sku(&rd) {
-                    facts.vbios_chip_sku = sku;
-                }
+                // Set on every activation: an unreadable SKU must not keep the one an earlier
+                // activation of this record read, so it falls back to "896".
+                facts.vbios_chip_sku =
+                    nv_rs_core::rmapi::nvml_ctrl::read_prom_chip_sku(&rd).unwrap_or([0; 4]);
             }
             if profile.id.is_pascal() {
                 let ecc_ctl = rd(0x9a_050c);
