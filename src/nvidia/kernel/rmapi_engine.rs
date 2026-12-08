@@ -3507,6 +3507,15 @@ impl LiveEngine {
                 if !self.arch_mode.is_pascal() && matches!(entry.runlist, 1..=5) {
                     continue;
                 }
+                // Never overlap preempts (`preempt_issue_guarded`): a pending one gets the
+                // same wait first; still pending, this TSG is not written and not drained.
+                let pending = self
+                    .read_pascal_register(TSG_PREEMPT_REG as u32)
+                    .is_some_and(|v| v != u32::MAX && (v & (1 << 20)) != 0);
+                if pending && !self.wait_teardown_mask_clear(TSG_PREEMPT_REG, 1 << 20) {
+                    drained = false;
+                    continue;
+                }
                 drained &= self.write_pascal_register(
                     TSG_PREEMPT_REG,
                     0x0100_0000 | (entry.tsg_id & 0xfff),
@@ -5413,6 +5422,31 @@ fn preempt_wait_loop(
     }
 }
 
+/// Writes a TSG preempt only while no earlier one is pending (`0x2634` bit 20; nvgpu
+/// serializes preempts and never overlaps them). A pending one first gets the normal
+/// `preempt_wait_loop` budget; still pending: no write, `0x65`. A failed write:
+/// `INVALID_STATE`. An all-ones read is not taken as pending (unchanged write).
+#[inline]
+fn preempt_issue_guarded(
+    timeout_us: Option<u32>,
+    mut read_preempt: impl FnMut() -> u32,
+    delay_1us: impl FnMut(),
+    write_preempt: impl FnOnce() -> bool,
+) -> NvStatus {
+    let v = read_preempt();
+    if v != u32::MAX && (v & (1 << 20)) != 0 {
+        let st = preempt_wait_loop(timeout_us, read_preempt, delay_1us);
+        if st != status::OK {
+            return st;
+        }
+    }
+    if write_preempt() {
+        status::OK
+    } else {
+        status::INVALID_STATE
+    }
+}
+
 fn write_pramin_word_verified(
     phys: u64,
     value: u32,
@@ -6222,8 +6256,14 @@ impl Engine for LiveEngine {
         }
         let command = 0x0100_0000 | (group & 0xfff);
         if self.has_gp107_graphics() {
-            if self.write_pascal_register(TSG_PREEMPT_REG, command).is_err() {
-                return status::INVALID_STATE;
+            let issued = preempt_issue_guarded(
+                timeout_us,
+                || self.read_pascal_register(TSG_PREEMPT_REG as u32).unwrap_or(u32::MAX),
+                || unsafe { nv_rs_os_busy_us(1) },
+                || self.write_pascal_register(TSG_PREEMPT_REG, command).is_ok(),
+            );
+            if issued != status::OK {
+                return issued;
             }
             if !wait {
                 return status::OK;
@@ -6238,7 +6278,19 @@ impl Engine for LiveEngine {
             }
             return result;
         }
-        self.wr32(TSG_PREEMPT_REG, command);
+        let issued = preempt_issue_guarded(
+            timeout_us,
+            || self.rd32(TSG_PREEMPT_REG),
+            || unsafe { nv_rs_os_busy_us(1) },
+            || {
+                self.wr32(TSG_PREEMPT_REG, command);
+                true
+            },
+        );
+        if issued != status::OK {
+            self.flush_bus();
+            return issued;
+        }
         if wait {
             let st = preempt_wait_loop(
                 timeout_us,
