@@ -1793,8 +1793,11 @@ static mut INFOROM_SCAN_SCRATCH: nv_rs_core::gpu::inforom_spi::InfoRomScanScratc
 /// the GPU id in `GP100_INFOROM_OWNER` (0 = free). Keyed by GPU id because the GPU instance
 /// is not assigned yet when the runtime is activated. Kept out of `GpuFacts` itself, which
 /// only holds a reference, so the 300-byte object is not copied with the facts.
+/// One slot per GPU the node can hold (`MAX_GPUS`), not per runtime engine: a slot is never
+/// freed (a `GpuFacts` may still refer to it), and the GPU id is the PCI domain, bus and
+/// slot, so a GPU that comes back gets its own slot again.
 #[cfg(not(nv_rs_edu_guest))]
-const GP100_INFOROM_SLOTS: usize = 8;
+const GP100_INFOROM_SLOTS: usize = nv_rs_core::rmapi::client::MAX_GPUS;
 #[cfg(not(nv_rs_edu_guest))]
 static mut GP100_INFOROM: [nv_rs_core::gpu::gp100_inforom::Gp100InfoRom; GP100_INFOROM_SLOTS] =
     [nv_rs_core::gpu::gp100_inforom::Gp100InfoRom::EMPTY; GP100_INFOROM_SLOTS];
@@ -2286,7 +2289,10 @@ pub(crate) unsafe fn activate_legacy_runtime(
                 // and is only written here.
                 if let Some(slot) = gp100_inforom_slot(gpu_id) {
                     let ir = &mut (*ptr::addr_of_mut!(GP100_INFOROM))[slot];
-                    if nv_rs_core::gpu::gp100_inforom::read_into(&rd, ir) {
+                    // A failed PCI read gives a priv error word, which stops the reader,
+                    // instead of the zero `rd` would give.
+                    let inforom_rd = |off: u64| try_rd(off).unwrap_or(0xbad0_0000);
+                    if nv_rs_core::gpu::gp100_inforom::read_into(inforom_rd, ir) {
                         facts.gp100_inforom = Some(&*ir);
                     }
                 }
