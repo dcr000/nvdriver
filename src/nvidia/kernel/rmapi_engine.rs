@@ -5198,9 +5198,6 @@ impl LiveEngine {
         }
     }
 
-    /// GP100 polled path: one rate-limited `Xid-like gr` line for a PGRAPH interrupt other
-    /// than NOTIFY and the software-method trap. Reads only.
-    #[inline(never)]
     /// `gp100_cilp`: a FECS CTXSW_INTR1 ("CILP save done", nvgpu
     /// `gp10b_gr_intr_handle_fecs_error`) is cleared at FECS and counted (note 0x4349_0014,
     /// first and every 1024th). Returns the PGRAPH bits still worth an error line. Off: `gr_intr`.
@@ -5221,6 +5218,9 @@ impl LiveEngine {
         cilp::gr_bits_after_intr1(gr_intr, host)
     }
 
+    /// GP100 polled path: one rate-limited `Xid-like gr` line for a PGRAPH interrupt other
+    /// than NOTIFY and the software-method trap. Reads only.
+    #[inline(never)]
     fn log_gp100_gr_fault(&self, gr_intr: u32) {
         use nv_rs_core::gpu::rc_recovery::gp100_polled as p;
         let bits = p::gr_error_bits(gr_intr);
