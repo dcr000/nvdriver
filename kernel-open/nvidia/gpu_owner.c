@@ -16,6 +16,7 @@
 #include <linux/preempt.h>
 #include <linux/spinlock.h>
 #include <linux/pci.h>
+#include <linux/ratelimit.h>
 #include <linux/fs.h>
 #include <linux/miscdevice.h>
 #include <linux/version.h>
@@ -427,9 +428,27 @@ void nv_rs_xid_like_log(struct nv_rs_pci *pci, u32 kind, u32 a, u32 b, u32 c, u3
                             "subc=%u mthd=0x%04x data=0x%08x inst=0x%08x\n",
                             bdf, a, b, c, (d >> 16) & 7, d & 0x3ffc, e, f);
         break;
-    default:
-        pr_warn_ratelimited("nvidia_rs: Xid-like fifo %s intr=0x%08x all=0x%08x\n", bdf, a, b);
+    default: {
+        /* One rate-limit state for both forms, as pr_warn_ratelimited had. With SCHED_ERROR
+         * (intr bit 8): c = 0x254c (code in bits 7:0, 0x0a CTXSW_TIMEOUT), d = GR engine
+         * status 0x2640, e = TSG_PREEMPT 0x2634, f = 0x262c. Field meanings: nouveau
+         * gf100_fifo_intr_sched, gk104_engn_status, gf100_runl_preempt_pending. */
+        static DEFINE_RATELIMIT_STATE(fifo_rs, DEFAULT_RATELIMIT_INTERVAL, DEFAULT_RATELIMIT_BURST);
+
+        if (!__ratelimit(&fifo_rs))
+            break;
+        if (a & 0x100)
+            pr_warn("nvidia_rs: Xid-like fifo %s intr=0x%08x all=0x%08x sched_error=0x%02x "
+                    "gr_status=0x%08x (busy=%u chsw=%u save=%u load=%u id=%s%u next=%s%u) "
+                    "preempt=0x%08x pending=%u sched_disable=0x%08x\n",
+                    bdf, a, b, c & 0xff, d, !!(d & 0x80000000), !!(d & 0x8000),
+                    !!(d & 0x4000), !!(d & 0x2000), (d & 0x1000) ? "tsg" : "ch", d & 0xfff,
+                    (d & 0x10000000) ? "tsg" : "ch", (d >> 16) & 0xfff, e,
+                    !!(e & 0x100000), f);
+        else
+            pr_warn("nvidia_rs: Xid-like fifo %s intr=0x%08x all=0x%08x\n", bdf, a, b);
         break;
+    }
     }
 }
 void nv_rs_gp100_power_limit_log(u32 gpu_id, u32 limit_mw)

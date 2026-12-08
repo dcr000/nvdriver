@@ -1090,6 +1090,10 @@ pub mod gp100_polled {
     pub const FIFO_PBDMA: u32 = 0x2000_0000;
     /// PIO_ERROR, SCHED_ERROR, CHSW_ERROR, FB_FLUSH_TIMEOUT, LB_ERROR, DROPPED_MMU_FAULT.
     pub const FIFO_ERROR_BITS: u32 = 0x0981_0110;
+    /// `NV_PFIFO_INTR_0` SCHED_ERROR (`0x100`, nouveau `gk104_fifo_intr` ->
+    /// `gf100_fifo_intr_sched`): the code is in `0x254c` bits 7:0 (0x0a CTXSW_TIMEOUT,
+    /// `gf100_fifo_intr_sched_names`).
+    pub const FIFO_SCHED_ERROR: u32 = 0x100;
     /// `NV_PGRAPH_INTR` NOTIFY (`0x1`): a normal event, never logged.
     pub const GR_NOTIFY: u32 = 0x1;
     /// `NV_PGRAPH_INTR` ILLEGAL_MTHD (`0x10`): a software-method trap. libcuda sends one at
@@ -1362,6 +1366,8 @@ mod tests {
             0
         );
         assert_eq!(fifo_error_bits(0x0080_0001), 0x0080_0000); // FB_FLUSH_TIMEOUT
+        // SCHED_ERROR keeps its generic line (which then carries 0x254c and 0x2640).
+        assert_eq!(fifo_error_bits(0x4000_0100), FIFO_SCHED_ERROR);
         assert_eq!(fifo_error_bits(u32::MAX), 0);
         assert_eq!(valid_mask(0xbadf_1100), 0);
         assert_eq!(valid_mask(u32::MAX), 0);

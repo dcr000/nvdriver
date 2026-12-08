@@ -5140,7 +5140,8 @@ impl LiveEngine {
     }
 
     /// GP100 polled path: one rate-limited `Xid-like` line per PBDMA error, MMU fault unit and
-    /// other PFIFO error, read before `clear_pfifo_pbdma_intrs` clears them. Reads only.
+    /// other PFIFO error, read before `clear_pfifo_pbdma_intrs` clears them. With SCHED_ERROR
+    /// the `fifo` line also carries 0x254c, 0x2640, 0x2634 and 0x262c. Reads only.
     #[inline(never)]
     fn log_gp100_fifo_faults(&self, fifo: u32) {
         use nv_rs_core::gpu::rc_recovery::gp100_polled as p;
@@ -5194,7 +5195,26 @@ impl LiveEngine {
         }
         let other = p::fifo_error_bits(fifo);
         if other != 0 {
-            unsafe { nv_rs_xid_like_log(self.pci, p::KIND_FIFO, other, fifo, 0, 0, 0, 0) };
+            // SCHED_ERROR: one read each, before the ack (nouveau `gk104_fifo_intr`):
+            // 0x254c the sched error code (`gf100_fifo_intr_sched`, bits 7:0),
+            // 0x2640 the GR engine status (engine 0; `gk104_engn_status`),
+            // 0x2634 TSG_PREEMPT (pending bit 20, `gf100_runl_preempt_pending`),
+            // 0x262c the runlists the error disabled (`gk104_runl_fault_clear`).
+            let (code, gr_status, preempt, sched_off) = if (other & p::FIFO_SCHED_ERROR) != 0 {
+                (
+                    self.rd32(0x254c),
+                    self.rd32(0x2640),
+                    self.rd32(TSG_PREEMPT_REG),
+                    self.rd32(0x262c),
+                )
+            } else {
+                (0, 0, 0, 0)
+            };
+            unsafe {
+                nv_rs_xid_like_log(
+                    self.pci, p::KIND_FIFO, other, fifo, code, gr_status, preempt, sched_off,
+                );
+            }
         }
     }
 
