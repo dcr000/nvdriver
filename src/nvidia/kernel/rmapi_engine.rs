@@ -8415,6 +8415,88 @@ mod tests {
     }
 
     #[test]
+    fn preempt_issue_guarded_never_overlaps_a_pending_preempt() {
+        // Nothing pending: one read, one write, no wait (as before the guard).
+        let reads = Cell::new(0u32);
+        let writes = Cell::new(0u32);
+        let mut sleeps = 0u32;
+        let st = preempt_issue_guarded(
+            None,
+            || {
+                reads.set(reads.get() + 1);
+                0
+            },
+            || sleeps += 1,
+            || {
+                writes.set(writes.get() + 1);
+                true
+            },
+        );
+        assert_eq!(st, status::OK);
+        assert_eq!((reads.get(), writes.get(), sleeps), (1, 1, 0));
+
+        // An earlier preempt that clears: the write comes after the wait.
+        let waited = Cell::new(0u32);
+        let writes = Cell::new(0u32);
+        let st = preempt_issue_guarded(
+            Some(5_000),
+            || if waited.get() >= 3 { 0 } else { 1 << 20 },
+            || waited.set(waited.get() + 1),
+            || {
+                assert_eq!(waited.get(), 3);
+                writes.set(writes.get() + 1);
+                true
+            },
+        );
+        assert_eq!(st, status::OK);
+        assert_eq!(writes.get(), 1);
+
+        // One that never clears: no write, 0x65 after the normal budget.
+        let mut stuck_sleeps = 0u32;
+        let writes = Cell::new(0u32);
+        let st = preempt_issue_guarded(
+            Some(5_000),
+            || 0x0100_0000 | (1 << 20),
+            || stuck_sleeps += 1,
+            || {
+                writes.set(writes.get() + 1);
+                true
+            },
+        );
+        assert_eq!(st, NvStatus(0x65));
+        assert_eq!(writes.get(), 0);
+        assert_eq!(stuck_sleeps, 5_000);
+
+        // Default budget, and a pending one that reads all-ones mid-wait: no write.
+        let mut def_sleeps = 0u32;
+        let st = preempt_issue_guarded(None, || 1 << 20, || def_sleeps += 1, || panic!("write"));
+        assert_eq!(st, NvStatus(0x65));
+        assert_eq!(def_sleeps, 50_000);
+        let lost = Cell::new(false);
+        let st = preempt_issue_guarded(
+            None,
+            || if lost.replace(true) { u32::MAX } else { 1 << 20 },
+            || {},
+            || panic!("write"),
+        );
+        assert_eq!(st, NvStatus(0x65));
+
+        // An all-ones first read is not taken as pending; a failed write is INVALID_STATE.
+        let writes = Cell::new(0u32);
+        let st = preempt_issue_guarded(
+            None,
+            || u32::MAX,
+            || panic!("wait"),
+            || {
+                writes.set(writes.get() + 1);
+                false
+            },
+        );
+        assert_eq!(st, status::INVALID_STATE);
+        assert_eq!(writes.get(), 1);
+    }
+
+    #[test]
     fn runlist_wait_loop_clears_or_times_out() {
         let sleeps = Cell::new(0u32);
         assert!(runlist_wait_loop(
