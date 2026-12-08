@@ -1852,6 +1852,18 @@ const NOTE_GP100_INFOROM_AREA: u32 = 0x4c47_03b1;
 const NOTE_GP100_INFOROM_SIZE: u32 = 0x4c47_03b2;
 #[cfg(not(nv_rs_edu_guest))]
 const NOTE_GP100_INFOROM_OBJECTS: u32 = 0x4c47_03b3;
+/// GP100 ECC mode inputs, reported as read and never interpreted (no public source gives
+/// their meaning): the FBPA ECC control word `0x9a050c` whose bit 0 is `ecc_enabled`, and
+/// the dwords at object offsets 8 and 12 of the InfoROM `EEN` object and 8 of the `ECC`
+/// object (`ffffffff` when the object or the chunk is not there or a read failed).
+#[cfg(not(nv_rs_edu_guest))]
+const NOTE_GP100_ECC_CONTROL: u32 = 0x4c47_0410;
+#[cfg(not(nv_rs_edu_guest))]
+const NOTE_GP100_EEN_DWORD8: u32 = 0x4c47_0411;
+#[cfg(not(nv_rs_edu_guest))]
+const NOTE_GP100_EEN_DWORD12: u32 = 0x4c47_0412;
+#[cfg(not(nv_rs_edu_guest))]
+const NOTE_GP100_ECC_DWORD8: u32 = 0x4c47_0413;
 
 /// The InfoROM slot of `gpu_id`: its own, else a free one (claimed). Runs under the RM API lock.
 #[cfg(not(nv_rs_edu_guest))]
@@ -2512,6 +2524,18 @@ pub(crate) unsafe fn activate_legacy_runtime(
                         nv_rs_bringup_note(pci, NOTE_GP100_INFOROM_AREA, ir.area);
                         nv_rs_bringup_note(pci, NOTE_GP100_INFOROM_SIZE, ir.area_size);
                         nv_rs_bringup_note(pci, NOTE_GP100_INFOROM_OBJECTS, objects);
+                        {
+                            use nv_rs_core::gpu::gp100_inforom::read_object_dword;
+                            for (code, tag, offset) in [
+                                (NOTE_GP100_EEN_DWORD8, b"EEN", 8u16),
+                                (NOTE_GP100_EEN_DWORD12, b"EEN", 12),
+                                (NOTE_GP100_ECC_DWORD8, b"ECC", 8),
+                            ] {
+                                let value =
+                                    read_object_dword(&rd, ir, tag, offset).unwrap_or(u32::MAX);
+                                nv_rs_bringup_note(pci, code, value);
+                            }
+                        }
                     }
                     None => nv_rs_bringup_note(pci, NOTE_GP100_INFOROM_STEP, 1),
                 }
@@ -2525,6 +2549,9 @@ pub(crate) unsafe fn activate_legacy_runtime(
             }
             if profile.id.is_pascal() {
                 let ecc_ctl = rd(0x9a_050c);
+                if facts.is_gp100() {
+                    nv_rs_bringup_note(pci, NOTE_GP100_ECC_CONTROL, ecc_ctl);
+                }
                 if (ecc_ctl >> 20) != 0xbad && ecc_ctl != u32::MAX {
                     facts.ecc_enabled = (ecc_ctl & 1) != 0;
                 }

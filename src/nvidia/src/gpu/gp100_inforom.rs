@@ -477,6 +477,57 @@ pub fn read_into(rd32: impl FnMut(u64) -> u32, out: &mut Gp100InfoRom) -> bool {
     true
 }
 
+/// One little-endian dword of object `tag` at object offset `offset`, from the newest
+/// current, intact chunk that holds all four bytes, in the area `ir` found (`read_into`).
+/// `None` without an area, without such a chunk, or on a read error. For bring-up notes of
+/// objects whose layout is not public (the P100's `ECC` 4.1 and `EEN` 1.0): the bytes are
+/// reported, never interpreted. Reads only.
+pub fn read_object_dword(
+    rd32: impl FnMut(u64) -> u32,
+    ir: &Gp100InfoRom,
+    tag: &[u8; 3],
+    offset: u16,
+) -> Option<u32> {
+    if !ir.found {
+        return None;
+    }
+    let (base, size) = (ir.area, ir.area_size);
+    let mut prom = Prom { rd32 };
+    let want = u32::from(offset);
+    let mut best: Option<Chunk> = None;
+    let mut block = base.checked_add(BLOCK)?;
+    while block < base + size {
+        let h = prom.header(block)?;
+        let start = u32::from(h.offset);
+        let end = start + u32::from(h.len);
+        if h.current()
+            && h.tag[0] == tag[0]
+            && h.tag[1] == tag[1]
+            && h.tag[2] == tag[2]
+            && u32::from(h.len) <= BLOCK - BLOCK_HEADER
+            && start <= want
+            && want + 4 <= end
+            && best.is_none_or(|old| newer(h.seq, old.seq))
+            && prom.block_sum_ok(block)?
+        {
+            best = Some(Chunk {
+                offset: h.offset,
+                len: h.len,
+                seq: h.seq,
+                block,
+            });
+        }
+        block += BLOCK;
+    }
+    let chunk = best?;
+    let at = chunk.block + BLOCK_HEADER + (want - u32::from(chunk.offset));
+    let mut bytes = [0u8; 4];
+    for (i, b) in bytes.iter_mut().enumerate() {
+        *b = prom.byte(at + i as u32)?;
+    }
+    Some(u32::from_le_bytes(bytes))
+}
+
 #[cfg(test)]
 mod tests {
     extern crate std;
@@ -636,6 +687,62 @@ mod tests {
         i[5] = 0x50;
         im.block(0x02, b"IMG", 0, 0, &i);
         assert!(!im.read().image_version_into(&mut [0u8; 16]));
+    }
+
+    fn dword(im: &Image, tag: &[u8; 3], offset: u16) -> Option<u32> {
+        let ir = im.read();
+        let bytes = &im.bytes;
+        read_object_dword(
+            |addr| {
+                let at = (addr - PROM_BASE) as usize;
+                u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap())
+            },
+            &ir,
+            tag,
+            offset,
+        )
+    }
+
+    #[test]
+    fn object_dword_from_the_newest_intact_chunk() {
+        // Synthetic EEN and ECC objects (made-up bytes, not a card's).
+        let mut im = standard(0x36600);
+        let mut een = object(b"EEN", 1, 0, 0x70);
+        een[8..12].copy_from_slice(&0x1234_5678u32.to_le_bytes());
+        im.block(0x0e, b"EEN", 0, 4, &een[..0x70]);
+        assert_eq!(dword(&im, b"EEN", 8), Some(0x1234_5678));
+        // The older copy in `standard` (sequence 3) holds zero there.
+        let mut older = standard(0x36600);
+        assert_eq!(dword(&older, b"EEN", 8), Some(0));
+        // A newer copy with a broken checksum is skipped; a superseded one too.
+        let bad = older.block(0x0e, b"EEN", 0, 9, &een[..0x70]);
+        older.bytes[bad + 50] ^= 1;
+        older.block(0x04, b"EEN", 0, 10, &een[..0x70]);
+        assert_eq!(dword(&older, b"EEN", 8), Some(0));
+        // An object of more than one chunk: the chunk that holds the offset answers.
+        let mut ecc = object(b"ECC", 4, 1, 0xe0);
+        ecc[0x70..0x74].copy_from_slice(&0xa5a5_0001u32.to_le_bytes());
+        let mut two = Image::new(0x37600);
+        two.block(0x06, b"ECC", 0, 1, &ecc[..0x70]);
+        two.block(0x06, b"ECC", 0x70, 1, &ecc[0x70..]);
+        assert_eq!(dword(&two, b"ECC", 0x70), Some(0xa5a5_0001));
+        assert_eq!(
+            dword(&two, b"ECC", 3),
+            Some(u32::from_le_bytes([4, 1, 0xe0, 0]))
+        );
+        // A dword across two chunks, past the object, or of an absent tag: none.
+        assert_eq!(dword(&two, b"ECC", 0x6e), None);
+        assert_eq!(dword(&two, b"ECC", 0xe0), None);
+        assert_eq!(dword(&two, b"PBL", 0), None);
+    }
+
+    #[test]
+    fn object_dword_needs_an_area_and_clean_reads() {
+        let mut none = Image::new(0x1000);
+        none.bytes[0x1000..0x1004].copy_from_slice(b"JFFX");
+        assert_eq!(dword(&none, b"EEN", 8), None);
+        let ir = standard(0x36600).read();
+        assert_eq!(read_object_dword(|_| 0xbadf_1100, &ir, b"EEN", 8), None);
     }
 
     #[test]
