@@ -4963,3 +4963,145 @@ fn uvm_unregister_channel_615_reads_handles_at_zero() {
         );
     }
 }
+
+#[test]
+fn r620_userspace_on_r580_abi_uses_16_byte_uvm_free() {
+    // Per-file UVM_FREE layout isolation (#849): an R620-negotiated file uses the 16-byte
+    // layout (base-only free, rmStatus at +0x08) while a concurrent R580 file on the same
+    // driver state keeps the 24-byte layout (exact (base, length) match, rmStatus at +0x10).
+    let route_r620 = ioctl::route_for_file(true, ioctl::UVM_FREE).unwrap();
+    assert_eq!((route_r620.size, route_r620.status), (0x10, 0x08));
+    let route_r580 = ioctl::route_for_file(false, ioctl::UVM_FREE).unwrap();
+    assert_eq!((route_r580.size, route_r580.status), (0x18, 0x10));
+
+    let (mut r620_file, mut mock_r620) = ready();
+    r620_file.set_r615_uvm_free(true);
+    let (mut r580_file, mut mock_r580) = ready();
+    assert!(!r580_file.r615_uvm_free());
+
+    let base = 0x7f89_c040_0000u64;
+    assert_eq!(
+        range(
+            &mut r620_file,
+            &mut mock_r620,
+            ioctl::UVM_CREATE_EXTERNAL_RANGE,
+            base,
+            0x20_0000
+        ),
+        0
+    );
+    assert_eq!(
+        range(
+            &mut r580_file,
+            &mut mock_r580,
+            ioctl::UVM_CREATE_EXTERNAL_RANGE,
+            base,
+            0x20_0000
+        ),
+        0
+    );
+
+    // R620 file frees the whole range via 16-byte UVM_FREE_PARAMS (base only).
+    let mut block_16 = [0u8; 0x10];
+    ioctl::put64(&mut block_16, 0, base);
+    let rc = r620_file
+        .ioctl(
+            &ENV,
+            &mut mock_r620,
+            ioctl::UVM_FREE,
+            &mut block_16,
+            MmTarget::NotUvm,
+        )
+        .unwrap();
+    assert_eq!(rc, 0);
+    assert_eq!(ioctl::get32(&block_16, 8), 0);
+    assert_eq!(
+        range(
+            &mut r620_file,
+            &mut mock_r620,
+            ioctl::UVM_CREATE_EXTERNAL_RANGE,
+            base,
+            0x20_0000
+        ),
+        0
+    );
+
+    // Concurrent R580 file still requires the 24-byte layout and exact (base, length) match.
+    let mut block_24_bad = [0u8; 0x18];
+    ioctl::put64(&mut block_24_bad, 0, base);
+    ioctl::put64(&mut block_24_bad, 8, 0x10_0000);
+    assert_eq!(
+        r580_file
+            .ioctl(
+                &ENV,
+                &mut mock_r580,
+                ioctl::UVM_FREE,
+                &mut block_24_bad,
+                MmTarget::NotUvm,
+            )
+            .unwrap(),
+        0
+    );
+    assert_eq!(ioctl::get32(&block_24_bad, 0x10), status::INVALID_ADDRESS.0);
+
+    let mut block_24_ok = [0u8; 0x18];
+    ioctl::put64(&mut block_24_ok, 0, base);
+    ioctl::put64(&mut block_24_ok, 8, 0x20_0000);
+    assert_eq!(
+        r580_file
+            .ioctl(
+                &ENV,
+                &mut mock_r580,
+                ioctl::UVM_FREE,
+                &mut block_24_ok,
+                MmTarget::NotUvm,
+            )
+            .unwrap(),
+        0
+    );
+    assert_eq!(ioctl::get32(&block_24_ok, 0x10), 0);
+}
+
+#[test]
+fn r620_userspace_on_r580_abi_uses_12_byte_uvm_unregister_channel() {
+    let route_r620 = ioctl::route_for_file(true, ioctl::UVM_UNREGISTER_CHANNEL).unwrap();
+    assert_eq!((route_r620.size, route_r620.status), (0x0c, 0x08));
+    let route_r580 = ioctl::route_for_file(false, ioctl::UVM_UNREGISTER_CHANNEL).unwrap();
+    assert_eq!((route_r580.size, route_r580.status), (0x1c, 0x18));
+
+    let (mut r620_file, mut mock) = ready();
+    r620_file.set_r615_uvm_free(true);
+    mock.channels = vec![(0x60, None, vec![resource(0, 0x1000, 0x2345, 0x1000)])];
+    assert_eq!(
+        register_channel(
+            &mut r620_file,
+            &mut mock,
+            &UUID_A,
+            0x60,
+            0x2_0560_0000,
+            0x10_0000
+        ),
+        0
+    );
+    mock.taken();
+
+    let mut block_12 = [0u8; 0x0c];
+    ioctl::put32(&mut block_12, 0, 0xc1d0_0001);
+    ioctl::put32(&mut block_12, 4, 0x60);
+    assert_eq!(
+        r620_file
+            .ioctl(
+                &ENV,
+                &mut mock,
+                ioctl::UVM_UNREGISTER_CHANNEL,
+                &mut block_12,
+                MmTarget::NotUvm,
+            )
+            .unwrap(),
+        0
+    );
+    assert_eq!(ioctl::get32(&block_12, 8), 0);
+    let log = mock.taken();
+    assert_eq!(log.first().map(String::as_str), Some("stop_channel 9060"));
+    assert_eq!(log.last().map(String::as_str), Some("release_channel 9060"));
+}

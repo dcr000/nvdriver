@@ -40,6 +40,8 @@ struct nv_rs_rmapi_gpu_desc {
  * names or major number. Process context only. */
 int nv_rs_rmapi_node_init(void);
 void nv_rs_rmapi_node_exit(void);
+/* Query after RM node initialization, before publishing UVM compatibility names. */
+bool nv_rs_rmapi_owns_standard_nodes(void);
 /* A PCI function this driver has bound becomes visible to NV_ESC_CARD_INFO and the
  * probed-GPU controls and gets its device node. `boot0` is PMC_BOOT_0 as the probe read
  * it. Returns the minor number assigned to it or a negative errno. */
@@ -63,6 +65,7 @@ int nv_rs_rmapi_node_gpu_reader_by_bdf(u32 domain, u8 bus, u8 slot,
 int nv_rs_rmapi_node_gpu_runtime(struct pci_dev *pdev, struct nv_rs_gpu_owner *owner);
 void nv_rs_rmapi_node_gpu_remove_by_bdf(u32 domain, u8 bus, u8 slot);
 void nv_rs_rmapi_node_gpu_remove(struct pci_dev *pdev);
+bool nv_rs_rmapi_gp104_ce_config(u32 gpu_id, u32 *value);
 void nv_rs_rmapi_revoke_runtime_userd(u32 gpu_id, bool pm_lost);
 void nv_rs_rmapi_runtime_userd_ready(u32 gpu_id, bool verified_pm_resume);
 struct device *nv_rs_rmapi_gpu_device_get(u32 gpu_id);
@@ -73,6 +76,12 @@ int nv_rs_rmapi_test_retained_dma(struct device *dev, u32 gpu_id);
 void nv_rs_rmapi_file_post(u64 owner);
 unsigned int nv_rs_rmapi_gpu_dma_bits(u32 gpu_id);
 void nv_rs_rmapi_gpu_negotiate_dma(u32 gpu_id, unsigned int bits);
+bool nv_rs_rmapi_gpu_is_suspend_dma_revoked(u32 gpu_id);
+#ifndef NV_RS_PCI_TEST_EDU
+void nv_rs_rmapi_engine_events_later(void);
+#else
+static inline void nv_rs_rmapi_engine_events_later(void) {}
+#endif
 void nv_rs_rmapi_update_power_telemetry(u32 gpu_id, u8 idle_mode, u64 transitions,
                                         u64 idle_secs, u32 power_cap_mw);
 void nv_rs_rmapi_set_power_cap_mw(u32 gpu_id, u32 power_cap_mw);

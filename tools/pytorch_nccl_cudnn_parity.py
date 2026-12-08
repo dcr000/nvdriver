@@ -9,12 +9,14 @@ nvidia_rs.ko comparison.
 """
 from __future__ import annotations
 
+import ctypes
 import hashlib
 import json
 import os
-import socket
 import struct
 import sys
+from pathlib import Path
+from tempfile import TemporaryDirectory
 import torch
 import torch.distributed as dist
 import torch.multiprocessing as mp
@@ -28,28 +30,22 @@ ALL_GATHER_CHUNK_SIZE = 128
 REDUCE_SCATTER_CHUNK_SIZE = 64
 
 
-def _pick_master_port() -> str:
-    override = os.environ.get("MASTER_PORT")
-    if override:
-        return override
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
-        sock.bind(("127.0.0.1", 0))
-        return str(sock.getsockname()[1])
-
-
 def _payload_digest(raw: bytes) -> str:
     return hashlib.sha256(raw).hexdigest()[:16]
 
 
 def tensor_digest(t: torch.Tensor) -> str:
     arr = t.detach().to("cpu", non_blocking=False).contiguous()
-    if arr.dtype == torch.float16:
-        raw = arr.view(torch.uint16).numpy().tobytes()
-    elif arr.dtype == torch.float32:
-        raw = arr.view(torch.int32).numpy().tobytes()
-    else:
-        raw = arr.numpy().tobytes()
+    raw = ctypes.string_at(arr.data_ptr(), arr.numel() * arr.element_size())
     return _payload_digest(raw)
+
+
+def ddp_parameter_digests(model) -> dict:
+    parameters = torch.nn.utils.parameters_to_vector(p.detach() for p in model.parameters())
+    return {
+        "ddp_weight_digest": tensor_digest(model[0].weight),
+        "ddp_parameters_digest": tensor_digest(parameters),
+    }
 
 
 def set_deterministic(seed: int = 42) -> None:
@@ -173,6 +169,7 @@ def _collectives_match_expected(items: list[dict], world_size: int) -> bool:
         and result["all_reduce_digest"] == all_reduce
         and result["broadcast_digest"] == broadcast
         and result["all_gather_digest"] == all_gather
+        and result["reduce_scatter_val"] == rank_sum * (rank + 1)
         and result["reduce_scatter_digest"] == _expected_f32_digest(
             [rank_sum * (rank + 1)] * REDUCE_SCATTER_CHUNK_SIZE
         )
@@ -180,14 +177,13 @@ def _collectives_match_expected(items: list[dict], world_size: int) -> bool:
     )
 
 
-def _nccl_worker(rank: int, world_size: int, ret_queue: mp.Queue, master_port: str) -> None:
-    os.environ.setdefault("MASTER_ADDR", "127.0.0.1")
-    os.environ["MASTER_PORT"] = master_port
+def _nccl_worker(rank: int, world_size: int, ret_queue: mp.Queue, rendezvous: str) -> None:
     os.environ.setdefault("NCCL_IB_DISABLE", "1")
     os.environ.setdefault("NCCL_SOCKET_IFNAME", "lo")
     os.environ.setdefault("NCCL_ALGO", "Ring")
     torch.cuda.set_device(rank)
-    dist.init_process_group(backend="nccl", rank=rank, world_size=world_size)
+    store = dist.FileStore(rendezvous, world_size)
+    dist.init_process_group(backend="nccl", store=store, rank=rank, world_size=world_size)
     try:
         dev = torch.device(f"cuda:{rank}")
 
@@ -247,7 +243,7 @@ def _nccl_worker(rank: int, world_size: int, ret_queue: mp.Queue, master_port: s
             "all_gather_digest": tensor_digest(ag_cat),
             "reduce_scatter_val": float(rs_out[0].item()),
             "reduce_scatter_digest": tensor_digest(rs_out),
-            "ddp_weight_digest": tensor_digest(ddp.module[0].weight),
+            **ddp_parameter_digests(ddp.module),
         }
         dist.barrier()
         ret_queue.put(res)
@@ -262,17 +258,24 @@ def main() -> int:
         print(json.dumps({"passed": False, "error": "no CUDA GPUs detected"}))
         return 1
 
+    nccl_available = dist.is_available() and dist.is_nccl_available()
+    if n_gpus > 1 and not nccl_available:
+        print(json.dumps({"passed": False, "error": "multi-GPU parity requires PyTorch with NCCL support"}))
+        return 1
+
     single = run_single_gpu_suite(0)
     nccl_results = None
     if n_gpus > 1:
-        master_port = _pick_master_port()
         ctx = mp.get_context("spawn")
         q = ctx.Queue()
-        mp.spawn(_nccl_worker, args=(n_gpus, q, master_port), nprocs=n_gpus, join=True)
+        with TemporaryDirectory(prefix="nv-rs-nccl-") as directory:
+            rendezvous = str(Path(directory) / "process-group")
+            mp.spawn(_nccl_worker, args=(n_gpus, q, rendezvous), nprocs=n_gpus, join=True)
         items = sorted([q.get() for _ in range(n_gpus)], key=lambda d: d["rank"])
         all_synced = (
             _collectives_match_expected(items, n_gpus)
             and len({r["ddp_weight_digest"] for r in items}) == 1
+            and len({r["ddp_parameters_digest"] for r in items}) == 1
         )
         nccl_results = {
             "world_size": n_gpus,
@@ -282,6 +285,7 @@ def main() -> int:
             "all_gather_digest": items[0]["all_gather_digest"],
             "reduce_scatter_vals": [r["reduce_scatter_val"] for r in items],
             "ddp_weight_digest": items[0]["ddp_weight_digest"],
+            "ddp_parameters_digest": items[0]["ddp_parameters_digest"],
         }
 
     out = {
@@ -289,7 +293,7 @@ def main() -> int:
         "torch_version": torch.__version__,
         "cuda_version": torch.version.cuda,
         "cudnn_version": torch.backends.cudnn.version(),
-        "nccl_version": list(torch.cuda.nccl.version()),
+        "nccl_version": list(torch.cuda.nccl.version()) if nccl_available else None,
         "device_count": n_gpus,
         "device_name": torch.cuda.get_device_name(0),
         "single_gpu": single,

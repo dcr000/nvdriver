@@ -14,10 +14,12 @@
 //! the parameter block in and out.
 pub mod abi;
 pub mod alloc_registry;
+pub mod build_versions;
 pub mod cache;
 pub mod channel;
 pub mod channel_image;
 pub mod client;
+mod control_lookup;
 pub mod control_table;
 pub mod ctrl_ext;
 pub mod ctrl_ext10;
@@ -32,6 +34,7 @@ pub mod ctrl_ext9;
 pub mod escape;
 pub mod event;
 pub mod gpu;
+pub mod mem_mapper;
 pub mod memory;
 pub mod node;
 pub mod nvml_ctrl;
@@ -51,6 +54,8 @@ mod channel_oracle_tests;
 mod channel_tests;
 #[cfg(test)]
 mod fuzz_tests;
+#[cfg(test)]
+mod gp100_clock_stock_tests;
 #[cfg(test)]
 mod gpu_tests;
 #[cfg(test)]

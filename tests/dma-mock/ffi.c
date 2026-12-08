@@ -28,6 +28,7 @@ bool nv_rs_gpu_module_get(void)
     atomic_fetch_add(&fixture_module_references,1);return true;
 }
 void nv_rs_gpu_module_put(void){atomic_fetch_sub(&fixture_module_references,1);}
+bool nv_rs_gpu_module_init_committed(void){return true;}
 bool nv_rs_is_runtime_kthread(void){return false;}
 unsigned fixture_module_pins(void){return atomic_load(&fixture_module_references);}
 void fixture_fail_module_gets(unsigned n){atomic_store(&fixture_failed_module_gets,n);}
@@ -78,6 +79,12 @@ unsigned fixture_register_accesses(void){return fixture_register_calls;}
 #include "vram_model.h"
 /* No PCI Device Serial Number capability in the fixture; pci_get_dsn() returns 0 in that case. */
 u64 nv_rs_pci_dsn(struct nv_rs_pci *p){(void)p;return 0;}
+bool nv_rs_pci_is_suspend_dma_revoked(struct nv_rs_pci *p){(void)p;return false;}
+u64 nv_rs_pci_suspend_dma_gen(struct nv_rs_pci *p){(void)p;return 0;}
+int nv_rs_pci_bus_master_disable_for_gen(struct nv_rs_pci *p,u64 generation)
+{
+ return generation ? -ESTALE : nv_rs_pci_quiesce_dma(p);
+}
 int nv_rs_pci_read32(struct nv_rs_pci *p,u64 offset,u32 *value)
 {
  fixture_register_calls++;
@@ -130,6 +137,13 @@ int nv_rs_pci_write32(struct nv_rs_pci *p,u64 offset,u32 value)
  }
  if(offset!=0x50)return -EINVAL;
  fixture_register_value=value;return 0;
+}
+int nv_rs_pci_write32_unless_suspend_revoked(struct nv_rs_pci *p,u64 offset,u32 value)
+{
+ if(!p || (offset & 3))return -EINVAL;
+ if(p->removed)return -ENODEV;
+ if(nv_rs_pci_is_suspend_dma_revoked(p))return -EIO;
+ return nv_rs_pci_write32(p,offset,value);
 }
 
 /* Device producer model targets the last actual coherent allocation. The test

@@ -127,15 +127,16 @@ pub const fn map_class_for_arch(arch: [u32; 3], class: u32) -> Option<u32> {
     }
 }
 
-/// The database records in order: `_nv030181rm`, then the deletions of the stage.
-pub fn records(stage: Stage) -> impl Iterator<Item = (u32, u32)> {
-    records_of(&DESCRIPTORS, stage)
-}
-
-fn records_of(
-    descriptors: &'static [(u32, u32)],
-    stage: Stage,
-) -> impl Iterator<Item = (u32, u32)> {
+/// Raw engine ownership in attach order, after the stage's engine deletions. GP100 and GP104
+/// have tables of their own; every other chip takes the GV100 table.
+pub(super) fn stage_records(arch: [u32; 3], stage: Stage) -> impl Iterator<Item = (u32, u32)> {
+    let descriptors: &'static [(u32, u32)] = if is_gp100(arch) {
+        &GP100_DESCRIPTORS
+    } else if matches!(arch, [0x130, 4, _]) {
+        super::class_db_gp104::DESCRIPTORS
+    } else {
+        &DESCRIPTORS
+    };
     descriptors.iter().copied().filter(move |(class, engine)| {
         *class != u32::MAX && *engine != ENGINE_INVALID && !stage.removed(*engine)
     })
@@ -147,31 +148,33 @@ const fn is_gp100(arch: [u32; 3]) -> bool {
     arch[0] == 0x130 && arch[1] == 0
 }
 
+/// The database records in order: `_nv030181rm`, then the deletions of the stage.
+pub fn records(stage: Stage) -> impl Iterator<Item = (u32, u32)> {
+    stage_records([0x140, 0, 0], stage)
+}
+
 /// Architecture-aware class database records (Maxwell, Pascal, Volta).
 ///
 /// Pascal GP102..GP108 (`arch[0] == 0x130 && arch[1] != 0`) expose both `PASCAL_DMA_COPY_B`
 /// (`0xc1b5`) and `PASCAL_DMA_COPY_A` (`0xc0b5`) on active copy engines (Nouveau `ce/gp102.c`,
 /// stock GP102 `#371`/`#424`). Appending `(0xc0b5, engine)` contiguously lets adjacent-dedup
 /// class lists emit it once while `engine_object` accepts `0xc0b5` on any non-stubbed CE.
+/// The original GP104 table already includes both copy classes with their own engine sets.
 ///
-/// GP100 takes its records from `class_db_gp100` as they are; every other chip maps the GV100
-/// records.
+/// GP100 and GP104 take their records from their own tables as they are; every other chip
+/// maps the GV100 records.
 pub fn records_for_arch(arch: [u32; 3], stage: Stage) -> impl Iterator<Item = (u32, u32)> {
-    // One iterator for both tables: its state is part of every caller's kernel stack frame.
-    let gp100 = is_gp100(arch);
-    let table: &'static [(u32, u32)] = if gp100 {
-        &GP100_DESCRIPTORS
-    } else {
-        &DESCRIPTORS
-    };
-    let base = records_of(table, stage).filter_map(move |(class, engine)| {
-        if gp100 {
-            Some((class, engine))
+    let gp104 = matches!(arch, [0x130, 4, _]);
+    let own_table = gp104 || is_gp100(arch);
+    let base = stage_records(arch, stage).filter_map(move |(class, engine)| {
+        let mapped = if own_table {
+            class
         } else {
-            map_class_for_arch(arch, class).map(|mapped| (mapped, engine))
-        }
+            map_class_for_arch(arch, class)?
+        };
+        Some((mapped, engine))
     });
-    let extra_c0b5 = (arch[0] == 0x130 && arch[1] != 0)
+    let extra_c0b5 = (arch[0] == 0x130 && arch[1] != 0 && !gp104)
         .then(move || {
             records(stage)
                 .filter(|(class, _)| *class == 0xc3b5)
@@ -362,6 +365,26 @@ mod tests {
                 assert_eq!(new, mapped_gv100_records(arch, stage), "{arch:#x?}");
             }
         }
+    }
+
+    #[test]
+    fn gp104_copy_classes_and_engine_instances_match_stock_attach() {
+        let arch = [0x130, 4, 0xa1];
+        let records: Vec<_> = records_for_arch(arch, Stage::Constructed).collect();
+        let copy_engines = |class| {
+            records
+                .iter()
+                .filter_map(|&(id, engine)| (id == class).then_some(engine))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            copy_engines(0xc0b5),
+            (ENGINE_COPY..ENGINE_COPY + 6).collect::<Vec<_>>()
+        );
+        assert_eq!(
+            copy_engines(0xc1b5),
+            (ENGINE_COPY..ENGINE_COPY + 4).collect::<Vec<_>>()
+        );
     }
 
     #[test]

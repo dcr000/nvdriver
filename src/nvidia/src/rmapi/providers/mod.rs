@@ -14,6 +14,7 @@
 pub mod bif;
 pub mod class_db;
 pub mod class_db_gp100;
+mod class_db_gp104;
 pub mod class_db_gv100;
 pub mod kernel_bus;
 pub mod kernel_ce;

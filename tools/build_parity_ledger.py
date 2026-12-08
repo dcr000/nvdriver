@@ -65,38 +65,31 @@ NV_ESCAPES = [
 ]
 
 
-def strip_rust_comments(text: str) -> str:
-    """Remove // line comments and /* ... */ block comments from Rust source."""
+# Match literals before scanning for comments or balancing Rust blocks. Lifetimes are
+# intentionally excluded from the character literal alternative.
+_RUST_LITERAL = re.compile(
+    r'r(?P<hash>#{0,255})".*?"(?P=hash)|"(?:\\.|[^"\\])*"|'
+    r"'(?:\\(?:u\{[0-9a-fA-F_]+\}|x[0-9a-fA-F]{2}|.)|[^'\\\n])'",
+    re.DOTALL,
+)
+_TEST_MODULE = re.compile(
+    r"#\[\s*cfg\(\s*test\s*\)\s*\]\s*(?:#\[[^\]]+\]\s*)*(?:pub(?:\s*\([^)]*\))?\s+)?mod\s+\w+\s*\{"
+)
+
+
+def strip_rust_comments(text: str, *, mask_literals: bool = False) -> str:
+    """Remove Rust comments; optionally hide string and character literal contents."""
     out: list[str] = []
     i = 0
     n = len(text)
-    in_str = False
     while i < n:
         ch = text[i]
-        if in_str:
-            out.append(ch)
-            if ch == "\\" and i + 1 < n:
-                out.append(text[i + 1])
-                i += 2
+        if ch in ('r', '"', "'"):
+            literal = _RUST_LITERAL.match(text, i)
+            if literal:
+                out.append(re.sub(r"[^\n]", " ", literal[0]) if mask_literals else literal[0])
+                i = literal.end()
                 continue
-            if ch == '"':
-                in_str = False
-            i += 1
-            continue
-        if ch == "'" and i + 2 < n:
-            if text[i + 1] == "\\" and i + 3 < n and text[i + 3] == "'":
-                out.append(text[i : i + 4])
-                i += 4
-                continue
-            if text[i + 2] == "'":
-                out.append(text[i : i + 3])
-                i += 3
-                continue
-        if ch == '"':
-            in_str = True
-            out.append(ch)
-            i += 1
-            continue
         if ch == "/" and i + 1 < n and text[i + 1] == "/":
             nl = text.find("\n", i + 2)
             if nl < 0:
@@ -124,6 +117,22 @@ def strip_rust_comments(text: str) -> str:
     return "".join(out)
 
 
+def _rm_production_code(text: str) -> str:
+    code = strip_rust_comments(text, mask_literals=True)
+    parts = []
+    end = 0
+    for module in _TEST_MODULE.finditer(code):
+        if module.start() < end:
+            continue
+        body = _extract_balanced_brace_body(code, module.end() - 1)
+        if body is None:
+            raise ValueError("unclosed cfg(test) module")
+        parts.append(code[end:module.start()])
+        end = module.end() + len(body) + 1
+    parts.append(code[end:])
+    return "\n".join(parts)
+
+
 def collect_dispatched_rm_controls() -> set[int]:
     """Collect RM control command IDs actually dispatched in src/nvidia/src/rmapi/*.rs.
 
@@ -138,7 +147,7 @@ def collect_dispatched_rm_controls() -> set[int]:
     for path in sorted(rmapi_dir.glob("*.rs")):
         if path.name.endswith("_tests.rs") or path.name == "control_table.rs":
             continue
-        code = strip_rust_comments(path.read_text())
+        code = _rm_production_code(path.read_text())
         cleaned_files.append(code)
         for m in re.finditer(
             r"\bconst\s+([A-Z][A-Z0-9_]*)\s*:\s*u32\s*=\s*0x([0-9a-fA-F_]+)\s*;",
@@ -484,28 +493,54 @@ def audit_drm(stock_dir: pathlib.Path) -> list[dict]:
     return entries
 
 
+def nvkms_param_sizes(artifact: pathlib.Path) -> list[int]:
+    """Read the 580 NVKMS table by its exact ELF object identity, not link offsets.
+
+    nvKmsIoctl bounds the command at 0x41 and indexes 72-byte records;
+    its paramsSize comparison reads the qword at +0x18. The stock object
+    symbol _nv002458kms spans precisely 66 records. ET_REL symbol values
+    are section-relative even when the input section has a nonzero VMA.
+    """
+    env = {**os.environ, 'LC_ALL': 'C'}
+    def elf(*args):
+        return subprocess.check_output(['readelf', *args, str(artifact)], text=True, env=env)
+    header = elf('-h')
+    if not all(re.search(pattern, header) for pattern in (
+            r'Class:\s+ELF64', r'Data:.*little endian',
+            r'Type:\s+REL\b', r'Machine:.*X86-64')):
+        raise RuntimeError(f'Unsupported NVKMS ELF format: {artifact}')
+    symbols = [line.split() for line in elf('-sW').splitlines()
+               if line.split() and line.split()[-1] == '_nv002458kms']
+    if len(symbols) != 1:
+        raise RuntimeError(f'Expected one NVKMS table symbol in {artifact}')
+    fields = symbols[0]
+    if len(fields) != 8 or fields[3] != 'OBJECT' or not fields[6].isdigit() or int(fields[2]) != 66*72:
+        raise RuntimeError(f'Unexpected NVKMS table symbol layout: {fields}')
+    base, index = int(fields[1],16), int(fields[6])
+    sections = []
+    for line in elf('-SW').splitlines():
+        match = re.match(r'^\s*\[\s*(\d+)\]\s+(\S+)\s+(\S+)\s+([0-9a-fA-F]+)\s+([0-9a-fA-F]+)\s+([0-9a-fA-F]+)\s+',line)
+        if match and int(match[1]) == index:
+            sections.append(match.groups())
+    if len(sections) != 1 or sections[0][1:3] != ('.rodata','PROGBITS'):
+        raise RuntimeError(f'NVKMS table not in expected read-only section: {artifact}')
+    off, size = int(sections[0][4],16), int(sections[0][5],16)
+    if base + 66*72 > size or off+size > artifact.stat().st_size:
+        raise RuntimeError(f'NVKMS table exceeds ELF section/file bounds: {artifact}')
+    with artifact.open('rb') as stream:
+        stream.seek(off+base)
+        data=stream.read(66*72)
+    if len(data)!=66*72:
+        raise RuntimeError(f'Truncated NVKMS table: {artifact}')
+    return [int.from_bytes(data[i*72+24:i*72+32], 'little') for i in range(66)]
+
+
 def audit_nvkms(stock_dir: pathlib.Path, open_gpu_root: pathlib.Path) -> list[dict]:
     """Audit all 66 stock 580.178.04 NVKMS ioctl entries directly from nvidia-modeset.ko."""
-    nvkms_ko = stock_dir / "nvidia-modeset.ko"
-    if not nvkms_ko.exists():
-        raise RuntimeError(f"Missing stock nvidia-modeset.ko: {nvkms_ko}")
-    # Extract exact 66-entry paramsSize table from stock 580.178.04 nvidia-modeset.ko
-    secs = subprocess.check_output(["readelf", "-SW", str(nvkms_ko)], text=True)
-    rodata_off = None
-    for line in secs.splitlines():
-        if " .rodata " in line:
-            parts = line.split()
-            rodata_off = int(parts[parts.index(".rodata") + 3], 16)
-            break
-    if rodata_off is None:
-        raise RuntimeError(f"Could not locate .rodata in {nvkms_ko}")
-    ko_bytes = nvkms_ko.read_bytes()
-    # Verified from nvKmsIoctl disassembly: cmp $0x41, %r12d (66 entries), .rodata+0x25ee0, stride 72, size at +0x18
-    table_base = 0x25EE0
-    stock_sizes = [
-        int.from_bytes(ko_bytes[rodata_off + table_base + i * 72 + 0x18 : rodata_off + table_base + i * 72 + 0x20], "little")
-        for i in range(66)
-    ]
+    nvkms_ko = stock_dir / 'nvidia-modeset.ko'
+    if not nvkms_ko.is_file():
+        raise RuntimeError(f'Missing stock nvidia-modeset.ko: {nvkms_ko}')
+    stock_sizes = nvkms_param_sizes(nvkms_ko)
 
     # Exact 580.178.04 command names (retains CHECK_LUT_NOTIFIER at 13, FRAMEBUFFER_CONSOLE_DISABLED at 65)
     names_580 = {
@@ -722,7 +757,7 @@ def audit_nvkms(stock_dir: pathlib.Path, open_gpu_root: pathlib.Path) -> list[di
                 "id": f"{idx}:{cmd}",
                 "domain": "nvkms_ioctls",
                 "status": status,
-                "stock_evidence": f"target/stock-580-kmods/nvidia-modeset.ko:.rodata+0x{table_base + idx * 72:x} (paramsSize={stock_sz})",
+                "stock_evidence": f"target/stock-580-kmods/nvidia-modeset.ko:_nv002458kms+0x{idx * 72:x} (paramsSize={stock_sz})",
                 "rust_location": (
                     "src/nvidia/src/nvkms/mod.rs + kernel-open/nvidia-modeset/nvidia_rs_modeset.c"
                     if status == "PORTED"

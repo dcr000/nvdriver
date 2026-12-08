@@ -22,9 +22,12 @@
  * Build:
  *   cc -O2 -Wall -Wextra tools/cuda_nvdec_nvenc_bitstream_parity.c -ldl -o target/hardware-hello/cuda-nvdec-nvenc-bitstream-parity
  * Run:
- *   target/hardware-hello/cuda-nvdec-nvenc-bitstream-parity
+ *   target/hardware-hello/cuda-nvdec-nvenc-bitstream-parity --pci-bdf 0000:01:00.0
+ *   Omit --pci-bdf only for legacy ordinal-zero testing; matched comparisons
+ *   should always specify and verify the actual PCI device.
  */
 #include <dlfcn.h>
+#include <strings.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -54,6 +57,8 @@ typedef unsigned long long CUdeviceptr;
 
 typedef CUresult (*fn_cuInit)(unsigned int);
 typedef CUresult (*fn_cuDeviceGet)(CUdevice *, int);
+typedef CUresult (*fn_cuDeviceGetByPCIBusId)(CUdevice *, const char *);
+typedef CUresult (*fn_cuDeviceGetPCIBusId)(char *, int, CUdevice);
 typedef CUresult (*fn_cuDeviceGetName)(char *, int, CUdevice);
 typedef CUresult (*fn_cuCtxCreate_v2)(CUcontext *, unsigned int, CUdevice);
 typedef CUresult (*fn_cuCtxDestroy_v2)(CUcontext);
@@ -419,6 +424,7 @@ typedef struct {
     fn_cuvidUnmapVideoFrame64 p_unmapFrame;
     unsigned int width;
     unsigned int height;
+    int expected_codec;
     int seq_count;
     int dec_count;
     int disp_count;
@@ -432,6 +438,16 @@ static int cb_sequence(void *user, CUVIDEOFORMAT_L *fmt) {
     DecodeState *st = (DecodeState *)user;
     if (!st || !fmt || !st->p_createDec) return 0;
     st->seq_count++;
+    if (fmt->codec != st->expected_codec ||
+        fmt->coded_width != FRAME_W || fmt->coded_height != FRAME_H ||
+        fmt->chroma_format != CUDA_VIDEO_CHROMA_420 ||
+        fmt->bit_depth_luma_minus8 != 0 || fmt->bit_depth_chroma_minus8 != 0) {
+        fprintf(stderr, "Unexpected NVDEC sequence: codec=%d size=%ux%u chroma=%d depth=%u/%u\n",
+                fmt->codec, fmt->coded_width, fmt->coded_height, fmt->chroma_format,
+                8u + fmt->bit_depth_luma_minus8, 8u + fmt->bit_depth_chroma_minus8);
+        st->last_err = -5;
+        return 0;
+    }
     st->width = fmt->coded_width;
     st->height = fmt->coded_height;
     if (!st->dec) {
@@ -477,6 +493,35 @@ static int cb_decode(void *user, void *pic_params) {
     return 1;
 }
 
+static uint8_t synthetic_luma(uint32_t x, uint32_t y, uint32_t width, uint32_t frame) {
+    uint32_t block = (((x + frame * 16u) >> 4) ^ ((y + frame * 8u) >> 4)) & 1u;
+    uint32_t value = 32u + (x * 120u) / width + (block ? 64u : 0u);
+    return (uint8_t)(value > 235u ? 235u : value);
+}
+
+/* A lossy decoder can change individual pixels. Identify the moving pattern
+ * by its nearest input frame over the active luma plane, ignoring pitch padding. */
+static int closest_synthetic_frame(const uint8_t *image, unsigned int pitch) {
+    uint64_t best_error = UINT64_MAX;
+    int best_frame = -1;
+    for (unsigned int frame = 0; frame < NUM_FRAMES; ++frame) {
+        uint64_t error = 0;
+        for (unsigned int y = 0; y < FRAME_H; ++y) {
+            for (unsigned int x = 0; x < FRAME_W; ++x) {
+                int diff = (int)image[(size_t)y * pitch + x] - synthetic_luma(x, y, FRAME_W, frame);
+                error += (unsigned int)(diff * diff);
+            }
+        }
+        if (error < best_error) {
+            best_error = error;
+            best_frame = (int)frame;
+        } else if (error == best_error) {
+            best_frame = -1;
+        }
+    }
+    return best_frame;
+}
+
 static int cb_display(void *user, CUVIDPARSERDISPINFO_L *disp) {
     DecodeState *st = (DecodeState *)user;
     if (!st || !st->dec || !disp) return 1;
@@ -516,6 +561,13 @@ static int cb_display(void *user, CUVIDPARSERDISPINFO_L *disp) {
         st->last_err = r;
         return 0;
     }
+    int nearest = st->width == FRAME_W && st->height == FRAME_H ? closest_synthetic_frame(host, pitch) : -1;
+    if (nearest != st->disp_count) {
+        fprintf(stderr, "NVDEC display slot %d does not match its input frame (nearest=%d)\n", st->disp_count, nearest);
+        free(host);
+        st->last_err = -6;
+        return 0;
+    }
     /* Hash only the active W x (H * 3 / 2) NV12 pixels (row-by-row, pitch-independent) */
     for (unsigned int y = 0; y < st->height; y++) {
         st->yuv_hash = fnv1a_update(st->yuv_hash, host + (size_t)y * pitch, st->width);
@@ -538,9 +590,7 @@ static void fill_synthetic_nv12(uint8_t *dst, uint32_t pitch, uint32_t w, uint32
     for (uint32_t y = 0; y < h; y++) {
         uint8_t *row = dst + (size_t)y * pitch;
         for (uint32_t x = 0; x < w; x++) {
-            uint32_t blk = (((x + frame_idx * 16u) >> 4) ^ ((y + frame_idx * 8u) >> 4)) & 1u;
-            uint32_t v = 32u + ((x * 120u) / w) + (blk ? 64u : 0u);
-            row[x] = (uint8_t)(v > 235u ? 235u : v);
+            row[x] = synthetic_luma(x, y, w, frame_idx);
         }
     }
     uint8_t *uv = dst + (size_t)h * pitch;
@@ -553,13 +603,50 @@ static void fill_synthetic_nv12(uint8_t *dst, uint32_t pitch, uint32_t w, uint32
     }
 }
 
+/* Canonical PCI BDF, with a 16-bit domain and no shortened aliases. */
+static int valid_bdf(const char *s) {
+    if (!s || strlen(s) != 12 || s[4] != ':' || s[7] != ':' || s[10] != '.')
+        return 0;
+    for (size_t i = 0; i < 12; ++i) {
+        if (i == 4 || i == 7 || i == 10) continue;
+        if (!strchr("0123456789abcdefABCDEF", s[i])) return 0;
+    }
+    return s[8] <= '1' && s[8] >= '0' && s[11] >= '0' && s[11] <= '7';
+}
+
+/* The explicit-target path must never silently select CUDA ordinal zero. */
+static CUresult select_device(const char *requested, fn_cuDeviceGet ordinal,
+                              fn_cuDeviceGetByPCIBusId by_bdf,
+                              fn_cuDeviceGetPCIBusId get_bdf,
+                              CUdevice *dev, char observed[32]) {
+    memset(observed, 0, 32);
+    if (requested && (!valid_bdf(requested) || !by_bdf || !get_bdf)) return -1;
+    if (!requested && !ordinal) return -1;
+    CUresult rc = requested ? by_bdf(dev, requested) : ordinal(dev, 0);
+    if (rc != 0) return rc;
+    if (!get_bdf) return requested ? -1 : 0;
+    rc = get_bdf(observed, 32, *dev);
+    if (rc != 0 || !memchr(observed, 0, 32) || !valid_bdf(observed)) {
+        observed[0] = 0;
+        return requested ? (rc ? rc : -1) : 0;
+    }
+    if (requested && strcasecmp(requested, observed) != 0) return -1;
+    return 0;
+}
+
 int main(int argc, char **argv) {
     int use_hevc = 0;
-    if (argc == 2 && strcmp(argv[1], "--hevc") == 0) {
-        use_hevc = 1;
-    } else if (argc != 1) {
-        fprintf(stderr, "usage: %s [--hevc]\n", argv[0]);
-        return 2;
+    const char *requested_bdf = NULL;
+    for (int i = 1; i < argc; ++i) {
+        if (strcmp(argv[i], "--hevc") == 0 && !use_hevc) {
+            use_hevc = 1;
+        } else if (strcmp(argv[i], "--pci-bdf") == 0 && !requested_bdf &&
+                   i + 1 < argc && valid_bdf(argv[i + 1])) {
+            requested_bdf = argv[++i];
+        } else {
+            fprintf(stderr, "usage: %s [--hevc] [--pci-bdf dddd:bb:dd.f]\n", argv[0]);
+            return 2;
+        }
     }
     NV_GUID codec_guid = use_hevc ? GUID_CODEC_HEVC : GUID_CODEC_H264;
     int cuvid_codec = use_hevc ? CUDA_VIDEO_CODEC_HEVC : CUDA_VIDEO_CODEC_H264;
@@ -574,11 +661,13 @@ int main(int argc, char **argv) {
     }
     fn_cuInit p_cuInit = (fn_cuInit)dlsym(libcuda, "cuInit");
     fn_cuDeviceGet p_cuDeviceGet = (fn_cuDeviceGet)dlsym(libcuda, "cuDeviceGet");
+    fn_cuDeviceGetByPCIBusId p_by_bdf = (fn_cuDeviceGetByPCIBusId)dlsym(libcuda, "cuDeviceGetByPCIBusId");
+    fn_cuDeviceGetPCIBusId p_get_bdf = (fn_cuDeviceGetPCIBusId)dlsym(libcuda, "cuDeviceGetPCIBusId");
     fn_cuDeviceGetName p_cuDeviceGetName = (fn_cuDeviceGetName)dlsym(libcuda, "cuDeviceGetName");
     fn_cuCtxCreate_v2 p_cuCtxCreate = (fn_cuCtxCreate_v2)dlsym(libcuda, "cuCtxCreate_v2");
     fn_cuCtxDestroy_v2 p_cuCtxDestroy = (fn_cuCtxDestroy_v2)dlsym(libcuda, "cuCtxDestroy_v2");
     g_cuMemcpyDtoH = (fn_cuMemcpyDtoH_v2)dlsym(libcuda, "cuMemcpyDtoH_v2");
-    if (!p_cuInit || !p_cuDeviceGet || !p_cuDeviceGetName ||
+    if (!p_cuInit || (!requested_bdf && !p_cuDeviceGet) || !p_cuDeviceGetName ||
         !p_cuCtxCreate || !p_cuCtxDestroy || !g_cuMemcpyDtoH) {
         printf("{\"passed\":false,\"error\":\"missing_cuda_symbols\"}\n");
         return 1;
@@ -588,7 +677,14 @@ int main(int argc, char **argv) {
     CUcontext ctx = NULL;
     char dev_name[128] = {0};
     CUresult cr = p_cuInit(0);
-    if (cr == 0) cr = p_cuDeviceGet(&dev, 0);
+    char observed_bdf[32];
+    if (cr == 0) cr = select_device(requested_bdf, p_cuDeviceGet, p_by_bdf,
+                                    p_get_bdf, &dev, observed_bdf);
+    if (cr != 0) {
+        printf("{\"passed\":false,\"error\":\"cuda_device_selection\",\"cu_rc\":%d}\n", cr);
+        dlclose(libcuda);
+        return 1;
+    }
     if (cr == 0) p_cuDeviceGetName(dev_name, sizeof(dev_name), dev);
     if (cr == 0) cr = p_cuCtxCreate(&ctx, 0, dev);
     if (cr != 0) {
@@ -643,7 +739,7 @@ int main(int argc, char **argv) {
             if (enc_open_rc == 0 && enc) {
                 NV_ENC_PRESET_CONFIG_L pc;
                 memset(&pc, 0, sizeof(pc));
-                pc.version = NVENC_STRUCT_VER(4);
+                pc.version = NVENC_STRUCT_VER(4) | (1u << 31); /* NV_ENC_PRESET_CONFIG_VER */
                 pc.presetCfg.version = NVENC_STRUCT_VER(7) | (1u << 31);
                 NV_GUID chosen_preset = GUID_PRESET_P4;
                 if (p_presetEx) {
@@ -782,6 +878,7 @@ int main(int argc, char **argv) {
     void *libcuvid = dlopen("libnvcuvid.so.1", RTLD_NOW);
     DecodeState dst;
     memset(&dst, 0, sizeof(dst));
+    dst.expected_codec = cuvid_codec;
     dst.yuv_hash = fnv1a_init();
     int parser_create_rc = -1, parse_rc = -1, parse_eos_rc = -1;
 
@@ -839,14 +936,14 @@ int main(int argc, char **argv) {
     free(bs_data);
     p_cuCtxDestroy(ctx);
 
-    printf("{\"passed\":%s,\"codec\":\"%s\",\"device\":\"%s\","
+    printf("{\"passed\":%s,\"codec\":\"%s\",\"device\":\"%s\",\"pci_bdf\":\"%s\",\"selection\":\"%s\","
            "\"nvenc\":{\"open_rc\":%u,\"preset_rc\":%u,\"init_rc\":%u,\"inbuf_rc\":%u,\"bsbuf_rc\":%u,"
            "\"err_rc\":%u,\"frames\":%u,\"bitstream_bytes\":%zu,\"bitstream_hash\":\"%016llx\"},"
            "\"nvdec\":{\"parser_rc\":%d,\"parse_rc\":%d,\"eos_rc\":%d,\"last_err\":%d,"
            "\"seq_count\":%d,\"dec_count\":%d,\"disp_count\":%d,\"w\":%u,\"h\":%u,"
            "\"yuv_bytes\":%llu,\"yuv_hash\":\"%016llx\","
            "\"first_y\":[%u,%u,%u,%u,%u,%u,%u,%u]}}\n",
-           passed ? "true" : "false", codec_name, dev_name,
+           passed ? "true" : "false", codec_name, dev_name, observed_bdf, requested_bdf ? "explicit_bdf" : "ordinal_zero",
            enc_open_rc, enc_preset_rc, enc_init_rc, enc_inbuf_rc, enc_bsbuf_rc,
            enc_err_rc, enc_frames, bs_len, (unsigned long long)bs_hash,
            parser_create_rc, parse_rc, parse_eos_rc, dst.last_err,

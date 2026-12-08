@@ -122,6 +122,9 @@ impl Queue {
 pub trait Io {
     type Timeout;
     fn read32(&mut self, offset: u32) -> Result<u32, NvStatus>;
+    /// Write a 32-bit BAR0 register. An `Err` guarantees no hardware store
+    /// (`writel`) was issued (e.g. removed device, alignment, or range check
+    /// failed pre-store); `Ok(())` means the store was issued.
     fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus>;
     /// Copy out of the mapped surface.
     fn surface_read(&mut self, offset: u32, out: &mut [u8]) -> Result<(), NvStatus>;
@@ -371,6 +374,9 @@ pub struct Transport {
     /// (`short_received` set by `receive`; cleared at each request).
     pub short_reply: [u8; 0x10],
     short_received: bool,
+    /// True when the most recent `execute*` call completed the queue-head
+    /// doorbell store (`queue.head()`), false when it returned before the store.
+    last_execute_published: bool,
 }
 
 impl Default for Transport {
@@ -406,6 +412,7 @@ impl Transport {
             short_allowed: false,
             short_reply: [0; 0x10],
             short_received: false,
+            last_execute_published: false,
         }
     }
 
@@ -430,6 +437,12 @@ impl Transport {
 
     pub fn has_failed(&self) -> bool {
         self.failed
+    }
+
+    /// Returns whether the most recent `execute*` call completed its queue-head
+    /// doorbell store (`Io::write32` returned `Ok(())`), so the PMU may have observed it.
+    pub fn last_execute_published(&self) -> bool {
+        self.last_execute_published
     }
 
     /// The transport's teardown at unload (_nv052443rm with the kernel-side
@@ -663,6 +676,7 @@ impl Transport {
         request: &mut [u8],
         scratch_bytes: usize,
     ) -> Result<NvStatus, NvStatus> {
+        self.last_execute_published = false;
         if self.failed {
             return Err(INVALID_STATE);
         }
@@ -727,6 +741,7 @@ impl Transport {
             self.failed = true;
             return Err(error);
         }
+        self.last_execute_published = true;
         self.pending = Some(Pending {
             queue,
             sequence,

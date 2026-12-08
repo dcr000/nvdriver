@@ -655,6 +655,9 @@ pub struct VaSpace<const R: usize, const C: usize> {
     /// (`Backend::keep_gpu_va_space`) instead of unmapped. Not in stock, which unmaps after
     /// any stop (`channel_stop`).
     unstopped_gpus: u32,
+    /// Latched at UVM file open when the calling process unambiguously negotiated R615+ on
+    /// `/dev/nvidiactl`: selects the 16-byte `UVM_FREE_PARAMS` layout for this file only (#849).
+    r615_uvm_free: bool,
 }
 
 /// `uvm_api_range_invalid_aligned`.
@@ -825,6 +828,7 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
             tools_queue_active: [false; 8],
             user_channel_stops_are_immediate: false,
             unstopped_gpus: 0,
+            r615_uvm_free: false,
         }
     }
 
@@ -2169,11 +2173,12 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
     ) -> Result<NvStatus, Unavailable> {
         // UVM_UNREGISTER_CHANNEL_PARAMS: 580 { gpuUuid, hClient +0x10, hChannel +0x14 }, 615 { hClient, hChannel }
         // (the UUID was never read); the handler is the same in both (uvm_unregister_channel)
-        let at = if crate::rmapi::abi::current() == crate::rmapi::abi::Abi::Gmc {
-            0
-        } else {
-            0x10
-        };
+        let at =
+            if crate::rmapi::abi::current() == crate::rmapi::abi::Abi::Gmc || self.r615_uvm_free {
+                0
+            } else {
+                0x10
+            };
         let (client, object) = (get32(block, at), get32(block, at + 4));
         let Some(index) = self.channels.iter().position(|channel| {
             channel
@@ -2779,6 +2784,16 @@ impl<const R: usize, const C: usize> File<R, C> {
         }
     }
 
+    pub fn r615_uvm_free(&self) -> bool {
+        self.va_space().is_some_and(|v| v.r615_uvm_free)
+    }
+
+    pub fn set_r615_uvm_free(&mut self, enabled: bool) {
+        if let Self::VaSpace(va_space) = self {
+            va_space.r615_uvm_free = enabled;
+        }
+    }
+
     /// `uvm_api_initialize`.
     fn initialize(&mut self, flags: u64) -> NvStatus {
         match self {
@@ -2845,7 +2860,7 @@ impl<const R: usize, const C: usize> File<R, C> {
             return Ok(0);
         }
         // uvm_test_ioctl without uvm_enable_builtin_tests.
-        let Some(route) = ioctl::route_active(command) else {
+        let Some(route) = ioctl::route_for_file(self.r615_uvm_free(), command) else {
             return Ok(-errno::ENOSYS);
         };
         if block.len() != route.size {
@@ -2986,6 +3001,14 @@ impl<const R: usize, const C: usize> KernelFile<R, C> {
         }
     }
 
+    pub fn r615_uvm_free(&self) -> bool {
+        self.va_space.r615_uvm_free
+    }
+
+    pub fn set_r615_uvm_free(&mut self, enabled: bool) {
+        self.va_space.r615_uvm_free = enabled;
+    }
+
     /// nvidia_rs: the RM memory object behind `[va, va + len)`, which must lie inside one external mapping:
     /// `(hClient, hMemory, offset of va in it)`. None when this file is not a VA space or nothing covers it.
     pub fn external_object(&self, va: u64, len: u64) -> Option<(u32, u32, u64)> {
@@ -3011,7 +3034,7 @@ impl<const R: usize, const C: usize> KernelFile<R, C> {
         if command == ioctl::UVM_DEINITIALIZE {
             return Ok(0);
         }
-        let Some(route) = ioctl::route_active(command) else {
+        let Some(route) = ioctl::route_for_file(self.r615_uvm_free(), command) else {
             return Ok(-errno::ENOSYS);
         };
         if block.len() != route.size {
@@ -3192,7 +3215,7 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
             // 615.71.09: the session/counter/event-queue commands (new layouts) and the residency and dma-buf
             // commands are not ported; their blocks are routed at the 615 sizes and answered NOT_SUPPORTED
             0x0a | 0x0c..=0x11 | 0x51..=0x55 if r615 => status::NOT_SUPPORTED,
-            ioctl::UVM_FREE if r615 => self.free_615(backend, block)?,
+            ioctl::UVM_FREE if r615 || self.r615_uvm_free => self.free_615(backend, block)?,
             ioctl::UVM_PAGEABLE_MEM_ACCESS => {
                 // uvm_va_space_pageable_mem_access_supported.
                 block[0] = u8::from(self.mm_enabled(environment) && environment.pageable_memory);

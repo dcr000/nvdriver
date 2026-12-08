@@ -8,6 +8,7 @@ use core::{mem, ptr, slice};
 use nv_rs_abi::NvStatus;
 use nv_rs_core::uvm::gpu_ops::Unavailable;
 use nv_rs_core::uvm::ioctl::{self, MappingAttributes};
+use nv_rs_core::uvm::range_cursor::RangeCursor;
 use nv_rs_core::uvm::replayable_faults::{CoalescedFault, FaultMapResult, FaultPageMapper};
 use nv_rs_core::uvm::status;
 use nv_rs_core::uvm::va_space::{
@@ -24,14 +25,27 @@ unsafe extern "C" {
         dev_ptr: *mut c_void,
         dma_out: *mut u64,
         cpu_out: *mut *mut c_void,
+        coherent_out: *mut bool,
     ) -> i32;
-    fn nv_rs_uvm_free_pt_page_for_dev(dev_ptr: *mut c_void, cpu_ptr: *mut c_void, dma_addr: u64);
+    fn nv_rs_uvm_free_pt_page_for_dev(
+        dev_ptr: *mut c_void,
+        cpu_ptr: *mut c_void,
+        dma_addr: u64,
+        coherent: bool,
+    );
     fn nv_rs_uvm_alloc_pt_page(phys_out: *mut u64, cpu_out: *mut *mut c_void) -> i32;
     fn nv_rs_uvm_free_pt_page(cpu_ptr: *mut c_void);
     fn nv_rs_uvm_cpu_to_dma(gpu_id: u32, cpu_ptr: *mut c_void) -> u64;
     fn nv_rs_uvm_fault_poll_start();
     fn nv_rs_uvm_schedule_deferred_drain();
-    fn nv_rs_uvm_write64(cpu_ptr: *mut c_void, offset: u32, val: u64);
+    fn nv_rs_uvm_write64_for_dev(
+        dev_ptr: *mut c_void,
+        cpu_ptr: *mut c_void,
+        dma_addr: u64,
+        coherent: bool,
+        offset: u32,
+        val: u64,
+    );
     fn nv_rs_uvm_read64(cpu_ptr: *mut c_void, offset: u32) -> u64;
     fn nv_rs_uvm_write32(cpu_ptr: *mut c_void, offset: u32, val: u32);
     fn nv_rs_uvm_insert_page(vma: *mut c_void, addr: u64, cpu_ptr: *mut c_void) -> i32;
@@ -88,6 +102,7 @@ struct PtPage {
     /// yet written to `vram` (empty when `dirty_lo >= dirty_hi`).
     dirty_lo: u16,
     dirty_hi: u16,
+    coherent: bool,
 }
 
 /// Entries of one 4 KiB table page.
@@ -171,7 +186,10 @@ impl SysmemPageTree {
         };
         let mut phys = 0u64;
         let mut cpu: *mut c_void = ptr::null_mut();
-        if unsafe { nv_rs_uvm_alloc_pt_page_for_dev(self.dev, &mut phys, &mut cpu) } != 0 {
+        let mut coherent = false;
+        if unsafe { nv_rs_uvm_alloc_pt_page_for_dev(self.dev, &mut phys, &mut cpu, &mut coherent) }
+            != 0
+        {
             free_children(children);
             return None;
         }
@@ -183,7 +201,7 @@ impl SysmemPageTree {
                 Some(vram) => vram,
                 None => {
                     unsafe {
-                        nv_rs_uvm_free_pt_page_for_dev(self.dev, cpu, phys);
+                        nv_rs_uvm_free_pt_page_for_dev(self.dev, cpu, phys, coherent);
                         rmapi_node::uvm_pt_note(self.gpu_id, NOTE_PT_NO_VRAM, self.pages.len() as u32);
                     }
                     free_children(children);
@@ -202,8 +220,9 @@ impl SysmemPageTree {
             vram,
             dirty_lo,
             dirty_hi,
+            coherent,
         }) else {
-            unsafe { nv_rs_uvm_free_pt_page_for_dev(self.dev, cpu, phys) };
+            unsafe { nv_rs_uvm_free_pt_page_for_dev(self.dev, cpu, phys, coherent) };
             if vram != 0 {
                 release_pt_vram(self.gpu_id, self.epoch, vram);
             }
@@ -223,7 +242,9 @@ impl SysmemPageTree {
         let Some(page) = self.pages.as_mut_slice().get_mut(idx) else {
             return;
         };
-        unsafe { nv_rs_uvm_write64(page.cpu, off, val) };
+        unsafe {
+            nv_rs_uvm_write64_for_dev(self.dev, page.cpu, page.phys, page.coherent, off, val)
+        };
         if vidmem && page.vram != 0 {
             let entry = (off / 8) as u16;
             if page.dirty_lo >= page.dirty_hi {
@@ -451,7 +472,7 @@ impl SysmemPageTree {
         let dev = self.dev;
         for page in self.pages.iter() {
             if !page.cpu.is_null() {
-                unsafe { nv_rs_uvm_free_pt_page_for_dev(dev, page.cpu, page.phys) };
+                unsafe { nv_rs_uvm_free_pt_page_for_dev(dev, page.cpu, page.phys, page.coherent) };
             }
             // the GPU no longer walks the tree (UNSET and the TLB invalidate came first); the
             // page is rewritten whole before it is used again
@@ -2065,18 +2086,45 @@ impl Backend for KernelUvmBackend {
             return Ok(status::INVALID_ADDRESS);
         }
         let pages = length / PAGE_4K;
+        // A one-page request needs one range lookup and the same two DMA
+        // translations as the general preflight/write path.
+        if pages == 1 {
+            let Some(range) = table.iter().find(|r| {
+                r.active
+                    && (tree_owner == 0 || r.owner == tree_owner)
+                    && base >= r.base
+                    && base < r.base.saturating_add(u64::from(r.pages) * PAGE_4K)
+            }) else {
+                return Ok(status::INVALID_ADDRESS);
+            };
+            let page_idx = ((base - range.base) / PAGE_4K) as usize;
+            if range.cpu_pages.is_null() || page_idx >= range.pages as usize {
+                return Ok(status::INVALID_ADDRESS);
+            }
+            let cpu = unsafe { ptr::read(range.cpu_pages.add(page_idx)) };
+            if cpu.is_null() || unsafe { nv_rs_uvm_cpu_to_dma(tree.gpu_id, cpu) } == 0 {
+                return Ok(status::INVALID_ADDRESS);
+            }
+            let cpu = unsafe { ptr::read(range.cpu_pages.add(page_idx)) };
+            let phys = unsafe { nv_rs_uvm_cpu_to_dma(tree.gpu_id, cpu) };
+            if !tree.map_page_4k(base, phys, false, Protection::ReadWriteAtomic, false) {
+                return Ok(status::NO_MEMORY);
+            }
+            unsafe { rmapi_node::flush_gpu_tlb(tree.gpu_id, tree.root_phys) };
+            return Ok(status::OK);
+        }
+        let bounds = |r: &ManagedRange| {
+            (r.active && (tree_owner == 0 || r.owner == tree_owner))
+                .then(|| (r.base, r.base.saturating_add(u64::from(r.pages) * PAGE_4K)))
+        };
+        let mut cursor = RangeCursor::new(table.as_slice(), bounds);
         // Preflight range lookup and DMA translation before writing any PTE so
         // an invalid tail page never leaves a partial prefix mapped.
         for i in 0..pages {
             let Some(va) = i.checked_mul(PAGE_4K).and_then(|d| base.checked_add(d)) else {
                 return Ok(status::INVALID_ADDRESS);
             };
-            let Some(range) = table.iter().find(|r| {
-                r.active
-                    && (tree_owner == 0 || r.owner == tree_owner)
-                    && va >= r.base
-                    && va < r.base.saturating_add(u64::from(r.pages) * PAGE_4K)
-            }) else {
+            let Some(range) = cursor.find(va) else {
                 return Ok(status::INVALID_ADDRESS);
             };
             let page_idx = ((va - range.base) / PAGE_4K) as usize;
@@ -2094,12 +2142,7 @@ impl Backend for KernelUvmBackend {
         }
         for i in 0..pages {
             let va = base + i * PAGE_4K;
-            let Some(range) = table.iter().find(|r| {
-                r.active
-                    && (tree_owner == 0 || r.owner == tree_owner)
-                    && va >= r.base
-                    && va < r.base.saturating_add(u64::from(r.pages) * PAGE_4K)
-            }) else {
+            let Some(range) = cursor.find(va) else {
                 return Ok(status::INVALID_ADDRESS);
             };
             let page_idx = ((va - range.base) / PAGE_4K) as usize;
@@ -2456,7 +2499,8 @@ pub extern "C" fn nv_rs_uvm_file_align() -> usize {
 }
 
 /// # Safety
-/// `file` is exclusive writable storage of `nv_rs_uvm_file_size()` bytes.
+/// `file` is exclusive writable storage of `nv_rs_uvm_file_size()` bytes; caller holds
+/// `nv_rs_rmapi_node_lock()` so the process's negotiated RM version can be latched once.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nv_rs_uvm_file_init(file: *mut UvmFile) -> i32 {
     unsafe {
@@ -2468,7 +2512,71 @@ pub unsafe extern "C" fn nv_rs_uvm_file_init(file: *mut UvmFile) -> i32 {
         for i in 0..mem::size_of::<UvmFile>() {
             ptr::write_volatile(dst.add(i), ptr::read_volatile(src.add(i)));
         }
+        #[cfg(not(nv_rs_edu_guest))]
+        let pid = {
+            unsafe extern "C" {
+                fn nv_rs_os_tgid() -> u32;
+            }
+            nv_rs_os_tgid()
+        };
+        #[cfg(nv_rs_edu_guest)]
+        let pid = 0u32;
+        if crate::rmapi_node::negotiated_major_for_pid(pid).is_some_and(|m| m >= 615) {
+            (*file).set_r615_uvm_free(true);
+        }
         0
+    }
+}
+
+/// Per-file [`nv_rs_uvm_route_size`] honoring the file's latched `UVM_FREE` layout (#849).
+///
+/// # Safety
+/// `file` was initialized by `nv_rs_uvm_file_init`; `size` is writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_uvm_file_route_size(
+    file: *const UvmFile,
+    command: u32,
+    size: *mut usize,
+) -> i32 {
+    unsafe {
+        if file.is_null() || size.is_null() {
+            return EINVAL;
+        }
+        if command == ioctl::UVM_DEINITIALIZE {
+            ptr::write(size, 0);
+            return 1;
+        }
+        match ioctl::route_for_file((*file).r615_uvm_free(), command) {
+            Some(route) => {
+                ptr::write(size, route.size);
+                0
+            }
+            None => ENOSYS,
+        }
+    }
+}
+
+/// Per-file [`nv_rs_uvm_route_status_offset`] honoring the file's latched `UVM_FREE` layout (#849).
+///
+/// # Safety
+/// `file` was initialized by `nv_rs_uvm_file_init`; `offset` is writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_uvm_file_route_status_offset(
+    file: *const UvmFile,
+    command: u32,
+    offset: *mut usize,
+) -> i32 {
+    unsafe {
+        if file.is_null() || offset.is_null() {
+            return EINVAL;
+        }
+        match ioctl::route_for_file((*file).r615_uvm_free(), command) {
+            Some(route) => {
+                ptr::write(offset, route.status);
+                0
+            }
+            None => ENOSYS,
+        }
     }
 }
 

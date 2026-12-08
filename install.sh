@@ -36,6 +36,11 @@ if [ -z "${UNLOAD_STOCK+x}" ]; then
 fi
 EXTRACT_FIRMWARE=${EXTRACT_FIRMWARE:-1}
 MODPROBE_ARGS=${MODPROBE_ARGS:-"runtime_engines=1 pci_target=*"}
+# Only standalone installs reserve the stock UVM sysfs name. A supplied
+# uvm_sysfs_compat option in MODPROBE_ARGS can override the default.
+if [ "$CONFIGURE_MODPROBE" = "1" ] && [ "$BIND_DEV_NODES" = "1" ] && [ "$UNLOAD_STOCK" = "1" ]; then
+  MODPROBE_ARGS="uvm_sysfs_compat=1 $MODPROBE_ARGS"
+fi
 INSTALL_VOLTA_FOREVER=${INSTALL_VOLTA_FOREVER:-auto}
 SKIP_VOLTA_FOREVER=${SKIP_VOLTA_FOREVER:-0}
 VOLTA_FOREVER_VERSION=${VOLTA_FOREVER_VERSION:-0.1.6}
@@ -219,31 +224,33 @@ echo "== install =="
 # Auto-extract packed pre-GSP firmware (GV100 / Maxwell / Pascal) from the local
 # 580.178.04 nv-kernel.o_binary when present, so first-open bring-up works out of the box.
 if [ "$EXTRACT_FIRMWARE" = "1" ] && [ -f tools/extract_gv100_firmware.py ]; then
-  firmware_dir=target/firmware/nvidia-rs/580.178.04
-  if [ ! -f "$firmware_dir/gv100.fw" ] ||
-     [ ! -f "$firmware_dir/gp107-acr.fw" ] ||
-     [ ! -f "$firmware_dir/gp107-pmu.fw" ]; then
+  pre_gsp_dir=target/firmware/nvidia-rs/580.178.04
+  pre_gsp_families=(gv100 gm20x gp100 gp10x gp107-acr gp107-pmu)
+  missing_families=()
+  for family in "${pre_gsp_families[@]}"; do
+    if [ ! -f "$pre_gsp_dir/$family.fw" ]; then
+      missing_families+=("$family")
+    fi
+  done
+  if [ "${#missing_families[@]}" -eq "${#pre_gsp_families[@]}" ]; then
+    missing_families=(all)
+  fi
+  if [ "${#missing_families[@]}" -gt 0 ]; then
     for cand in \
       /usr/src/nvidia-srv-580.178.04/nvidia/nv-kernel.o_binary \
       /usr/src/nvidia-580.178.04/nvidia/nv-kernel.o_binary \
       /usr/src/nvidia*/nvidia/nv-kernel.o_binary; do
       if [ -r "$cand" ]; then
-        if [ ! -f "$firmware_dir/gv100.fw" ]; then
-          echo "Extracting pre-GSP firmware packs from $cand ..."
-          python3 tools/extract_gv100_firmware.py --rm-object "$cand" --family all ||
-            echo "WARN: could not extract pre-GSP firmware packs from $cand." >&2
-        else
-          for pack in gp107-acr gp107-pmu; do
-            [ -f "$firmware_dir/$pack.fw" ] && continue
-            python3 tools/extract_gv100_firmware.py --rm-object "$cand" "--$pack" ||
-              echo "WARN: could not extract $pack.fw from $cand." >&2
-          done
-        fi
-        if [ -f "$firmware_dir/gv100.fw" ] &&
-           [ -f "$firmware_dir/gp107-acr.fw" ] &&
-           [ -f "$firmware_dir/gp107-pmu.fw" ]; then
-          break
-        fi
+        for family in "${missing_families[@]}"; do
+          case "$family" in
+            gp107-*) family_args=("--$family") ;;
+            *) family_args=(--family "$family") ;;
+          esac
+          echo "Extracting pre-GSP firmware ($family) from $cand ..."
+          python3 tools/extract_gv100_firmware.py --rm-object "$cand" "${family_args[@]}" || \
+            echo "WARN: pre-GSP firmware extraction ($family) from $cand failed; continuing." >&2
+        done
+        break
       fi
     done
   fi

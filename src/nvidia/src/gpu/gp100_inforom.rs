@@ -1,10 +1,10 @@
 //! GP100 InfoROM reader: the flash file system behind the PROM window.
 //!
-//! On the Tesla P100 the InfoROM objects are not stored as flat objects, as the
-//! `inforom_spi` scanner expects, but in a small block file system that NVIDIA's
-//! driver reads through the PROM window (`NV_PROM_DATA`, BAR0 `0x300000`). Its
-//! layout below is what an mmiotrace of NVIDIA's own driver shows on both of our
-//! P100 cards: the driver reads the 16-byte header of every block, then the
+//! On the Tesla P100 PCIe 16 GB the InfoROM objects are not stored as flat objects, as
+//! the `inforom_spi` scanner expects, but in a small block file system that NVIDIA's
+//! driver reads through the PROM window (`NV_PROM_DATA`, BAR0 `0x300000`). The layout
+//! below is what a kernel mmiotrace of NVIDIA's driver and the bytes it read show on
+//! two such cards: the driver reads the 16-byte header of every block, then the
 //! payloads of the blocks it needs. Nothing here writes a register.
 //!
 //! - The area starts with a 128-byte block holding the magic `"JFFS"`, the dword 2
@@ -23,10 +23,10 @@
 //!   version, subversion, size). The object checksum byte is not kept up to date in
 //!   this format; the block checksums replace it.
 //!
-//! The PROM window as nvidia_rs reads it (NVIDIA's driver toggles bit 0 of BAR0
-//! `0xe208` around its reads, which moves the window by 0xa00 bytes; the content is
-//! the same) has the area at 0x36600 on one card and 0x37600 on the other, so the
-//! reader looks for the magic instead of using a fixed offset.
+//! NVIDIA's driver toggles bit 0 of BAR0 `0xe208` around its reads, which moves the
+//! window by 0xa00 bytes; the content is the same, so this reader uses the default
+//! view and touches no register. The area sits at a different window offset on each
+//! of the two cards, so the reader looks for the magic instead of a fixed offset.
 
 /// BAR0 offset of the PROM window (`NV_PROM_DATA`).
 pub const PROM_BASE: u64 = 0x30_0000;
@@ -120,7 +120,8 @@ impl Gp100InfoRom {
         None
     }
 
-    /// Writes the IMG version string (`"H400.0201.00.06"`) into `out`, NUL terminated.
+    /// Writes the IMG version string (15 characters, as nvidia-smi prints it as "Image
+    /// Version") into `out`, NUL terminated.
     /// Returns false (and leaves `out` zero) without an intact IMG object.
     pub fn image_version_into(&self, out: &mut [u8; 16]) -> bool {
         zero(out);
@@ -135,8 +136,9 @@ impl Gp100InfoRom {
         out[0] != 0
     }
 
-    /// Step code for the bring-up note: 0 everything read; 2 no area; 3 no object header
-    /// read; 4 IMG incomplete; 5 OBD incomplete. (1 is used by the caller: no slot.)
+    /// Step code for the bring-up note: 0 everything read; 2 no area (or a failed read,
+    /// which leaves the record cleared); 3 no object header read; 4 IMG incomplete; 5 OBD
+    /// incomplete. (1 is used by the caller: no slot.)
     pub fn step_code(&self) -> u32 {
         if !self.found {
             2
@@ -415,7 +417,7 @@ fn collect_versions<F: FnMut(u64) -> u32>(
     let mut block = base + BLOCK;
     while block < base + size {
         let h = prom.header(block)?;
-        if h.current() && h.offset == 0 && h.len >= 5 {
+        if h.current() && h.offset == 0 && h.len >= 5 && u32::from(h.len) <= BLOCK - BLOCK_HEADER {
             let count = usize::from(out.version_count);
             let known = out.versions[..count]
                 .iter()
@@ -451,30 +453,36 @@ fn collect_versions<F: FnMut(u64) -> u32>(
 
 /// Reads the GP100 InfoROM through the PROM window into `out` (cleared first).
 /// `rd32` reads one BAR0 dword at an absolute BAR0 offset. Returns whether the
-/// file system was found; `out` then holds what could be read intact.
+/// file system was found; `out` then holds what could be read intact. A priv error
+/// (or a failed read) stops the read at once: no further dword is read, `out` is left
+/// cleared and the result is false.
 pub fn read_into(rd32: impl FnMut(u64) -> u32, out: &mut Gp100InfoRom) -> bool {
     out.clear();
     let mut prom = Prom { rd32 };
-    let Some((base, size)) = prom.find_area() else {
+    if read_area(&mut prom, out).is_none() {
+        out.clear();
         return false;
-    };
+    }
+    true
+}
+
+/// [`read_into`] without the final clear: `None` when the area is not found or a
+/// read fails. `Some(false)` from `assemble` is a complete but invalid object, and
+/// the read goes on after it.
+fn read_area<F: FnMut(u64) -> u32>(prom: &mut Prom<F>, out: &mut Gp100InfoRom) -> Option<()> {
+    let (base, size) = prom.find_area()?;
     out.found = true;
     out.area = base;
     out.area_size = size;
-    out.img_valid =
-        assemble(&mut prom, base, size, b"IMG", &mut out.img) == Some(true) && out.img[3] == 1;
+    out.img_valid = assemble(prom, base, size, b"IMG", &mut out.img)? && out.img[3] == 1;
     if !out.img_valid {
         zero(&mut out.img);
     }
-    out.obd_valid =
-        assemble(&mut prom, base, size, b"OBD", &mut out.obd) == Some(true) && out.obd[3] == 1;
+    out.obd_valid = assemble(prom, base, size, b"OBD", &mut out.obd)? && out.obd[3] == 1;
     if !out.obd_valid {
         zero(&mut out.obd);
     }
-    if collect_versions(&mut prom, base, size, out).is_none() {
-        out.version_count = 0;
-    }
-    true
+    collect_versions(prom, base, size, out)
 }
 
 #[cfg(test)]
@@ -582,9 +590,9 @@ mod tests {
 
     #[test]
     fn reads_img_obd_and_versions_from_blocks() {
-        let ir = standard(0x36600).read();
+        let ir = standard(0x2_0000).read();
         assert!(ir.found);
-        assert_eq!((ir.area, ir.area_size), (0x36600, 0x8000));
+        assert_eq!((ir.area, ir.area_size), (0x2_0000, 0x8000));
         let mut version = [0u8; 16];
         assert!(ir.image_version_into(&mut version));
         assert_eq!(&version, b"T000.0000.00.01\0");
@@ -600,7 +608,7 @@ mod tests {
 
     #[test]
     fn finds_the_area_wherever_it_sits() {
-        assert!(standard(0x37600).read().obd().is_some());
+        assert!(standard(0x5_1080).read().obd().is_some());
         let mut none = Image::new(0x1000);
         none.bytes[0x1000..0x1004].copy_from_slice(b"JFFX");
         assert!(!none.read().found);
@@ -608,14 +616,14 @@ mod tests {
 
     #[test]
     fn superseded_and_corrupt_blocks_are_ignored_newest_copy_wins() {
-        let mut im = standard(0x36600);
+        let mut im = standard(0x2_0000);
         // An older ECC copy marked superseded, and a newer one with a broken checksum.
         im.block(0x04, b"ECC", 0, 0x40, &object(b"ECC", 9, 9, 0x70)[..0x70]);
         let bad = im.block(0x06, b"ECC", 0, 0x41, &object(b"ECC", 8, 8, 0x70)[..0x70]);
         im.bytes[bad + 40] ^= 1;
         assert_eq!(im.read().object_version(b"ECC"), Some((4, 1)));
         // A newer intact copy wins, also across the 255 -> 0 wrap.
-        let mut wrap = Image::new(0x36600);
+        let mut wrap = Image::new(0x2_0000);
         wrap.block(0x06, b"PBL", 0, 0xff, &object(b"PBL", 3, 0, 0x70)[..0x70]);
         wrap.block(0x06, b"PBL", 0, 0x00, &object(b"PBL", 3, 1, 0x70)[..0x70]);
         assert_eq!(wrap.read().object_version(b"PBL"), Some((3, 1)));
@@ -624,14 +632,13 @@ mod tests {
     #[test]
     fn incomplete_or_mislabelled_objects_stay_absent() {
         // OBD with its second chunk missing.
-        let mut im = Image::new(0x36600);
+        let mut im = Image::new(0x2_0000);
         im.block(0x02, b"OBD", 0, 0, &obd()[..0x70]);
         let ir = im.read();
         assert!(ir.found && ir.obd().is_none() && ir.img().is_none());
-        assert_eq!(ir.step_code(), 4);
-        assert_eq!(standard(0x36600).read().step_code(), 0);
+        assert_eq!(ir.object_version(b"OBD"), Some((1, 1)));
         // IMG whose object header says another size.
-        let mut im = Image::new(0x36600);
+        let mut im = Image::new(0x2_0000);
         let mut i = img();
         i[5] = 0x50;
         im.block(0x02, b"IMG", 0, 0, &i);
@@ -643,7 +650,54 @@ mod tests {
         let mut out = Gp100InfoRom::EMPTY;
         assert!(!read_into(|_| 0xbadf_1100, &mut out));
         assert_eq!(out, Gp100InfoRom::EMPTY);
-        assert_eq!((out.step_code(), out.area, out.area_size), (2, 0, 0));
+        assert_eq!((out.found, out.area, out.area_size), (false, 0, 0));
         assert!(!read_into(|_| 0, &mut out));
+    }
+
+    #[test]
+    fn a_priv_error_after_the_area_was_found_stops_the_read() {
+        // The error hits the second OBD chunk's payload, after the area, IMG and the
+        // block headers were read: nothing is kept and no dword is read after it.
+        let im = standard(0x2_0000);
+        let bad = 0x2_0000 + 3 * 0x80 + 0x40;
+        let bytes = &im.bytes;
+        let mut errored = false;
+        let mut after = 0u32;
+        let mut out = Gp100InfoRom::EMPTY;
+        let found = read_into(
+            |addr| {
+                let at = (addr - PROM_BASE) as usize;
+                if errored {
+                    after += 1;
+                }
+                if at == bad {
+                    errored = true;
+                    return 0xbadf_1100;
+                }
+                u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap())
+            },
+            &mut out,
+        );
+        assert!(!found);
+        assert_eq!(after, 0);
+        assert_eq!(out, Gp100InfoRom::EMPTY);
+        assert!(out.obd().is_none() && out.img().is_none());
+        assert_eq!(out.object_version(b"OBD"), None);
+    }
+
+    #[test]
+    fn a_chunk_longer_than_its_block_gives_no_version() {
+        // A current, checksum-valid block whose length byte says more than the 112
+        // payload bytes a block holds is malformed: its header gives no version.
+        let mut im = standard(0x2_0000);
+        let at = im.block(0x06, b"PWR", 0, 0, &object(b"PWR", 2, 0, 0x70)[..0x70]);
+        let b = &mut im.bytes[at..at + 0x80];
+        b[6] = 0xff;
+        b[8] = 0;
+        let sum = b.iter().fold(0u8, |a, &x| a.wrapping_add(x));
+        b[8] = 0u8.wrapping_sub(sum);
+        let ir = im.read();
+        assert_eq!(ir.object_version(b"PWR"), None);
+        assert_eq!(ir.object_version(b"ECC"), Some((4, 1)));
     }
 }

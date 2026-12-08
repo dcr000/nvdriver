@@ -55,7 +55,9 @@ pub const CLASS_COPY_PASCAL_B: u32 = 0xc1b5;
 pub const CLASS_FAULT_BUFFER_MAXWELL: u32 = 0xb069;
 pub const CLASS_3D_VOLTA: u32 = 0xc397;
 pub const CLASS_TWOD: u32 = 0x902d;
+pub const CLASS_NVDEC_GP104: u32 = 0xc2b0;
 pub const CLASS_NVDEC: u32 = 0xc3b0;
+pub const CLASS_NVENC_GP104: u32 = 0xc2b7;
 pub const CLASS_NVENC: u32 = 0xc3b7;
 
 #[inline]
@@ -75,6 +77,13 @@ pub const fn is_compute_class(class: u32) -> bool {
 #[inline]
 pub const fn is_pascal_runtime_compute(class: u32) -> bool {
     matches!(class, CLASS_COMPUTE_PASCAL_A | CLASS_COMPUTE_PASCAL_B)
+}
+
+/// Compute classes from Volta on (`VOLTA_COMPUTE_A` `0xc3c0` .. Blackwell `0xcec0`): the
+/// classes `kgrobjSetComputeMmio` gives a DMA-mappable MMIO page.
+#[inline]
+pub const fn is_compute_mmio_class(class: u32) -> bool {
+    class & 0xff == 0xc0 && class >= 0xc3c0 && class <= 0xcfc0
 }
 
 #[inline]
@@ -910,6 +919,11 @@ pub trait Engine {
         self.address_space_active(gpu)
     }
 
+    /// Confirms retirement of this exact address-space instance.
+    fn space_retired(&self, _gpu: u32, _pdb_phys: u64, _space_id: u64) -> bool {
+        false
+    }
+
     /// Clears any stale unconfirmed-rollback and touched-PTE markers for `gpu` before starting a
     /// new map attempt.
     fn clear_last_map_unconfirmed(&mut self, _gpu: u32) {}
@@ -1229,6 +1243,39 @@ pub struct Notifier {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct XidNotification {
+    time: [u32; 2],
+    code: u32,
+    engine_type: u16,
+}
+
+impl XidNotification {
+    fn writes(self) -> [(u64, u32, usize); 5] {
+        image::notification(0, self.time, self.code, self.engine_type, 0xffff)
+    }
+
+    fn write(self, os: &mut dyn OsMemory, gpu: u32, notifier: Notifier) -> NvStatus {
+        let temp_map = !notifier.kernel_mapped;
+        if temp_map {
+            if let Err(st) = os.kernel_map(gpu, notifier.pages, notifier.size) {
+                return st;
+            }
+        }
+        let mut result = status::OK;
+        for (offset, value, bytes) in self.writes() {
+            result = os.kernel_write(gpu, notifier.pages, offset, &value.to_le_bytes()[..bytes]);
+            if result != status::OK {
+                break;
+            }
+        }
+        if temp_map {
+            os.kernel_unmap(gpu, notifier.pages);
+        }
+        result
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Channel {
     pub client: u32,
     pub handle: u32,
@@ -1249,6 +1296,7 @@ pub struct Channel {
     /// The address space object (0: default space of the device).
     pub space: u32,
     pub notifier: Option<Notifier>,
+    pending_xid: Option<XidNotification>,
     /// Notifier index written by `0xc36f0108` (`GET_WORK_SUBMIT_TOKEN`), configured by
     /// `0xc36f010a` (`SET_WORK_SUBMIT_TOKEN_NOTIF_INDEX`; default `NOTIFY_WORK_SUBMIT_TOKEN` = 1).
     pub token_notif_index: u32,
@@ -1481,6 +1529,14 @@ pub struct ShareRequest<'a> {
     pub params: &'a mut [u8],
 }
 
+/// Process/client isolation key for channel-id block partitioning (`owner_of`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct IsolationId(pub u64);
+
+/// RM control-file owner token pinned by `rmapi_node.c` for Pascal BAR1 USERD blocks (#833).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct UserdFileOwner(pub u64);
+
 pub struct ChannelRequest<'a> {
     pub class: u32,
     pub client: u32,
@@ -1495,11 +1551,11 @@ pub struct ChannelRequest<'a> {
     pub admin: bool,
     /// Integrated Volta (`GV11B`) permits unified system-memory USERD (`CLASS_SYSTEM` -> `SystemCoherent`).
     pub allow_sysmem_userd: bool,
-    /// Isolation id of the caller's channel ids. The original uses (domain, process id,
-    /// subprocess id) of the client; here the file the client was allocated through.
-    pub owner: u64,
-    /// Control file of the caller: the token Pascal BAR1 USERD pages are pinned to.
-    pub userd_owner: u64,
+    /// Isolation id of the caller's channel ids (`pid`/process isolation key used by `owner_of`).
+    pub owner: IsolationId,
+    /// RM control file owner token passed to `Engine::userd_block_available` so Pascal BAR1
+    /// USERD block checks compare against the same control-file key pinned by `rmapi_node.c` (#833).
+    pub userd_owner: UserdFileOwner,
     pub params: &'a mut [u8],
     /// `server::Scope::internal`.
     pub internal: &'a dyn Fn(u32, u32) -> Option<u32>,
@@ -1620,8 +1676,8 @@ impl<A: RmAlloc> Table<A> {
     fn allocate_channel_id(
         &self,
         gpu: u32,
-        owner: u64,
-        userd_owner: u64,
+        owner: IsolationId,
+        userd_owner: UserdFileOwner,
         kernel: &KernelIds,
         owner_of: &dyn Fn(u32) -> Option<u64>,
         engine: &dyn Engine,
@@ -1629,12 +1685,12 @@ impl<A: RmAlloc> Table<A> {
         let mut id = 0;
         while id < kernel.channels {
             let block = id / CHID_BLOCK;
-            let foreign = !engine.userd_block_available(gpu, block, userd_owner)
+            let foreign = !engine.userd_block_available(gpu, block, userd_owner.0)
                 || (block < 64 && kernel.channel_blocks >> block & 1 != 0)
                 || self.channels.iter().flatten().any(|channel| {
                     channel.gpu == gpu
                         && channel.id / CHID_BLOCK == block
-                        && owner_of(channel.client) != Some(owner)
+                        && owner_of(channel.client) != Some(owner.0)
                 });
             if foreign {
                 id = (block + 1) * CHID_BLOCK;
@@ -2391,6 +2447,7 @@ impl<A: RmAlloc> Table<A> {
             share: share_handle,
             space: space.handle,
             notifier,
+            pending_xid: None,
             token_notif_index: NOTIFY_WORK_SUBMIT_TOKEN,
             userd_memory,
             internal_userd: userd_memory == 0,
@@ -2681,7 +2738,7 @@ impl<A: RmAlloc> Table<A> {
             // (gpuGetClassByClassId), which selects CE0.
             c if is_copy_class(c) => (ENGDESC_COPY, ENGINE_COPY0),
             c if is_gr_class(c) => (ENGDESC_GR0, ENGINE_GR0),
-            CLASS_NVDEC => {
+            CLASS_NVDEC_GP104 | CLASS_NVDEC => {
                 let instance = if request.params.len() >= 12 {
                     word(request.params, 8)
                 } else {
@@ -2692,7 +2749,7 @@ impl<A: RmAlloc> Table<A> {
                 }
                 (ENGDESC_NVDEC | instance, ENGINE_NVDEC0 + instance)
             }
-            CLASS_NVENC => {
+            CLASS_NVENC_GP104 | CLASS_NVENC => {
                 let instance = if request.params.len() >= 12 {
                     word(request.params, 8)
                 } else {
@@ -2707,6 +2764,10 @@ impl<A: RmAlloc> Table<A> {
         };
         if !(request.class_on)(request.class, descriptor) {
             return status::INVALID_CLASS;
+        }
+        // GP104 advertises these classes, but has no supported video constructor.
+        if matches!(request.class, CLASS_NVDEC_GP104 | CLASS_NVENC_GP104) {
+            return status::NOT_SUPPORTED;
         }
         // kfifoRunlistSetIdByEngine.
         let Some(runlist) = engine.engine_runlist(ch_gpu, engine_type) else {
@@ -4143,9 +4204,13 @@ impl<A: RmAlloc> Table<A> {
         }
 
         // 3. Write Xid error notifier (index 0) on every channel in the faulting TSG.
-        let time = engine.timestamp(gpu);
+        let xid = XidNotification {
+            time: engine.timestamp(gpu),
+            code: xid_code,
+            engine_type,
+        };
         let mut notified = 0u32;
-        for ch in self.channels.iter().flatten() {
+        for ch in self.channels.iter_mut().flatten() {
             if ch.client != client || ch.group != group_handle {
                 continue;
             }
@@ -4155,48 +4220,40 @@ impl<A: RmAlloc> Table<A> {
             if NOTIFICATION_BYTES > notifier.size {
                 continue;
             }
-            let writes = image::notification(0, time, xid_code, engine_type, 0xffff);
             if let Some(address) = notifier.video {
                 if engine.video_notify_begin(gpu, address, notifier.size) == status::OK {
-                    let mut ok = true;
-                    for (offset, value, bytes) in writes {
-                        let bytes_arr = value.to_le_bytes();
-                        if engine.video_notify_write(gpu, address, offset, &bytes_arr[..bytes])
-                            != status::OK
-                        {
-                            ok = false;
-                            break;
-                        }
-                    }
+                    let ok = xid.writes().into_iter().all(|(offset, value, bytes)| {
+                        engine.video_notify_write(
+                            gpu,
+                            address,
+                            offset,
+                            &value.to_le_bytes()[..bytes],
+                        ) == status::OK
+                    });
                     engine.video_notify_end(gpu, address);
                     if ok {
                         notified = notified.saturating_add(1);
                     }
                 }
             } else {
-                let temp_map = !notifier.kernel_mapped;
-                let mapped = !temp_map || os.kernel_map(gpu, notifier.pages, notifier.size).is_ok();
-                if mapped {
-                    let mut ok = true;
-                    for (offset, value, bytes) in writes {
-                        let bytes_arr = value.to_le_bytes();
-                        if os.kernel_write(gpu, notifier.pages, offset, &bytes_arr[..bytes])
-                            != status::OK
-                        {
-                            ok = false;
-                            break;
-                        }
-                    }
-                    if temp_map {
-                        os.kernel_unmap(gpu, notifier.pages);
-                    }
-                    if ok {
-                        notified = notified.saturating_add(1);
-                    }
+                let st = xid.write(os, gpu, notifier);
+                ch.pending_xid = (st == status::BUSY_RETRY).then_some(xid);
+                if st == status::OK {
+                    notified = notified.saturating_add(1);
                 }
             }
         }
         Some((fault_chid, group_id, runlist, notified))
+    }
+
+    pub fn retry_xid_notifications(&mut self, os: &mut dyn OsMemory) {
+        for ch in self.channels.iter_mut().flatten() {
+            if let (Some(record), Some(notifier)) = (ch.pending_xid, ch.notifier) {
+                if record.write(os, ch.gpu, notifier) != status::BUSY_RETRY {
+                    ch.pending_xid = None;
+                }
+            }
+        }
     }
 
     /// 0x80170d `NV0080_CTRL_CMD_FIFO_GET_CHANNELLIST` (24 bytes: numChannels and two
@@ -4897,6 +4954,7 @@ impl<A: RmAlloc> Table<A> {
                 ch.group = 0;
                 ch.physical = 0;
                 ch.notifier = None;
+                ch.pending_xid = None;
                 ch.share = 0;
                 ch.space = 0;
                 ch.userd_memory = 0;
@@ -5381,6 +5439,7 @@ mod unit_tests {
                 gpfifo: 0,
                 entries: 16,
                 notifier: None,
+                pending_xid: None,
                 token_notif_index: NOTIFY_WORK_SUBMIT_TOKEN,
                 disables: 0,
                 bound: false,
@@ -5722,6 +5781,7 @@ mod unit_tests {
             gpfifo: 0,
             entries: 16,
             notifier: None,
+            pending_xid: None,
             token_notif_index: NOTIFY_WORK_SUBMIT_TOKEN,
             disables: 0,
             bound: false,
@@ -6091,6 +6151,38 @@ mod unit_tests {
     }
 
     #[test]
+    fn rc_retry_delivers_the_pending_xid_after_dma_unmap() {
+        let (client, group, handle) = (1, 2, 3);
+        let mut table = Table::new();
+        seed_group_and_channel(&mut table, client, group, handle);
+        let mut os = crate::rmapi::channel_tests::TestOs::default();
+        let pages = os.alloc_pages(0, 1, 0x1000, false, 0, -1).unwrap();
+        table.channel_mut(client, handle).unwrap().notifier = Some(Notifier {
+            memory: 4,
+            pages,
+            video: None,
+            size: NOTIFICATION_BYTES,
+            kernel_mapped: false,
+        });
+        let mut engine = ScheduleRetryEngine::new(None);
+        os.busy_write = true;
+        assert_eq!(
+            table.rc_recover_by_instance(&mut engine, &mut os, 0, 0x4000, 31, 1),
+            Some((2, 1, 0, 0))
+        );
+        table.retry_xid_notifications(&mut os);
+        assert!(table.channel(client, handle).unwrap().pending_xid.is_some());
+        assert!(os.stored.is_empty());
+
+        os.busy_write = false;
+        table.retry_xid_notifications(&mut os);
+        assert!(table.channel(client, handle).unwrap().pending_xid.is_none());
+        assert_eq!(os.stored[&(pages, 8)], 31u32.to_le_bytes());
+        assert_eq!(os.stored[&(pages, 12)], 1u16.to_le_bytes());
+        assert_eq!(os.stored[&(pages, 14)], 0xffffu16.to_le_bytes());
+    }
+
+    #[test]
     fn schedule_pending_uses_submit_only_retry_until_rc_recovery_clears_membership() {
         let (client, group, channel) = (0xc1d0_0001u32, 0xa06c_0001u32, 0xc56f_0001u32);
         let resolver = DummyResolver;
@@ -6261,6 +6353,7 @@ mod unit_tests {
             gpfifo: 0,
             entries: 16,
             notifier: None,
+            pending_xid: None,
             token_notif_index: NOTIFY_WORK_SUBMIT_TOKEN,
             disables: 0,
             bound: false,
@@ -6497,6 +6590,7 @@ mod unit_tests {
                 gpfifo: 0,
                 entries: 16,
                 notifier: None,
+                pending_xid: None,
                 token_notif_index: NOTIFY_WORK_SUBMIT_TOKEN,
                 disables: 0,
                 bound: true,
@@ -6748,6 +6842,7 @@ mod unit_tests {
             gpfifo: 0,
             entries: 16,
             notifier: None,
+            pending_xid: None,
             token_notif_index: NOTIFY_WORK_SUBMIT_TOKEN,
             disables: 0,
             bound: true,
@@ -6827,6 +6922,7 @@ mod unit_tests {
             gpfifo: 0,
             entries: 16,
             notifier: None,
+            pending_xid: None,
             token_notif_index: NOTIFY_WORK_SUBMIT_TOKEN,
             disables: 0,
             bound: true,
@@ -7168,6 +7264,7 @@ mod unit_tests {
             gpfifo: 0,
             entries: 16,
             notifier: None,
+            pending_xid: None,
             token_notif_index: NOTIFY_WORK_SUBMIT_TOKEN,
             disables: 0,
             bound: true,
@@ -7212,6 +7309,7 @@ mod unit_tests {
             gpfifo: 0,
             entries: 16,
             notifier: None,
+            pending_xid: None,
             token_notif_index: NOTIFY_WORK_SUBMIT_TOKEN,
             disables: 0,
             bound: true,
