@@ -5,6 +5,7 @@
 #include <linux/dma-mapping.h>
 #include <linux/file.h>
 #include <linux/fs.h>
+#include <linux/ktime.h>
 #include <linux/miscdevice.h>
 #include <linux/version.h>
 #include <linux/mm.h>
@@ -69,6 +70,8 @@ static DEFINE_MUTEX(nv_rs_uvm_lock);
 void nv_rs_rmapi_node_lock(void);
 int nv_rs_rmapi_node_trylock(void);
 void nv_rs_rmapi_node_unlock(void);
+/* rmapi_node.c: bringup note 0x4c4703f8 when the release below held the locks 500 ms or more. */
+void nv_rs_uvm_hold_note(u64 ns);
 
 static void nv_rs_uvm_drain_work_fn(struct work_struct *work)
 {
@@ -524,14 +527,17 @@ static int nv_rs_uvm_open(struct inode *inode, struct file *file)
 static int nv_rs_uvm_release(struct inode *inode, struct file *file)
 {
     struct nv_rs_uvm_handle *handle = file->private_data;
+    u64 t_locked;
     (void)inode;
     if (!handle)
         return 0;
     nv_rs_rmapi_node_lock();
+    t_locked = ktime_get_ns();
     mutex_lock(&nv_rs_uvm_lock);
     nv_rs_uvm_file_release(handle->state);
     mutex_unlock(&nv_rs_uvm_lock);
     nv_rs_rmapi_node_unlock();
+    nv_rs_uvm_hold_note(ktime_get_ns() - t_locked);
     kvfree(handle->state);
     kfree(handle);
     return 0;

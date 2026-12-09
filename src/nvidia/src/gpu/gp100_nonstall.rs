@@ -86,7 +86,12 @@ pub mod mode {
 /// flood the log. Parks come about one per 2000 context rounds; the counts at stop stay exact.
 pub const EVERY_NOTE_CAP: u32 = 64;
 
-/// Bring-up notes `0x4c47_03e0..0x4c47_03f6`.
+/// Bring-up notes `0x4c47_03e0..0x4c47_03f6`. `0x4c47_03f7..0x4c47_03fa` are taken by the
+/// C side (`kernel-open/nvidia/rmapi_node.c`, report 88, diagnostic, only above 500 ms):
+/// `3f7` RM file release lock hold, `3f8` UVM file release hold, `3f9` RM ioctl wait for the
+/// RM API lock (first 64 per module load), `3fa` clients freed by a release noted in `3f7`.
+/// Value bits 23:0 milliseconds, bits 31:24 where (`3f7`: 1 control, 2 device, 3 trim;
+/// `3f9`: the escape).
 pub mod note {
     /// Start result: 0 armed; `0x8000_0000 | -errno` for a failure; 1 off (parameter);
     /// 2 nothing to enable (no GR / LCE bit decoded); 3 no free entry.

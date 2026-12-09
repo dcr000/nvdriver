@@ -21,6 +21,7 @@
 #include <linux/fs.h>
 #include <linux/highmem.h>
 #include <linux/io.h>
+#include <linux/ktime.h>
 #include <linux/list.h>
 #include <linux/miscdevice.h>
 #include <linux/version.h>
@@ -622,6 +623,72 @@ static unsigned long nv_rs_rmapi_userd_last_pgoff;
 static const struct file_operations nv_rs_rmapi_operations;
 static const struct file_operations nv_rs_rmapi_gpu_operations;
 static const struct file_operations nv_rs_rmapi_gpu_cdev_operations;
+
+/* Report 88 (diagnostic): long holds of nv_rs_rmapi_lock at file release and long waits for it
+ * in an ioctl, noted only above 500 ms. Value: bits 23:0 milliseconds (saturating), bits 31:24
+ * where (3f7: 1 control file, 2 device file, 3 page pool trim after the unlock; 3f9: the
+ * escape). 3fa follows a 3f7 of 1 or 2 with the clients that release freed. 3f9 notes the
+ * first 64 of a module load. Printed through the GPU's device when the file has one. */
+#define NV_RS_NOTE_RELEASE_HOLD 0x4c4703f7u
+#define NV_RS_NOTE_UVM_HOLD 0x4c4703f8u
+#define NV_RS_NOTE_LOCK_WAIT 0x4c4703f9u
+#define NV_RS_NOTE_RELEASE_FREED 0x4c4703fau
+#define NV_RS_HOLD_NOTE_MIN_MS 500
+#define NV_RS_LOCK_WAIT_NOTE_CAP 64
+static atomic_t nv_rs_lock_wait_notes = ATOMIC_INIT(0);
+
+static void nv_rs_hold_note_print(int minor, u32 code, u32 value)
+{
+    struct device *dev = NULL;
+    unsigned long flags;
+
+    if (minor >= 0 && minor < NV_RS_RMAPI_MAX_GPUS) {
+        spin_lock_irqsave(&nv_rs_rmapi_gpu_dev_lock, flags);
+        if (nv_rs_rmapi_gpu_nodes[minor].live && nv_rs_rmapi_gpu_nodes[minor].dev)
+            dev = get_device(nv_rs_rmapi_gpu_nodes[minor].dev);
+        spin_unlock_irqrestore(&nv_rs_rmapi_gpu_dev_lock, flags);
+    }
+    if (dev) {
+        dev_info(dev, "bringup note %08x %08x\n", code, value);
+        put_device(dev);
+    } else {
+        pr_info("nvidia_rs: bringup note %08x %08x\n", code, value);
+    }
+}
+
+/* True when the note was printed (ns at or above 500 ms). */
+static bool nv_rs_hold_note(int minor, u32 code, u32 where, u64 ns)
+{
+    u64 ms = div_u64(ns, NSEC_PER_MSEC);
+
+    if (ms < NV_RS_HOLD_NOTE_MIN_MS)
+        return false;
+    nv_rs_hold_note_print(minor, code, (where << 24) | (u32)min_t(u64, ms, 0xffffffu));
+    return true;
+}
+
+/* uvm_node.c: nv_rs_uvm_release held the RM API and UVM locks for ns. */
+void nv_rs_uvm_hold_note(u64 ns);
+void nv_rs_uvm_hold_note(u64 ns)
+{
+    nv_rs_hold_note(-1, NV_RS_NOTE_UVM_HOLD, 0, ns);
+}
+
+/* mutex_lock_interruptible(&nv_rs_rmapi_lock) for an ioctl of the file on minor (-1: control). */
+static int nv_rs_rmapi_lock_ioctl(int minor, u32 escape)
+{
+    u64 start = ktime_get_ns();
+    u64 ms;
+
+    if (mutex_lock_interruptible(&nv_rs_rmapi_lock))
+        return -ERESTARTSYS;
+    ms = div_u64(ktime_get_ns() - start, NSEC_PER_MSEC);
+    if (ms >= NV_RS_HOLD_NOTE_MIN_MS &&
+        atomic_add_unless(&nv_rs_lock_wait_notes, 1, NV_RS_LOCK_WAIT_NOTE_CAP))
+        nv_rs_hold_note_print(minor, NV_RS_NOTE_LOCK_WAIT,
+                              ((escape & 0xffu) << 24) | (u32)min_t(u64, ms, 0xffffffu));
+    return 0;
+}
 
 #define NV_RS_NV_MAJOR 195
 #define NV_RS_NV_CTL_MINOR 255
@@ -8062,9 +8129,13 @@ static int nv_rs_rmapi_release(struct inode *inode, struct file *file)
     struct nv_rs_rmapi_file *context = file->private_data;
     struct nv_rs_file_map_record removed;
     bool had_map;
+    int gpu = context->gpu;
+    int freed;
+    u64 t_locked, t_unlocked;
     (void)inode;
     mutex_lock(&nv_rs_rmapi_lock);
-    nv_rs_rmapi_close(nv_rs_rmapi_state, context->owner);
+    t_locked = ktime_get_ns();
+    freed = nv_rs_rmapi_close(nv_rs_rmapi_state, context->owner);
     if (context->gpu >= 0 &&
         nv_rs_gpu_slot_is_live_gen((u32)context->gpu, context->generation))
         nv_rs_rmapi_gpu_release(nv_rs_rmapi_state, context->gpu);
@@ -8084,6 +8155,9 @@ static int nv_rs_rmapi_release(struct inode *inode, struct file *file)
             nv_rs_rmapi_alloc_put(removed.alloc_ptr);
     }
     mutex_unlock(&nv_rs_rmapi_lock);
+    t_unlocked = ktime_get_ns();
+    if (nv_rs_hold_note(gpu, NV_RS_NOTE_RELEASE_HOLD, gpu >= 0 ? 2 : 1, t_unlocked - t_locked))
+        nv_rs_hold_note_print(gpu, NV_RS_NOTE_RELEASE_FREED, (u32)freed);
     nv_rs_rmapi_plat_io_release_file(file);
     if (context->control)
         fput(context->control);
@@ -8093,6 +8167,7 @@ static int nv_rs_rmapi_release(struct inode *inode, struct file *file)
     /* Return pooled system pages to the OS after client teardown (both control-fd
      * and per-GPU device-fd closes run through here), outside nv_rs_rmapi_lock. */
     nv_rs_rmapi_trim_page_pools_on_client_close();
+    nv_rs_hold_note(gpu, NV_RS_NOTE_RELEASE_HOLD, 3, ktime_get_ns() - t_unlocked);
     return 0;
 }
 
@@ -8674,7 +8749,7 @@ static long nv_rs_rmapi_ioctl(struct file *file, unsigned int command, unsigned 
      * NV_ESC_RM_ALLOC stays on the lockless fast path, and all other escapes
      * have zero user parameter copy. */
     if (request.command == 0x2a) {
-        if (mutex_lock_interruptible(&nv_rs_rmapi_lock)) {
+        if (nv_rs_rmapi_lock_ioctl(context->gpu, request.command)) {
             result = -ERESTARTSYS;
             goto out;
         }
@@ -8700,7 +8775,7 @@ static long nv_rs_rmapi_ioctl(struct file *file, unsigned int command, unsigned 
             goto out;
         }
         if (length == 368u) {
-            if (mutex_lock_interruptible(&nv_rs_rmapi_lock)) {
+            if (nv_rs_rmapi_lock_ioctl(context->gpu, request.command)) {
                 result = -ERESTARTSYS;
                 goto out;
             }
@@ -8750,7 +8825,7 @@ static long nv_rs_rmapi_ioctl(struct file *file, unsigned int command, unsigned 
             }
         }
     }
-    if (mutex_lock_interruptible(&nv_rs_rmapi_lock)) {
+    if (nv_rs_rmapi_lock_ioctl(context->gpu, request.command)) {
         result = -ERESTARTSYS;
         goto out;
     }
