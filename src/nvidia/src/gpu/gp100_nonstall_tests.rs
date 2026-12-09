@@ -352,3 +352,29 @@ fn first_park_packing() {
     assert_eq!(pack_first_park(5, false), 5);
     assert_eq!(pack_first_park(0x1_2345, true), 0x1_ffff);
 }
+
+#[test]
+fn parked_ms_from_the_park_to_the_kick() {
+    let t0 = 7_000_000_000u64;
+    assert_eq!(parked_ms(t0, t0 + 1_000_999_999), 1000);
+    assert_eq!(parked_ms(t0, t0), 0);
+    // no park time, a clock going backwards, a park older than u32 ms
+    assert_eq!(parked_ms(0, t0), 0);
+    assert_eq!(parked_ms(t0, t0 - 1), 0);
+    assert_eq!(parked_ms(1, u64::MAX), u32::MAX);
+}
+
+#[test]
+fn every_park_and_kick_note_stops_at_the_cap() {
+    let mut taken = 0u32;
+    let mut notes = 0;
+    for _ in 0..EVERY_NOTE_CAP + 10 {
+        if let Some(n) = note_take(taken) {
+            taken = n;
+            notes += 1;
+        }
+    }
+    assert_eq!((notes, taken), (EVERY_NOTE_CAP, EVERY_NOTE_CAP));
+    assert_eq!(note_take(u32::MAX), None);
+    const { assert!(note::KICK != note::PARK && note::KICK > note::FIRST_PARK) };
+}

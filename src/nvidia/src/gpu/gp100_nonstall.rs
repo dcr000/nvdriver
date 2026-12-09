@@ -82,7 +82,11 @@ pub mod mode {
     pub const GR_STALL: u32 = 2;
 }
 
-/// Bring-up notes `0x4c47_03e0..0x4c47_03f4`.
+/// Notes of each kind ([`note::PARK`], [`note::KICK`]) per module load, so a park storm cannot
+/// flood the log. Parks come about one per 2000 context rounds; the counts at stop stay exact.
+pub const EVERY_NOTE_CAP: u32 = 64;
+
+/// Bring-up notes `0x4c47_03e0..0x4c47_03f6`.
 pub mod note {
     /// Start result: 0 armed; `0x8000_0000 | -errno` for a failure; 1 off (parameter);
     /// 2 nothing to enable (no GR / LCE bit decoded); 3 no free entry.
@@ -131,6 +135,13 @@ pub mod note {
     /// At the first park of an activation: bits 15:0 the stall services so far, bit 16 the
     /// RM API lock was busy (otherwise the round limit was hit).
     pub const FIRST_PARK: u32 = 0x4c47_03f4;
+    /// At each kick by `MC_SERVICE_INTERRUPTS` (diagnostic, the first [`EVERY_NOTE_CAP`] of a
+    /// module load): milliseconds since the bit was parked (saturating; 0 = no park time).
+    /// Each one is a CUDA wait that ran to libcuda's 1 s timeout.
+    pub const KICK: u32 = 0x4c47_03f5;
+    /// At each park (diagnostic, the first [`EVERY_NOTE_CAP`] of a module load): the
+    /// [`FIRST_PARK`] word, bits 15:0 the stall services so far, bit 16 the RM API lock was busy.
+    pub const PARK: u32 = 0x4c47_03f6;
 }
 
 pub mod flags {
@@ -371,6 +382,21 @@ pub fn service_and_rearm<B: Bar0>(
 /// `note::FIRST_PARK`.
 pub fn pack_first_park(services: u64, lock_busy: bool) -> u32 {
     (services.min(0xffff) as u32) | u32::from(lock_busy) << 16
+}
+
+/// `note::KICK`: milliseconds from the park at `since_ns` to `now_ns` (saturating). 0 when no
+/// park time was taken or the clock went backwards.
+pub fn parked_ms(since_ns: u64, now_ns: u64) -> u32 {
+    if since_ns == 0 || now_ns < since_ns {
+        return 0;
+    }
+    u32::try_from((now_ns - since_ns) / 1_000_000).unwrap_or(u32::MAX)
+}
+
+/// One note taken against [`EVERY_NOTE_CAP`]: the new count, or `None` once the cap is reached
+/// (for `fetch_update`, so the count never wraps).
+pub fn note_take(taken: u32) -> Option<u32> {
+    (taken < EVERY_NOTE_CAP).then_some(taken + 1)
 }
 
 /// One event counted against a rate window of `window_ns`. Returns the new window start and

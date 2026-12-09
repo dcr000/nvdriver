@@ -62,6 +62,10 @@ const ENODEV: i32 = -19;
 /// Tries of the RM API node lock from the IRQ thread, about 75 us apart (about 150-200 ms).
 const LOCK_TRIES: u32 = 2000;
 const MAX_GP100: usize = 4;
+/// `note::PARK` and `note::KICK` lines taken this module load (`ns::EVERY_NOTE_CAP` each, all
+/// GPUs together; not reset per activation).
+static PARK_NOTES: AtomicU32 = AtomicU32::new(0);
+static KICK_NOTES: AtomicU32 = AtomicU32::new(0);
 
 struct Io(*mut c_void);
 
@@ -113,6 +117,8 @@ struct Entry {
     stall_races: AtomicU64,
     /// The stall bit left masked (round limit or busy lock).
     stall_parks: AtomicU64,
+    /// `now_ns` when the stall bit went from enabled to parked, for `note::KICK`.
+    park_since_ns: AtomicU64,
     /// `MC_SERVICE_INTERRUPTS` enabled a masked stall bit again.
     stall_kicks: AtomicU64,
     race_logged: AtomicBool,
@@ -154,6 +160,7 @@ const EMPTY: UnsafeCell<Entry> = UnsafeCell::new(Entry {
     stall_serviced: AtomicU64::new(0),
     stall_races: AtomicU64::new(0),
     stall_parks: AtomicU64::new(0),
+    park_since_ns: AtomicU64::new(0),
     stall_kicks: AtomicU64::new(0),
     race_logged: AtomicBool::new(false),
     park_noted: AtomicBool::new(false),
@@ -233,9 +240,13 @@ impl Entry {
         }
     }
 
-    /// The stall bit stays masked and pending: counted, flagged, the first one noted.
+    /// The stall bit stays masked and pending: counted, flagged, the first one noted, and each
+    /// one noted up to `ns::EVERY_NOTE_CAP` (diagnostic). A park of a bit that was not parked
+    /// yet takes the time for `note::KICK`.
     fn park(&self, lock_busy: bool) {
-        self.stall_parked.store(true, Ordering::Release);
+        if !self.stall_parked.swap(true, Ordering::AcqRel) {
+            self.park_since_ns.store(ga10x_gsp::now_ns(), Ordering::Relaxed);
+        }
         self.stall_parks.fetch_add(1, Ordering::Relaxed);
         self.flags.fetch_or(
             if lock_busy {
@@ -250,6 +261,18 @@ impl Entry {
                 nv_rs_bringup_note(
                     self.pci(),
                     note::FIRST_PARK,
+                    ns::pack_first_park(self.stall_serviced.load(Ordering::Relaxed), lock_busy),
+                )
+            };
+        }
+        if PARK_NOTES
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, ns::note_take)
+            .is_ok()
+        {
+            unsafe {
+                nv_rs_bringup_note(
+                    self.pci(),
+                    note::PARK,
                     ns::pack_first_park(self.stall_serviced.load(Ordering::Relaxed), lock_busy),
                 )
             };
@@ -525,6 +548,7 @@ fn reset(e: &mut Entry) {
     e.stall_serviced.store(0, Ordering::Relaxed);
     e.stall_races.store(0, Ordering::Relaxed);
     e.stall_parks.store(0, Ordering::Relaxed);
+    e.park_since_ns.store(0, Ordering::Relaxed);
     e.stall_kicks.store(0, Ordering::Relaxed);
     e.race_logged.store(false, Ordering::Relaxed);
     e.park_noted.store(false, Ordering::Relaxed);
@@ -710,6 +734,16 @@ pub(crate) unsafe fn kick_parked() {
         let gpu = e.gpu.load(Ordering::Acquire);
         if unsafe { e.service_and_rearm_locked(gpu) } {
             e.stall_kicks.fetch_add(1, Ordering::Relaxed);
+            if KICK_NOTES
+                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, ns::note_take)
+                .is_ok()
+            {
+                let ms = ns::parked_ms(
+                    e.park_since_ns.load(Ordering::Relaxed),
+                    ga10x_gsp::now_ns(),
+                );
+                unsafe { nv_rs_bringup_note(e.pci(), note::KICK, ms) };
+            }
             if !e.kick_logged.swap(true, Ordering::AcqRel) {
                 ga10x_gsp::note(
                     e.pci(),
