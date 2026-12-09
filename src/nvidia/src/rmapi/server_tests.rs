@@ -516,6 +516,75 @@ fn leaf_free_does_not_index_the_client() {
     assert!(channel_pushes > 2 * total, "{channel_pushes}");
 }
 
+/// Three device-parented channels depend on one error notifier, and each names its own
+/// RM-allocated group as the nested free of its destructor.
+struct Groups {
+    destroyed: Vec<u32>,
+}
+impl Objects for Groups {
+    fn construct(
+        &mut self,
+        _: &ObjectRef,
+        _: &'static ResourceDescriptor,
+        _: &mut [u8],
+        _: &Scope,
+    ) -> NvStatus {
+        status::OK
+    }
+    fn destruct(&mut self, object: &ObjectRef) {
+        self.destroyed.push(object.handle);
+    }
+    fn control(&mut self, _: &ObjectRef, _: &ControlMethod, _: &mut [u8]) -> NvStatus {
+        status::NOT_SUPPORTED
+    }
+    fn depends_on(&self, candidate: &ObjectRef, object: &ObjectRef) -> bool {
+        object.handle == 0x121 && matches!(candidate.handle, 0x140..=0x142)
+    }
+    fn nested_free(&self, object: &ObjectRef) -> Option<u32> {
+        matches!(object.handle, 0x140..=0x142).then_some(object.handle + 0x10)
+    }
+}
+
+/// Freeing the notifier invalidates the three channels (high-priority, so the post-pass puts
+/// them in handle order); every channel's group, with its context share, is freed after the
+/// list, in the order of the channels in the list.
+#[test]
+fn every_deferred_nested_free_runs_in_list_order() {
+    let mut server = std::boxed::Box::new(Server::<4, 64>::new());
+    let mut objects = AnyClass {
+        destroyed: Vec::new(),
+    };
+    let root = client(&mut server, &mut objects);
+    let mut tree = std::vec![(root, 0x100, 0x80), (0x100, 0x121, 0x3e)];
+    for n in 0..3 {
+        tree.push((0x100, 0x150 + n, 0xa06c));
+        tree.push((0x150 + n, 0x160 + n, 0x9067));
+        tree.push((0x100, 0x140 + n, 0xc36f));
+    }
+    for (parent, handle, class) in tree {
+        assert_eq!(
+            child(&mut server, &mut objects, root, parent, handle, class),
+            status::OK,
+            "{handle:#x}"
+        );
+    }
+    let mut groups = Groups {
+        destroyed: Vec::new(),
+    };
+    let freed = server.free(&CALLER, root, 0x121, &mut groups);
+    assert_eq!(freed.status, status::OK);
+    assert_eq!(
+        groups.destroyed,
+        [0x140, 0x141, 0x142, 0x121, 0x160, 0x150, 0x161, 0x151, 0x162, 0x152]
+    );
+    for handle in [0x121, 0x150, 0x151, 0x152, 0x160, 0x161, 0x162] {
+        assert!(server.object(root, handle).is_none(), "{handle:#x}");
+    }
+    for handle in [0x100, 0x140, 0x141, 0x142] {
+        assert!(server.object(root, handle).is_some(), "{handle:#x}");
+    }
+}
+
 #[test]
 fn object_table_without_classes_has_only_the_client() {
     let mut server = std::boxed::Box::new(Server::<2, 4>::new());
