@@ -336,7 +336,10 @@ fn index_walk_builds_the_scan_order() {
     for target in [root, 0x100, 0x101, 0x130, 0x140] {
         let expected = reference_order(&nodes, target, target == root);
         assert_eq!(pending(&mut server, root, target, &objects, true), expected);
-        assert_eq!(pending(&mut server, root, target, &objects, false), expected);
+        assert_eq!(
+            pending(&mut server, root, target, &objects, false),
+            expected
+        );
     }
     // With dependants: entries moved again and again, high-priority entries everywhere.
     let mut mixed = Mixed;
@@ -428,7 +431,10 @@ fn index_walk_scales_to_thousands_of_objects() {
         let index_queries = spaces.queries.replace(0);
         assert_eq!(index, scan, "target {target:#x}");
         assert_eq!(index_queries, total, "target {target:#x}");
-        assert!(scan_queries > 100 * total, "target {target:#x}: {scan_queries}");
+        assert!(
+            scan_queries > 100 * total,
+            "target {target:#x}: {scan_queries}"
+        );
     }
 }
 

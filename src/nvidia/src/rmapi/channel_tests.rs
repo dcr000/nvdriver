@@ -3325,7 +3325,10 @@ fn every_rm_allocated_group_of_one_free_list_is_freed() {
     assert!(groups[0] != 0 && groups[1] != 0 && groups[0] != groups[1]);
     assert_eq!(world.free(NOTIFIER), 0);
     for group in groups {
-        assert!(world.node.server.object(client, group).is_none(), "{group:#x}");
+        assert!(
+            world.node.server.object(client, group).is_none(),
+            "{group:#x}"
+        );
     }
     assert_eq!(world.free(CH0), 0);
     assert_eq!(world.free(CH1), 0);

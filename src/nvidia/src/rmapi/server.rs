@@ -2378,7 +2378,7 @@ impl<A: RmAlloc> FreeWalk<A> {
     }
 
     /// listRemove + listPrependExisting.
-    fn to_front(&mut self, node: u32) {
+    fn list_front(&mut self, node: u32) {
         let (listed, prev, next) = {
             let entry = &self.nodes[node as usize];
             (entry.listed, entry.prev, entry.next)
@@ -2449,7 +2449,7 @@ impl<A: RmAlloc> FreeWalk<A> {
             (entry.listed, entry.has_children, entry.object)
         };
         if !listed || move_to_front {
-            self.to_front(node);
+            self.list_front(node);
         }
         if has_children {
             let (start, end) = self.children(object.handle);
