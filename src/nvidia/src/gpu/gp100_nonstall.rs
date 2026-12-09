@@ -91,7 +91,10 @@ pub const EVERY_NOTE_CAP: u32 = 64;
 /// `3f7` RM file release lock hold, `3f8` UVM file release hold, `3f9` RM ioctl wait for the
 /// RM API lock (first 64 per module load), `3fa` clients freed by a release noted in `3f7`.
 /// Value bits 23:0 milliseconds, bits 31:24 where (`3f7`: 1 control, 2 device, 3 trim;
-/// `3f9`: the escape).
+/// `3f9`: the escape). `0x4c47_03fb..0x4c47_03fd` split a client free at file release of
+/// 200 ms or more (`src/nvidia/kernel/rmapi_node.rs` `close_split_notes`, report 89,
+/// diagnostic, the first 16 per module load): `3fb` step milliseconds, `3fc` counts, `3fd`
+/// classes, the id in bits 31:24 and the value in bits 23:0.
 pub mod note {
     /// Start result: 0 armed; `0x8000_0000 | -errno` for a failure; 1 off (parameter);
     /// 2 nothing to enable (no GR / LCE bit decoded); 3 no free entry.

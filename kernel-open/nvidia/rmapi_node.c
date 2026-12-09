@@ -667,6 +667,20 @@ static bool nv_rs_hold_note(int minor, u32 code, u32 where, u64 ns)
     return true;
 }
 
+/* Report 89 (diagnostic): a client free at file release that took 200 ms or more is split
+ * into notes 3fb (step milliseconds), 3fc (counts) and 3fd (classes), id in bits 31:24.
+ * Steps 1..5 come from nv_rs_rmapi_close (rmapi_node.rs), step 6 is the rest of the hold
+ * after it. Printed as the control file's notes (no device). */
+#define NV_RS_NOTE_CLOSE_STEP_MS 0x4c4703fbu
+#define NV_RS_CLOSE_TAIL_NOTE_MIN_MS 200
+#define NV_RS_CLOSE_TAIL_NOTE_CAP 16
+static atomic_t nv_rs_close_tail_notes = ATOMIC_INIT(0);
+void nv_rs_rmapi_close_note(u32 code, u32 value);
+void nv_rs_rmapi_close_note(u32 code, u32 value)
+{
+    nv_rs_hold_note_print(-1, code, value);
+}
+
 /* uvm_node.c: nv_rs_uvm_release held the RM API and UVM locks for ns. */
 void nv_rs_uvm_hold_note(u64 ns);
 void nv_rs_uvm_hold_note(u64 ns)
@@ -8131,11 +8145,12 @@ static int nv_rs_rmapi_release(struct inode *inode, struct file *file)
     bool had_map;
     int gpu = context->gpu;
     int freed;
-    u64 t_locked, t_unlocked;
+    u64 t_locked, t_closed, t_unlocked;
     (void)inode;
     mutex_lock(&nv_rs_rmapi_lock);
     t_locked = ktime_get_ns();
     freed = nv_rs_rmapi_close(nv_rs_rmapi_state, context->owner);
+    t_closed = ktime_get_ns();
     if (context->gpu >= 0 &&
         nv_rs_gpu_slot_is_live_gen((u32)context->gpu, context->generation))
         nv_rs_rmapi_gpu_release(nv_rs_rmapi_state, context->gpu);
@@ -8158,6 +8173,13 @@ static int nv_rs_rmapi_release(struct inode *inode, struct file *file)
     t_unlocked = ktime_get_ns();
     if (nv_rs_hold_note(gpu, NV_RS_NOTE_RELEASE_HOLD, gpu >= 0 ? 2 : 1, t_unlocked - t_locked))
         nv_rs_hold_note_print(gpu, NV_RS_NOTE_RELEASE_FREED, (u32)freed);
+    if (div_u64(t_unlocked - t_locked, NSEC_PER_MSEC) >= NV_RS_CLOSE_TAIL_NOTE_MIN_MS &&
+        atomic_add_unless(&nv_rs_close_tail_notes, 1, NV_RS_CLOSE_TAIL_NOTE_CAP)) {
+        u64 tail_ms = div_u64(t_unlocked - t_closed, NSEC_PER_MSEC);
+
+        nv_rs_hold_note_print(-1, NV_RS_NOTE_CLOSE_STEP_MS,
+                              (6u << 24) | (u32)min_t(u64, tail_ms, 0xffffffu));
+    }
     nv_rs_rmapi_plat_io_release_file(file);
     if (context->control)
         fput(context->control);

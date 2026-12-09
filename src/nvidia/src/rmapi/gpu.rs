@@ -6894,6 +6894,21 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
             }
         }
     }
+    /// Table sizes every destructor scans (report 89, diagnostic): live DMA map records, of
+    /// them those waiting for a confirmed unmap, live channel slots (retired ones included),
+    /// live channel group slots.
+    pub fn close_census(&self) -> [usize; 4] {
+        let maps = self.dma_maps.iter().flatten();
+        let (live, pending) = maps.fold((0, 0), |(live, pending), rec| {
+            (live + 1, pending + usize::from(rec.pending_cleanup))
+        });
+        [
+            live,
+            pending,
+            self.channels.channels.iter().flatten().count(),
+            self.channels.groups.iter().flatten().count(),
+        ]
+    }
     #[inline(never)]
     pub fn record_dma_map(&mut self, rec: DmaMapRecord) -> Result<Option<DmaMapRecord>, NvStatus> {
         if rec.size == 0 && !rec.pending_cleanup {

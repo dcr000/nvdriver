@@ -5238,6 +5238,78 @@ pub unsafe extern "C" fn nv_rs_rmapi_copy_fault(
     }
 }
 
+#[cfg(not(nv_rs_edu_guest))]
+unsafe extern "C" {
+    /// `rmapi_node.c`: prints `bringup note <code> <value>` (control-file style).
+    fn nv_rs_rmapi_close_note(code: u32, value: u32);
+}
+
+/// Report 89 (diagnostic): a file close whose client free ran this long or longer splits its
+/// time in notes `0x4c47_03fb..0x4c47_03fd`.
+#[cfg(not(nv_rs_edu_guest))]
+const CLOSE_NOTE_MIN_NS: u64 = 200_000_000;
+/// Slow closes noted per module load, so a run of slow closes cannot flood the log.
+#[cfg(not(nv_rs_edu_guest))]
+const CLOSE_NOTE_CAP: u32 = 16;
+#[cfg(not(nv_rs_edu_guest))]
+static CLOSE_NOTES: AtomicU32 = AtomicU32::new(0);
+/// Milliseconds of each step of a slow close, step id in bits 31:24.
+#[cfg(not(nv_rs_edu_guest))]
+const NOTE_CLOSE_STEP_MS: u32 = 0x4c47_03fb;
+/// Counts of a slow close, count id in bits 31:24 (value saturates at 24 bits).
+#[cfg(not(nv_rs_edu_guest))]
+const NOTE_CLOSE_COUNT: u32 = 0x4c47_03fc;
+/// Classes of a slow close, id in bits 31:24 as in the matching `3fc` count.
+#[cfg(not(nv_rs_edu_guest))]
+const NOTE_CLOSE_CLASS: u32 = 0x4c47_03fd;
+
+#[cfg(not(nv_rs_edu_guest))]
+fn close_note(code: u32, id: u32, value: u64) {
+    let low = value.min(0x00ff_ffff) as u32;
+    unsafe { nv_rs_rmapi_close_note(code, (id << 24) | low) };
+}
+
+/// The notes of one slow close. `steps` are nanoseconds: 1 GSP-RM client tracking, 2 the
+/// file's purges, 3 the pending-free walk, 4 the destructors, 5 the RUSD reconcile.
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+fn close_split_notes(
+    node: &Node,
+    split: &nv_rs_core::rmapi::server::CloseSplit<'_>,
+    steps: &[u64; 5],
+) {
+    let noted = CLOSE_NOTES.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
+        (n < CLOSE_NOTE_CAP).then(|| n + 1)
+    });
+    if noted.is_err() {
+        return;
+    }
+    for (index, ns) in steps.iter().enumerate() {
+        close_note(NOTE_CLOSE_STEP_MS, index as u32 + 1, *ns / 1_000_000);
+    }
+    let [maps, pending, channels, groups] = node.classes.close_census();
+    let top = split.top_classes();
+    let counts = [
+        split.objects as u64,
+        node.server.resource_slots() as u64,
+        node.server.resource_count() as u64,
+        maps as u64,
+        pending as u64,
+        channels as u64,
+        groups as u64,
+        split.slowest_ns / 1_000_000,
+        u64::from(top[0].1),
+        u64::from(top[1].1),
+        u64::from(split.other_classes),
+    ];
+    for (index, count) in counts.iter().enumerate() {
+        close_note(NOTE_CLOSE_COUNT, index as u32 + 1, *count);
+    }
+    close_note(NOTE_CLOSE_CLASS, 8, u64::from(split.slowest_class));
+    close_note(NOTE_CLOSE_CLASS, 9, u64::from(top[0].0));
+    close_note(NOTE_CLOSE_CLASS, 10, u64::from(top[1].0));
+}
+
 /// The file identified by `owner` was released: its clients are freed.
 ///
 /// # Safety
@@ -5261,19 +5333,35 @@ pub unsafe extern "C" fn nv_rs_rmapi_close(node: *mut Node, owner: u64) -> i32 {
             return 0;
         }
         #[cfg(not(nv_rs_edu_guest))]
-        crate::gsp_route::close(&mut (*node).gpu_nice, owner);
-        #[cfg(not(nv_rs_edu_guest))]
         {
+            let mut clock = || crate::clock::LinuxClock.monotonic_ns();
+            let start = clock();
+            crate::gsp_route::close(&mut (*node).gpu_nice, owner);
             (&*node).server.for_each_client_of_owner(owner, |client| {
                 crate::gsp_bringup::remove_client_tracking(client);
             });
-            let freed = (&mut *node).close_full(
+            let gsp_done = clock();
+            let mut split = nv_rs_core::rmapi::server::CloseSplit::new(&mut clock);
+            let freed = (&mut *node).close_full_split(
                 &mut KernelOs,
                 &mut *ptr::addr_of_mut!(LIVE_ENGINES),
                 owner,
+                &mut split,
             ) as i32;
+            let freed_done = split.stamp();
             // the RUSD objects of the closed clients drop out of what GSP-RM polls
             crate::gsp_route::rusd_reconcile(&mut *node);
+            let done = split.stamp();
+            let steps = [
+                gsp_done.saturating_sub(start),
+                split.purge_ns,
+                split.walk_ns,
+                split.destroy_ns,
+                done.saturating_sub(freed_done),
+            ];
+            if done.saturating_sub(start) >= CLOSE_NOTE_MIN_NS {
+                close_split_notes(&*node, &split, &steps);
+            }
             freed
         }
         #[cfg(nv_rs_edu_guest)]

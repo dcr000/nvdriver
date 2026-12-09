@@ -250,6 +250,42 @@ fn closing_a_file_frees_only_its_clients() {
 }
 
 #[test]
+fn split_close_frees_like_close_and_counts_the_objects() {
+    let mut plain = std::boxed::Box::new(Server::<4, 64>::new());
+    let mut plain_objects = AnyClass {
+        destroyed: Vec::new(),
+    };
+    let (_, nodes) = workload_tree(&mut plain, &mut plain_objects);
+    assert_eq!(plain.close_owner(7, &mut plain_objects), 1);
+
+    let mut server = std::boxed::Box::new(Server::<4, 64>::new());
+    let mut objects = AnyClass {
+        destroyed: Vec::new(),
+    };
+    workload_tree(&mut server, &mut objects);
+    let mut ticks = 0u64;
+    let mut clock = || {
+        ticks += 1;
+        ticks
+    };
+    let mut split = CloseSplit::new(&mut clock);
+    assert_eq!(server.close_owner_split(7, &mut objects, &mut split), 1);
+    assert_eq!(objects.destroyed, plain_objects.destroyed);
+    assert_eq!((server.client_count(), server.resource_count()), (0, 0));
+    assert_eq!((split.freed, split.objects), (1, nodes.len()));
+    // One clock read before and one after the walk, two per destructor, one at the end.
+    assert_eq!(split.walk_ns, 1);
+    assert_eq!(split.destroy_ns, 2 * nodes.len() as u64 + 1);
+    assert_eq!((split.slowest_ns, split.purge_ns), (1, 0));
+    // Three 0xc36f channels; 0xa06c and 0xc3b5 have two objects each.
+    let top = split.top_classes();
+    assert_eq!(top[0], (0xc36f, 3));
+    assert!(top[1] == (0xa06c, 2) || top[1] == (0xc3b5, 2), "{top:x?}");
+    let counted: u32 = split.classes.iter().map(|entry| entry.1).sum();
+    assert_eq!((counted, split.other_classes), (nodes.len() as u32, 0));
+}
+
+#[test]
 fn object_table_without_classes_has_only_the_client() {
     let mut server = std::boxed::Box::new(Server::<2, 4>::new());
     let mut request = Alloc {

@@ -190,6 +190,92 @@ pub enum ControlPlan {
     Copy(usize),
 }
 
+/// Classes [`CloseSplit`] counts objects of; a client with more classes counts the rest in
+/// [`CloseSplit::other_classes`].
+pub const CLOSE_SPLIT_CLASSES: usize = 16;
+
+/// Where the time of a [`Server::close_owner_split`] went (report 89, diagnostic): the
+/// pending-free walk against the destructors, the slowest single destructor, and how many
+/// objects of which classes the closed clients still held. `now` is a monotonic clock in
+/// nanoseconds; the split costs two clock reads per destroyed object.
+pub struct CloseSplit<'c> {
+    now: &'c mut dyn FnMut() -> u64,
+    /// Clients freed.
+    pub freed: usize,
+    /// Time of the file's purges before the clients are freed (`Node::close_full_split`).
+    pub purge_ns: u64,
+    /// Objects destroyed, client roots not counted.
+    pub objects: usize,
+    /// Time in `build_free_order` (all clients).
+    pub walk_ns: u64,
+    /// Time in the destructors and their list handling (all clients).
+    pub destroy_ns: u64,
+    pub slowest_ns: u64,
+    pub slowest_class: u32,
+    /// `(class, objects)`, in first-seen order.
+    pub classes: [(u32, u32); CLOSE_SPLIT_CLASSES],
+    pub other_classes: u32,
+}
+
+impl<'c> CloseSplit<'c> {
+    pub fn new(now: &'c mut dyn FnMut() -> u64) -> Self {
+        Self {
+            now,
+            freed: 0,
+            purge_ns: 0,
+            objects: 0,
+            walk_ns: 0,
+            destroy_ns: 0,
+            slowest_ns: 0,
+            slowest_class: 0,
+            classes: [(0, 0); CLOSE_SPLIT_CLASSES],
+            other_classes: 0,
+        }
+    }
+
+    /// The clock, in nanoseconds.
+    pub fn stamp(&mut self) -> u64 {
+        (self.now)()
+    }
+
+    fn destructed(&mut self, start: u64, class: u32) {
+        let ns = self.stamp().saturating_sub(start);
+        if ns > self.slowest_ns {
+            self.slowest_ns = ns;
+            self.slowest_class = class;
+        }
+    }
+
+    fn count_class(&mut self, class: u32) {
+        self.objects += 1;
+        for entry in self.classes.iter_mut() {
+            if entry.1 != 0 && entry.0 == class {
+                entry.1 = entry.1.saturating_add(1);
+                return;
+            }
+            if entry.1 == 0 {
+                *entry = (class, 1);
+                return;
+            }
+        }
+        self.other_classes = self.other_classes.saturating_add(1);
+    }
+
+    /// The two classes with the most objects, `(class, objects)`; `(0, 0)` when absent.
+    pub fn top_classes(&self) -> [(u32, u32); 2] {
+        let mut top = [(0u32, 0u32); 2];
+        for entry in self.classes.iter().filter(|entry| entry.1 != 0) {
+            if entry.1 > top[0].1 {
+                top[1] = top[0];
+                top[0] = *entry;
+            } else if entry.1 > top[1].1 {
+                top[1] = *entry;
+            }
+        }
+        top
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Freed {
     pub status: NvStatus,
@@ -632,6 +718,11 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
     }
     pub fn resource_count(&self) -> usize {
         self.resources.iter().flatten().count()
+    }
+    /// Slots of the resource table, free ones included: what every child and dependant
+    /// lookup of the pending-free walk scans.
+    pub fn resource_slots(&self) -> usize {
+        self.resources.len()
     }
     pub fn client_exists(&self, handle: u32) -> bool {
         self.client_slot(handle).is_some()
@@ -1677,11 +1768,16 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
             return fail(status::OK);
         };
         self.build_free_order(root, Some(slot), objects);
-        self.destroy_listed(Some(slot), objects);
+        self.destroy_listed(Some(slot), objects, None);
         fail(status::OK)
     }
 
-    fn destroy_listed<O: Objects>(&mut self, target: Option<usize>, objects: &mut O) {
+    fn destroy_listed<O: Objects>(
+        &mut self,
+        target: Option<usize>,
+        objects: &mut O,
+        mut split: Option<&mut CloseSplit<'_>>,
+    ) {
         let mut deferred_nested: Option<(u32, u32)> = None;
         let len = self.order.len();
         for position in 0..len {
@@ -1700,7 +1796,12 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
             } else if let Some(entry) = self.resources[slot].as_mut() {
                 entry.invalidated = true;
             }
+            let start = split.as_mut().map_or(0, |split| split.stamp());
             objects.destruct(&object);
+            if let Some(split) = split.as_mut() {
+                split.destructed(start, object.class);
+                split.count_class(object.class);
+            }
             if let Some(nested_handle) = nested {
                 if let Some(nested_slot) = self.resource_slot(object.client, nested_handle) {
                     // If the nested handle is already on our pending list after `position`
@@ -1709,7 +1810,13 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
                     let in_list = self.order.as_slice()[position + 1..].contains(&nested_slot);
                     if in_list {
                         if let Some(nested_res) = self.remove_resource_at(nested_slot) {
-                            objects.destruct(&nested_res.object());
+                            let nested_object = nested_res.object();
+                            let start = split.as_mut().map_or(0, |split| split.stamp());
+                            objects.destruct(&nested_object);
+                            if let Some(split) = split.as_mut() {
+                                split.destructed(start, nested_object.class);
+                                split.count_class(nested_object.class);
+                            }
                         }
                     } else if target.is_some() {
                         // Outside the target's list (e.g. a device-parented channel's
@@ -1725,9 +1832,20 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
     }
 
     fn free_client<O: Objects>(&mut self, client_slot: usize, objects: &mut O) {
+        self.free_client_split(client_slot, objects, None);
+    }
+
+    fn free_client_split<O: Objects>(
+        &mut self,
+        client_slot: usize,
+        objects: &mut O,
+        mut split: Option<&mut CloseSplit<'_>>,
+    ) {
         let client = self.clients[client_slot].expect("client slot is live");
+        let start = split.as_mut().map_or(0, |split| split.stamp());
         self.build_free_order(client.handle, None, objects);
-        self.destroy_listed(None, objects);
+        let walked = split.as_mut().map_or(0, |split| split.stamp());
+        self.destroy_listed(None, objects, split.as_deref_mut());
         objects.destruct(&ObjectRef {
             client: client.handle,
             handle: client.handle,
@@ -1736,6 +1854,12 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
             internal_class: CLIENT_CLASS_ID,
         });
         self.clients[client_slot] = None;
+        if let Some(split) = split {
+            let done = split.stamp();
+            split.walk_ns = split.walk_ns.saturating_add(walked.saturating_sub(start));
+            split.destroy_ns = split.destroy_ns.saturating_add(done.saturating_sub(walked));
+            split.freed += 1;
+        }
     }
 
     /// Frees `handle` of `client` and its subtree whoever asks: the adapter of the GPU the
@@ -1746,7 +1870,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
             return false;
         };
         self.build_free_order(client, Some(slot), objects);
-        self.destroy_listed(Some(slot), objects);
+        self.destroy_listed(Some(slot), objects, None);
         true
     }
 
@@ -1761,6 +1885,23 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
             }
         }
         freed
+    }
+
+    /// [`Self::close_owner`] that records in `split` where the time went. Frees the same
+    /// objects in the same order; returns the count `close_owner` returns.
+    pub fn close_owner_split<O: Objects>(
+        &mut self,
+        owner: u64,
+        objects: &mut O,
+        split: &mut CloseSplit<'_>,
+    ) -> usize {
+        let before = split.freed;
+        for slot in 0..self.clients.len() {
+            if self.clients[slot].is_some_and(|client| client.owner == owner) {
+                self.free_client_split(slot, objects, Some(&mut *split));
+            }
+        }
+        split.freed - before
     }
 
     /// Reassigns `client_handle`'s owning file token (used when remote GSP teardown fails on

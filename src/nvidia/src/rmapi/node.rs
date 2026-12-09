@@ -22,7 +22,9 @@ use crate::rmapi::providers::class_db::{self, DisplayFuse};
 use crate::rmapi::providers::kernel_ce::{self, CeMapping};
 use crate::rmapi::r620_translate;
 use crate::rmapi::rusd;
-use crate::rmapi::server::{self, Alloc, Caller, Control, ControlPlan, NoObjects, Server};
+use crate::rmapi::server::{
+    self, Alloc, Caller, CloseSplit, Control, ControlPlan, NoObjects, Server,
+};
 use crate::rmapi::slab::{DefaultAlloc, RmAlloc, Slab};
 use crate::rmapi::status;
 use crate::rmapi::system::{self, GpuTable, EINVAL, ENOMEM};
@@ -6204,6 +6206,29 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         engine: &mut dyn Engine,
         owner: u64,
     ) -> usize {
+        self.close_full_inner(os, engine, owner, None)
+    }
+
+    /// [`Self::close_full`] that records in `split` where the time went (report 89,
+    /// diagnostic): the purges, the pending-free walk and the destructors.
+    pub fn close_full_split(
+        &mut self,
+        os: &mut dyn OsMemory,
+        engine: &mut dyn Engine,
+        owner: u64,
+        split: &mut CloseSplit<'_>,
+    ) -> usize {
+        self.close_full_inner(os, engine, owner, Some(split))
+    }
+
+    fn close_full_inner(
+        &mut self,
+        os: &mut dyn OsMemory,
+        engine: &mut dyn Engine,
+        owner: u64,
+        mut split: Option<&mut CloseSplit<'_>>,
+    ) -> usize {
+        let start = split.as_mut().map_or(0, |split| split.stamp());
         for index in 0..self.classes.events.os.len() {
             if self.classes.events.os[index]
                 .is_some_and(|record| self.server.client_owner(record.client) == Some(owner))
@@ -6242,7 +6267,14 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             engine,
             nested: &mut [],
         };
-        self.server.close_owner(owner, &mut bound)
+        match split {
+            Some(split) => {
+                let purged = split.stamp();
+                split.purge_ns = split.purge_ns.saturating_add(purged.saturating_sub(start));
+                self.server.close_owner_split(owner, &mut bound, split)
+            }
+            None => self.server.close_owner(owner, &mut bound),
+        }
     }
 
     /// Detaches `client` from its closing file owner onto `retained_owner` while purging its
