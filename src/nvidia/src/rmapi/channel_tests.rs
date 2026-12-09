@@ -3091,22 +3091,15 @@ fn teardown_follows_the_original_order() {
     ] {
         assert!(log.iter().any(|l| l == step), "missing {step} in {log:?}");
     }
+    // The freed channel took its physical channel along: no handle is left of it.
+    assert!(world.node.server.object(world.client, ch0_phys).is_none());
     // A group free takes its remaining channel (and objects + physical), context share,
     // internal context objects, then the group.
     world.node.classes.destroyed.clear();
     assert_eq!(world.free(TSG), 0);
     assert_eq!(
         world.node.classes.destroyed,
-        [
-            ch0_phys,
-            0x5c00_0051,
-            ch1_phys,
-            CH1,
-            SHARE,
-            ctx_93,
-            gr_90,
-            TSG
-        ]
+        [0x5c00_0051, ch1_phys, CH1, SHARE, ctx_93, gr_90, TSG]
     );
     let log = world.engine.take();
     assert_eq!(log[0], "gr-free group=0 ch=1 last=1");
@@ -3234,9 +3227,11 @@ fn dependants_are_invalidated_with_their_subtrees() {
     put(&mut request, 0, 1);
     world.control_nested(DEVICE, channel::CMD_CHANNEL_LIST, &request, &mut nested);
     assert_eq!(word(&nested, 0), channel::INVALID_CHANNEL);
+    // Freeing the invalidated channel removes its subtree, the physical channel included.
     world.node.classes.destroyed.clear();
     assert_eq!(world.free(CH0), 0);
-    assert_eq!(world.node.classes.destroyed, [0x5c00_0050, CH0]);
+    assert_eq!(world.node.classes.destroyed, [ch0_phys, 0x5c00_0050, CH0]);
+    assert!(world.node.server.object(world.client, ch0_phys).is_none());
     // The context share goes: the channel that uses it is invalidated.
     world.node.classes.destroyed.clear();
     assert_eq!(world.free(SHARE), 0);
@@ -3285,6 +3280,99 @@ fn dependants_are_invalidated_with_their_subtrees() {
         .channels
         .group(world.client, TSG)
         .is_some());
+}
+
+/// A GP100 world (Pascal channel classes) with device, address space and notifier.
+fn gp100_world() -> World {
+    let mut world = World::bare();
+    let mut facts = GpuFacts::new(0x1300_00a1, 0x15f8_10de, 0x0000_10de, 0xa1);
+    facts.video = v100().facts.unwrap().video;
+    world.node.gpus.set_facts(GPU, facts).unwrap();
+    let client = world.client;
+    world.populate(client);
+    world
+}
+
+/// Allocates channel `handle` under `parent` (DEVICE: its own RM-allocated group; a group:
+/// in it) with a compute object and a bound context.
+fn compute_channel(world: &mut World, parent: u32, handle: u32, n: u64) {
+    let share = if parent == DEVICE { 0 } else { SHARE };
+    let mut params = ChannelParams::workload(n, NOTIFIER, share);
+    if parent == DEVICE {
+        params.space = SPACE;
+    }
+    params.userd = 0;
+    params.userd_offset = 0;
+    assert_eq!(
+        world
+            .alloc(
+                parent,
+                handle,
+                channel::CLASS_CHANNEL_PASCAL,
+                &params.bytes()
+            )
+            .0,
+        0
+    );
+    let class = channel::CLASS_COMPUTE_PASCAL_A;
+    assert_eq!(world.alloc(handle, handle + 0x100, class, &[]).0, 0);
+    let client = world.client;
+    assert!(world
+        .node
+        .classes
+        .channels
+        .set_context_bound(client, handle, true));
+}
+
+/// A device-parented channel takes everything it allocated internally with it: its physical
+/// channel (a child of the channel) and its RM-allocated group with the group's internal
+/// objects. Round after round, nothing is left in the client.
+#[test]
+fn device_parented_channels_leave_no_internal_object_behind() {
+    let mut world = gp100_world();
+    let client = world.client;
+    let before = world.node.server.resource_count();
+    for round in 0..3u64 {
+        compute_channel(&mut world, DEVICE, CH0, round);
+        let channels = &world.node.classes.channels;
+        let physical = channels.physical_of(client, CH0).unwrap();
+        let group = channels.channel(client, CH0).unwrap().rm_group;
+        assert_ne!(group, 0);
+        world.node.classes.destroyed.clear();
+        assert_eq!(world.free(CH0), 0);
+        // The order of a client free: engine object, physical channel, channel.
+        assert_eq!(
+            world.node.classes.destroyed[..3],
+            [CH0 + 0x100, physical, CH0]
+        );
+        assert!(world.node.server.object(client, physical).is_none());
+        assert!(world.node.server.object(client, group).is_none());
+        assert_eq!(world.node.server.resource_count(), before, "round {round}");
+    }
+}
+
+/// Two device-parented channels invalidated by one free (their shared error notifier) both
+/// give back their RM-allocated groups, and freeing the channels afterwards leaves nothing.
+#[test]
+fn every_rm_allocated_group_of_one_free_list_is_freed() {
+    let mut world = gp100_world();
+    let client = world.client;
+    let before = world.node.server.resource_count();
+    compute_channel(&mut world, DEVICE, CH0, 0);
+    compute_channel(&mut world, DEVICE, CH1, 1);
+    let channels = &world.node.classes.channels;
+    let groups = [CH0, CH1].map(|ch| channels.channel(client, ch).unwrap().rm_group);
+    assert!(groups[0] != 0 && groups[1] != 0 && groups[0] != groups[1]);
+    assert_eq!(world.free(NOTIFIER), 0);
+    for group in groups {
+        assert!(
+            world.node.server.object(client, group).is_none(),
+            "{group:#x}"
+        );
+    }
+    assert_eq!(world.free(CH0), 0);
+    assert_eq!(world.free(CH1), 0);
+    assert_eq!(world.node.server.resource_count(), before - 1);
 }
 
 #[test]
