@@ -1366,8 +1366,7 @@ mod tests {
             0
         );
         assert_eq!(fifo_error_bits(0x0080_0001), 0x0080_0000); // FB_FLUSH_TIMEOUT
-        // SCHED_ERROR keeps its generic line (which then carries 0x254c and 0x2640).
-        assert_eq!(fifo_error_bits(0x4000_0100), FIFO_SCHED_ERROR);
+        assert_eq!(fifo_error_bits(0x4000_0100), FIFO_SCHED_ERROR); // keeps the generic line
         assert_eq!(fifo_error_bits(u32::MAX), 0);
         assert_eq!(valid_mask(0xbadf_1100), 0);
         assert_eq!(valid_mask(u32::MAX), 0);
