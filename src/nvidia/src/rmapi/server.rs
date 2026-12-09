@@ -1680,8 +1680,12 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
             self.build_free_order_scan(client, target, objects);
             return;
         }
-        let mut walk = FreeWalk::<A>::new();
-        if !self.build_free_order_indexed(&mut walk, client, target, objects) {
+        // The index goes before the scan runs: the scan may need that memory for the list.
+        let indexed = {
+            let mut walk = FreeWalk::<A>::new();
+            self.build_free_order_indexed(&mut walk, client, target, objects)
+        };
+        if !indexed {
             self.build_free_order_scan(client, target, objects);
         }
     }
