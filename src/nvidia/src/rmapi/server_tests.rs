@@ -3,6 +3,7 @@ use super::client::tests::Table;
 use super::client::UserWrites;
 use super::control_table::ControlMethod;
 use super::server::*;
+use super::slab::{RmAlloc, VecStorage};
 use super::status;
 use crate::resources::{self, ResourceDescriptor};
 use nv_rs_abi::NvStatus;
@@ -45,8 +46,8 @@ const EMPTY: Table = Table {
     imex: 0,
 };
 
-fn client<const C: usize, const R: usize>(
-    server: &mut Server<C, R>,
+fn client<const C: usize, const R: usize, A: RmAlloc>(
+    server: &mut Server<C, R, A>,
     objects: &mut AnyClass,
 ) -> u32 {
     let mut request = Alloc {
@@ -63,8 +64,8 @@ fn client<const C: usize, const R: usize>(
     request.new
 }
 
-fn child<const C: usize, const R: usize>(
-    server: &mut Server<C, R>,
+fn child<const C: usize, const R: usize, A: RmAlloc>(
+    server: &mut Server<C, R, A>,
     objects: &mut AnyClass,
     root: u32,
     parent: u32,
@@ -436,6 +437,83 @@ fn index_walk_scales_to_thousands_of_objects() {
             "target {target:#x}: {scan_queries}"
         );
     }
+}
+
+std::thread_local! {
+    static PUSHES: core::cell::Cell<u64> = const { core::cell::Cell::new(0) };
+}
+
+/// Host storage that counts every push into the vectors of a server (this thread's count in
+/// `PUSHES`).
+struct Counted;
+struct CountedVec<T>(Vec<T>);
+impl<T> VecStorage<T> for CountedVec<T> {
+    const EMPTY: Self = Self(Vec::new());
+    fn as_slice(&self) -> &[T] {
+        self.0.as_slice()
+    }
+    fn as_mut_slice(&mut self) -> &mut [T] {
+        self.0.as_mut_slice()
+    }
+    fn clear(&mut self) {
+        self.0.clear();
+    }
+    fn try_push(&mut self, value: T) -> bool {
+        PUSHES.with(|pushes| pushes.set(pushes.get() + 1));
+        self.0.push(value);
+        true
+    }
+}
+impl RmAlloc for Counted {
+    type Slots<T> = Vec<Option<T>>;
+    type Vec<T> = CountedVec<T>;
+}
+
+/// Freeing a leaf that cannot have dependants lists it without indexing the client: the
+/// free pushes its one list entry and asks for no dependants. Freeing a channel with an
+/// engine object still builds the index (two entries per resource of the client).
+#[test]
+fn leaf_free_does_not_index_the_client() {
+    const MEMORY: u32 = 1000;
+    let mut server = std::boxed::Box::new(Server::<4, 2048, Counted>::new());
+    let mut objects = AnyClass {
+        destroyed: Vec::new(),
+    };
+    let root = client(&mut server, &mut objects);
+    for (parent, handle, class) in [
+        (root, 0x100, 0x80),
+        (0x100, 0x110, 0xc36f),
+        (0x110, 0x111, 0xc3b5),
+    ] {
+        assert_eq!(
+            child(&mut server, &mut objects, root, parent, handle, class),
+            status::OK
+        );
+    }
+    for n in 0..MEMORY {
+        assert_eq!(
+            child(&mut server, &mut objects, root, 0x100, 0x3_0000 + n, 0x40),
+            status::OK,
+            "{n}"
+        );
+    }
+    let mut spaces = Spaces {
+        queries: core::cell::Cell::new(0),
+    };
+    let pushes = || PUSHES.with(|pushes| pushes.replace(0));
+    pushes();
+    for n in 0..4 {
+        let freed = server.free(&CALLER, root, 0x3_0000 + n, &mut spaces);
+        assert_eq!(freed.status, status::OK);
+        assert!(server.object(root, 0x3_0000 + n).is_none());
+        assert_eq!(pushes(), 1, "memory object {n}");
+    }
+    assert_eq!(spaces.queries.get(), 0);
+    let total = server.resource_count() as u64;
+    let freed = server.free(&CALLER, root, 0x110, &mut spaces);
+    assert_eq!(freed.status, status::OK);
+    let channel_pushes = pushes();
+    assert!(channel_pushes > 2 * total, "{channel_pushes}");
 }
 
 #[test]
