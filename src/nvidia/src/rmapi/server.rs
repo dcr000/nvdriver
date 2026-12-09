@@ -1778,7 +1778,10 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         objects: &mut O,
         mut split: Option<&mut CloseSplit<'_>>,
     ) {
-        let mut deferred_nested: Option<(u32, u32)> = None;
+        // Every nested free that lies outside the list, in list order: one list can hold
+        // several channels with an RM-allocated group each (channels invalidated together as
+        // dependants of one error notifier, context share or VA space).
+        let mut deferred_nested: DynVec<(u32, u32), A> = DynVec::new();
         let len = self.order.len();
         for position in 0..len {
             let slot = self.order[position];
@@ -1821,12 +1824,13 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
                     } else if target.is_some() {
                         // Outside the target's list (e.g. a device-parented channel's
                         // RM-allocated 0xa06c group): free after this list completes.
-                        deferred_nested = Some((object.client, nested_handle));
+                        let _ = deferred_nested.try_push((object.client, nested_handle));
                     }
                 }
             }
         }
-        if let Some((client, handle)) = deferred_nested {
+        for index in 0..deferred_nested.len() {
+            let (client, handle) = deferred_nested[index];
             self.free_object(client, handle, objects);
         }
     }
