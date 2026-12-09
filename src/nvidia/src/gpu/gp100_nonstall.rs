@@ -396,7 +396,7 @@ pub fn parked_ms(since_ns: u64, now_ns: u64) -> u32 {
 /// One note taken against [`EVERY_NOTE_CAP`]: the new count, or `None` once the cap is reached
 /// (for `fetch_update`, so the count never wraps).
 pub fn note_take(taken: u32) -> Option<u32> {
-    (taken < EVERY_NOTE_CAP).then_some(taken + 1)
+    (taken < EVERY_NOTE_CAP).then(|| taken + 1)
 }
 
 /// One event counted against a rate window of `window_ns`. Returns the new window start and
