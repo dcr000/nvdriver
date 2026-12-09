@@ -1625,11 +1625,27 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
     /// Walks an index of the client's resources ([`FreeWalk`]). When the index cannot be
     /// allocated it falls back to [`Self::build_free_order_scan`], which builds the same list
     /// without one.
+    ///
+    /// A target without children that cannot have dependants is the whole list: the scan
+    /// lists it without a pass over the slab, where the index would first copy and sort the
+    /// whole client, so such a target takes the scan.
     fn build_free_order<O: Objects>(&mut self, client: u32, target: Option<usize>, objects: &O) {
+        if self.is_lone_leaf(target, objects) {
+            self.build_free_order_scan(client, target, objects);
+            return;
+        }
         let mut walk = FreeWalk::<A>::new();
         if !self.build_free_order_indexed(&mut walk, client, target, objects) {
             self.build_free_order_scan(client, target, objects);
         }
+    }
+
+    /// Whether `target` is a resource without children that cannot have dependants.
+    fn is_lone_leaf<O: Objects>(&self, target: Option<usize>, objects: &O) -> bool {
+        let Some(resource) = target.and_then(|slot| self.resources[slot]) else {
+            return false;
+        };
+        resource.child_count == 0 && !objects.may_have_dependants(&resource.object())
     }
 
     /// [`Self::build_free_order`] over `walk`; `false` (with `self.order` unspecified) when
