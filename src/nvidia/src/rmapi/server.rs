@@ -1865,10 +1865,12 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
     }
 
     fn destroy_listed<O: Objects>(&mut self, target: Option<usize>, objects: &mut O) {
-        // Every nested free that lies outside the list, in list order: one list can hold
-        // several channels with an RM-allocated group each (channels invalidated together as
-        // dependants of one error notifier, context share or VA space).
-        let mut deferred_nested: DynVec<(u32, u32), A> = DynVec::new();
+        // Every nested free that lies outside the list is deferred, in list order: one list
+        // can hold several channels with an RM-allocated group each (channels invalidated
+        // together as dependants of one error notifier, context share or VA space). The
+        // deferred slots are kept at the front of the list itself, so recording one needs no
+        // memory: there are never more of them than entries already destroyed.
+        let mut deferred = 0;
         let len = self.order.len();
         for position in 0..len {
             let slot = self.order[position];
@@ -1897,15 +1899,40 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
                     } else if target.is_some() {
                         // Outside the target's list (e.g. a device-parented channel's
                         // RM-allocated 0xa06c group): free after this list completes.
-                        let _ = deferred_nested.try_push((object.client, nested_handle));
+                        self.order[deferred] = nested_slot;
+                        deferred += 1;
                     }
                 }
             }
         }
-        for index in 0..deferred_nested.len() {
-            let (client, handle) = deferred_nested[index];
-            self.free_object(client, handle, objects);
+        self.free_deferred(deferred, objects);
+    }
+
+    /// Frees the `count` resources that [`Self::destroy_listed`] deferred to the front of the
+    /// list, in order. Every free builds a list of its own: all but the last run with the
+    /// deferred slots moved out of `self.order`, the last on the list's own storage.
+    fn free_deferred<O: Objects>(&mut self, count: usize, objects: &mut O) {
+        let Some(last) = count.checked_sub(1) else {
+            return;
+        };
+        if last > 0 {
+            let deferred = core::mem::take(&mut self.order);
+            for &slot in &deferred.as_slice()[..last] {
+                self.free_slot(slot, objects);
+            }
+            self.order = deferred;
         }
+        let slot = self.order[last];
+        self.free_slot(slot, objects);
+    }
+
+    /// Frees the resource in `slot` and its subtree; nothing when an earlier free took it.
+    fn free_slot<O: Objects>(&mut self, slot: usize, objects: &mut O) {
+        let Some(resource) = self.resources[slot] else {
+            return;
+        };
+        self.build_free_order(resource.client, Some(slot), objects);
+        self.destroy_listed(Some(slot), objects);
     }
 
     fn free_client<O: Objects>(&mut self, client_slot: usize, objects: &mut O) {
@@ -1929,8 +1956,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         let Some(slot) = self.resource_slot(client, handle) else {
             return false;
         };
-        self.build_free_order(client, Some(slot), objects);
-        self.destroy_listed(Some(slot), objects);
+        self.free_slot(slot, objects);
         true
     }
 
