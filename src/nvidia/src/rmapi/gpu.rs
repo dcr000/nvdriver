@@ -10327,9 +10327,7 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
         let handle = object.handle;
         if self.classes.channels.channels.iter().flatten().any(|ch| {
             ch.client == client
-                && (ch.handle == handle
-                    || ch.share == handle
-                    || ch.notifier.is_some_and(|n| n.memory == handle))
+                && (ch.share == handle || ch.notifier.is_some_and(|n| n.memory == handle))
         }) {
             return true;
         }
