@@ -482,7 +482,8 @@ impl Objects for Spaces {
 
 /// A client of a few thousand objects (a thousand channels with an engine object each, a
 /// thousand memory objects that depend on one VA space): the index walk builds the scan's
-/// list and asks each object of the client at most once whether it depends on the VA space.
+/// list and asks each object of the client once whether it depends on the VA space, after
+/// the few questions that find the space's first dependant.
 /// The scan asks no more often since its dependant search prunes its queries, but it still
 /// passes over the whole resource slab for every entry it lists.
 #[test]
@@ -523,7 +524,16 @@ fn index_walk_scales_to_thousands_of_objects() {
         let index = pending(&mut server, root, target, &spaces, false);
         let index_queries = spaces.queries.replace(0);
         assert_eq!(index, scan, "target {target:#x}");
-        assert_eq!(index_queries, total, "target {target:#x}");
+        if target == root {
+            assert_eq!(index_queries, total, "target {target:#x}");
+        } else {
+            // The VA space has no children: one more question for each object up to its
+            // first dependant, which is among the first objects of the client.
+            assert!(
+                (total..total + 8).contains(&index_queries),
+                "target {target:#x}: {index_queries}"
+            );
+        }
     }
 }
 
@@ -602,6 +612,49 @@ fn leaf_free_does_not_index_the_client() {
     assert_eq!(freed.status, status::OK);
     let channel_pushes = pushes();
     assert!(channel_pushes > 2 * total, "{channel_pushes}");
+}
+
+/// Freeing a VA space without children and without dependants in a large client lists it
+/// without indexing the client: one list entry, and no more than two questions for each
+/// object of the client (the check for a dependant, then the scan's own search).
+#[test]
+fn childless_space_without_dependants_does_not_index_the_client() {
+    const CHANNELS: u32 = 1000;
+    let mut server = std::boxed::Box::new(Server::<4, 4096, Counted>::new());
+    let mut objects = AnyClass {
+        destroyed: Vec::new(),
+    };
+    let root = client(&mut server, &mut objects);
+    for (parent, handle, class) in [(root, 0x100, 0x80), (0x100, 0x110, 0x90f1)] {
+        assert_eq!(
+            child(&mut server, &mut objects, root, parent, handle, class),
+            status::OK
+        );
+    }
+    for n in 0..CHANNELS {
+        for (parent, handle, class) in [
+            (0x100, 0x1_0000 + n, 0xc36f),
+            (0x1_0000 + n, 0x2_0000 + n, 0xc3b5),
+        ] {
+            assert_eq!(
+                child(&mut server, &mut objects, root, parent, handle, class),
+                status::OK,
+                "{handle:#x}"
+            );
+        }
+    }
+    let total = server.resource_count() as u64;
+    let mut spaces = Spaces {
+        queries: core::cell::Cell::new(0),
+    };
+    PUSHES.with(|pushes| pushes.set(0));
+    let freed = server.free(&CALLER, root, 0x110, &mut spaces);
+    assert_eq!(freed.status, status::OK);
+    assert!(server.object(root, 0x110).is_none());
+    assert_eq!(PUSHES.with(|pushes| pushes.replace(0)), 1);
+    let queries = spaces.queries.get();
+    assert!(queries <= 2 * total, "{queries}");
+    assert_eq!(server.resource_count() as u64, total - 1);
 }
 
 /// Three device-parented channels depend on one error notifier, and each names its own

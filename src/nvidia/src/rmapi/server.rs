@@ -1626,8 +1626,8 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
     /// allocated it falls back to [`Self::build_free_order_scan`], which builds the same list
     /// without one.
     ///
-    /// A target without children that cannot have dependants is the whole list: the scan
-    /// lists it without a pass over the slab, where the index would first copy and sort the
+    /// A target without children and without dependants is the whole list: the scan lists
+    /// it in at most one pass over the slab, where the index would first copy and sort the
     /// whole client, so such a target takes the scan.
     fn build_free_order<O: Objects>(&mut self, client: u32, target: Option<usize>, objects: &O) {
         if self.is_lone_leaf(target, objects) {
@@ -1644,12 +1644,24 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         }
     }
 
-    /// Whether `target` is a resource without children that cannot have dependants.
+    /// Whether `target` is a resource without children and without dependants. A class
+    /// that may have dependants (every VA space) costs one pass over the slab to tell,
+    /// which stops at the first dependant.
     fn is_lone_leaf<O: Objects>(&self, target: Option<usize>, objects: &O) -> bool {
         let Some(resource) = target.and_then(|slot| self.resources[slot]) else {
             return false;
         };
-        resource.child_count == 0 && !objects.may_have_dependants(&resource.object())
+        if resource.child_count != 0 {
+            return false;
+        }
+        let object = resource.object();
+        // The same candidates as `next_dependant`.
+        !objects.may_have_dependants(&object)
+            || !self.resources.iter().flatten().any(|candidate| {
+                candidate.client == object.client
+                    && !candidate.invalidated
+                    && objects.depends_on(&candidate.object(), &object)
+            })
     }
 
     /// [`Self::build_free_order`] over `walk`; `false` (with `self.order` unspecified) when
