@@ -482,8 +482,9 @@ impl Objects for Spaces {
 
 /// A client of a few thousand objects (a thousand channels with an engine object each, a
 /// thousand memory objects that depend on one VA space): the index walk builds the scan's
-/// list and asks for the VA space's dependants in one pass over the client, where the scan
-/// passes over the whole resource slab once per dependant it finds.
+/// list and asks each object of the client at most once whether it depends on the VA space.
+/// The scan asks no more often since its dependant search prunes its queries, but it still
+/// passes over the whole resource slab for every entry it lists.
 #[test]
 fn index_walk_scales_to_thousands_of_objects() {
     const CHANNELS: u32 = 1000;
@@ -518,15 +519,11 @@ fn index_walk_scales_to_thousands_of_objects() {
     };
     for target in [root, 0x110] {
         let scan = pending(&mut server, root, target, &spaces, true);
-        let scan_queries = spaces.queries.replace(0);
+        spaces.queries.set(0);
         let index = pending(&mut server, root, target, &spaces, false);
         let index_queries = spaces.queries.replace(0);
         assert_eq!(index, scan, "target {target:#x}");
         assert_eq!(index_queries, total, "target {target:#x}");
-        assert!(
-            scan_queries > 100 * total,
-            "target {target:#x}: {scan_queries}"
-        );
     }
 }
 
