@@ -163,6 +163,11 @@ pub(crate) unsafe fn with_live_engines_locked<T>(run: impl FnOnce(&mut LiveEngin
 }
 #[cfg(not(nv_rs_edu_guest))]
 static mut RMAPI_NODE_PTR: *mut Node = ptr::null_mut();
+// EDU-guest builds exclude the live RMAPI node; the GP100 telemetry helper below
+// only reads it and returns early on null, so provide the same slot for those
+// builds (test-harness build fix, no effect on the real kernel build).
+#[cfg(nv_rs_edu_guest)]
+static mut RMAPI_NODE_PTR: *mut Node = ptr::null_mut();
 
 /// The facts of a GA10x GPU run by GSP-RM (`ga10x.rs`): the user video-memory range of its heap split and the UUID
 /// GSP-RM reports (the UVM node finds GPUs by UUID). The caller holds the RM API node's lock.
