@@ -104,6 +104,12 @@ pub const GP100_BOOT0: u32 = 0x1300_00a1;
 /// `.cfg.addr = 0x088000`): device `0x15f8`, vendor `0x10de`.
 pub const PCI_ID: u32 = 0x0008_8000;
 pub const P100_PCI_ID: u32 = 0x15f8_10de;
+/// The 12 GB PCIe board (`10de:15f7`) shares the GP100 die and the power-on state of the 16 GB board.
+pub const P100_12GB_PCI_ID: u32 = 0x15f7_10de;
+/// Fuse pattern observed on a Tesla P100-PCIE-12GB: FBP 6 and 7 off (`0x21d38`), FBPA 12..15 off
+/// (`0x21c14`). Those units are never read.
+const P100_12GB_FBP_DISABLE: u32 = 0xc0;
+const P100_12GB_FBPA_DISABLE: u32 = 0xf000;
 /// PCI config 0x50 (ROM shadow, bit 0) through the same mirror (`nvkm_pci_rom_shadow`).
 pub const ROM_SHADOW: u32 = 0x0008_8050;
 pub const POST: u32 = 0x0002_240c;
@@ -308,7 +314,8 @@ fn classify<I: Io>(io: &mut I, attempted: Option<bool>) -> Result<(Class, u32), 
     io.note(note::CPUCTL_BEFORE, seen[2]);
     io.note(note::MAILBOX0_BEFORE, seen[3]);
     for (&value, &(register, expected)) in seen.iter().zip(POWER_ON.iter()) {
-        if value != expected {
+        let board_12gb = register == PCI_ID && value == P100_12GB_PCI_ID;
+        if value != expected && !board_12gb {
             return Err(refused(why(reason::NOT_POWER_ON, register)));
         }
     }
@@ -417,8 +424,8 @@ fn sample<I: Io>(io: &mut I) -> Result<Sample, u32> {
     if out.fbpa[0] & 0x1f != GP100_FBPS
         || out.fbpa[2] & 0x1f != GP100_LTCS
         || out.fbpa[3] & 0x1f != GP100_FBPAS_PER_FBP
-        || out.fbpa[1] != 0
-        || out.fbpa[4] != 0
+        || !((out.fbpa[1] == 0 && out.fbpa[4] == 0)
+            || (out.fbpa[1] == P100_12GB_FBP_DISABLE && out.fbpa[4] == P100_12GB_FBPA_DISABLE))
     {
         out.fbpa_error = 3;
         return Ok(out);
@@ -430,13 +437,17 @@ fn sample<I: Io>(io: &mut I) -> Result<Sample, u32> {
             out.fbpa_error = 1;
             return Ok(out);
         }
-        // `capture_gp100_fbpa_snapshot`: every LTC of the FBP disabled is invalid.
-        if (!value) & ((1 << GP100_LTCS) - 1) == 0 {
+        // `capture_gp100_fbpa_snapshot`: every LTC of the FBP disabled is invalid (a fused-off
+        // FBP has none enabled by definition).
+        if (out.fbpa[1] >> fbp) & 1 == 0 && (!value) & ((1 << GP100_LTCS) - 1) == 0 {
             out.fbpa_error = 2;
             return Ok(out);
         }
     }
     for fbpa in 0..GP100_FBPAS {
+        if (out.fbpa[4] >> fbpa) & 1 != 0 {
+            continue; // fused off: not read, its amount stays 0
+        }
         let value = read(io, FBPA_AMOUNT + 0x4000 * fbpa as u32)?;
         out.fbpa[13 + fbpa] = value;
         if sentinel(value) {
