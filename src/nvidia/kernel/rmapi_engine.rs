@@ -1926,6 +1926,7 @@ impl LiveEngine {
                 }
                 Some(table.unwrap_or([None; 9]))
             }
+            EngineArchMode::Maxwell(_) => Some(legacy_fifo::non_ptop_maxwell_copy_runlists()),
             _ => None,
         }
     }
@@ -8999,6 +9000,12 @@ impl LiveEngine {
         self.vram_floor = floor;
         self.vram_cursor = cursor;
         self.free_blocks.clear_and_free();
+        // Deployment contract: on eligible probed Pascal boards (`vram_probed == true`),
+        // dedicated BAR1 USERD setup is a fail-closed prerequisite for live runtime
+        // publication (any refusal aborts activation and restores memory tuning rather
+        // than publishing a partial live engine). Only explicit `< 256 MiB`-clamped or
+        // unprobed admission (`vram_probed == false`) enters `pascal_driver_userd_degraded`
+        // without taking over BAR1.
         self.pascal_driver_userd_degraded = false;
         if vram_probed {
             if let Err(error) = self.init_pascal_userd_bar1(profile.id) {
