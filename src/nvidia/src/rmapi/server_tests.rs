@@ -561,6 +561,14 @@ impl<T> VecStorage<T> for CountedVec<T> {
         self.0.push(value);
         true
     }
+    fn pop(&mut self) -> Option<T> {
+        self.0.pop()
+    }
+    fn reserve_total(&mut self, min_cap: usize) -> bool {
+        self.0
+            .try_reserve(min_cap.saturating_sub(self.0.len()))
+            .is_ok()
+    }
 }
 impl RmAlloc for Counted {
     type Slots<T> = Vec<Option<T>>;
