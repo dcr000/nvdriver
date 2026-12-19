@@ -596,10 +596,6 @@ fn merge_sorted_extents(extents: &mut [Extent]) -> usize {
     write + 1
 }
 
-/// Maximum overlapping/duped video extents tracked individually before falling back to
-/// exact cache rebuild on removal (typical Wayland desktop holds ~3–12 swapchain aliases).
-const MAX_VIDEO_ALIASES: usize = 256;
-
 /// Number of per-`(client, space)` virtual address-space extent caches (avoids thrashing
 /// between concurrent clients such as a game and the Wayland compositor).
 const VIRT_CACHE_SLOTS: usize = 4;
@@ -611,10 +607,6 @@ fn push_video_alias<A: RmAlloc>(
     ext: Extent,
 ) {
     if *overflow {
-        return;
-    }
-    if *len >= MAX_VIDEO_ALIASES {
-        *overflow = true;
         return;
     }
     if *len == aliases.len() && !aliases.try_push(ext) {
@@ -2375,16 +2367,19 @@ pub trait OsMemory {
     fn kernel_map_video(&mut self, _gpu: u32, _offset: u64, _length: u64) -> Result<u64, NvStatus> {
         Err(status::NOT_SUPPORTED)
     }
-    /// Dynamic-BAR1-aware variant of [`Self::kernel_map_video`] returning `(va, bar1_cookie)`.
+    /// Dynamic-BAR1-aware variant of [`Self::kernel_map_video`] returning
+    /// `(va, bar1_cookie, runtime_bar1)`. `runtime_bar1` is true whenever the mapping belongs
+    /// to a dynamic/hybrid BAR1 runtime (including a static-prefix fast path with `bar1_cookie == 0`)
+    /// so runtime stop releases its `ioremap` and record before BAR1 teardown.
     fn kernel_map_video_with_cookie(
         &mut self,
         gpu: u32,
         offset: u64,
         length: u64,
         _read_only: bool,
-    ) -> Result<(u64, u64), NvStatus> {
+    ) -> Result<(u64, u64, bool), NvStatus> {
         self.kernel_map_video(gpu, offset, length)
-            .map(|addr| (addr, 0))
+            .map(|addr| (addr, 0, false))
     }
     /// Live `(avail_bytes, max_contiguous_avail_bytes)` of a dynamic BAR1 aperture for
     /// `0x2080_1301` / `0x2080_1303` (`BAR1_AVAIL_SIZE` / `BAR1_MAX_CONTIGUOUS_AVAIL_SIZE`),
@@ -2542,16 +2537,18 @@ pub trait OsMemory {
     ) -> Result<u64, NvStatus> {
         Err(status::NOT_SUPPORTED)
     }
-    /// Dynamic-BAR1-aware variant of [`Self::kernel_video_phys`] returning `(phys, bar1_cookie)`.
+    /// Dynamic-BAR1-aware variant of [`Self::kernel_video_phys`] returning
+    /// `(phys, bar1_cookie, runtime_bar1)`. `runtime_bar1` is true whenever the mapping belongs
+    /// to a dynamic/hybrid BAR1 runtime (including a static-prefix fast path with `bar1_cookie == 0`).
     fn kernel_video_phys_with_cookie(
         &mut self,
         gpu: u32,
         offset: u64,
         length: u64,
         _read_only: bool,
-    ) -> Result<(u64, u64), NvStatus> {
+    ) -> Result<(u64, u64, bool), NvStatus> {
         self.kernel_video_phys(gpu, offset, length)
-            .map(|addr| (addr, 0))
+            .map(|addr| (addr, 0, false))
     }
     /// Reads an 8-byte little-endian value from a system-memory allocation at `offset`.
     fn kernel_read_u64(&self, _pages: OsToken, _offset: u64) -> Option<u64> {
@@ -2948,6 +2945,9 @@ pub struct Mapping {
     /// Stored separately from `address` so `NV_ESC_RM_UPDATE_DEVICE_MAPPING_INFO` (`0x5e`) never
     /// corrupts BAR1 teardown.
     pub bar1_cookie: u64,
+    /// True when this video mapping belongs to a dynamic/hybrid BAR1 runtime (even if it used the
+    /// permanent static BAR1 prefix with `bar1_cookie == 0`) and must be cleaned up on runtime stop.
+    pub runtime_bar1: bool,
 }
 
 impl Mapping {
@@ -7273,18 +7273,19 @@ impl<A: RmAlloc> Table<A> {
         }
     }
 
-    /// Releases all dynamic BAR1 mappings recorded for `gpu` before runtime BAR1 hardware is
-    /// torn down (`deactivate_runtime`): unmaps any live kernel `ioremap_wc` virtual mapping,
-    /// releases each mapping's dynamic BAR1 cookie via [`release_video_mapping`], and removes the
-    /// stale dynamic BAR1 mapping records so later unmap/free neither double-`iounmap`s nor
-    /// leaves orphaned dynamic BAR1 spans blocking teardown.
+    /// Releases all runtime BAR1 mappings recorded for `gpu` before runtime BAR1 hardware is
+    /// torn down (`deactivate_runtime`): unmaps any live kernel `ioremap_wc` virtual mapping
+    /// (including static-prefix hybrid runtime mappings with `bar1_cookie == 0`), releases each
+    /// mapping's dynamic BAR1 cookie via [`release_video_mapping`], and removes the stale BAR1
+    /// mapping records so later unmap/free neither double-`iounmap`s nor leaves orphaned BAR1
+    /// spans blocking teardown.
     pub fn release_bar1_mappings_for_gpu(&mut self, os: &mut dyn OsMemory, gpu: u32) {
         if self.mappings_live == 0 {
             return;
         }
         for i in 0..self.mappings.len() {
             if let Some(mapping) = self.mappings[i] {
-                if mapping.gpu == gpu && mapping.bar1_cookie != 0 {
+                if mapping.gpu == gpu && (mapping.bar1_cookie != 0 || mapping.runtime_bar1) {
                     release_video_mapping(os, gpu, &mapping);
                     if self.mappings.clear_slot(i).is_some() {
                         self.mapping_index.remove(mapping.client, mapping.memory, i);
@@ -9164,6 +9165,119 @@ mod tests {
         check(&mut table, 0);
     }
 
+    fn video_object(gpu: u32, handle: u32, offset: u64, bytes: u64, scatter_id: u32) -> Object {
+        Object {
+            client: 1,
+            handle,
+            gpu,
+            size: bytes,
+            backing: Backing::Video {
+                offset,
+                bytes,
+                page: PAGE_2M,
+                pte_kind: 0,
+                scatter_id,
+            },
+            p2p: 0,
+            device_read_only: false,
+            duped: false,
+        }
+    }
+
+    #[test]
+    fn video_cache_survives_frees_with_many_aliases() {
+        const BUFFERS: u32 = 300;
+        let backing = |i: u32| Backing::Video {
+            offset: u64::from(i) * 0x40_0000,
+            bytes: 0x20_0000,
+            page: PAGE_2M,
+            pte_kind: 0,
+            scatter_id: 0,
+        };
+        // Each buffer is held by its object, a duplicate handle and a dma-buf export pin.
+        let fill = |table: &mut Table| {
+            for i in 0..BUFFERS {
+                let offset = u64::from(i) * 0x40_0000;
+                for handle in [1 + i, 0x1000 + i] {
+                    table
+                        .insert(video_object(7, handle, offset, 0x20_0000, 0))
+                        .unwrap();
+                }
+                assert!(table.pin_export(7, backing(i)));
+            }
+        };
+        let cached = |table: &mut Table| {
+            table.ensure_video_cache(7).unwrap();
+            table.video_cache.as_slice()[..table.video_cache_len].to_vec()
+        };
+        let rebuilt = |table: &mut Table| {
+            let _ = table.collect_video_extents(7).unwrap();
+            sort_extents_by_base(table.scratch.as_mut_slice());
+            let len = merge_sorted_extents(table.scratch.as_mut_slice());
+            table.scratch.as_slice()[..len].to_vec()
+        };
+
+        // Aliases recorded one by one on a live cache.
+        let mut table: Table = Table::new();
+        table.ensure_video_cache(7).unwrap();
+        fill(&mut table);
+        assert!(table.video_cache_valid && !table.video_aliases_overflow);
+        assert_eq!(table.video_aliases_len, 2 * BUFFERS as usize);
+        assert_eq!(cached(&mut table), rebuilt(&mut table));
+        for i in 0..BUFFERS {
+            table.remove(1, 1 + i).unwrap();
+            if i % 3 == 0 {
+                table.unpin_export(7, backing(i));
+            }
+            if i % 5 == 0 {
+                table.remove(1, 0x1000 + i).unwrap();
+            }
+            assert!(table.video_cache_valid);
+            assert_eq!(cached(&mut table), rebuilt(&mut table));
+        }
+
+        // Aliases recorded by a rebuild.
+        let mut table: Table = Table::new();
+        fill(&mut table);
+        assert_eq!(cached(&mut table), rebuilt(&mut table));
+        assert!(!table.video_aliases_overflow);
+        assert_eq!(table.video_aliases_len, 2 * BUFFERS as usize);
+        table.remove(1, 1).unwrap();
+        table.unpin_export(7, backing(0));
+        assert!(table.video_cache_valid);
+        assert_eq!(cached(&mut table), rebuilt(&mut table));
+        table.remove(1, 0x1000).unwrap();
+        assert!(table.video_cache_valid);
+        assert_eq!(table.video_cache_len, BUFFERS as usize - 1);
+        assert_eq!(cached(&mut table), rebuilt(&mut table));
+
+        // An overlap the alias list cannot describe still ends in the exact rebuild.
+        table
+            .insert(video_object(7, 0x9000, 0x50_0000, 0x20_0000, 0))
+            .unwrap();
+        assert!(table.video_cache_valid && table.video_aliases_overflow);
+        table.remove(1, 3).unwrap();
+        table.remove(1, 0x1002).unwrap();
+        assert!(table.video_cache_valid);
+        table.unpin_export(7, backing(2));
+        assert!(!table.video_cache_valid);
+        assert_eq!(cached(&mut table), rebuilt(&mut table));
+        table.remove(1, 0x9000).unwrap();
+        assert!(!table.video_cache_valid);
+        assert_eq!(cached(&mut table), rebuilt(&mut table));
+        assert!(!table.video_aliases_overflow);
+        // A freed buffer that still covers a smaller live one does too.
+        table
+            .insert(video_object(7, 0x9001, 0x5000_0000, 0x10_0000, 0))
+            .unwrap();
+        table
+            .insert(video_object(7, 0x9002, 0x5000_0000, 0x1_0000, 0))
+            .unwrap();
+        table.remove(1, 0x9001).unwrap();
+        assert!(!table.video_cache_valid);
+        assert_eq!(cached(&mut table), rebuilt(&mut table));
+    }
+
     #[test]
     fn virt_cache_matches_exact_rebuild_across_virtual_and_dma_ops() {
         let mut table: Table = Table::new();
@@ -10025,19 +10139,53 @@ mod tests {
             kernel_io: false,
             userd_cookie: 0,
             bar1_cookie,
+            runtime_bar1: bar1_cookie != 0,
         };
         table.add_mapping(mk_map(10, 50, 0x1000, 0)).unwrap();
         table.add_mapping(mk_map(10, 51, 0x2000, 0)).unwrap();
         table.add_mapping(mk_map(10, 51, 0x3000, 0)).unwrap();
         table.add_mapping(mk_map(10, 51, 0x4000, 0)).unwrap();
         table.add_mapping(mk_map(10, 52, 0x5000, 0xba11)).unwrap();
-        assert_eq!(table.mappings_live, 5);
+        // Hybrid static-prefix kernel ioremap and phys_only mappings (cookie 0, runtime_bar1=true).
+        table
+            .add_mapping(Mapping {
+                client: 10,
+                memory: 53,
+                gpu: 1,
+                address: 0x6000,
+                video: true,
+                kernel: true,
+                phys_only: false,
+                kernel_io: true,
+                userd_cookie: 0,
+                bar1_cookie: 0,
+                runtime_bar1: true,
+            })
+            .unwrap();
+        table
+            .add_mapping(Mapping {
+                client: 10,
+                memory: 54,
+                gpu: 1,
+                address: 0x7000,
+                video: true,
+                kernel: true,
+                phys_only: true,
+                kernel_io: false,
+                userd_cookie: 0,
+                bar1_cookie: 0,
+                runtime_bar1: true,
+            })
+            .unwrap();
+        assert_eq!(table.mappings_live, 7);
 
-        // release_bar1_mappings_for_gpu updates mapping_index and mappings_live cleanly.
-        let mut os = NoOs;
-        table.release_bar1_mappings_for_gpu(&mut os, 1);
+        // release_bar1_mappings_for_gpu releases dynamic AND hybrid static-prefix kernel mappings
+        // while leaving non-hybrid (`runtime_bar1: false`) mappings untouched.
+        table.release_bar1_mappings_for_gpu(&mut NoOs, 1);
         assert_eq!(table.mappings_live, 4);
         assert!(table.take_mapping(10, 52, 0x5000).is_none());
+        assert!(table.take_mapping(10, 53, 0x6000).is_none());
+        assert!(table.take_mapping(10, 54, 0x7000).is_none());
 
         // Single-mapping fast path.
         table.drop_mappings(10, 50, |m| seen.push(m.address));

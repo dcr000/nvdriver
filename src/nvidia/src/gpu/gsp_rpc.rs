@@ -206,7 +206,9 @@ pub mod func {
     pub const NUM_FUNCTIONS_620: u32 = 233;
 }
 
-/// Exact 580.178.04 & 620.70.06 `NV_VGPU_MSG_EVENT_*` IDs (`rpc_global_enums.h`).
+/// `NV_VGPU_MSG_EVENT_*` IDs (`rpc_global_enums.h`): 580.178.04 up to `RECOVERY_ACTION`, then the 6xx numbering
+/// (`TRIGGER_BUGCHECK` is 0x1023 from 615.71.09; 580.178.04 gives 0x1023 to `NVLINK_ABM_FABRIC_HEALTH_MASK_UPDATE`).
+/// Each release's numbering: `gpu::gsp_event`.
 pub mod event {
     pub const FIRST_EVENT: u32 = 0x1000;
     pub const GSP_INIT_DONE: u32 = 0x1001;
@@ -221,8 +223,9 @@ pub mod event {
     pub const FECS_ERROR: u32 = 0x1021;
     pub const RECOVERY_ACTION: u32 = 0x1022;
     pub const TRIGGER_BUGCHECK: u32 = 0x1023;
+    /// 580.178.04's count (its 0x1023 is `NVLINK_ABM_FABRIC_HEALTH_MASK_UPDATE`).
     pub const NUM_EVENTS: u32 = 0x1024;
-    // 620.70.06 additions (`rpc_global_enums.h`):
+    // 615.71.09 / 620.70.06 additions (`rpc_global_enums.h`):
     pub const BIND_BAR2: u32 = 0x1024;
     pub const FORCED_DRIVER_SHUTDOWN: u32 = 0x1025;
     pub const GSP_LOAD_EXEC_GENERIC_BOOTLOADER: u32 = 0x1026;
@@ -1558,20 +1561,27 @@ impl ContinuationAssembler {
         self.received_primary
     }
 
+    /// Whether `hdr` is the packet this reassembly waits for: `expected_func` at the start sequence, then
+    /// `CONTINUATION_RECORD` at each next one. Stock `_kgspRpcDrainOneEvent` (`_nv013982rm`) completes a
+    /// wait only on such a match of `function` and `sequence` (`0x6885af5`, `0x6885afe`).
+    pub const fn expects(&self, hdr: &RpcHeader) -> bool {
+        let function = if self.received_primary {
+            func::CONTINUATION_RECORD
+        } else {
+            self.expected_func
+        };
+        hdr.function == function && hdr.sequence == self.expected_seq
+    }
+
     /// Feeds one decoded `(RpcHeader, payload)` packet into `out`, validating function/sequence
-    /// progression (`expected_func @ start_seq`, then `CONTINUATION_RECORD @ start_seq + k`).
+    /// progression ([`Self::expects`]).
     pub fn push(&mut self, hdr: &RpcHeader, payload: &[u8], out: &mut [u8]) -> Result<bool, Error> {
-        if hdr.sequence != self.expected_seq {
-            return Err(Error::BadLength);
+        if !self.expects(hdr) {
+            return Err(Error::BadSignature);
         }
         if !self.received_primary {
-            if hdr.function != self.expected_func {
-                return Err(Error::BadSignature);
-            }
             self.received_primary = true;
             self.primary_status = hdr.rpc_result;
-        } else if hdr.function != func::CONTINUATION_RECORD {
-            return Err(Error::BadSignature);
         }
         let rem = self
             .expected_payload_len

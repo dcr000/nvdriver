@@ -66,6 +66,21 @@ static struct nv_rs_rmapi_gpu_node nv_rs_rmapi_gpu_nodes[NV_RS_RMAPI_MAX_GPUS];
 static int nv_rs_rmapi_gpu_dev_lock;
 static bool idle_pstate;
 static bool nv_rs_idle_pstate(void) { return idle_pstate; }
+static bool nvpcf_present;
+static bool nv_rs_acpi_nvpcf_present(void) { return nvpcf_present; }
+struct nv_rs_laptop_tgp_snapshot {
+    u32 gen;
+    u32 target_mw;
+    u32 failclosed_epoch;
+    u32 budget_gen;
+    u8 allow_override;
+    u8 _pad[3];
+};
+static struct nv_rs_laptop_tgp_snapshot laptop_tgp_snap;
+static void nv_rs_laptop_tgp_snapshot(struct nv_rs_laptop_tgp_snapshot *out)
+{
+    *out = laptop_tgp_snap;
+}
 
 struct seq_file { void *private; char buf[4096]; size_t len; };
 static void seq_puts(struct seq_file *m, const char *s)
@@ -121,15 +136,23 @@ int main(void)
     /* 4: GC6 only */
     nv_rs_rmapi_set_gcx_support(0x100, true, false);
     show(node);
+    /* 5: Dynamic Boost present and opt-in laptop TGP armed at default */
+    nvpcf_present = true;
+    laptop_tgp_snap.allow_override = 1;
+    laptop_tgp_snap.target_mw = 0;
+    show(node);
+    /* 6: Dynamic Boost present and opt-in laptop TGP armed with explicit target */
+    laptop_tgp_snap.target_mw = 140000;
+    show(node);
     return 0;
 }
 """
 
 
-def stock(gc6, gcoff, s0ix_platform):
+def stock(gc6, gcoff, s0ix_platform, dynamic_boost=False):
     """nv_procfs_read_power of 580.178.04, with rm_get_power_info's values for this driver: RTD3 never enabled
-    ("Not supported"), GC-OFF never entered ("Active"), s0ix_pm_enabled clear ("Disabled"), NVPCF
-    GET_SUPPORTED answered NOT_SUPPORTED ("Not Supported")."""
+    ("Not supported"), GC-OFF never entered ("Active"), s0ix_pm_enabled clear ("Disabled"), and Notebook Dynamic
+    Boost reflecting ACPI \\_SB.NPCF presence."""
     supported = lambda b: "Supported" if b else "Not Supported"
     return (
         "Runtime D3 status:          %s\n" % "Not supported"
@@ -140,16 +163,17 @@ def stock(gc6, gcoff, s0ix_platform):
         + "S0ix Power Management:\n"
         + " Platform Support:          %s\n" % supported(s0ix_platform)
         + " Status:                    %s\n\n" % "Disabled"
-        + "Notebook Dynamic Boost:     %s\n" % "Not Supported"
+        + "Notebook Dynamic Boost:     %s\n" % supported(dynamic_boost)
     )
 
 
-def extras(governor, transitions, seconds, cap):
+def extras(governor, transitions, seconds, cap, laptop_tgp="Disabled"):
     return (
         "\nIdle P-State Governor:      %s\n" % governor
         + "Idle P-State Transitions:   %d\n" % transitions
         + "Idle P-State Total Seconds: %d\n" % seconds
         + "Power Limit Override:       %s\n" % cap
+        + "Laptop TGP Override:        %s\n" % laptop_tgp
     )
 
 
@@ -190,6 +214,10 @@ class ProcfsPowerTest(unittest.TestCase):
                 stock(False, True, False) + running,
                 stock(False, False, False) + extras("active", 0, 0, "Default"),
                 stock(True, False, False) + running,
+                stock(True, False, False, dynamic_boost=True)
+                + extras("low-power", 7, 42, "35.250 W (35250 mW)", "Armed (Default)"),
+                stock(True, False, False, dynamic_boost=True)
+                + extras("low-power", 7, 42, "35.250 W (35250 mW)", "Armed (140000 mW target)"),
             ],
         )
 

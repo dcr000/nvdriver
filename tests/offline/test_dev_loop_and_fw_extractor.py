@@ -5,6 +5,7 @@ from __future__ import annotations
 import importlib.util
 import os
 from pathlib import Path
+import re
 import shutil
 import stat
 import subprocess
@@ -14,6 +15,20 @@ import unittest
 from unittest import mock
 
 REPO = Path(__file__).resolve().parents[2]
+BIND_HOST_PATHS = re.compile(r"/run/\.containerenv|/\.dockerenv|/(?:dev|sys|proc)/")
+
+
+def sandboxed_bind_script(root: Path) -> str:
+    """tools/bind_dev_nodes.sh with its fixed host paths moved under the fixture root.
+
+    The container markers move too, so --bind sees the fixture's markers rather than those of
+    the host running the tests (a container CI runner would otherwise trip the namespace guard).
+    One pass, so a fixture root whose own path holds one of these tokens is not rewritten again.
+    """
+    source = (REPO / "tools/bind_dev_nodes.sh").read_text()
+    return BIND_HOST_PATHS.sub(lambda m: f"{root}{m.group(0)}", source)
+
+
 STOCK_OBJ = Path("/usr/src/nvidia-580.178.04/nvidia/nv-kernel.o_binary")
 
 
@@ -75,11 +90,14 @@ class TestDevLoopScripts(unittest.TestCase):
             (root / "driver.ko").touch()
             (tools / "dev_health.sh").write_text(
                 'printf "health:%s\\n" "$1" >> "$TEST_ROOT/services.log"\n'
-                'if [ "$1" = pre ] && [ -e "$TEST_ROOT/inserted" ]; then\n'
-                '  module="$TEST_ROOT/sys/module/nvidia_rs"\n'
-                '  if [ "$TEST_RESTORE_STATE" = missing ]; then rm -r "$module";\n'
-                '  else printf "%s\\n" "$TEST_RESTORE_STATE" > "$module/initstate"; fi\n'
-                '  exit "$TEST_RESTORE_HEALTH_STATUS"\n'
+                'if [ "$1" = pre ]; then\n'
+                '  if [ -e "$TEST_ROOT/pre_seen" ]; then\n'
+                '    module="$TEST_ROOT/sys/module/nvidia_rs"\n'
+                '    if [ "$TEST_RESTORE_STATE" = missing ]; then rm -r "$module";\n'
+                '    elif [ -d "$module" ]; then printf "%s\\n" "$TEST_RESTORE_STATE" > "$module/initstate"; fi\n'
+                '    exit "$TEST_RESTORE_HEALTH_STATUS"\n'
+                '  fi\n'
+                '  touch "$TEST_ROOT/pre_seen"\n'
                 'fi\n'
                 '[ "$1" != post ] || exit "$TEST_HEALTH_STATUS"\n')
             source = (REPO / "tools/dev_reload.sh").read_text()
@@ -445,6 +463,20 @@ class TestDevLoopScripts(unittest.TestCase):
                             self.assertNotIn(action, output)
                         else:
                             self.assertIn(action, output)
+                    if status == 1:
+                        self.assertEqual(calls.count("health:pre"), 2, calls)
+                        self.assertEqual(calls.count("timeout:--kill-after=5s 30s"), 2, calls)
+
+    def test_display_rmmod_failure_refuses_persistence_restore_when_unhealthy_or_non_live(self):
+        for module in ("nvidia_rs_modeset", "nvidia_rs_drm"):
+            for options in ({"restore_health_status": 1}, {"restore_state": "going"},
+                            {"restore_state": "missing"}):
+                with self.subTest(module=module, options=options):
+                    proc, calls = self.exercise_reload("nvidia-modeset", persisted=True,
+                                                       display_failure=(module, 1), **options)
+                    self.assertEqual(proc.returncode, 1, proc.stderr)
+                    self.assertIn("bash tools/bind_dev_nodes.sh --bind --only", proc.stdout)
+                    self.assertNotIn("service:start nvidia-persistenced", calls)
 
     def test_reload_restores_only_saved_mounts_including_gpu_only(self):
         for aliases in ("", "nvidia12", "nvidia-uvm nvidia12 nvidia-modeset"):
@@ -478,11 +510,7 @@ class TestBindDevNodesArguments(unittest.TestCase):
                 (modules / "nvidia_uvm").symlink_to(uvm_entry)
             # Redirect fixed device paths and trap commands so regressions cannot
             # touch host devices. The stub makes an accidental --unbind observable.
-            source = (REPO / "tools/bind_dev_nodes.sh").read_text()
-            for name in ("dev", "sys", "proc"):
-                source = source.replace(f"/{name}/", f"{root}/{name}/")
-            source = source.replace("/.dockerenv", f"{root}/.dockerenv").replace(
-                "/run/.containerenv", f"{root}/run/.containerenv")
+            source = sandboxed_bind_script(root)
             script = root / "bind_dev_nodes.sh"
             script.write_text(source)
             for name in ("nvidiactl", *node_names):
@@ -596,9 +624,7 @@ class TestBindDevNodesArguments(unittest.TestCase):
                 "Character devices:\n195 nvidia-ctl\n195 nvidia-gpu\n235 nvidia-caps\n"
                 "Block devices:\n"
             )
-            source = (REPO / "tools/bind_dev_nodes.sh").read_text()
-            for name in ("dev", "sys", "proc"):
-                source = source.replace(f"/{name}/", f"{root}/{name}/")
+            source = sandboxed_bind_script(root)
             script = root / "bind_dev_nodes.sh"
             script.write_text(source)
             log = root / "commands.log"
@@ -678,9 +704,7 @@ class TestSelectedDeviceAliases(unittest.TestCase):
                                  "rw,nosuid shared:2 - devtmpfs udev rw")
                 (root / "proc/self").mkdir()
                 (root / "proc/self/mountinfo").write_text("\n".join(lines) + "\n")
-            source = (REPO / "tools/bind_dev_nodes.sh").read_text()
-            for name in ("dev", "sys", "proc"):
-                source = source.replace(f"/{name}/", f"{root}/{name}/")
+            source = sandboxed_bind_script(root)
             # Regular files stand in for devices; actual inode comparisons remain unchanged.
             source = source.replace(" -c ", " -f ")
             script = root / "bind.sh"
@@ -871,6 +895,55 @@ class TestSelectedDeviceAliases(unittest.TestCase):
 
 
 class TestExtractGv100Firmware(unittest.TestCase):
+    def test_all_rejects_conflicting_pack_and_manifest_paths_before_writing(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            for out, manifest in (("gp104-runtime.fw", "gv100.json"),
+                                  ("custom.fw", "gp100.fw"), ("custom.fw", "custom.fw")):
+                with self.subTest(out=out, manifest=manifest):
+                    pack = root / out
+                    pack.write_bytes(b"existing pack")
+                    proc = subprocess.run(
+                        [sys.executable, str(REPO / "tools/extract_gv100_firmware.py"),
+                         "--family", "all", "--out", str(pack), "--manifest", str(root / manifest),
+                         "--rm-object", str(root / "missing-object")],
+                        capture_output=True, text=True,
+                    )
+                    self.assertNotEqual(proc.returncode, 0)
+                    self.assertIn("output path conflict", proc.stderr)
+                    self.assertEqual(pack.read_bytes(), b"existing pack")
+                    self.assertEqual(list(root.iterdir()), [pack])
+                    pack.unlink()
+
+    def test_all_rejects_implied_output_alias_of_rm_source(self):
+        for alias in ("direct", "symlink", "hardlink", "directory-symlink"):
+            with self.subTest(alias=alias), tempfile.TemporaryDirectory() as td:
+                root = Path(td)
+                implied = root / "gp104-runtime.fw"
+                source = implied if alias == "direct" else root / "rm-object"
+                source.write_bytes(b"source")
+                if alias == "symlink":
+                    implied.symlink_to(source)
+                if alias == "hardlink":
+                    implied.hardlink_to(source)
+                if alias == "directory-symlink":
+                    directory = root / "inputs"
+                    directory.mkdir()
+                    implied.symlink_to(directory, target_is_directory=True)
+                    (directory / "rm").symlink_to(source)
+                    source = implied / "rm"
+                before = set(root.iterdir())
+                proc = subprocess.run(
+                    [sys.executable, str(REPO / "tools/extract_gv100_firmware.py"),
+                     "--family", "all", "--out", str(root / "gv100.fw"),
+                     "--manifest", str(root / "manifest.json"), "--rm-object", str(source)],
+                    capture_output=True, text=True,
+                )
+                self.assertNotEqual(proc.returncode, 0)
+                self.assertIn("output path conflict", proc.stderr)
+                self.assertEqual(set(root.iterdir()), before)
+                self.assertEqual(source.read_bytes(), b"source")
+
     def test_atomic_write_sets_readable_mode_and_preserves_existing_metadata(self):
         spec = importlib.util.spec_from_file_location(
             "extract_gv100_firmware", REPO / "tools/extract_gv100_firmware.py"

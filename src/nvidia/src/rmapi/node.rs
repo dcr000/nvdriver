@@ -50,11 +50,11 @@ pub const MAX_PARAMS: usize = 0x4_0000;
 /// (`0x22430`, `0x22434`, `0x21c1c`, `0x21c38..=0x21c4c`), the FBPA ECC control register
 /// (`0x9a050c`), the six GV100 NVLink DLPL `NV_PNVL_LINK_STATE` registers
 /// (`0xa10000 + 0x8000 * i`, `i = 0..6`), and the thermal sensor `NV_THERM_I2CS_SENSOR_00`
-/// (`0x20400`), and the 11 pre-GSP FB/L2/bus-width geometry registers
-/// (`FbGeometry::REGISTERS`).
+/// (`0x20400`), the 11 pre-GSP FB/L2/bus-width geometry registers
+/// (`FbGeometry::REGISTERS`), and the optional Maxwell/Pascal VGX branding fuse (BAR0 0x21510).
 /// The adapter reads them through [`ControlNode::gpu_attach_register`], which puts the
 /// chip's temperature sensor in place of `0x20400` ([`ATTACH_TEMPERATURE`]).
-pub const ATTACH_REGISTERS: [u32; 41] = [
+pub const ATTACH_REGISTERS: [u32; 42] = [
     class_db::REGISTERS[0],
     class_db::REGISTERS[1],
     kernel_ce::REGISTERS[0],
@@ -96,17 +96,20 @@ pub const ATTACH_REGISTERS: [u32; 41] = [
     super::gpu::FbGeometry::REGISTERS[8],
     super::gpu::FbGeometry::REGISTERS[9],
     super::gpu::FbGeometry::REGISTERS[10],
+    0x2_1510, // fuse id 0xff000021 (`bIsVgx`) on Maxwell/Pascal
 ];
 
 /// The temperature sensor's index in [`ATTACH_REGISTERS`]. Each chip reads one register
 /// there, the sensor stock reads for it (`thermal_power::temperature_register`).
 pub const ATTACH_TEMPERATURE: usize = 29;
+/// Optional VGX branding fuse read; ignored on non-Maxwell/Pascal GPUs.
+pub const ATTACH_VGX_FUSE: usize = 41;
 
-/// Whether a failed read of attach register `index` leaves the snapshot publishable, the
-/// word being passed on as all ones (no reading): only the temperature, which no other attach
-/// fact uses. A failed read of any other register publishes nothing.
+/// Whether a failed read of attach register `index` leaves the snapshot publishable with the
+/// word passed on as all ones. This applies to temperature and the VGX fuse; other failed reads
+/// publish nothing.
 pub const fn attach_register_optional(index: usize) -> bool {
-    index == ATTACH_TEMPERATURE
+    index == ATTACH_TEMPERATURE || index == ATTACH_VGX_FUSE
 }
 
 /// One ioctl: who issued it, the escape number and the kind of node it arrived on.
@@ -1629,6 +1632,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                         kernel_io: false,
                         userd_cookie: 0,
                         bar1_cookie: 0,
+                        runtime_bar1: false,
                     });
                     return status::OK;
                 }
@@ -1694,6 +1698,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                     kernel_io: false,
                     userd_cookie: 0,
                     bar1_cookie: 0,
+                    runtime_bar1: false,
                 });
                 status::OK
             }
@@ -1714,7 +1719,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                         None => return status::INSUFFICIENT_RESOURCES,
                     }
                 };
-                let (address, userd_cookie, bar1_cookie) = if seg_avail < length {
+                let (address, userd_cookie, bar1_cookie, runtime_bar1) = if seg_avail < length {
                     if is_kernel || userd_block.is_some() {
                         return status::NOT_SUPPORTED;
                     }
@@ -1738,7 +1743,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                                     object.backing,
                                 );
                             }
-                            (address, 0, cookie)
+                            (address, 0, cookie, cookie != 0)
                         }
                         Err(status) => return status,
                     }
@@ -1751,17 +1756,17 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                         caller.owner,
                         block,
                     ) {
-                        Ok((address, cookie)) => (address, cookie, 0),
+                        Ok((address, cookie)) => (address, cookie, 0, false),
                         Err(status) => return status,
                     }
                 } else if phys_only {
                     match os.kernel_video_phys_with_cookie(object.gpu, phys, length, read_only) {
-                        Ok((address, cookie)) => (address, 0, cookie),
+                        Ok((address, cookie, rt)) => (address, 0, cookie, rt),
                         Err(status) => return status,
                     }
                 } else if is_kernel {
                     match os.kernel_map_video_with_cookie(object.gpu, phys, length, read_only) {
-                        Ok((address, cookie)) => (address, 0, cookie),
+                        Ok((address, cookie, rt)) => (address, 0, cookie, rt),
                         Err(status) => return status,
                     }
                 } else {
@@ -1776,7 +1781,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                                     .memory
                                     .commit_cpu_map_pin(slot, owner, object.gpu, window);
                             }
-                            (address, 0, cookie)
+                            (address, 0, cookie, cookie != 0)
                         }
                         Err(status) => return status,
                     }
@@ -1800,6 +1805,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                     kernel_io: is_kernel && !phys_only && userd_cookie == 0,
                     userd_cookie,
                     bar1_cookie,
+                    runtime_bar1,
                 };
                 if let Err(error) = self.classes.memory.add_mapping(mapping) {
                     memory::release_video_mapping(os, object.gpu, &mapping);
@@ -1853,6 +1859,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                     kernel_io: false,
                     userd_cookie: 0,
                     bar1_cookie: 0,
+                    runtime_bar1: false,
                 });
                 status::OK
             }
@@ -4091,6 +4098,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 kernel_io: false,
                 userd_cookie: 0,
                 bar1_cookie: 0,
+                runtime_bar1: false,
             });
             return status::OK;
         }
@@ -4160,6 +4168,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             kernel_io: false,
             userd_cookie: 0,
             bar1_cookie: 0,
+            runtime_bar1: false,
         });
         status::OK
     }
@@ -6753,6 +6762,11 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             jtag: values[0],
             fuse: values[1],
         });
+        let vgx_fuse = values[ATTACH_VGX_FUSE];
+        facts.is_vgx = facts.maxwell_pascal_chip().is_some()
+            && !matches!(facts.pci_device_id, 0x15f0_10de | 0x15c1_10de)
+            && !crate::gpu::bar0_poll::is_pri_fault_word(vgx_fuse)
+            && vgx_fuse & 1 != 0;
         let mut words = [0u32; kernel_ce::REGISTERS.len()];
         words.copy_from_slice(&values[2..2 + kernel_ce::REGISTERS.len()]);
         let mut fs_words = [0u32; 9];
@@ -6812,6 +6826,9 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             .gpu_id_of_minor(minor)
             .and_then(|gpu_id| self.gpus.facts(gpu_id))?;
         let register = *ATTACH_REGISTERS.get(index)?;
+        if index == ATTACH_VGX_FUSE && facts.maxwell_pascal_chip().is_none() {
+            return None;
+        }
         Some(if index == ATTACH_TEMPERATURE {
             crate::gpu::thermal_power::temperature_register(
                 crate::gpu::thermal_power::DieSensor::for_pmc_boot0(facts.boot0),

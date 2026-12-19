@@ -441,7 +441,6 @@ UNEXPECTED_KERNEL_CALL(int, nv_rs_pci_bar1_wc_write_sysmem_ptes, void *, u64, co
 UNEXPECTED_KERNEL_CALL(int, nv_rs_pci_bar1_wc_write_vram_ptes, void *, u64, u64, u64, u64, u32)
 UNEXPECTED_KERNEL_CALL(int, nv_rs_pci_bar1_write32, void *, u64, u32)
 UNEXPECTED_KERNEL_CALL(int, nv_rs_pci_bar1_zero, void *, u64, u64)
-UNEXPECTED_KERNEL_CALL(u32, nv_rs_pci_gpu_id, void *)
 // GSP registers of the 615 status queue fixture (`fixture_gsp_regs(true)`): written values read back, unwritten
 // ones read as zero. Off, no register is read and the 580 GSP queue fixture only rings the command doorbell.
 #define NV_RS_TEST_GSP_REGS 8u
@@ -518,8 +517,10 @@ UNEXPECTED_KERNEL_CALL(u32, nv_rs_rmapi_os_map_video, u32, u64, u64, int, u64 *,
 UNEXPECTED_KERNEL_CALL(u32, nv_rs_rmapi_os_map_video_dyn, u32, const struct nv_rs_extent *, size_t, bool, u64, int, u64 *)
 UNEXPECTED_KERNEL_CALL(u32, nv_rs_rmapi_os_map_video_scatter, u32, u64, const struct nv_rs_extent *, size_t, int, u64 *, u64 *)
 UNEXPECTED_KERNEL_CALL(void, nv_rs_rmapi_os_revoke_bar1_cookie, u32, u64)
-UNEXPECTED_KERNEL_CALL(void, nv_rs_rmapi_dyn_bar1_ready, u32)
+UNEXPECTED_KERNEL_CALL(void, nv_rs_rmapi_dyn_bar1_ready, u32, u64)
+UNEXPECTED_KERNEL_CALL(void, nv_rs_rmapi_bar1_static_ready, u32, u64)
 UNEXPECTED_KERNEL_CALL(bool, nv_rs_rmapi_dyn_bar1_is_live, u32)
+UNEXPECTED_KERNEL_CALL(void, nv_rs_rmapi_drop_revoked_dmabuf_pins, u32)
 UNEXPECTED_KERNEL_CALL(int, nv_rs_rmapi_os_acquire_kms_pages, u64, u64, void **, u32 *, u64 *)
 UNEXPECTED_KERNEL_CALL(u32, nv_rs_rmapi_os_page_dma_batch, u32, u64, u64, u64, u64 *)
 UNEXPECTED_KERNEL_CALL(u32, nv_rs_rmapi_os_page_dma_peek_batch, u32, u64, u64, u64, u64 *)
@@ -537,3 +538,83 @@ UNEXPECTED_KERNEL_CALL(void, nv_rs_rmapi_retire_pci_dma, void *)
 UNEXPECTED_KERNEL_CALL(int, nv_rs_runtime_request_hshub_update, void *, u32, u32, u32, u32)
 bool nv_rs_runtime_gr_reset_in_flight(void *pci) { (void)pci; return false; }
 UNEXPECTED_KERNEL_CALL(void, nv_rs_uvm_free_fault_ring, void *, void *, u64)
+UNEXPECTED_KERNEL_CALL(u64, nv_rs_uvm_cpu_to_dma, u32, void *)
+UNEXPECTED_KERNEL_CALL(int, nv_rs_uvm_insert_page, void *, u64, void *)
+UNEXPECTED_KERNEL_CALL(void, nv_rs_uvm_cond_resched, void)
+UNEXPECTED_KERNEL_CALL(u64, nv_rs_uvm_eager_budget_bytes, void)
+
+static u32 test_os_pages_uc_calls;
+static u32 test_os_pages_wc_calls;
+static u32 test_os_pages_wb_calls;
+static bool test_os_pages_uc_ok = true;
+static bool test_os_pages_wc_ok = true;
+static bool test_os_pages_wb_ok = true;
+
+void nv_rs_test_os_pages_reset(bool uc_ok, bool wc_ok, bool wb_ok)
+{
+    test_os_pages_uc_calls = 0;
+    test_os_pages_wc_calls = 0;
+    test_os_pages_wb_calls = 0;
+    test_os_pages_uc_ok = uc_ok;
+    test_os_pages_wc_ok = wc_ok;
+    test_os_pages_wb_ok = wb_ok;
+}
+
+void nv_rs_test_os_pages_counts(u32 *uc, u32 *wc, u32 *wb)
+{
+    if (uc)
+        *uc = test_os_pages_uc_calls;
+    if (wc)
+        *wc = test_os_pages_wc_calls;
+    if (wb)
+        *wb = test_os_pages_wb_calls;
+}
+
+bool nv_rs_rmapi_os_pages_uc(void *pages, u64 count)
+{
+    (void)pages;
+    (void)count;
+    test_os_pages_uc_calls++;
+    return test_os_pages_uc_ok;
+}
+
+bool nv_rs_rmapi_os_pages_wc(void *pages, u64 count)
+{
+    (void)pages;
+    (void)count;
+    test_os_pages_wc_calls++;
+    return test_os_pages_wc_ok;
+}
+
+bool nv_rs_rmapi_os_pages_wb(void *pages, u64 count)
+{
+    (void)pages;
+    (void)count;
+    test_os_pages_wb_calls++;
+    return test_os_pages_wb_ok;
+}
+bool nv_rs_acpi_nvpcf_present(void) { return false; }
+
+int nv_rs_acpi_eval_nvpcf_dsm(u32 subfunc,
+                              const uint8_t *in_buf,
+                              uint16_t in_len,
+                              uint8_t *out_buf,
+                              uint16_t *inout_len)
+{
+    (void)subfunc;
+    (void)in_buf;
+    (void)in_len;
+    (void)out_buf;
+    (void)inout_len;
+    return -95;
+}
+u32 nv_rs_pci_relaxed_ordering_mode(void)
+{
+    return 0;
+}
+
+bool nv_rs_pci_relaxed_ordering_active(void *pci)
+{
+    (void)pci;
+    return false;
+}

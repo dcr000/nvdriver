@@ -1028,4 +1028,105 @@ mod tests {
             }
         }
     }
+
+    /// A firmware container is external input: every truncated prefix and every
+    /// corrupted section-table field must be rejected, never panic.
+    #[test]
+    fn every_truncated_or_corrupted_gsp_elf_is_rejected() {
+        let raw = build_fake_gsp_elf();
+        assert!(GspFirmware::parse(&raw).is_ok());
+        for n in 0..raw.len() {
+            assert!(
+                GspFirmware::parse(&raw[..n]).is_err(),
+                "prefix of {n} bytes parsed"
+            );
+        }
+
+        let shoff = u64::from_le_bytes(raw[40..48].try_into().unwrap()) as usize;
+        let shnum = u16::from_le_bytes(raw[60..62].try_into().unwrap());
+        let str_hdr = shoff
+            + usize::from(u16::from_le_bytes(raw[62..64].try_into().unwrap())) * ELF64_SHDR_BYTES;
+
+        let mut bad = raw.clone();
+        bad[40..48].copy_from_slice(&u64::MAX.to_le_bytes());
+        assert_eq!(
+            GspFirmware::parse(&bad).unwrap_err(),
+            Error::BadSectionTable
+        );
+
+        let mut bad = raw.clone();
+        bad[60..62].copy_from_slice(&0u16.to_le_bytes());
+        assert_eq!(
+            GspFirmware::parse(&bad).unwrap_err(),
+            Error::BadSectionTable
+        );
+
+        let mut bad = raw.clone();
+        bad[58..60].copy_from_slice(&(ELF64_SHDR_BYTES as u16 - 1).to_le_bytes());
+        assert_eq!(
+            GspFirmware::parse(&bad).unwrap_err(),
+            Error::BadSectionTable
+        );
+
+        let mut bad = raw.clone();
+        bad[62..64].copy_from_slice(&shnum.to_le_bytes());
+        assert_eq!(
+            GspFirmware::parse(&bad).unwrap_err(),
+            Error::BadSectionTable
+        );
+
+        // First real section payload past the end of the image.
+        let mut bad = raw.clone();
+        let first = shoff + ELF64_SHDR_BYTES;
+        bad[first + 24..first + 32].copy_from_slice(&u64::MAX.to_le_bytes());
+        assert_eq!(
+            GspFirmware::parse(&bad).unwrap_err(),
+            Error::BadSectionBounds
+        );
+
+        let mut bad = raw.clone();
+        bad[str_hdr + 32..str_hdr + 40].copy_from_slice(&0u64.to_le_bytes());
+        assert_eq!(
+            GspFirmware::parse(&bad).unwrap_err(),
+            Error::MissingShstrtab
+        );
+    }
+
+    /// Firmware is external input: deterministic mutations must never panic the
+    /// parser or the section lookups, whatever they return.
+    #[test]
+    fn mutated_gsp_elfs_never_panic() {
+        let raw = build_fake_gsp_elf();
+        let check = |bytes: &[u8]| {
+            if let Ok(fw) = GspFirmware::parse(bytes) {
+                let _ = fw.section_count();
+                for name in [
+                    ".fwimage",
+                    ".fwversion",
+                    ".fwsignature_tu10x",
+                    ".shstrtab",
+                    "",
+                    "x",
+                ] {
+                    let _ = fw.section(name);
+                }
+            }
+        };
+        for i in 0..raw.len() {
+            let mut bad = raw.clone();
+            bad[i] ^= 0xff;
+            check(&bad);
+        }
+        let mut state = 0x1234_5678_9abc_def0u64;
+        for _ in 0..10_000 {
+            // One advance per iteration: with an odd multiplier and increment 1,
+            // the index parity then alternates and both even and odd offsets are
+            // mutated. A second advance before the index would pin it to one parity.
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+            let at = (state as usize) % raw.len();
+            let mut bad = raw.clone();
+            bad[at] ^= (state as u8) | 1;
+            check(&bad);
+        }
+    }
 }

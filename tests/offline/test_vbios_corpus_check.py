@@ -35,6 +35,19 @@ HOLD = ("import fcntl, os, sys; fd = os.open(sys.argv[1], os.O_RDWR); fcntl.floc
 # whether or not a marker file was written. A process leaves a session only by setsid(), which nothing
 # here calls. A test body does not reap its child (exited() waits without reaping), so the child's pid,
 # which is the session id, cannot be given to another process before the session is killed.
+def _session_member_live(pid, state):
+    """A process counts while any of its threads runs. A zombie leader (state Z) whose
+    other threads still run keeps its thread group alive; signalling the leader's pidfd
+    kills that group."""
+    if state not in "ZX":
+        return True
+    if state == "Z":
+        # Gone, or unreadable under hidepid: it cannot be shown alive. Other errors (EMFILE...) raise.
+        with contextlib.suppress(FileNotFoundError, ProcessLookupError, PermissionError):
+            return len(os.listdir(f"/proc/{pid}/task")) > 1
+    return False
+
+
 def kill_session(sid):
     """SIGKILLs every live process of session `sid`; True when none was left."""
     found = False
@@ -45,13 +58,23 @@ def kill_session(sid):
             fd = os.pidfd_open(int(e))       # the signal goes to this process, never to a later one with its pid
         except (ProcessLookupError, PermissionError):
             continue
+        except OSError as err:
+            # EINVAL: the pid has no task left. The whole thread group died and was released
+            # after /proc was read, and the pid survives only because another process's session
+            # or process group still names it. Nothing remains to signal, as with ESRCH.
+            if err.errno == errno.EINVAL:
+                continue
+            raise
         try:
             with open(f"/proc/{e}/stat") as f:
                 st = f.read().rsplit(")", 1)[1].split()
-            if int(st[3]) == sid and st[0] not in "ZX":
+            if int(st[3]) == sid and _session_member_live(e, st[0]):
                 found = True
                 signal.pidfd_send_signal(fd, signal.SIGKILL)
-        except (FileNotFoundError, ProcessLookupError):
+        except (FileNotFoundError, ProcessLookupError, PermissionError):
+            # Gone or unreadable: skipped. A member that cannot be signalled was already counted
+            # in `found`, so the caller keeps sweeping and fails loudly if it never ends. Any
+            # other error (for example EMFILE) raises: it says nothing about the session.
             pass
         finally:
             os.close(fd)
@@ -62,9 +85,10 @@ def session_alive(sid):
     """Pids of the live (not zombie) processes of session `sid`."""
     out = []
     for e in (e for e in os.listdir("/proc") if e.isdigit()):
-        with contextlib.suppress(FileNotFoundError, ProcessLookupError), open(f"/proc/{e}/stat") as f:
+        with contextlib.suppress(FileNotFoundError, ProcessLookupError, PermissionError), \
+                open(f"/proc/{e}/stat") as f:
             st = f.read().rsplit(")", 1)[1].split()
-            if int(st[3]) == sid and st[0] not in "ZX":
+            if int(st[3]) == sid and _session_member_live(e, st[0]):
                 out.append(int(e))
     return out
 
@@ -216,8 +240,8 @@ BIT table 'P' at 0x10c, version 2
 0x04: 0x0410 => MEMORY TIMINGS MAPPING TABLE
 0x0c: 0x0420 => VOLTAGE TABLE
 0x10: 0x0430 => THERMAL TABLE
-0x24: 0x0440 => VENTURA TABLE
 0x28: 0x0450 => POWER SENSE TABLE
+0x2c: 0x0460 => POWER BUDGET TABLE
 
 DCB table at 0x0300 version 4.0 unk16 0x01
 DCB 0: type 2 [TMDS] I2C 0 heads 0 1 CONN 0 [0x30] conntag 0 LOCAL OR 0 links 0 1 HDMI
@@ -244,9 +268,68 @@ def parsed(base=0, ok=True, pmgr0=0, links_crt=0):
            "ccb": [{"idx": 0, "raw": CCB40[0], "pmgr": pmgr0, "aux": -1, "khz": 300},
                    {"idx": 1, "raw": CCB40[1], "pmgr": -1, "aux": 1, "khz": 100}]}
     perf = {"perf": 0x400, "memory_clock": 0x410, "voltage": 0x420, "thermal": 0x430,
-            "power_sensors": 0x440, "power_capping": 0x450}
+            "power_sensors": 0x450, "power_capping": 0x460}
     return {"dcb": dcb if ok else {"ok": False}, "enum": {"count": 2, "same": True},
             "bit": {"offset": base + 0x100, "tokens": [[80, 2, 0x68, 0x200]], "perf": perf}}
+
+
+class KillSessionTests(unittest.TestCase):
+    def test_einval_from_pidfd_open_counts_as_gone(self):
+        # EINVAL means the pid has no task left; the sweep must skip it, not stop.
+        einval = OSError(errno.EINVAL, "Invalid argument")
+        with mock.patch.object(os, "pidfd_open", side_effect=einval):
+            self.assertTrue(kill_session(os.getpid()))
+
+    def test_zombie_leader_with_a_live_thread_is_killed(self):
+        # The leader thread exits (pthread_exit) while a worker thread keeps running: the
+        # leader shows state Z but its thread group is alive, so the session is not empty.
+        child = ("import ctypes, threading, time\n"
+                 "threading.Thread(target=lambda: time.sleep(600)).start()\n"
+                 "print('ready', flush=True)\n"
+                 "ctypes.CDLL(None).pthread_exit(None)\n")
+        p = subprocess.Popen([sys.executable, "-c", child], start_new_session=True,
+                             stdout=subprocess.PIPE, text=True)
+        try:
+            self.assertEqual(p.stdout.readline().strip(), "ready")
+            deadline = time.monotonic() + 10
+            while True:
+                with open(f"/proc/{p.pid}/stat") as f:
+                    state = f.read().rsplit(")", 1)[1].split()[0]
+                if state == "Z" or time.monotonic() > deadline:
+                    break
+                time.sleep(0.01)
+            self.assertEqual(state, "Z")
+            self.assertGreater(len(os.listdir(f"/proc/{p.pid}/task")), 1)
+            self.assertEqual(session_alive(p.pid), [p.pid])
+            for _ in range(600):
+                if kill_session(p.pid):
+                    break
+                time.sleep(0.05)
+            self.assertEqual(session_alive(p.pid), [])
+        finally:
+            with contextlib.suppress(ProcessLookupError):
+                p.kill()
+            p.wait(timeout=60)
+            p.stdout.close()
+
+    def test_resource_errors_reading_proc_still_raise(self):
+        # EMFILE while reading /proc says nothing about the session; it must not read as empty.
+        sid = os.getpid()
+        real_open = open
+
+        def fake_open(path, *args, **kwargs):
+            if str(path).startswith("/proc/") and str(path).endswith("/stat"):
+                raise OSError(errno.EMFILE, "Too many open files")
+            return real_open(path, *args, **kwargs)
+
+        with mock.patch("builtins.open", side_effect=fake_open):
+            with self.assertRaises(OSError):
+                kill_session(sid)
+
+    def test_other_pidfd_open_errors_still_raise(self):
+        with mock.patch.object(os, "pidfd_open", side_effect=OSError(errno.EMFILE, "Too many open files")):
+            with self.assertRaises(OSError):
+                kill_session(os.getpid())
 
 
 class CorpusCheckTests(unittest.TestCase):
@@ -367,6 +450,14 @@ class CorpusCheckTests(unittest.TestCase):
         d, b, spec = vcc.envy_dcb(ENVY), vcc.envy_bit(ENVY), vcc.spec_ccb(img)
         good = parsed()
         self.assertEqual(vcc.cmp_dcb(good, d)[0], "agree")
+        skipped_conn = vcc.envy_dcb(ENVY)
+        skipped_conn["entries"] = skipped_conn["entries"][:1]
+        skipped_conn["entries"][0]["ctype"] = 0xff
+        skipped = parsed()
+        skipped["dcb"]["count"] = 1
+        skipped["dcb"]["outputs"] = skipped["dcb"]["outputs"][:1]
+        skipped["dcb"]["outputs"][0]["ctype"] = -1
+        self.assertEqual(vcc.cmp_dcb(skipped, skipped_conn)[0], "agree")
         self.assertEqual(vcc.cmp_dcb(parsed(links_crt=3), d)[0], "agree")       # CRT links not compared
         wrong = parsed()
         wrong["dcb"]["outputs"][0]["heads"] = 1
@@ -381,6 +472,21 @@ class CorpusCheckTests(unittest.TestCase):
         self.assertEqual(vcc.cmp_bit(parsed(base=0x600), b, at600)[0], "agree")
         self.assertEqual(vcc.cmp_bit(parsed(base=0x600), b, at0)[0], "semantic-discrepancy")
         self.assertEqual(vcc.cmp_perf(good, b)[0], "agree")
+        self.assertEqual(vcc.PERF_FIELDS[2]["power_sensors"], 0x28)
+        self.assertEqual(vcc.PERF_FIELDS[2]["power_capping"], 0x2c)
+        absent_pointers = parsed()
+        absent_pointers["bit"]["perf"]["power_sensors"] = 0
+        absent_pointers["bit"]["perf"]["power_capping"] = 0
+        no_power_tables = vcc.envy_bit(ENVY.replace(
+            "0x28: 0x0450 => POWER SENSE TABLE\n", ""
+        ).replace("0x2c: 0x0460 => POWER BUDGET TABLE\n", ""))
+        self.assertEqual(vcc.cmp_perf(absent_pointers, no_power_tables)[0], "agree")
+        raw_file = {"image_bases": [0x600], "image_bytes": len(img), "view": "raw-file"}
+        self.assertEqual(
+            vcc.compare("perf", good, raw_file, {"size": len(img), "prefix": 0}, ENVY, "image",
+                        d, b, spec)[0],
+            "no-reference",
+        )
         bad = parsed()
         bad["bit"]["perf"]["thermal"] = 0x420
         self.assertEqual(vcc.cmp_perf(bad, b)[0], "semantic-discrepancy")

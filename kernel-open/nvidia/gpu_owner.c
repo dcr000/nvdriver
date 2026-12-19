@@ -2,6 +2,7 @@
 /* OS allocation/workqueue adapters for Rust's final-reference cleanup protocol. */
 #include <linux/module.h>
 #include <linux/moduleparam.h>
+#include <linux/sysfs.h>
 #include <linux/slab.h>
 #include <linux/workqueue.h>
 #include <linux/atomic.h>
@@ -23,7 +24,9 @@
 #include <crypto/hash.h>
 #include "firmware_store.h"
 #include "clock_store_adapter.h"
+#include "nv_rs_wq.h"
 #include "pci_adapter.h"
+#include "nv_rs_wq.h"
 #include "gpu_owner.h"
 extern bool nv_rs_gpu_pm_is_suspended(const void *storage);
 extern bool nv_rs_gpu_pm_is_runtime_suspended(const void *storage);
@@ -625,6 +628,10 @@ static unsigned int vram_limit_mb = 0;
 module_param(vram_limit_mb, uint, 0444);
 MODULE_PARM_DESC(vram_limit_mb, "Opt-in downward VRAM ceiling in MiB (0=full detected hardware VRAM; clamps unlocked CMP/bad-upper-HBM boards safely, #174)");
 u32 nv_rs_vram_limit_mb(void) { return vram_limit_mb; }
+static unsigned int v100_internal_vram_mb = 512;
+module_param(v100_internal_vram_mb, uint, 0444);
+MODULE_PARM_DESC(v100_internal_vram_mb, "GV100/V100 top-of-VRAM region kept for the driver's own page tables, instance blocks and GR contexts, in MiB (default 512 = historical layout; clamped to 192..1024, rounded up to an even MiB, 0=default; read at GPU bring-up, requires a module reload; ignored when vram_limit_mb clamps below 1 GiB)");
+u32 nv_rs_v100_internal_vram_mb(void) { return v100_internal_vram_mb; }
 static char vram_limit_mb_map[256] = "";
 module_param_string(vram_limit_mb_map, vram_limit_mb_map, sizeof(vram_limit_mb_map), 0444);
 MODULE_PARM_DESC(vram_limit_mb_map, "Optional per-PCI-BDF downward VRAM ceiling in MiB, e.g. '0000:41:00.0=40960,42:00.0=0' (0=full detected hardware VRAM, #174)");
@@ -717,14 +724,433 @@ static bool disable_cuda_p2;
 module_param(disable_cuda_p2, bool, 0444);
 MODULE_PARM_DESC(disable_cuda_p2, "Opt-in: ignore CUDA Force-P2 memory downclock control (0x00801909) on GSP-RM GPUs to keep full P0 memory clocks during CUDA compute (default: 0)");
 bool nv_rs_disable_cuda_p2(void) { return disable_cuda_p2; }
+#define NV_RS_GSP_CLK_MAX_MIN_MHZ 210u
+#define NV_RS_GSP_CLK_MAX_MAX_MHZ 5000u
+#define NV_RS_GSP_CLK_RETRY_MAX 5
+
 static int gpc_clk_offset_mhz;
-module_param(gpc_clk_offset_mhz, int, 0444);
-MODULE_PARM_DESC(gpc_clk_offset_mhz, "Opt-in GSP-RM GPU core (GPCCLK) VF offset in MHz, clamped to VBIOS bounds (default: 0)");
-int nv_rs_gpc_clk_offset_mhz(void) { return gpc_clk_offset_mhz; }
 static int mem_clk_offset_mhz;
-module_param(mem_clk_offset_mhz, int, 0444);
-MODULE_PARM_DESC(mem_clk_offset_mhz, "Opt-in GSP-RM memory (MCLK) effective VF offset in MHz matching NVML nvmlDeviceSetMemClkVfOffset (1000 = +500 MHz real GDDR6), clamped to VBIOS bounds (default: 0)");
-int nv_rs_mem_clk_offset_mhz(void) { return mem_clk_offset_mhz; }
+static unsigned int gpc_clk_max_mhz;
+static char gpc_clk_offset_map[256] = "";
+static char mem_clk_offset_map[256] = "";
+static char gpc_clk_max_map[256] = "";
+static atomic_t gsp_clk_override_gen = ATOMIC_INIT(0);
+static atomic_t gsp_clk_any_override = ATOMIC_INIT(0);
+static atomic_t gsp_clk_exiting = ATOMIC_INIT(0);
+static atomic_t gsp_clk_retry_count = ATOMIC_INIT(0);
+
+#ifndef NV_RS_PCI_TEST_EDU
+extern void nv_rs_rmapi_node_lock(void);
+extern void nv_rs_rmapi_node_unlock(void);
+extern bool nv_rs_ga10x_sync_clock_overrides(void);
+#endif
+
+static void nv_rs_gsp_clk_override_work_fn(struct work_struct *work);
+static DECLARE_DELAYED_WORK(gsp_clk_override_work, nv_rs_gsp_clk_override_work_fn);
+
+static void nv_rs_gsp_clk_queue_retry_locked(void)
+{
+    int cur;
+    unsigned int delay_ms;
+
+    if (!nv_rs_gpu_module_init_committed() || atomic_read(&gsp_clk_exiting))
+        return;
+    if (delayed_work_pending(&gsp_clk_override_work))
+        return;
+    cur = atomic_read(&gsp_clk_retry_count);
+    if (cur < 0 || cur >= NV_RS_GSP_CLK_RETRY_MAX)
+        return;
+    atomic_set(&gsp_clk_retry_count, cur + 1);
+    delay_ms = 250u << (unsigned int)cur;
+    queue_delayed_work(NV_RS_SYSTEM_PERCPU_WQ, &gsp_clk_override_work,
+                       msecs_to_jiffies(delay_ms));
+}
+
+void nv_rs_gsp_clk_override_schedule_retry(void)
+{
+    kernel_param_lock(THIS_MODULE);
+    nv_rs_gsp_clk_queue_retry_locked();
+    kernel_param_unlock(THIS_MODULE);
+}
+
+static void nv_rs_gsp_clk_override_work_fn(struct work_struct *work)
+{
+    int gen_before;
+    bool ok = true;
+
+    (void)work;
+    if (atomic_read(&gsp_clk_exiting))
+        return;
+    gen_before = atomic_read(&gsp_clk_override_gen);
+#ifndef NV_RS_PCI_TEST_EDU
+    nv_rs_rmapi_node_lock();
+    if (!atomic_read(&gsp_clk_exiting))
+        ok = nv_rs_ga10x_sync_clock_overrides();
+    nv_rs_rmapi_node_unlock();
+#endif
+    if (ok) {
+        atomic_set(&gsp_clk_retry_count, 0);
+        return;
+    }
+    /* Serialize retry scheduling with nv_rs_gsp_clk_override_exit() and sysfs bumps. */
+    kernel_param_lock(THIS_MODULE);
+    if (atomic_read(&gsp_clk_override_gen) == gen_before)
+        nv_rs_gsp_clk_queue_retry_locked();
+    kernel_param_unlock(THIS_MODULE);
+}
+
+static void nv_rs_gsp_clk_override_bump(void)
+{
+    bool any = gpc_clk_offset_mhz != 0 ||
+               mem_clk_offset_mhz != 0 ||
+               gpc_clk_max_mhz != 0 ||
+               gpc_clk_offset_map[0] != '\0' ||
+               mem_clk_offset_map[0] != '\0' ||
+               gpc_clk_max_map[0] != '\0';
+
+    atomic_set(&gsp_clk_any_override, any ? 1 : 0);
+    smp_wmb();
+    atomic_inc(&gsp_clk_override_gen);
+    atomic_set(&gsp_clk_retry_count, 0);
+    if (nv_rs_gpu_module_init_committed() && !atomic_read(&gsp_clk_exiting))
+        mod_delayed_work(NV_RS_SYSTEM_PERCPU_WQ, &gsp_clk_override_work, 0);
+}
+
+static int gsp_clk_int_set(const char *val, const struct kernel_param *kp)
+{
+    int ret = param_set_int(val, kp);
+    if (ret == 0)
+        nv_rs_gsp_clk_override_bump();
+    return ret;
+}
+
+static const struct kernel_param_ops gsp_clk_int_ops = {
+    .set = gsp_clk_int_set,
+    .get = param_get_int,
+};
+
+static int gsp_clk_max_mhz_set(const char *val, const struct kernel_param *kp)
+{
+    unsigned int parsed = 0;
+    int ret = kstrtouint(val, 0, &parsed);
+    if (ret != 0)
+        return ret;
+    if (parsed != 0 &&
+        (parsed < NV_RS_GSP_CLK_MAX_MIN_MHZ || parsed > NV_RS_GSP_CLK_MAX_MAX_MHZ))
+        return -EINVAL;
+    WRITE_ONCE(*(unsigned int *)kp->arg, parsed);
+    nv_rs_gsp_clk_override_bump();
+    return 0;
+}
+
+static const struct kernel_param_ops gsp_clk_max_mhz_ops = {
+    .set = gsp_clk_max_mhz_set,
+    .get = param_get_uint,
+};
+
+static bool gsp_clk_is_space(char c)
+{
+    return c == ' ' || c == '\t' || c == '\r' || c == '\n';
+}
+
+static void gsp_clk_trim(const char **p, size_t *len)
+{
+    while (*len > 0 && gsp_clk_is_space((*p)[0])) {
+        (*p)++;
+        (*len)--;
+    }
+    while (*len > 0 && gsp_clk_is_space((*p)[*len - 1]))
+        (*len)--;
+}
+
+static bool gsp_clk_parse_hex_u16(const char *s, size_t len, u16 *out)
+{
+    u32 acc = 0;
+    size_t i;
+
+    if (len == 0)
+        return false;
+    for (i = 0; i < len; i++) {
+        u32 d;
+        char c = s[i];
+        if (c >= '0' && c <= '9')
+            d = (u32)(c - '0');
+        else if (c >= 'a' && c <= 'f')
+            d = (u32)(c - 'a' + 10);
+        else if (c >= 'A' && c <= 'F')
+            d = (u32)(c - 'A' + 10);
+        else
+            return false;
+        acc = (acc << 4) | d;
+        if (acc > 0xffffu)
+            return false;
+    }
+    *out = (u16)acc;
+    return true;
+}
+
+static bool gsp_clk_parse_dec_u32(const char *s, size_t len, u32 *out)
+{
+    u64 acc = 0;
+    size_t i;
+
+    if (len == 0)
+        return false;
+    for (i = 0; i < len; i++) {
+        char c = s[i];
+        if (c < '0' || c > '9')
+            return false;
+        acc = acc * 10ULL + (u64)(c - '0');
+        if (acc > 0xffffffffULL)
+            return false;
+    }
+    *out = (u32)acc;
+    return true;
+}
+
+static bool gsp_clk_parse_bdf_prefix(const char *s, size_t len)
+{
+    const char *dot = NULL;
+    const char *c1 = NULL;
+    const char *c2 = NULL;
+    size_t i;
+    size_t dev_len;
+    u16 dom = 0, bus = 0, dev = 0, func = 0;
+
+    for (i = len; i > 0; i--) {
+        if (s[i - 1] == '.') {
+            dot = s + (i - 1);
+            break;
+        }
+    }
+    if (!dot)
+        return false;
+    if (!gsp_clk_parse_hex_u16(dot + 1, (size_t)((s + len) - (dot + 1)), &func) || func > 0xffu)
+        return false;
+    dev_len = (size_t)(dot - s);
+    for (i = 0; i < dev_len; i++) {
+        if (s[i] == ':') {
+            if (!c1)
+                c1 = s + i;
+            else if (!c2)
+                c2 = s + i;
+            else
+                return false;
+        }
+    }
+    if (!c1)
+        return false;
+    if (c2) {
+        if (!gsp_clk_parse_hex_u16(s, (size_t)(c1 - s), &dom))
+            return false;
+        if (!gsp_clk_parse_hex_u16(c1 + 1, (size_t)(c2 - (c1 + 1)), &bus) || bus > 0xffu)
+            return false;
+        if (!gsp_clk_parse_hex_u16(c2 + 1, (size_t)(dot - (c2 + 1)), &dev) || dev > 0xffu)
+            return false;
+    } else {
+        if (!gsp_clk_parse_hex_u16(s, (size_t)(c1 - s), &bus) || bus > 0xffu)
+            return false;
+        if (!gsp_clk_parse_hex_u16(c1 + 1, (size_t)(dot - (c1 + 1)), &dev) || dev > 0xffu)
+            return false;
+    }
+    return true;
+}
+
+static bool gsp_clk_parse_dec_i32(const char *s, size_t len)
+{
+    bool neg = false;
+    u32 mag = 0;
+
+    if (len == 0)
+        return false;
+    if (s[0] == '-') {
+        neg = true;
+        s++;
+        len--;
+    } else if (s[0] == '+') {
+        s++;
+        len--;
+    }
+    if (!gsp_clk_parse_dec_u32(s, len, &mag))
+        return false;
+    if (neg)
+        return mag <= 0x80000000u;
+    return mag <= 0x7fffffffu;
+}
+
+static bool gsp_clk_map_valid(const char *val, bool is_signed)
+{
+    const char *p;
+    const char *end;
+    size_t total_len;
+
+    if (!val)
+        return false;
+    p = val;
+    total_len = strlen(val);
+    gsp_clk_trim(&p, &total_len);
+    if (total_len == 0)
+        return true;
+    end = p + total_len;
+    while (p < end) {
+        const char *comma = p;
+        const char *entry = p;
+        const char *eq = NULL;
+        const char *bdf;
+        const char *v;
+        size_t entry_len, bdf_len, v_len, i;
+        u32 mhz = 0;
+
+        while (comma < end && *comma != ',')
+            comma++;
+        entry_len = (size_t)(comma - entry);
+        gsp_clk_trim(&entry, &entry_len);
+        if (entry_len == 0)
+            return false;
+        for (i = 0; i < entry_len; i++) {
+            if (entry[i] == '=') {
+                eq = entry + i;
+                break;
+            }
+        }
+        if (!eq)
+            return false;
+        bdf = entry;
+        bdf_len = (size_t)(eq - entry);
+        v = eq + 1;
+        v_len = (size_t)((entry + entry_len) - (eq + 1));
+        gsp_clk_trim(&bdf, &bdf_len);
+        gsp_clk_trim(&v, &v_len);
+        if (!gsp_clk_parse_bdf_prefix(bdf, bdf_len))
+            return false;
+        if (is_signed) {
+            if (!gsp_clk_parse_dec_i32(v, v_len))
+                return false;
+        } else {
+            if (!gsp_clk_parse_dec_u32(v, v_len, &mhz))
+                return false;
+            if (mhz != 0 &&
+                (mhz < NV_RS_GSP_CLK_MAX_MIN_MHZ || mhz > NV_RS_GSP_CLK_MAX_MAX_MHZ))
+                return false;
+        }
+        if (comma == end)
+            break;
+        p = comma + 1;
+        if (p == end)
+            return false;
+    }
+    return true;
+}
+
+static int gsp_clk_map_set(const char *val, const struct kernel_param *kp)
+{
+    int ret = param_set_copystring(val, kp);
+    if (ret == 0)
+        nv_rs_gsp_clk_override_bump();
+    return ret;
+}
+
+static int gsp_clk_offset_map_set(const char *val, const struct kernel_param *kp)
+{
+    if (!gsp_clk_map_valid(val, true))
+        return -EINVAL;
+    return gsp_clk_map_set(val, kp);
+}
+
+static int gsp_clk_max_map_set(const char *val, const struct kernel_param *kp)
+{
+    if (!gsp_clk_map_valid(val, false))
+        return -EINVAL;
+    return gsp_clk_map_set(val, kp);
+}
+
+static const struct kernel_param_ops gsp_clk_offset_map_ops = {
+    .set = gsp_clk_offset_map_set,
+    .get = param_get_string,
+};
+
+static const struct kernel_param_ops gsp_clk_max_map_ops = {
+    .set = gsp_clk_max_map_set,
+    .get = param_get_string,
+};
+
+static struct kparam_string gpc_clk_offset_map_kps = {
+    .maxlen = sizeof(gpc_clk_offset_map),
+    .string = gpc_clk_offset_map,
+};
+static struct kparam_string mem_clk_offset_map_kps = {
+    .maxlen = sizeof(mem_clk_offset_map),
+    .string = mem_clk_offset_map,
+};
+static struct kparam_string gpc_clk_max_map_kps = {
+    .maxlen = sizeof(gpc_clk_max_map),
+    .string = gpc_clk_max_map,
+};
+
+module_param_cb(gpc_clk_offset_mhz, &gsp_clk_int_ops, &gpc_clk_offset_mhz, 0644);
+MODULE_PARM_DESC(gpc_clk_offset_mhz, "Opt-in GSP-RM GPU core (GPCCLK) VF offset in MHz, clamped to VBIOS bounds (runtime-writable via sysfs; default: 0)");
+module_param_cb(mem_clk_offset_mhz, &gsp_clk_int_ops, &mem_clk_offset_mhz, 0644);
+MODULE_PARM_DESC(mem_clk_offset_mhz, "Opt-in GSP-RM memory (MCLK) effective VF offset in MHz matching NVML nvmlDeviceSetMemClkVfOffset (1000 = +500 MHz real GDDR6), clamped to VBIOS bounds (runtime-writable via sysfs; default: 0)");
+module_param_cb(gpc_clk_max_mhz, &gsp_clk_max_mhz_ops, &gpc_clk_max_mhz, 0644);
+MODULE_PARM_DESC(gpc_clk_max_mhz, "Opt-in GSP-RM GPU core (GPCCLK) frequency ceiling in MHz via 0x2080_e0af (0=unlocked default; 210..5000 MHz, runtime-writable via sysfs)");
+module_param_cb(gpc_clk_offset_map, &gsp_clk_offset_map_ops, &gpc_clk_offset_map_kps, 0644);
+MODULE_PARM_DESC(gpc_clk_offset_map, "Optional per-PCI-BDF GSP-RM GPCCLK VF offset overrides in MHz, e.g. '0000:01:00.0=+180,02:00.0=-100' (runtime-writable via sysfs)");
+module_param_cb(mem_clk_offset_map, &gsp_clk_offset_map_ops, &mem_clk_offset_map_kps, 0644);
+MODULE_PARM_DESC(mem_clk_offset_map, "Optional per-PCI-BDF GSP-RM effective MCLK VF offset overrides in MHz, e.g. '0000:01:00.0=500,02:00.0=0' (runtime-writable via sysfs)");
+module_param_cb(gpc_clk_max_map, &gsp_clk_max_map_ops, &gpc_clk_max_map_kps, 0644);
+MODULE_PARM_DESC(gpc_clk_max_map, "Optional per-PCI-BDF GSP-RM GPCCLK frequency ceiling overrides in MHz, e.g. '0000:01:00.0=2550,02:00.0=0' (runtime-writable via sysfs)");
+
+static size_t nv_rs_copy_param_string_locked(const char *src, size_t src_cap, u8 *out, size_t cap)
+{
+    size_t n, i;
+    if (!out || !cap)
+        return 0;
+    n = strnlen(src, src_cap);
+    if (n > cap)
+        n = cap;
+    for (i = 0; i < n; i++) {
+        WRITE_ONCE(out[i], (u8)src[i]);
+        barrier();
+    }
+    return n;
+}
+
+int nv_rs_gpc_clk_offset_mhz(void) { return READ_ONCE(gpc_clk_offset_mhz); }
+int nv_rs_mem_clk_offset_mhz(void) { return READ_ONCE(mem_clk_offset_mhz); }
+u32 nv_rs_gpc_clk_max_mhz(void) { return READ_ONCE(gpc_clk_max_mhz); }
+bool nv_rs_gsp_clk_any_override_configured(void)
+{
+    return atomic_read(&gsp_clk_any_override) != 0;
+}
+void nv_rs_gsp_clk_override_snapshot(struct nv_rs_gsp_clk_snapshot *out)
+{
+    if (!out)
+        return;
+    kernel_param_lock(THIS_MODULE);
+    out->gen = (u32)atomic_read(&gsp_clk_override_gen);
+    out->gpc_offset_mhz = (s32)READ_ONCE(gpc_clk_offset_mhz);
+    out->mem_offset_mhz = (s32)READ_ONCE(mem_clk_offset_mhz);
+    out->gpc_max_mhz = (u32)READ_ONCE(gpc_clk_max_mhz);
+    out->gpc_map_len = (u16)nv_rs_copy_param_string_locked(
+        gpc_clk_offset_map, sizeof(gpc_clk_offset_map), out->gpc_map, sizeof(out->gpc_map));
+    out->mem_map_len = (u16)nv_rs_copy_param_string_locked(
+        mem_clk_offset_map, sizeof(mem_clk_offset_map), out->mem_map, sizeof(out->mem_map));
+    out->max_map_len = (u16)nv_rs_copy_param_string_locked(
+        gpc_clk_max_map, sizeof(gpc_clk_max_map), out->max_map, sizeof(out->max_map));
+    out->_pad = 0;
+    kernel_param_unlock(THIS_MODULE);
+}
+void nv_rs_gsp_clk_override_exit(void)
+{
+    /* Serialize with sysfs param setters and retry re-arming (which hold kernel_param_lock
+     * while checking gsp_clk_exiting and queuing work), then release the lock before
+     * cancel_delayed_work_sync so an in-flight worker calling nv_rs_gsp_clk_override_snapshot
+     * cannot deadlock. */
+    kernel_param_lock(THIS_MODULE);
+    atomic_set(&gsp_clk_exiting, 1);
+    kernel_param_unlock(THIS_MODULE);
+    cancel_delayed_work_sync(&gsp_clk_override_work);
+}
 static bool dyn_bar1_p2p = true;
 module_param(dyn_bar1_p2p, bool, 0444);
 MODULE_PARM_DESC(dyn_bar1_p2p, "Enable Dynamic BAR1 P2P (RMDynBar1P2PEnable=1 + RMDisableFeatureDisablement=1) in GSP-RM registry (default: 1)");
@@ -737,6 +1163,202 @@ static bool unpriv_profiling = true;
 module_param(unpriv_profiling, bool, 0444);
 MODULE_PARM_DESC(unpriv_profiling, "Allow non-root userspace CUPTI/ncu/nsys hardware performance counters (RMRestrictProfilingToAdminUsers=0; default: 1)");
 bool nv_rs_unpriv_profiling(void) { return unpriv_profiling; }
+#define NV_RS_LAPTOP_TGP_MAX_MW 1000000u
+#define NV_RS_LAPTOP_TGP_RETRY_MAX 5
+#define NV_RS_LAPTOP_TGP_RESTORE_RETRY_MAX_MS 5000u
+#define NV_RS_LAPTOP_TGP_SYNC_OK 0u
+#define NV_RS_LAPTOP_TGP_SYNC_RETRY_APPLY 1u
+#define NV_RS_LAPTOP_TGP_SYNC_RETRY_APPLY_FRESH 2u
+#define NV_RS_LAPTOP_TGP_SYNC_RETRY_RESTORE 3u
+
+static bool allow_laptop_tgp_override;
+module_param(allow_laptop_tgp_override, bool, 0444);
+MODULE_PARM_DESC(allow_laptop_tgp_override, "Opt-in safety gate enabling AC-only VBIOS-clamped laptop TGP override via laptop_tgp_target_mw (default: 0)");
+
+static unsigned int laptop_tgp_target_mw;
+static atomic_t laptop_tgp_override_gen = ATOMIC_INIT(0);
+static atomic_t laptop_tgp_request_seq = ATOMIC_INIT(0);
+static atomic_t laptop_tgp_failclosed_epoch = ATOMIC_INIT(0);
+static atomic_t laptop_tgp_budget_gen = ATOMIC_INIT(0);
+static atomic_t laptop_tgp_psr_err_active = ATOMIC_INIT(0);
+static atomic_t laptop_tgp_exiting = ATOMIC_INIT(0);
+static atomic_t laptop_tgp_retry_count = ATOMIC_INIT(0);
+
+#ifndef NV_RS_PCI_TEST_EDU
+extern void nv_rs_rmapi_node_lock(void);
+extern void nv_rs_rmapi_node_unlock(void);
+extern u32 nv_rs_ga10x_sync_laptop_tgp_overrides(void);
+#endif
+
+static void nv_rs_laptop_tgp_work_fn(struct work_struct *work);
+static DECLARE_DELAYED_WORK(laptop_tgp_override_work, nv_rs_laptop_tgp_work_fn);
+
+static void nv_rs_laptop_tgp_queue_retry_locked(bool reset_delay)
+{
+    int cur;
+    unsigned int delay_ms;
+
+    if (!nv_rs_gpu_module_init_committed() || atomic_read(&laptop_tgp_exiting))
+        return;
+    if (reset_delay)
+        atomic_set(&laptop_tgp_retry_count, 0);
+    if (delayed_work_pending(&laptop_tgp_override_work))
+        return;
+    cur = atomic_read(&laptop_tgp_retry_count);
+    if (cur < 0)
+        cur = 0;
+    if (cur < NV_RS_LAPTOP_TGP_RETRY_MAX) {
+        atomic_set(&laptop_tgp_retry_count, cur + 1);
+        delay_ms = 250u << (unsigned int)cur;
+    } else {
+        /* Per-GPU apply caps bound apply attempts; remaining retries are capped at 5 s. */
+        delay_ms = NV_RS_LAPTOP_TGP_RESTORE_RETRY_MAX_MS;
+    }
+    queue_delayed_work(NV_RS_SYSTEM_PERCPU_WQ, &laptop_tgp_override_work,
+                       msecs_to_jiffies(delay_ms));
+}
+
+void nv_rs_laptop_tgp_schedule_retry(bool reset_delay)
+{
+    kernel_param_lock(THIS_MODULE);
+    nv_rs_laptop_tgp_queue_retry_locked(reset_delay);
+    kernel_param_unlock(THIS_MODULE);
+}
+
+void nv_rs_laptop_tgp_on_power_transition(bool reset_budget, bool queue_immediate,
+                                          bool force_rollback)
+{
+    if (!allow_laptop_tgp_override)
+        return;
+    kernel_param_lock(THIS_MODULE);
+    if (force_rollback) {
+        bool first_err = atomic_xchg(&laptop_tgp_psr_err_active, 1) == 0;
+        /* Always advance failclosed_epoch on every failed _PSR read so an override reapplied
+         * during a brief healthy window between retries is still rolled back; only reset the
+         * apply retry budget on the first error of an episode or a fresh notification. */
+        atomic_inc(&laptop_tgp_failclosed_epoch);
+        if (first_err)
+            reset_budget = true;
+    } else {
+        atomic_set(&laptop_tgp_psr_err_active, 0);
+    }
+    if (reset_budget) {
+        atomic_inc(&laptop_tgp_budget_gen);
+        atomic_set(&laptop_tgp_retry_count, 0);
+    }
+    if (queue_immediate && nv_rs_gpu_module_init_committed() && !atomic_read(&laptop_tgp_exiting)) {
+        if (reset_budget) {
+            /* Only invalidate an in-flight worker when a replacement run is guaranteed to be queued. */
+            atomic_inc(&laptop_tgp_request_seq);
+            mod_delayed_work(NV_RS_SYSTEM_PERCPU_WQ, &laptop_tgp_override_work, 0);
+        } else {
+            if (force_rollback)
+                atomic_inc(&laptop_tgp_request_seq);
+            nv_rs_laptop_tgp_queue_retry_locked(false);
+        }
+    }
+    kernel_param_unlock(THIS_MODULE);
+}
+
+static void nv_rs_laptop_tgp_work_fn(struct work_struct *work)
+{
+    int req_before;
+    u32 res = NV_RS_LAPTOP_TGP_SYNC_OK;
+
+    (void)work;
+    if (atomic_read(&laptop_tgp_exiting))
+        return;
+    kernel_param_lock(THIS_MODULE);
+    req_before = atomic_read(&laptop_tgp_request_seq);
+    kernel_param_unlock(THIS_MODULE);
+#ifndef NV_RS_PCI_TEST_EDU
+    nv_rs_rmapi_node_lock();
+    if (!atomic_read(&laptop_tgp_exiting))
+        res = nv_rs_ga10x_sync_laptop_tgp_overrides();
+    nv_rs_rmapi_node_unlock();
+#endif
+    /* Serialize retry scheduling with nv_rs_laptop_tgp_exit(), transitions, and sysfs writes. */
+    kernel_param_lock(THIS_MODULE);
+    if (atomic_read(&laptop_tgp_request_seq) == req_before) {
+        if (res == NV_RS_LAPTOP_TGP_SYNC_OK) {
+            atomic_set(&laptop_tgp_retry_count, 0);
+        } else {
+            nv_rs_laptop_tgp_queue_retry_locked(res == NV_RS_LAPTOP_TGP_SYNC_RETRY_APPLY_FRESH);
+        }
+    }
+    kernel_param_unlock(THIS_MODULE);
+}
+
+static int laptop_tgp_target_mw_set(const char *val, const struct kernel_param *kp)
+{
+    unsigned int parsed = 0;
+    int ret = kstrtouint(val, 0, &parsed);
+
+    if (ret != 0)
+        return ret;
+    if (parsed > NV_RS_LAPTOP_TGP_MAX_MW)
+        return -EINVAL;
+    if (parsed != 0 && nv_rs_gpu_module_init_committed() && !allow_laptop_tgp_override)
+        return -EPERM;
+    WRITE_ONCE(*(unsigned int *)kp->arg, parsed);
+    smp_wmb();
+    atomic_inc(&laptop_tgp_override_gen);
+    atomic_inc(&laptop_tgp_budget_gen);
+    atomic_inc(&laptop_tgp_request_seq);
+    atomic_set(&laptop_tgp_psr_err_active, 0);
+    atomic_set(&laptop_tgp_retry_count, 0);
+    if (nv_rs_gpu_module_init_committed() && !atomic_read(&laptop_tgp_exiting))
+        mod_delayed_work(NV_RS_SYSTEM_PERCPU_WQ, &laptop_tgp_override_work, 0);
+    return 0;
+}
+
+static int laptop_tgp_target_mw_get(char *buffer, const struct kernel_param *kp)
+{
+    unsigned int eff = allow_laptop_tgp_override ? READ_ONCE(*(unsigned int *)kp->arg) : 0u;
+    return sysfs_emit(buffer, "%u\n", eff);
+}
+
+static const struct kernel_param_ops laptop_tgp_target_mw_ops = {
+    .set = laptop_tgp_target_mw_set,
+    .get = laptop_tgp_target_mw_get,
+};
+module_param_cb(laptop_tgp_target_mw, &laptop_tgp_target_mw_ops, &laptop_tgp_target_mw, 0644);
+MODULE_PARM_DESC(laptop_tgp_target_mw, "Opt-in laptop GPU TGP target in mW when allow_laptop_tgp_override=1 (AC-only, clamped to VBIOS [limitMin, limitMax], 0=restore OEM default; runtime-writable via sysfs)");
+
+u32 nv_rs_laptop_tgp_override_gen(void)
+{
+    return (u32)atomic_read(&laptop_tgp_override_gen);
+}
+
+void nv_rs_laptop_tgp_snapshot(struct nv_rs_laptop_tgp_snapshot *out)
+{
+    if (!out)
+        return;
+    kernel_param_lock(THIS_MODULE);
+    out->gen = (u32)atomic_read(&laptop_tgp_override_gen);
+    out->target_mw = allow_laptop_tgp_override ? READ_ONCE(laptop_tgp_target_mw) : 0u;
+    out->failclosed_epoch = (u32)atomic_read(&laptop_tgp_failclosed_epoch);
+    out->budget_gen = (u32)atomic_read(&laptop_tgp_budget_gen);
+    out->allow_override = allow_laptop_tgp_override ? 1u : 0u;
+    out->_pad[0] = 0;
+    out->_pad[1] = 0;
+    out->_pad[2] = 0;
+    kernel_param_unlock(THIS_MODULE);
+}
+
+void nv_rs_laptop_tgp_exit(void)
+{
+    /* Serialize with sysfs param setters and retry re-arming under kernel_param_lock, then
+     * release before cancel_delayed_work_sync so an in-flight worker calling
+     * nv_rs_laptop_tgp_snapshot cannot deadlock. */
+    kernel_param_lock(THIS_MODULE);
+    atomic_set(&laptop_tgp_exiting, 1);
+    kernel_param_unlock(THIS_MODULE);
+    /* Every active or unconfirmed laptop TGP restore baseline holds a `THIS_MODULE` pin via
+     * `nv_rs_gpu_module_get`, so `module_exit` cannot enter while any restore obligation remains
+     * unresolved. */
+    cancel_delayed_work_sync(&laptop_tgp_override_work);
+}
 void nv_rs_nvlink_boot_log(u32 gpu_id, bool booted, u32 status, u32 dlcmd_mask, u32 safe_mask,
                            u32 cmd0_pll, u32 cmd0_phy)
 {

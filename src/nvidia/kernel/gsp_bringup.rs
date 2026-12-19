@@ -1265,7 +1265,9 @@ impl GspRpcEngine {
         expected_rx_len: usize,
         abi: GspAbiVersion,
     ) -> Result<(NvStatus, usize), (NvStatus, bool)> {
-        let initial_seq = self.indices.next_seq;
+        // The RPC header's sequence advances even when an R580 send fails; only the element counter
+        // tells whether a packet reached the command queue.
+        let initial_tx_seq = self.indices.tx_seq;
         let send_res = match abi {
             GspAbiVersion::R620 => gsp_transport::send_rpc_fragmented_620(
                 host,
@@ -1292,7 +1294,7 @@ impl GspRpcEngine {
         };
         let (start_seq, _packets) = match send_res {
             Ok(v) => v,
-            Err(st) => return Err((st, self.indices.next_seq != initial_seq)),
+            Err(st) => return Err((st, self.indices.tx_seq != initial_tx_seq)),
         };
         let cap = expected_rx_len.min(rx_out.len());
         let mut asm = ContinuationAssembler::new(function, start_seq, cap);
@@ -3166,6 +3168,11 @@ pub extern "C" fn nv_rs_gpu_pm_mark_suspend_teardown_skipped(gpu_id: u32) {
     #[cfg(not(nv_rs_edu_guest))]
     {
         crate::ga10x::mark_suspend_teardown_skipped(gpu_id);
+        // Release dynamic BAR1 VMAs/ioremap mappings and memory-table records AFTER
+        // quarantining the slot (zero MMIO on a lost/AER GPU; covers AER and timeout paths
+        // where `revoke_runtime_userd` or `ga10x::open` teardown did not run).
+        // SAFETY: `_node_guard` holds `nv_rs_rmapi_node_lock` for this call.
+        unsafe { crate::rmapi_node::release_bar1_mappings_locked(gpu_id) };
         // Lost-GPU suspend skips `nv_rs_gpu_pm_suspend_cleanup`; forget this load's
         // heap-zero record here under the node lock so a later boot zeros VRAM again.
         unsafe { crate::rmapi_node::ga10x_forget_heap_zeroed(gpu_id) };
@@ -3211,6 +3218,10 @@ pub extern "C" fn nv_rs_gpu_pm_suspend_cleanup(gpu_id: u32, removing: bool) -> i
     let _node_guard = NodeLockGuard::acquire();
     #[cfg(not(nv_rs_edu_guest))]
     let ga10x_err = {
+        // Release user/kernel dynamic BAR1 mappings while GSP-RM is still live (covers
+        // non-parked `level < 9` opens and bounded runtime-stop timeouts) before `end()`.
+        // SAFETY: `_node_guard` holds `nv_rs_rmapi_node_lock` for this call.
+        unsafe { crate::rmapi_node::release_bar1_mappings_locked(gpu_id) };
         let r = crate::ga10x::end(gpu_id, removing);
         // A hibernated card may come back from another OS, a D3cold one with VRAM lost.
         unsafe { crate::rmapi_node::ga10x_forget_heap_zeroed(gpu_id) };
@@ -5383,6 +5394,9 @@ mod tests {
         let _ = (GfxPreemptMode::Wfi, ComputePreemptMode::Wfi);
 
         // 4. Pre-publication ring-full (0x1a) -> UnchangedFailed / Rejected (not PartialUnknown).
+        // R620 refuses a full ring at once with 0x1a. R580 waits up to 1 s per element and then
+        // returns 0x03 (stock's NV_ERR_BUSY_RETRY), so these expectations hold only for R620.
+        assert_eq!(gsp_abi(), GspAbiVersion::R620);
         host.set_reg(NV_PGSP_CMDQ_TAIL_0, eng.indices.tx_head);
         // Make ring appear full by setting cmdq_tail ahead of tx_head by 1 page.
         let full_tail = (eng.indices.tx_head + 1) % eng.indices.ring_pages;

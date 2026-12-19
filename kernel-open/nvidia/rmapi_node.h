@@ -49,6 +49,8 @@ void nv_rs_rmapi_node_exit(void);
 void nv_rs_rmapi_stop_backing_reclaim(void);
 /* Query after RM node initialization, before publishing UVM compatibility names. */
 bool nv_rs_rmapi_owns_standard_nodes(void);
+/* Initial devtmpfs mode derived from NVreg_DeviceFile{Mode,UID,GID} (#1955). */
+u16 nv_rs_device_file_initial_mode(void);
 /* A PCI function this driver has bound becomes visible to NV_ESC_CARD_INFO and the
  * probed-GPU controls and gets its device node. `boot0` is PMC_BOOT_0 as the probe read
  * it. Returns the minor number assigned to it or a negative errno. */
@@ -76,6 +78,9 @@ bool nv_rs_rmapi_defer_pci_dma_unmap(struct nv_rs_pci *pci);
 bool nv_rs_rmapi_gp104_ce_config(u32 gpu_id, u32 *value);
 void nv_rs_rmapi_revoke_runtime_userd(u32 gpu_id, bool pm_lost);
 void nv_rs_rmapi_runtime_userd_ready(u32 gpu_id, bool verified_pm_resume);
+bool nv_rs_rmapi_dyn_bar1_is_live(u32 gpu_id);
+bool nv_rs_rmapi_pdev_bar1_static_limit(struct pci_dev *pdev, u64 *limit_out);
+void nv_rs_rmapi_drop_revoked_dmabuf_pins(u32 gpu_id);
 struct device *nv_rs_rmapi_gpu_device_get(u32 gpu_id);
 void nv_rs_rmapi_file_post(u64 owner);
 bool nv_rs_rmapi_file_post_data(u64 owner, u32 h_object, u32 notify_index, u32 info32, u16 info16);

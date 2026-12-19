@@ -3,6 +3,7 @@
 mod acr_bringup;
 mod adapter_start;
 mod bar1_bringup;
+mod bar1_dynamic_hw;
 mod bar2_io;
 #[allow(dead_code)]
 mod bar2_tables;
@@ -475,5 +476,37 @@ pub extern "C" fn nv_rs_ga10x_set_aux_power_state(
     {
         let _ = (gpu_id, aux_state, out_aux_state, out_has_aux);
         -19
+    }
+}
+
+/// Synchronizes live sysfs GSP-RM clock offsets and GPC clock ceiling onto all active GA10x+ GPUs.
+/// Returns `true` when every active GPU settled cleanly, or `false` if a bounded retry is needed.
+/// Caller must hold `nv_rs_rmapi_node_lock`.
+#[unsafe(no_mangle)]
+pub extern "C" fn nv_rs_ga10x_sync_clock_overrides() -> bool {
+    #[cfg(not(nv_rs_edu_guest))]
+    {
+        ga10x::sync_clock_overrides()
+    }
+    #[cfg(nv_rs_edu_guest)]
+    {
+        true
+    }
+}
+
+/// Synchronizes live sysfs opt-in laptop TGP target onto all active mobile GA10x+ GPUs.
+/// Returns `0` when settled, `1` when bounded apply retries remain, `2` for a fresh apply retry
+/// that resets apply backoff after a clean restore, or `3` when an unconfirmed rollback/restore
+/// still requires retrying until confirmed.
+/// Caller must hold `nv_rs_rmapi_node_lock`.
+#[unsafe(no_mangle)]
+pub extern "C" fn nv_rs_ga10x_sync_laptop_tgp_overrides() -> u32 {
+    #[cfg(not(nv_rs_edu_guest))]
+    {
+        ga10x::sync_laptop_tgp_overrides()
+    }
+    #[cfg(nv_rs_edu_guest)]
+    {
+        0
     }
 }

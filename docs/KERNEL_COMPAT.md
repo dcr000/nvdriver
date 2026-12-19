@@ -1,6 +1,6 @@
 # Kernel-version compat guards
 
-Conditional compile guards and version-independent stock-parity patterns in the `kernel-open` C shims for Linux 5.15 through 7.3+.
+Conditional compile guards and version-independent stock-parity patterns in the `kernel-open` C shims for Linux 5.15 through 7.4+.
 
 ## Stock-parity version-independent patterns
 
@@ -28,6 +28,7 @@ Where stock NVIDIA `580.178.04` avoids `#if LINUX_VERSION_CODE` guards altogethe
 | `drm_mode_config_funcs.fb_create` & `drm_helper_mode_fill_fb_struct` `info` parameter | **6.17** | `nvidia-drm/nvidia_rs_drm.c` (via `NV_RS_HAVE_DRM_FB_CREATE_FORMAT_INFO`) |
 | `drm_gem_object_funcs.vmap` `struct iosys_map` / `<linux/iosys-map.h>` | **5.18** | `nvidia-drm/nvidia_rs_drm.c` (via `NV_RS_HAVE_DRM_IOSYS_MAP` / `NV_RS_HAVE_LINUX_IOSYS_MAP_H`) |
 | `struct drm_atomic_state` → `struct drm_atomic_commit` in the plane / CRTC atomic helper callbacks | definition in `drm_atomic.h` (seen in **7.3**) | `nvidia-drm/nvidia_rs_drm.c` ×5 (via `NV_RS_HAVE_DRM_ATOMIC_COMMIT` from `kernel-open/compat_probes.mk`) |
+| `drm_plane_funcs.reset` / `drm_crtc_funcs.reset` + `drm_atomic_helper_{plane,crtc}_reset` → `.atomic_create_state` + `drm_atomic_helper_{plane,crtc}_create_state` | declaration in `drm_atomic_state_helper.h` (hook added in **7.3**, `.reset` removed in **7.4**) | `nvidia-drm/nvidia_rs_drm.c` ×2 (via `NV_RS_HAVE_DRM_ATOMIC_CREATE_STATE` from `kernel-open/compat_probes.mk`) |
 | `drm_connector_helper_funcs.mode_valid` `const struct drm_display_mode *` | **6.15** (`drm_modeset_helper_vtables.h`) | `nvidia-drm/nvidia_rs_drm.c` (`nv_rs_conn_mode_valid`, via `NV_RS_HAVE_DRM_CONN_MODE_VALID_CONST`) |
 | `struct drm_connector::eld_mutex` | declaration in `drm/drm_connector.h` (**6.6**) | `nvidia-drm/nvidia_rs_drm.c` (via `NV_RS_HAVE_DRM_CONN_ELD_MUTEX` from `kernel-open/compat_probes.mk`) |
 | `struct drm_display_info::has_audio` | declaration in `drm/drm_connector.h` (**6.5**) | `nvidia-drm/nvidia_rs_drm.c` (via `NV_RS_HAVE_DRM_DISPLAY_INFO_HAS_AUDIO` from `kernel-open/compat_probes.mk`, fallback `drm_detect_monitor_audio`) |
@@ -40,6 +41,7 @@ Where stock NVIDIA `580.178.04` avoids `#if LINUX_VERSION_CODE` guards altogethe
 | `DRM_PLANE_HELPER_NO_SCALING` → `DRM_PLANE_NO_SCALING` | `#ifndef DRM_PLANE_NO_SCALING` (**6.1**) | `nvidia-drm/nvidia_rs_drm.c` |
 | `platform_driver.remove` (`int` → `void`) | **6.11** | `nvidia/platform_driver.c` |
 | `CONFIG_FW_LOADER_COMPRESS` (XZ only) → `CONFIG_FW_LOADER_COMPRESS_XZ` / `_ZSTD` | **5.19** | `ga10x_adapter.c` (`nv_rs_firmware_installed`: which compressed firmware suffixes `ga10x_gsp_rm=auto` accepts) |
+| `init_task.fs` → `userspace_init_fs` (the fs `request_firmware()` opens firmware with; `init_task.fs` stays on the kernel's rootfs). From **7.3** `kernel_read_file_from_path_initns()` opens the path with `filp_open()` under `scoped_with_init_fs()`, so a relative `firmware_class.path` resolves from userspace init's working directory; before, `file_open_root()` on `init_task.fs`'s root resolved every path from that root | declaration in `linux/fs_struct.h` with its export in `Module.symvers`; with the `scoped_with_init_fs()` macro as well, the lookup runs under it with `kern_path()`; without the export, `init_task.fs`'s root, which PID 1 shares | `ga10x_adapter.c` (`nv_rs_firmware_installed`, via `NV_RS_HAVE_USERSPACE_INIT_FS` from `kernel-open/compat_probes.mk`); `tools/live_control_test.py` resolves the same candidates inside `/proc/1/root` with `openat2(RESOLVE_IN_ROOT)` (absolute symlinks stay in init's root) and answers "unknown" when it cannot reproduce that lookup |
 | `struct file::f_count` → `f_ref` / `file_ref_get()` | **6.13** (or `NV_RS_HAVE_FILE_REF` from `kernel-open/compat_probes.mk` for distro backports) | `nvidia/rmapi_plat_io.h` |
 | `dma_buf_move_notify` / `importer_ops->move_notify` → `dma_buf_invalidate_mappings` / `importer_ops->invalidate_mappings` | declaration in `dma-buf.h` (7.1+) | `dmabuf_p2p.c` (via `NV_RS_HAVE_DMABUF_INVALIDATE_MAPPINGS` from `kernel-open/compat_probes.mk`) |
 | `file->f_count` → `get_file_active()` | declaration in `fs.h` (6.8+, required on 6.12+ `file_ref_t f_ref`) | `dmabuf_p2p.c` (via `NV_RS_HAVE_GET_FILE_ACTIVE` from `kernel-open/compat_probes.mk`) |
@@ -48,6 +50,7 @@ Where stock NVIDIA `580.178.04` avoids `#if LINUX_VERSION_CODE` guards altogethe
 | `ftrace_regs_set_instruction_pointer` / `ftrace_regs_has_args` | declarations in `linux/ftrace.h` / `asm/ftrace.h` (**6.2** upstream for both, with `ftrace_regs_set_instruction_pointer` on x86-64); `NV_RS_HAVE_FTRACE_REGS_SET_IP` and `NV_RS_HAVE_FTRACE_REGS_HAS_ARGS` header probes together with kernel configuration (`CONFIG_PCI_IOV`, `CONFIG_DYNAMIC_FTRACE_WITH_REGS`, `CONFIG_HAVE_DYNAMIC_FTRACE_WITH_ARGS`, `CONFIG_X86_64`) determine support on upstream and backported kernels | `nvidia/sriov_reveal.c` (via `kernel-open/compat_probes.mk`) |
 | `system_wq` / `system_unbound_wq` → `system_percpu_wq` / `system_dfl_wq` | declarations in `linux/workqueue.h` (**6.19+ / 7.x**, where direct uses of the old symbols warn at runtime) | `nvidia/nv_rs_wq.h` (`NV_RS_SYSTEM_PERCPU_WQ` / `NV_RS_SYSTEM_DFL_WQ` via `NV_RS_HAVE_SYSTEM_PERCPU_WQ` / `NV_RS_HAVE_SYSTEM_DFL_WQ` from `kernel-open/compat_probes.mk`), used by `rmapi_node.c`, `uvm_node.c`, `acpi_power_adapter.c` |
 | `mm->mmap` / `vma->vm_next` → `VMA_ITERATOR` / `for_each_vma` | **6.1** (`maple_tree` VMA iterator) | `nvidia/rmapi_node.c` (`nv_rs_rmapi_detect_caller_lib_version`) |
+| `set_pages_array_wc` + `pat_enabled` (`<asm/set_memory.h>`, `<asm/memtype.h>`) | x86 declarations + `Module.symvers` exports (5.6+ `<asm/memtype.h>`) | `nvidia/rmapi_node.c`, `tests/vm/edu_adapter_test.c` (via `NV_RS_HAVE_PAT_WC_POOL` from `kernel-open/compat_probes.mk`) |
 
 - Host-fixture builds (`NV_RS_*_HOST_FIXTURE`) do not pull `<linux/version.h>`. `tests/irq-mock/irq_mock.h` and `tests/rom-fw-mock/rom_fw_mock.h` define `LINUX_VERSION_CODE 0` and `KERNEL_VERSION(a,b,c)` so the guards preprocess cleanly on the host-fixture side.
 
