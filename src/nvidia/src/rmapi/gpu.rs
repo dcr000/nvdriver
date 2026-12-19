@@ -12420,8 +12420,7 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
         if !self.classes.channels.channels.is_empty()
             && self.classes.channels.channels.iter().flatten().any(|ch| {
                 ch.client == client
-                    && (ch.share == handle
-                        || ch.notifier.is_some_and(|n| n.memory == handle))
+                    && (ch.share == handle || ch.notifier.is_some_and(|n| n.memory == handle))
             })
         {
             return true;
