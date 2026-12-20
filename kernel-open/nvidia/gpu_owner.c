@@ -232,6 +232,10 @@ static unsigned int gp100_pmu_plan_top;
 module_param(gp100_pmu_plan_top, uint, 0400);
 MODULE_PARM_DESC(gp100_pmu_plan_top, "With gp100_pmu_perf only, how high the plan goes: 0 = stage 1 (2531000 kHz), then stage 2, NVIDIA's top point (graphics clock 2657000 kHz) in one more move, each target NVIDIA's highest voltage for it plus two 6.25 mV steps but at most the card's outer limit (card 0a 800 mV, card 09 843.75 mV); a stage 2 that does not arrive goes back to stage 1 and holds it; the guard window comes from stage 2; 1 = stage 1 only (the plan as first built); other values are refused and nothing is sent (default: 0)");
 unsigned int nv_rs_gp100_pmu_plan_top(void) { return gp100_pmu_plan_top; }
+static unsigned int gp100_pmu_ladder = 1;
+module_param(gp100_pmu_ladder, uint, 0400);
+MODULE_PARM_DESC(gp100_pmu_ladder, "Tesla P100 (GP100) only, the recorded per-card tables (ladders, built-in plan, outer limits, first and second point voltages, evaluated rail-limit ranges): 0 = use them at the PCI addresses they were recorded at (opt-in); 1 = never use them (default) (a PCI address is not a card identity: another P100-PCIE-16GB at a recorded address is another card with its own voltages and rail limits); with none of gp100_pmu_rtos, gp100_pmu_step, gp100_pmu_perf, gp100_pmu_hub given, a card keeps its boot clocks and logs why (0x100 + 8), and explicit point steps 10..15 refuse before any voltage or clock request; other values are refused as given and withhold the tables too");
+unsigned int nv_rs_gp100_pmu_ladder(void) { return gp100_pmu_ladder; }
 static unsigned int gp100_pmu_sample = 1;
 module_param(gp100_pmu_sample, uint, 0400);
 MODULE_PARM_DESC(gp100_pmu_sample, "While gp100_pmu_step=15 holds a rung (the plan or the ladder), about every 2 s and only when the RM API lock is free, read the graphics clock counter and both rails' sensed voltage from the PMU (read-only requests, nothing set); count, lowest, highest and last are noted at the end of the hold, and the first sample more than 0.2 % under the held clock is noted; a failed sample is counted, not retried, and never ends the hold. 0 = off (default: 1)");

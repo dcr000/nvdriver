@@ -170,6 +170,52 @@ fn auto_without_valid_file_is_no_plan() {
     assert_eq!(choice.settings(), Settings::OFF);
 }
 
+/// `gp100_pmu_ladder=1` withholds every recorded per-card table, also at an address that
+/// matches a recorded card (a PCI address is not a card identity: bus 02 on another board is
+/// another physical card). 0 keeps the recorded tables; any other value is refused.
+#[test]
+fn ladder_parameter_withholds_recorded_tables() {
+    let bytes = image();
+    const CARD_02: Option<(u16, u8, u8, u8)> = Some((0, 0x02, 0, 0));
+    // Recorded tables allowed: bus 02 gets a plan at its recorded address (existing behaviour).
+    assert_eq!(check_card(CARD_02, P100_16GB, 0), Ok(()));
+    assert_eq!(
+        choose(ALL_AUTO, || check(CARD_02, 0, Ok(bytes.as_slice()))),
+        Choice::Plan
+    );
+    // Withheld: no plan at any recorded address, and no file is requested.
+    for (card, packed) in [(CARD_02, 0x0200), (CARD_0A, 0x0a00), (CARD_09, 0x0900)] {
+        assert_eq!(
+            check_card_with_ladder(card, P100_16GB, 0, 1),
+            Err(Refusal::new(Why::LadderOff, packed))
+        );
+        let requested = Cell::new(false);
+        let choice = choose(ALL_AUTO, || {
+            check_card_with_ladder(card, P100_16GB, 0, 1)?;
+            requested.set(true);
+            check_image(Ok(bytes.as_slice()))
+        });
+        assert_eq!(choice, Choice::Boot(Refusal::new(Why::LadderOff, packed)));
+        assert_eq!(choice.settings(), Settings::OFF);
+        assert_eq!(choice.note(), 0x100 + Why::LadderOff as u32);
+        assert!(!requested.get());
+    }
+    // An unknown value is refused as such; an unknown address still reads as no plan.
+    assert_eq!(
+        check_card_with_ladder(CARD_0A, P100_16GB, 0, 2),
+        Err(Refusal::new(Why::LadderValue, 2))
+    );
+    assert_eq!(
+        check_card_with_ladder(Some((0, 0x03, 0, 0)), P100_16GB, 0, 0),
+        Err(Refusal::new(Why::Card, 0x0300))
+    );
+    // Another board is still refused as a board, before the ladder value.
+    assert_eq!(
+        check_card_with_ladder(CARD_0A, (0x10de, 0x15f7), 0, 1),
+        Err(Refusal::new(Why::Board, 0x10de_15f7))
+    );
+}
+
 /// The card is checked before the file: no file is requested for a card without a plan.
 #[test]
 fn card_checked_first() {

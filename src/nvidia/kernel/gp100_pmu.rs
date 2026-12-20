@@ -99,6 +99,7 @@ unsafe extern "C" {
     fn nv_rs_gp100_pmu_margin() -> u32;
     fn nv_rs_gp100_pmu_perf() -> u32;
     fn nv_rs_gp100_pmu_plan_top() -> u32;
+    fn nv_rs_gp100_pmu_ladder() -> u32;
     fn nv_rs_gp100_pmu_sample() -> u32;
     fn nv_rs_gp100_pmu_ctrl() -> u32;
     fn nv_rs_gp100_pmu_hub() -> u32;
@@ -996,6 +997,18 @@ mod replay_slots {
     }
 }
 
+/// `gp100_pmu_ladder` as given: 0 recorded per-card tables, 1 withheld, other values refused.
+fn ladder_parameter() -> u32 {
+    unsafe { nv_rs_gp100_pmu_ladder() }
+}
+
+/// Whether the recorded per-card tables (ladder, plan, outer limit, first and second point
+/// voltages) may be used. Only 0 allows them; 1 withholds them and any other value is refused
+/// everywhere they would be consulted.
+fn ladder_recorded() -> bool {
+    ladder_parameter() == 0
+}
+
 /// The four parameters as loaded (`plan_default::AUTO` where not given).
 fn given_settings() -> Settings {
     unsafe {
@@ -1033,7 +1046,7 @@ pub(crate) unsafe fn choose_plan(pci: *mut c_void) -> (Choice, u8) {
         let known = unsafe { nv_rs_pci_bdf(pci, &mut domain, &mut bus, &mut dev, &mut func) };
         let address = known.then_some((domain, bus, dev, func));
         let plan_top = unsafe { nv_rs_gp100_pmu_plan_top() };
-        plan_default::check_card(address, pci_ids(pci), plan_top)?;
+        plan_default::check_card_with_ladder(address, pci_ids(pci), plan_top, ladder_parameter())?;
         let mut name = [0u8; gp100_replay::IMAGE_NAME_BYTES];
         let used = gp100_replay::image_name(bus, &mut name);
         let file = unsafe { FirmwareBytes::request_nowarn(pci, &name[..used]) };
@@ -1351,15 +1364,22 @@ impl RtosStorage {
         // the first voltage request (`Rtos::ladder_refused`).
         let (vendor, device) = pci_ids(pci);
         let board = ladder::ladder_board(vendor, device);
+        let recorded = ladder_recorded();
         let plan = match (perf, PlanTop::from_parameter(plan_top_parameter)) {
-            (Some(Perf::UntilTeardown | Perf::TimeLimit), Some(top)) if known && board => {
+            (Some(Perf::UntilTeardown | Perf::TimeLimit), Some(top))
+                if known && board && recorded =>
+            {
                 ladder::plan(domain, bus, dev, func, top)
             }
             _ => None,
         };
         let ctrl_parameter = unsafe { nv_rs_gp100_pmu_ctrl() };
         let ctrl = Ctrl::from_parameter(ctrl_parameter);
-        let card_outer = known.then(|| ladder::outer_limit_uv(domain, bus, dev, func)).flatten();
+        let card_outer = if recorded {
+            known.then(|| ladder::outer_limit_uv(domain, bus, dev, func)).flatten()
+        } else {
+            None
+        };
         // Controllers-on mode: the guard's outer limit is NVIDIA's maximum under load (850 mV);
         // the plan keeps the card's own (`Plan::outer_uv`), so its targets are unchanged.
         let outer = match (ctrl, plan) {
@@ -2756,7 +2776,12 @@ impl Rtos {
             (u16::MAX, 0, 0, 0)
         };
         let (vendor, device) = pci_ids(pci);
-        let Err(refusal) = ladder::ladder_fits(vendor, device, address, evaluated) else {
+        let result = if ladder_recorded() {
+            ladder::ladder_fits(vendor, device, address, evaluated)
+        } else {
+            Err(ladder::NotThisCard::Disabled)
+        };
+        let Err(refusal) = result else {
             return false;
         };
         let (code, event, a, b, c) = match refusal {
@@ -2775,6 +2800,7 @@ impl Rtos {
             } => (5, 7, u32::from(rail) << 24 | uv & 0xff_ffff, low_uv, high_uv),
             // The message's "code 0x600" with the difference found (µV).
             ladder::NotThisCard::Difference { uv, .. } => (6, 8, 6 << 8, uv, 0),
+            ladder::NotThisCard::Disabled => (7, 8, 7, 0, 0),
         };
         note(pci, note::REPLAY_REFUSED, 5);
         note(pci, note::REPLAY_REFUSED, code);
@@ -3224,7 +3250,7 @@ impl Rtos {
         let (mut domain, mut bus, mut dev, mut func) = (0u16, 0u8, 0u8, 0u8);
         let known = unsafe { nv_rs_pci_bdf(self.pci, &mut domain, &mut bus, &mut dev, &mut func) };
         let (vendor, device) = pci_ids(self.pci);
-        if !known || !ladder::ladder_board(vendor, device) {
+        if !known || !ladder::ladder_board(vendor, device) || !ladder_recorded() {
             return None;
         }
         ladder::ladder(domain, bus, dev, func)

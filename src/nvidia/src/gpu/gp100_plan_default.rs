@@ -18,7 +18,7 @@
 //! the file.
 
 use super::{
-    gp100_ladder::{self, PlanTop},
+    gp100_ladder::{self, PlanTop, Source},
     gp100_replay::Image,
 };
 
@@ -101,6 +101,11 @@ pub enum Why {
     /// Not the board the ladders were made on (`gp100_ladder::ladder_board`; detail: vendor
     /// << 16 | device, 0 when the ids could not be read).
     Board = 7,
+    /// The recorded per-card tables are withheld (`gp100_pmu_ladder=1`; detail: packed
+    /// address, as `Card`).
+    LadderOff = 8,
+    /// `gp100_pmu_ladder` is a value this code refuses (detail: the value as given).
+    LadderValue = 9,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -160,12 +165,25 @@ pub fn choose(given: Settings, check: impl FnOnce() -> Result<(), Refusal>) -> C
 
 /// The card part of the checks: the condition under which `RtosStorage::allocate` finds a plan
 /// for `gp100_pmu_perf=1` (an address read, the board the ladders were made on, `ids` as
-/// (vendor, device), `gp100_pmu_plan_top` accepted, a plan at the address). The card's own rail
-/// limits are checked later, before the first voltage request (`gp100_ladder::ladder_fits`).
+/// (vendor, device), `gp100_pmu_plan_top` accepted, a plan at the address; `gp100_pmu_ladder`
+/// 0, so the recorded per-card tables are allowed). The card's own rail limits are checked
+/// later, before the first voltage request (`gp100_ladder::ladder_fits`).
 pub fn check_card(
     address: Option<(u16, u8, u8, u8)>,
     ids: (u16, u16),
     plan_top: u32,
+) -> Result<(), Refusal> {
+    check_card_with_ladder(address, ids, plan_top, 0)
+}
+
+/// `check_card` with `gp100_pmu_ladder` as given (0: recorded tables, 1: withheld, other:
+/// refused). An address that matches a recorded card is still not an identity; `1` withholds
+/// the recorded tables for every card.
+pub fn check_card_with_ladder(
+    address: Option<(u16, u8, u8, u8)>,
+    ids: (u16, u16),
+    plan_top: u32,
+    ladder_parameter: u32,
 ) -> Result<(), Refusal> {
     let (domain, bus, device, function) = address.ok_or(Refusal::new(Why::Address, 0))?;
     let (vendor, device_id) = ids;
@@ -177,6 +195,11 @@ pub fn check_card(
         | u32::from(bus) << 8
         | u32::from(device & 0x1f) << 3
         | u32::from(function & 7);
+    match Source::from_parameter(ladder_parameter) {
+        Some(Source::Recorded) => {}
+        Some(Source::Off) => return Err(Refusal::new(Why::LadderOff, packed)),
+        None => return Err(Refusal::new(Why::LadderValue, ladder_parameter)),
+    }
     let top = PlanTop::from_parameter(plan_top).ok_or(Refusal::new(Why::PlanTop, plan_top))?;
     gp100_ladder::plan(domain, bus, device, function, top)
         .map(|_| ())
