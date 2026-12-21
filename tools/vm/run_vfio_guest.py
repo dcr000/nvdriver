@@ -224,7 +224,10 @@ def stage_stock_modules(override: Optional[Path], kver: str, dst_dir: Path,
             for name, fname in found.items():
                 if fname is not None:
                     ko = stage_kmod(Path(fname), dst_dir, name, dir_fd=dfd, trusted_owner=bool(override))
-                    mods[ko.name] = file_sha256(str(ko))
+                    digest = file_sha256(str(ko))
+                    if digest is None:
+                        raise ValueError(f"{ko}: cannot hash staged stock module")
+                    mods[ko.name] = digest
         finally:
             os.close(dfd)
         return {"source": "override" if override else "default", "dir": str(d), "modules": mods,
@@ -573,11 +576,15 @@ def check_no_active_gpu_clients(
 def bound_driver(bdf: str, sys_root: Path = Path("/sys")) -> str | None:
     """Name of the driver currently bound to `bdf`, or None when the device is unbound.
 
+    Uses `os.lstat` + `os.readlink` rather than `Path.exists()` so I/O errors (e.g. EIO)
+    propagate instead of silently reading as unbound on Python 3.14+.
     `sys_root` is injectable so the lookup can be tested against a synthetic sysfs tree."""
     link = sys_root / "bus/pci/devices" / bdf / "driver"
-    if not link.exists():
+    try:
+        os.lstat(link)
+    except FileNotFoundError:
         return None
-    return link.resolve().name
+    return Path(os.readlink(link)).name
 
 
 def _read_sysfs_hex(path: Path) -> str:
@@ -755,8 +762,8 @@ def ensure_all_vfio_bound(
 
     The plans are rebuilt here, under the caller's locks; if they differ from `expect_plans` (the
     ones the lock set was derived from) nothing is touched. `flag` is read before every device: a
-    signal finishes the device being switched, then raises Interrupted, so no further GPU is unbound
-    or bound. `record` receives {bdf, before, after} per device (appended before the switch, `after`
+    signal before PCI writes stops the switch at the next check, including after module loading.
+    Once PCI writes start, the current device is finished before the next device's signal check. `record` receives {bdf, before, after} per device (appended before the switch, `after`
     filled when it ends), which the report publishes. Nothing is ever rebound to the old driver."""
     plans = validate_vfio_targets(bdfs, force_unbind=force_unbind, sys_root=sys_root, audio_bdfs=audio_bdfs)
     separate_audio = {aud for bdf, aud in (audio_bdfs or {}).items()
@@ -767,6 +774,8 @@ def ensure_all_vfio_bound(
             bound_driver(d, sys_root=sys_root) != "vfio-pci" for plan in plans for d in plan):
         if taint_file is not None:  # validation ran since the caller's check: no module load after an oops
             check_oops_taint(taint_file, "loading vfio-pci", record)
+        if flag is not None:
+            flag.check()
         sh("modprobe vfio-pci")  # a failure here must leave every card on its host driver, so it comes before the first unbind
     for bindable in plans:
         for dev in bindable:
@@ -788,6 +797,8 @@ def ensure_all_vfio_bound(
                     sh("modprobe vfio-pci")
                     if taint_file is not None:
                         check_oops_taint(taint_file, f"unbinding {dev}", record)
+                    if flag is not None:
+                        flag.check()
                     if not bind_entry.exists():
                         raise RuntimeError(f"vfio-pci has no bind entry ({bind_entry}) after modprobe; {dev} was not unbound")
                 if drv is not None:
@@ -803,12 +814,27 @@ def ensure_all_vfio_bound(
                     check_oops_taint(taint_file, f"binding {dev}", record)
                 try:
                     sh(f"echo {dev} > /sys/bus/pci/drivers/vfio-pci/bind")
-                except subprocess.CalledProcessError:
+                except subprocess.CalledProcessError as exc:
                     # Writing driver_override can make the driver core bind the device on its own, in
                     # which case the explicit bind returns EBUSY even though the device is where we
                     # want it. Only re-raise if it really did not end up on vfio-pci.
                     if bound_driver(dev, sys_root=sys_root) != "vfio-pci":
-                        raise
+                        # Do not write to sysfs if the failed bind itself oopsed the kernel.
+                        if taint_file is not None:
+                            check_oops_taint(taint_file, f"clearing driver_override of {dev}", record)
+                        # Best-effort clear of the dangling driver_override so a later probe does not
+                        # unexpectedly bind vfio-pci; never swallow HostStepStuck so stuck PIDs stay reported.
+                        clear_cmd = f'echo "" > /sys/bus/pci/devices/{dev}/driver_override'
+                        try:
+                            sh(clear_cmd)
+                        except HostStepStuck:
+                            raise
+                        except Exception:
+                            pass
+                        raise RuntimeError(
+                            f"failed to bind {dev} to vfio-pci (attempted to clear driver_override; "
+                            f"if still set, run: {clear_cmd}): {exc}"
+                        ) from exc
             finally:
                 # re-read after every step, also after a failure at any of them; a failed lookup must not replace
                 # the exception in flight (HostStepStuck carries the live PIDs), the driver is then recorded as unknown
@@ -942,6 +968,14 @@ def lock_pci(bdf: str, sys_root: Path = Path("/sys")) -> int:
     path = sys_root / "bus/pci/devices" / bdf
     try:
         fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+        # A closed standard stream may have been reused by open(). Child
+        # stdio redirection must never replace the descriptor holding our lock.
+        if fd < 3:
+            try:
+                preserved = fcntl.fcntl(fd, fcntl.F_DUPFD_CLOEXEC, 3)
+            finally:
+                os.close(fd)
+            fd = preserved
     except OSError as exc:
         raise ValueError(f"cannot open {path} to lock it: {exc.strerror}") from exc
     try:
@@ -1227,7 +1261,7 @@ def git_cmd(repo: Path, *a: str, extra: Sequence[str] = ()) -> str:
     return shlex.join(["env", *unset, "git", "--no-optional-locks", "-c", f"safe.directory={repo}", *extra, "-C", str(repo), *a])
 
 def tree_identity(repo: Optional[Path] = None) -> Any:
-    """What the guest sees of the checkout (it is exported read-only): HEAD; a SHA-256 over `git diff --binary
+    """What the guest sees of the checkout (it is exported read-only): HEAD; a SHA-256 over `git diff-index -p --binary
     HEAD`; one over the content and exec bit of every tracked file as it is on disk (so skip-worktree or
     filemode settings cannot hide an edit); one over the sorted untracked, non-ignored files. Git never takes
     optional locks (no index rewrite as root). Any failure, or an unreadable untracked file, gives "unknown",
@@ -1240,7 +1274,9 @@ def tree_identity(repo: Optional[Path] = None) -> Any:
         return [os.fsdecode(n) for n in git(*a).split(b"\0") if n]
     try:
         head = git("rev-parse", "HEAD").decode().strip()
-        diff = hashlib.sha256(git("diff", "--binary", "--no-ext-diff", "HEAD")).hexdigest()
+        # diff-index, not diff: `git diff` refreshes and rewrites the index when it holds a racily-clean timestamp,
+        # even with --no-optional-locks; the plumbing never writes it and prints the same patch.
+        diff = hashlib.sha256(git("diff-index", "-p", "--binary", "--no-ext-diff", "HEAD")).hexdigest()
         tracked = names("ls-files", "-z")
         untracked = names("ls-files", "-z", "--others", "--exclude-standard")
         bad = next((n for n in untracked if not (repo / n).is_symlink() and file_sha256(str(repo / n)) is None), None)
@@ -2373,6 +2409,7 @@ def run_qemu_streaming(
                 flag.check()
             proc = subprocess.Popen(
                 list(cmd),
+                stdin=subprocess.DEVNULL,  # unattended guest; do not forward host input
                 stdout=subprocess.PIPE,
                 stderr=subprocess.STDOUT,
                 pass_fds=tuple(pass_fds),  # e.g. the PCI lock fds: held as long as QEMU lives
@@ -2691,7 +2728,7 @@ def run_self_check() -> int:
     return 0
 
 
-# The pending "prepare" report (set by _main right after its first publish, cleared right before the
+# The pending "prepare" report (registered by _main before its first publish, cleared right before the
 # hardware phase): any exit in between is published as its final state, so a stale "started" never remains.
 _PREPARE: Dict[str, Any] = {}
 
@@ -2850,6 +2887,17 @@ def _main(flag: SignalFlag, sys_root: Path = Path("/sys"), taint_file: Path = Pa
     why = validate_inputs(args, sys_root)
     if why:
         ap.error(why)
+    # QEMU consumes -m in MiB. Reject a size that cannot fit in a 64-bit byte
+    # count even when an explicit CPU model skips the host aperture check.
+    try:
+        ram_mb = int(os.environ.get("NV_RS_VM_RAM_MB") or max(4096, 2048 * len(bdfs)))
+    except ValueError:
+        ap.error("NV_RS_VM_RAM_MB must be an integer in MiB")
+    if not 0 < ram_mb < (1 << 44):
+        ap.error("NV_RS_VM_RAM_MB must be positive and fit in 64 bits after conversion to bytes")
+    cpu_override = os.environ.get("NV_RS_VM_CPU")
+    if cpu_override is not None and not cpu_override.partition(",")[0].strip():
+        ap.error("NV_RS_VM_CPU must name a CPU model before any comma-separated options")
     home_real: Optional[str] = None
     if args.home_mount:  # resolved ONCE: the overlap check and the QEMU export below both use this path
         home_real = os.path.realpath(args.home_mount)
@@ -2870,8 +2918,9 @@ def _main(flag: SignalFlag, sys_root: Path = Path("/sys"), taint_file: Path = Pa
     # may rely on that for as long as phase is "prepare".
     ident0 = {"run_id": run_id, "driver": args.driver, "bdfs": bdfs, "log": str(log_out), "phase": "prepare",
               "live_children": []}
-    publish_json(report_out, {**ident0, "state": "started", "passed": False})
+    # Register first: the rename may succeed even if the directory fsync fails.
     _PREPARE.update(report=report_out, ident=ident0)
+    publish_json(report_out, {**ident0, "state": "started", "passed": False})
     flag.check()
     # Scratch space (initramfs, kernel copy, staged stock modules, PR3 table) inside the 0700 run
     # directory; removed when the run ends, kept while QEMU may still be using it.
@@ -2907,8 +2956,7 @@ def _main(flag: SignalFlag, sys_root: Path = Path("/sys"), taint_file: Path = Pa
     mount_block = "\n".join(mount_lines)
 
     hole64_gb = hole64_gb_for(bdfs)
-    ram_mb = int(os.environ.get("NV_RS_VM_RAM_MB") or max(4096, 2048 * len(bdfs)))
-    if os.environ.get("NV_RS_VM_CPU") is None:
+    if cpu_override is None:
         check_host_aperture(required_guest_phys_bits(ram_mb=ram_mb, hole64_gb=hole64_gb), bdfs)
     stock_kmods_dir = Path(args.stock_kmods_dir) if args.stock_kmods_dir else None
     rust_module = stage_rust_module(out_dir / "rust") if args.driver == "rust" else None
@@ -2925,6 +2973,9 @@ def _main(flag: SignalFlag, sys_root: Path = Path("/sys"), taint_file: Path = Pa
         rust_ko=out_dir / "rust/nvidia_rs.ko" if rust_module else None,
         require_uvm=args.require_uvm or args.cmd == DEFAULT_GUEST_CMD,  # only a custom --cmd may go without UVM
     )
+    kernel_sha256 = file_sha256(str(vmlinuz_path))
+    if kernel_sha256 is None:
+        ap.error(f"{vmlinuz_path}: cannot hash staged guest kernel (nothing was locked or unbound)")
     stock_version = stock["version"] if stock else None
     if stock and not stock["uvm_loaded"]:
         print("NOTE: nvidia-uvm.ko is not in the chosen stock module directory; the guest runs WITHOUT UVM "
@@ -2960,8 +3011,11 @@ def _main(flag: SignalFlag, sys_root: Path = Path("/sys"), taint_file: Path = Pa
     if args.romfile:
         rom_copy = out_dir / "vbios.rom"
         rom_sha256 = stage_rom(args.romfile, rom_copy)
+    cpu_effective = cpu_override or guest_cpu(ram_mb=ram_mb, hole64_gb=hole64_gb)
+    pcie_switch = use_pcie_switch(bdfs)
     qemu_cmd = build_qemu_cmd(
         bdfs,
+        cpu=cpu_effective,
         ram_mb=ram_mb,
         hole64_gb=hole64_gb,
         root=ROOT,
@@ -2970,7 +3024,7 @@ def _main(flag: SignalFlag, sys_root: Path = Path("/sys"), taint_file: Path = Pa
         initramfs=initramfs_path,
         rombar_off=args.rombar_off,
         romfile=str(rom_copy) if rom_copy else None,
-        pcie_switch=use_pcie_switch(bdfs),
+        pcie_switch=pcie_switch,
         acpi_ssdt=acpi_ssdt,
         companions=companions,
         pidfile=pidfile,
@@ -3000,13 +3054,13 @@ def _main(flag: SignalFlag, sys_root: Path = Path("/sys"), taint_file: Path = Pa
             "home_mount": args.home_mount,
             "extra_blk": list(args.extra_blk),
             "ram_mb": ram_mb,
-            "cpu": os.environ.get("NV_RS_VM_CPU"),
+            "cpu": cpu_override,
             # Host-derived inputs of the effective experiment (the checkout the guest sees, read-only, is identified by `tree`).
-            "cpu_effective": os.environ.get("NV_RS_VM_CPU") or guest_cpu(ram_mb=ram_mb, hole64_gb=hole64_gb),
+            "cpu_effective": cpu_effective,
             "hole64_gb": hole64_gb,
-            "pcie_switch": bool(use_pcie_switch(bdfs)),
+            "pcie_switch": pcie_switch,
             "guest_devices": guest_devices(qemu_cmd, str(rom_copy) if rom_copy else None),
-            "kernel_sha256": file_sha256(str(vmlinuz_path)),
+            "kernel_sha256": kernel_sha256,
             "tree": tree_identity(),
             "ignored_inputs": ignored_inputs(),
             "host_userspace": host_userspace_digests(),

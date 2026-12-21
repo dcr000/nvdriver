@@ -1,9 +1,35 @@
-//! Live memory clock readback for Maxwell (`GM107`–`GM206`).
+//! Live memory clock readback for Maxwell (`GM107`–`GM206`), GP106 and GP102.
 //!
 //! In stock 580.178.04 `nv-kernel.o_binary`, `_nv005865rm+0x1387` (`0xb401f7`,
 //! chip-tag bitmask `0x1f00_0000` = `0x18..=0x1c`) wires all five Maxwell chips
 //! (`GM107`, `GM108`, `GM200`, `GM204`, `GM206`) to the same MCLK PLL register
 //! reader `_nv020507rm` (`0x132000`/`0x132004`, `0x132020..=0x132030`).
+//!
+//! GP106 and GP102 share that crystal/reference/memory PLL block: [O] on a
+//! P106-090 (`10de:1c09`, VBIOS `86.06.5B.00.0A`) under stock 580.196.07 the
+//! same registers decode to `nvidia-smi`'s idle P8 `405 MHz` and P0 `4006 MHz`
+//! memory reads, and on a Tesla P40 (`10de:1b38`, VBIOS `86.02.23.00.01`)
+//! under stock 580.178.04 to `405 MHz` in P8 and `3615 MHz` in P0 (vectors in
+//! the tests below; the P40 pair was sampled through a read-only BAR0 mapping
+//! and reported in #1186). The remaining GP10x chips (GP104/GP107/GP108) stay
+//! on the architecture seed until sampled.
+
+use super::legacy_hal::chip::ChipId;
+
+/// Chips whose pre-GSP live memory clock is read through the crystal-fed PLL
+/// registers decoded by [`live_mclk_khz`].
+pub const fn uses_pll_mclk_readback(chip: ChipId) -> bool {
+    matches!(
+        chip,
+        ChipId::Gm107
+            | ChipId::Gm108
+            | ChipId::Gm200
+            | ChipId::Gm204
+            | ChipId::Gm206
+            | ChipId::Gp106
+            | ChipId::Gp102
+    )
+}
 
 const CRYSTAL_STRAP: u32 = 0x10_1000;
 const MEMORY_SOURCE: u32 = 0x13_73f4;
@@ -51,16 +77,34 @@ pub struct MemoryClockState {
 /// An unreadable register, unlocked PLL, unsupported source or changed route
 /// yields no sample.
 pub fn live_mclk_state(mut read: impl FnMut(u32) -> Option<u32>) -> Option<MemoryClockState> {
-    let mut read = |reg| read(reg).filter(|&value| !super::hbm_clock::is_bus_error(value));
+    live_mclk_state_status(|reg| {
+        read(reg).ok_or(super::telemetry_validity::ReadFailure::Unreadable)
+    })
+    .ok()
+    .flatten()
+}
+
+/// Distinguishes unreadable BAR0 data from readable but unsupported clock routes.
+pub fn live_mclk_state_status(
+    mut read: impl FnMut(u32) -> Result<u32, super::telemetry_validity::ReadFailure>,
+) -> Result<Option<MemoryClockState>, super::telemetry_validity::ReadFailure> {
+    let mut read = |reg| {
+        let value = read(reg)?;
+        if super::hbm_clock::is_bus_error(value) {
+            Err(super::telemetry_validity::ReadFailure::Unreadable)
+        } else {
+            Ok(value)
+        }
+    };
     let memory_source = read(MEMORY_SOURCE)?;
     let route = match memory_source & 0xf {
         1 => MemoryClockRoute::ReferencePll,
         2 => MemoryClockRoute::CascadedMemoryPll,
-        _ => return None,
+        _ => return Ok(None),
     };
     let reference_source = read(REFERENCE_SOURCE)?;
     if reference_source & 0x0003_0003 != 0 {
-        return None;
+        return Ok(None);
     }
     let crystal_strap = read(CRYSTAL_STRAP)?;
     let crystal_khz = match crystal_strap & 0x0040_0040 {
@@ -72,7 +116,7 @@ pub fn live_mclk_state(mut read: impl FnMut(u32) -> Option<u32>) -> Option<Memor
 
     let reference_pll_control = read(REFERENCE_PLL_CONTROL)?;
     if reference_pll_control & PLL_ENABLED_LOCKED != PLL_ENABLED_LOCKED {
-        return None;
+        return Ok(None);
     }
     let reference_pll_coeff = read(REFERENCE_PLL_COEFF)?;
     let post_divider = ((reference_pll_coeff >> 16) & 0x3f).max(1);
@@ -87,12 +131,15 @@ pub fn live_mclk_state(mut read: impl FnMut(u32) -> Option<u32>) -> Option<Memor
     let fraction = reference_pll_fraction
         .map(|raw| i32::from((raw >> 16) as i16) + FRACTION_SCALE / 2)
         .unwrap_or(0);
-    let reference_khz = pll_khz(crystal_khz, reference_pll_coeff, post_divider, fraction)?;
+    let Some(reference_khz) = pll_khz(crystal_khz, reference_pll_coeff, post_divider, fraction)
+    else {
+        return Ok(None);
+    };
     let (memory_pll_control, memory_pll_coeff, mclk_khz) =
         if route == MemoryClockRoute::CascadedMemoryPll {
             let control = read(MEMORY_PLL_CONTROL)?;
             if control & PLL_ENABLED_LOCKED != PLL_ENABLED_LOCKED {
-                return None;
+                return Ok(None);
             }
             let coeff = read(MEMORY_PLL_COEFF)?;
             let post_divider = if coeff & (1 << 28) != 0 {
@@ -103,7 +150,10 @@ pub fn live_mclk_state(mut read: impl FnMut(u32) -> Option<u32>) -> Option<Memor
             (
                 Some(control),
                 Some(coeff),
-                pll_khz(reference_khz, coeff, post_divider, 0)?,
+                match pll_khz(reference_khz, coeff, post_divider, 0) {
+                    Some(khz) => khz,
+                    None => return Ok(None),
+                },
             )
         } else {
             (None, None, reference_khz)
@@ -111,9 +161,9 @@ pub fn live_mclk_state(mut read: impl FnMut(u32) -> Option<u32>) -> Option<Memor
 
     // Discard a sample if the active route changed between selector reads.
     if read(MEMORY_SOURCE)? & 0xf != memory_source & 0xf {
-        return None;
+        return Ok(None);
     }
-    Some(MemoryClockState {
+    Ok(Some(MemoryClockState {
         route,
         crystal_strap,
         memory_source,
@@ -127,13 +177,21 @@ pub fn live_mclk_state(mut read: impl FnMut(u32) -> Option<u32>) -> Option<Memor
         crystal_khz,
         reference_khz,
         mclk_khz,
-    })
+    }))
 }
 
 /// Returns the selected memory clock in kHz for the crystal-fed PLL routes.
 /// An unreadable register, unlocked PLL or unsupported source yields no sample.
 pub fn live_mclk_khz(read: impl FnMut(u32) -> Option<u32>) -> Option<u32> {
     live_mclk_state(read).map(|state| state.mclk_khz)
+}
+
+/// Live MCLK readback status: `Err` means a BAR0/bus read failed; `Ok(None)`
+/// means the registers were readable but the current route was not decodable.
+pub fn live_mclk_khz_status(
+    read: impl FnMut(u32) -> Result<u32, super::telemetry_validity::ReadFailure>,
+) -> Result<Option<u32>, super::telemetry_validity::ReadFailure> {
+    live_mclk_state_status(read).map(|state| state.map(|state| state.mclk_khz))
 }
 
 fn pll_khz(input_khz: u32, coeff: u32, post_divider: u32, fraction: i32) -> Option<u32> {
@@ -286,6 +344,155 @@ mod tests {
         assert_eq!(sample(&regs), Some(405_000));
     }
 
+    // [O] P106-090 (GP106, 10de:1c09, VBIOS 86.06.5B.00.0A), stock 580.196.07
+    // BAR0 reads at idle P8 (nvidia-smi: 139 MHz graphics / 405 MHz memory) and
+    // while a CUDA context holds P0 (nvidia-smi memory samples 4006 MHz).
+    const P106_090_STOCK_P8: [(u32, u32); 9] = [
+        (CRYSTAL_STRAP, 0x0040_0080),
+        (MEMORY_SOURCE, 0x1111),
+        (REFERENCE_SOURCE, 0),
+        (REFERENCE_PLL_CONTROL, 0x2003_0001),
+        (REFERENCE_PLL_COEFF, 0x0004_3b01),
+        (REFERENCE_PLL_MODE, 0x300),
+        (REFERENCE_PLL_FRACTION, 0x1000_0006),
+        (MEMORY_PLL_CONTROL, 0x9801_0002),
+        (MEMORY_PLL_COEFF, 0x0001_0e01),
+    ];
+    const P106_090_STOCK_P0: [(u32, u32); 9] = [
+        (CRYSTAL_STRAP, 0x0040_0080),
+        (MEMORY_SOURCE, 0x12),
+        (REFERENCE_SOURCE, 0),
+        (REFERENCE_PLL_CONTROL, 0x2003_0001),
+        (REFERENCE_PLL_COEFF, 0x0005_3401),
+        (REFERENCE_PLL_MODE, 0x300),
+        (REFERENCE_PLL_FRACTION, 0x1000_0004),
+        (MEMORY_PLL_CONTROL, 0x9803_0001),
+        (MEMORY_PLL_COEFF, 0x0001_0e01),
+    ];
+
+    #[test]
+    fn p106_090_stock_idle_p8_reference_route_reports_405_mhz() {
+        assert_eq!(sample(&P106_090_STOCK_P8), Some(405_000));
+        assert_eq!(
+            state(&P106_090_STOCK_P8),
+            Some(MemoryClockState {
+                route: MemoryClockRoute::ReferencePll,
+                crystal_strap: 0x0040_0080,
+                memory_source: 0x1111,
+                reference_source: 0,
+                reference_pll_control: 0x2003_0001,
+                reference_pll_coeff: 0x0004_3b01,
+                reference_pll_mode: 0x300,
+                reference_pll_fraction: Some(0x1000_0006),
+                memory_pll_control: None,
+                memory_pll_coeff: None,
+                crystal_khz: 27_000,
+                reference_khz: 405_000,
+                mclk_khz: 405_000,
+            })
+        );
+    }
+
+    #[test]
+    fn p106_090_stock_p0_cascaded_route_reports_4006_mhz() {
+        assert_eq!(sample(&P106_090_STOCK_P0), Some(4_006_800));
+        assert_eq!(
+            state(&P106_090_STOCK_P0),
+            Some(MemoryClockState {
+                route: MemoryClockRoute::CascadedMemoryPll,
+                crystal_strap: 0x0040_0080,
+                memory_source: 0x12,
+                reference_source: 0,
+                reference_pll_control: 0x2003_0001,
+                reference_pll_coeff: 0x0005_3401,
+                reference_pll_mode: 0x300,
+                reference_pll_fraction: Some(0x1000_0004),
+                memory_pll_control: Some(0x9803_0001),
+                memory_pll_coeff: Some(0x0001_0e01),
+                crystal_khz: 27_000,
+                reference_khz: 286_200,
+                mclk_khz: 4_006_800,
+            })
+        );
+    }
+
+    // [O] Tesla P40 (GP102, 10de:1b38, VBIOS 86.02.23.00.01), stock 580.178.04,
+    // KVM passthrough, read-only BAR0 mapping, two passes per state bracketed by
+    // nvidia-smi: idle P8 reported 405 MHz memory, P0 under cuBLAS SGEMM 3615 MHz.
+    // Sample reported in issue #1186 (nine words read in live_mclk_state order,
+    // with the closing 0x1373f4 selector re-read matching).
+    const P40_STOCK_P8: [(u32, u32); 9] = [
+        (CRYSTAL_STRAP, 0x0040_0080),
+        (MEMORY_SOURCE, 0x1111),
+        (REFERENCE_SOURCE, 0),
+        (REFERENCE_PLL_CONTROL, 0x2003_0001),
+        (REFERENCE_PLL_COEFF, 0x0004_3b01),
+        (REFERENCE_PLL_MODE, 0x300),
+        (REFERENCE_PLL_FRACTION, 0x1000_0006),
+        (MEMORY_PLL_CONTROL, 0x9801_0002),
+        (MEMORY_PLL_COEFF, 0x0001_0d01),
+    ];
+    const P40_STOCK_P0: [(u32, u32); 9] = [
+        (CRYSTAL_STRAP, 0x0040_0080),
+        (MEMORY_SOURCE, 0x12),
+        (REFERENCE_SOURCE, 0),
+        (REFERENCE_PLL_CONTROL, 0x2003_0001),
+        (REFERENCE_PLL_COEFF, 0x0005_3301),
+        (REFERENCE_PLL_MODE, 0x300),
+        (REFERENCE_PLL_FRACTION, 0x0000_0004),
+        (MEMORY_PLL_CONTROL, 0x9803_0001),
+        (MEMORY_PLL_COEFF, 0x0001_0d01),
+    ];
+
+    #[test]
+    fn p40_stock_idle_p8_reference_route_reports_405_mhz() {
+        assert_eq!(sample(&P40_STOCK_P8), Some(405_000));
+    }
+
+    #[test]
+    fn p40_stock_p0_cascaded_route_reports_3615_mhz() {
+        // P0 fraction word 0x0000_0004 has a zero upper half, so the numerator
+        // is integer 51 plus the fixed half-step only: 27 000 * 51.5 / 5 =
+        // 278 100 kHz reference; the memory PLL multiplies by 13.
+        assert_eq!(sample(&P40_STOCK_P0), Some(3_615_300));
+        assert_eq!(
+            state(&P40_STOCK_P0),
+            Some(MemoryClockState {
+                route: MemoryClockRoute::CascadedMemoryPll,
+                crystal_strap: 0x0040_0080,
+                memory_source: 0x12,
+                reference_source: 0,
+                reference_pll_control: 0x2003_0001,
+                reference_pll_coeff: 0x0005_3301,
+                reference_pll_mode: 0x300,
+                reference_pll_fraction: Some(0x0000_0004),
+                memory_pll_control: Some(0x9803_0001),
+                memory_pll_coeff: Some(0x0001_0d01),
+                crystal_khz: 27_000,
+                reference_khz: 278_100,
+                mclk_khz: 3_615_300,
+            })
+        );
+    }
+
+    #[test]
+    fn pll_readback_covers_gm10x_gp106_and_gp102_only() {
+        for chip in [
+            ChipId::Gm107,
+            ChipId::Gm108,
+            ChipId::Gm200,
+            ChipId::Gm204,
+            ChipId::Gm206,
+            ChipId::Gp106,
+            ChipId::Gp102,
+        ] {
+            assert!(uses_pll_mclk_readback(chip), "{chip:?}");
+        }
+        for chip in [ChipId::Gp100, ChipId::Gp104, ChipId::Gp107, ChipId::Gp108] {
+            assert!(!uses_pll_mclk_readback(chip), "{chip:?}");
+        }
+    }
+
     #[test]
     fn reference_pll_integer_mode() {
         let mut regs = GTX_750_TI_REFERENCE;
@@ -307,6 +514,36 @@ mod tests {
             regs[index].1 = value;
             assert_eq!(sample(&regs), None);
         }
+    }
+
+    #[test]
+    fn status_separates_read_failure_from_undecodable_route() {
+        assert_eq!(
+            live_mclk_khz_status(|_| Err(crate::gpu::telemetry_validity::ReadFailure::Unreadable)),
+            Err(crate::gpu::telemetry_validity::ReadFailure::Unreadable)
+        );
+        let mut regs = GTX_750_TI_REFERENCE;
+        regs[1].1 = 3;
+        assert_eq!(
+            live_mclk_khz_status(|off| {
+                regs.iter()
+                    .find(|&&(reg, _)| reg == off)
+                    .map(|&(_, value)| value)
+                    .ok_or(crate::gpu::telemetry_validity::ReadFailure::Unreadable)
+            }),
+            Ok(None)
+        );
+        regs = GTX_750_TI_REFERENCE;
+        regs[3].1 = 0;
+        assert_eq!(
+            live_mclk_khz_status(|off| {
+                regs.iter()
+                    .find(|&&(reg, _)| reg == off)
+                    .map(|&(_, value)| value)
+                    .ok_or(crate::gpu::telemetry_validity::ReadFailure::Unreadable)
+            }),
+            Ok(None)
+        );
     }
 
     #[test]

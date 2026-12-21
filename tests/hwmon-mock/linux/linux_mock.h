@@ -28,9 +28,14 @@ typedef unsigned short umode_t;
 #define IS_ENABLED(config) (config)
 
 #define HZ 1000
-static unsigned long mock_jiffies;
+static unsigned long mock_jiffies __attribute__((unused)); /* unused without CONFIG_HWMON */
 #define jiffies mock_jiffies
 #define msecs_to_jiffies(ms) ((unsigned long)(ms) * HZ / 1000)
+#define NSEC_PER_MSEC 1000000ULL
+#define MSEC_PER_SEC 1000UL
+/* CLOCK_MONOTONIC advances with the mock jiffies (HZ 1000: one per ms). */
+#define ktime_get_ns() ((u64)mock_jiffies * NSEC_PER_MSEC)
+static inline u64 div_u64(u64 dividend, u32 divisor) { return dividend / divisor; }
 #define time_before(a, b) ((long)(b) - (long)(a) > 0)
 #define time_after(a, b) time_before(b, a)
 
@@ -56,7 +61,41 @@ typedef struct { int locked; } spinlock_t;
 
 #define module_param(name, type, perm) \
     static void mock_set_##name(unsigned int v) { name = v; }
+struct kernel_param { void *arg; };
+struct kernel_param_ops {
+    int (*set)(const char *val, const struct kernel_param *kp);
+    int (*get)(char *buffer, const struct kernel_param *kp);
+};
+static inline int kstrtouint(const char *s, unsigned int base, unsigned int *res)
+{
+    unsigned int v = 0;
+    (void)base;
+    if (!s || !*s)
+        return -22;
+    while (*s >= '0' && *s <= '9') {
+        v = v * 10u + (unsigned int)(*s - '0');
+        s++;
+    }
+    if (*s != '\0' && *s != '\n')
+        return -22;
+    *res = v;
+    return 0;
+}
+static inline int param_get_uint(char *buffer, const struct kernel_param *kp)
+{
+    return snprintf(buffer, 32, "%u\n", *(unsigned int *)kp->arg);
+}
+#define module_param_cb(name, ops, arg, perm) \
+    static inline void mock_set_##name(unsigned int v) { name = v; }
 #define MODULE_PARM_DESC(name, desc)
+static unsigned int mock_pin_guard_warns __attribute__((unused)); /* unused without CONFIG_HWMON */
+/* Counts the warnings; takes the arguments as the kernel's does, so none of them is unused. */
+static inline __attribute__((format(printf, 1, 2), unused)) void mock_pr_warn(const char *fmt, ...)
+{
+    (void)fmt;
+    mock_pin_guard_warns++;
+}
+#define pr_warn_ratelimited(fmt, ...) mock_pr_warn(fmt, ##__VA_ARGS__)
 
 struct pci_dev;
 
@@ -93,6 +132,10 @@ enum hwmon_sensor_types {
 #define hwmon_power_average 1
 #define hwmon_power_cap 2
 #define hwmon_in_input 1
+#define hwmon_in_label 2
+#define hwmon_curr_input 1
+#define hwmon_curr_crit 2
+#define hwmon_curr_label 3
 #define BIT(x) (1UL << (x))
 #define HWMON_T_INPUT BIT(0)
 #define HWMON_T_MAX BIT(1)
@@ -103,6 +146,10 @@ enum hwmon_sensor_types {
 #define HWMON_P_AVERAGE BIT(0)
 #define HWMON_P_CAP BIT(1)
 #define HWMON_I_INPUT BIT(0)
+#define HWMON_I_LABEL BIT(hwmon_in_label)
+#define HWMON_C_INPUT BIT(0)
+#define HWMON_C_CRIT BIT(1)
+#define HWMON_C_LABEL BIT(hwmon_curr_label)
 struct hwmon_channel_info { enum hwmon_sensor_types type; const u32 *config; };
 #define HWMON_CHANNEL_INFO(stype, ...) \
     &(struct hwmon_channel_info){ .type = hwmon_##stype, .config = (u32[]){ __VA_ARGS__ } }
@@ -135,6 +182,43 @@ static inline int pci_domain_nr(struct pci_bus *bus) { (void)bus; return 0; }
 #define PCI_SLOT(devfn) (((devfn) >> 3) & 0x1f)
 
 #define min_t(type, a, b) ((type)(a) < (type)(b) ? (type)(a) : (type)(b))
+#define max_t(type, a, b) ((type)(a) > (type)(b) ? (type)(a) : (type)(b))
+
+#define container_of(ptr, type, member) ((type *)((char *)(ptr) - offsetof(type, member)))
+
+/* Delayed work: the fixture records arming and runs a pending work by
+ * hand (mock_run_delayed_work), so the observer's re-arming is visible. */
+struct work_struct { int unused; };
+struct delayed_work {
+    struct work_struct work;
+    void (*fn)(struct work_struct *work);
+    int pending;
+    unsigned long delay;
+};
+#define INIT_DELAYED_WORK(w, f) \
+    do { (w)->fn = (f); (w)->pending = 0; (w)->delay = 0; } while (0)
+#define to_delayed_work(w) container_of(w, struct delayed_work, work)
+static inline bool schedule_delayed_work(struct delayed_work *w, unsigned long delay)
+{
+    if (w->pending)
+        return false;
+    w->pending = 1;
+    w->delay = delay;
+    return true;
+}
+static inline bool cancel_delayed_work_sync(struct delayed_work *w)
+{
+    int was = w->pending;
+
+    w->pending = 0;
+    return was;
+}
+static inline void mock_run_delayed_work(struct delayed_work *w)
+{
+    assert(w->pending);
+    w->pending = 0;
+    w->fn(&w->work);
+}
 
 /* errno values used by hwmon_adapter.c (kernel headers provide these
  * transitively; the mock supplies them directly). */

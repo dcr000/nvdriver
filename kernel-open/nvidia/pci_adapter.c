@@ -63,6 +63,19 @@ static void nv_rs_pci_restore_cleared_bar_metadata(struct pci_dev *pdev, int bar
     r->end = size - 1;
 }
 
+/* Try every released PF BAR even if the first assignment fails. Check the resource
+ * tree after VF metadata restoration before deciding whether to roll back. */
+static void nv_rs_pci_reassign_moved_bars(struct pci_dev *pdev, int bar1, int bar3,
+                                          bool release_bar3)
+{
+    int rc1 = pci_assign_resource(pdev, bar1);
+    int rc3 = release_bar3 ? pci_assign_resource(pdev, bar3) : 0;
+
+    if (rc1 || rc3)
+        dev_dbg(&pdev->dev, "SR-IOV BAR reassignment returned BAR1=%d BAR3=%d (BAR3 released=%d)\n",
+                rc1, rc3, release_bar3);
+}
+
 static void nv_rs_pci_assign_rebar_resources(struct pci_dev *pdev,
                                              int bar1, const struct resource *orig_bar1,
                                              int bar3, const struct resource *orig_bar3)
@@ -170,6 +183,48 @@ bool nv_rs_pci_resizable_bar_enabled(void)
     return false;
 }
 #endif
+#if (!defined(NV_RS_PCI_HOST_FIXTURE) || defined(NV_RS_PCI_TEST_RELAXED_ORDERING)) && !defined(NV_RS_PCI_TEST_EDU)
+static unsigned int enable_pcie_relaxed_ordering;
+#ifndef NV_RS_PCI_HOST_FIXTURE
+static int nv_rs_relaxed_ordering_param_set(const char *val, const struct kernel_param *kp)
+{
+    unsigned int parsed = 0;
+    int rc = kstrtouint(val, 0, &parsed);
+
+    if (rc)
+        return rc;
+    if (parsed > 2u)
+        return -EINVAL;
+    *(unsigned int *)kp->arg = parsed;
+    return 0;
+}
+
+static const struct kernel_param_ops nv_rs_relaxed_ordering_param_ops = {
+    .set = nv_rs_relaxed_ordering_param_set,
+    .get = param_get_uint,
+};
+
+module_param_cb(enable_pcie_relaxed_ordering, &nv_rs_relaxed_ordering_param_ops,
+                &enable_pcie_relaxed_ordering, 0444);
+MODULE_PARM_DESC(enable_pcie_relaxed_ordering,
+                 "PCIe Relaxed Ordering mode (alias: NVreg_EnablePCIERelaxedOrderingMode; 0=off/stock default, 1=enable when topology allows, 2=force-enable)");
+module_param_cb(NVreg_EnablePCIERelaxedOrderingMode, &nv_rs_relaxed_ordering_param_ops,
+                &enable_pcie_relaxed_ordering, 0444);
+MODULE_PARM_DESC(NVreg_EnablePCIERelaxedOrderingMode,
+                 "PCIe Relaxed Ordering mode (0=off/stock default, 1=enable when topology allows, 2=force-enable)");
+#endif
+
+u32 nv_rs_pci_relaxed_ordering_mode(void)
+{
+    return enable_pcie_relaxed_ordering <= 2u ? enable_pcie_relaxed_ordering : 0u;
+}
+#else
+u32 nv_rs_pci_relaxed_ordering_mode(void)
+{
+    return 0;
+}
+#endif
+struct nv_rs_ro_pending;
 struct nv_rs_pci {
     struct pci_dev *pdev;
     void __iomem *bar0;
@@ -199,6 +254,10 @@ struct nv_rs_pci {
     unsigned int dma_bits;
     unsigned int dma_users;
     bool dma_widen_warned;
+    bool relaxed_ordering_changed;
+    bool relaxed_ordering_was_enabled;
+    bool relaxed_ordering_active;
+    struct nv_rs_ro_pending *ro_pending_slot;
 #ifndef NV_RS_PCI_HOST_FIXTURE
     struct task_struct *pm_resuming_task;
     struct task_struct *pm_resuming_rt_task;
@@ -213,6 +272,335 @@ struct nv_rs_pci {
 #endif
 };
 static int nv_rs_pci_quiesce_dma_locked(struct nv_rs_pci *p);
+
+#if (!defined(NV_RS_PCI_HOST_FIXTURE) || defined(NV_RS_PCI_TEST_RELAXED_ORDERING)) && !defined(NV_RS_PCI_TEST_EDU)
+/* Unbounded per-device deferred restore list. Each entry holds pci_dev_get(pdev)
+ * so Linux cannot free or reuse the struct pci_dev address across hotplug while a
+ * failed release-time RELAX_EN clear is still pending. Entries are preallocated
+ * before mutating PCI_EXP_DEVCTL so release never loses restoration ownership. */
+struct nv_rs_ro_pending {
+    struct nv_rs_ro_pending *next;
+    struct pci_dev *pdev;
+};
+
+static DEFINE_MUTEX(ro_pending_lock);
+static struct nv_rs_ro_pending *ro_pending_head;
+
+static void nv_rs_pci_ro_pending_drop(struct nv_rs_ro_pending *entry)
+{
+    if (!entry)
+        return;
+    if (entry->pdev)
+        pci_dev_put(entry->pdev);
+    kfree(entry);
+}
+
+static void nv_rs_pci_ro_pending_push(struct nv_rs_ro_pending *entry)
+{
+    struct nv_rs_ro_pending **pp;
+
+    if (!entry || !entry->pdev) {
+        kfree(entry);
+        return;
+    }
+    mutex_lock(&ro_pending_lock);
+    pp = &ro_pending_head;
+    while (*pp) {
+        struct nv_rs_ro_pending *cur = *pp;
+
+        if (cur->pdev == entry->pdev) {
+            mutex_unlock(&ro_pending_lock);
+            nv_rs_pci_ro_pending_drop(entry);
+            return;
+        }
+        if (pci_dev_is_disconnected(cur->pdev)) {
+            *pp = cur->next;
+            nv_rs_pci_ro_pending_drop(cur);
+            continue;
+        }
+        pp = &cur->next;
+    }
+    entry->next = ro_pending_head;
+    ro_pending_head = entry;
+    mutex_unlock(&ro_pending_lock);
+}
+
+static struct nv_rs_ro_pending *nv_rs_pci_ro_pending_take(struct pci_dev *pdev)
+{
+    struct nv_rs_ro_pending **pp;
+    struct nv_rs_ro_pending *found = NULL;
+
+    if (!pdev)
+        return NULL;
+    mutex_lock(&ro_pending_lock);
+    pp = &ro_pending_head;
+    while (*pp) {
+        struct nv_rs_ro_pending *cur = *pp;
+
+        if (cur->pdev == pdev) {
+            *pp = cur->next;
+            cur->next = NULL;
+            found = cur;
+            continue;
+        }
+        if (pci_dev_is_disconnected(cur->pdev)) {
+            *pp = cur->next;
+            nv_rs_pci_ro_pending_drop(cur);
+            continue;
+        }
+        pp = &cur->next;
+    }
+    mutex_unlock(&ro_pending_lock);
+    return found;
+}
+
+static int nv_rs_pci_clear_relaxed_ordering_with_retry(struct pci_dev *pdev);
+
+void nv_rs_pci_ro_exit(void)
+{
+    struct nv_rs_ro_pending *head;
+
+    mutex_lock(&ro_pending_lock);
+    head = ro_pending_head;
+    ro_pending_head = NULL;
+    mutex_unlock(&ro_pending_lock);
+    while (head) {
+        struct nv_rs_ro_pending *next = head->next;
+        struct pci_dev *pdev = head->pdev;
+
+        if (pdev) {
+            device_lock(&pdev->dev);
+            if (pdev->driver != NULL) {
+                dev_warn(&pdev->dev,
+                         "nvidia_rs: skipping unload PCI_EXP_DEVCTL_RELAX_EN restore because another driver owns device\n");
+            } else if (!pci_is_pcie(pdev) || pci_dev_is_disconnected(pdev)) {
+                dev_warn(&pdev->dev,
+                         "nvidia_rs: skipping unload PCI_EXP_DEVCTL_RELAX_EN restore on disconnected/non-PCIe device\n");
+            } else {
+                int rc = nv_rs_pci_clear_relaxed_ordering_with_retry(pdev);
+                if (rc == 0) {
+                    dev_info(&pdev->dev,
+                             "nvidia_rs: restored deferred PCI_EXP_DEVCTL_RELAX_EN on module unload\n");
+                } else {
+                    dev_warn(&pdev->dev,
+                             "nvidia_rs: final unload PCI_EXP_DEVCTL_RELAX_EN restore failed (%d); dropping reference\n",
+                             rc);
+                }
+            }
+            device_unlock(&pdev->dev);
+        }
+        nv_rs_pci_ro_pending_drop(head);
+        head = next;
+    }
+}
+
+static int nv_rs_pci_clear_relaxed_ordering_with_retry(struct pci_dev *pdev)
+{
+    int rc = pcie_capability_clear_word(pdev, PCI_EXP_DEVCTL, PCI_EXP_DEVCTL_RELAX_EN);
+    if (rc != 0)
+        rc = pcie_capability_clear_word(pdev, PCI_EXP_DEVCTL, PCI_EXP_DEVCTL_RELAX_EN);
+    return rc;
+}
+
+static bool nv_rs_pci_upstream_forbids_relaxed_ordering(struct pci_dev *pdev)
+{
+    struct pci_dev *cur = pdev;
+    unsigned int depth = 0;
+
+    while (cur) {
+        if (cur->dev_flags & PCI_DEV_FLAGS_NO_RELAXED_ORDERING)
+            return true;
+        if (!cur->bus || !cur->bus->self || cur->bus->self == cur)
+            return false;
+        if (++depth >= 32u) {
+            /* Conservative fail-closed: an unchecked ancestor past depth 32 could carry
+             * PCI_DEV_FLAGS_NO_RELAXED_ORDERING; reject mode 1 while mode 2 still overrides. */
+            return true;
+        }
+        cur = cur->bus->self;
+    }
+    return false;
+}
+
+static void nv_rs_pci_retry_pending_clear(struct pci_dev *pdev,
+                                          struct nv_rs_ro_pending *pending)
+{
+    int rc;
+
+    if (!pending)
+        return;
+    if (!pci_is_pcie(pdev) || pci_dev_is_disconnected(pdev)) {
+        nv_rs_pci_ro_pending_drop(pending);
+        return;
+    }
+    rc = nv_rs_pci_clear_relaxed_ordering_with_retry(pdev);
+    if (rc != 0) {
+        nv_rs_pci_ro_pending_push(pending);
+        dev_warn(&pdev->dev,
+                 "nvidia_rs: deferred PCI_EXP_DEVCTL_RELAX_EN restore still failed (%d)\n",
+                 rc);
+    } else {
+        nv_rs_pci_ro_pending_drop(pending);
+        dev_info(&pdev->dev,
+                 "nvidia_rs: cleared stale PCI_EXP_DEVCTL_RELAX_EN from prior failed release\n");
+    }
+}
+
+static void nv_rs_pci_configure_relaxed_ordering(struct nv_rs_pci *p)
+{
+    struct pci_dev *pdev = p->pdev;
+    struct nv_rs_ro_pending *pending = nv_rs_pci_ro_pending_take(pdev);
+    u16 devctl = 0;
+    u16 readback = 0;
+    int rc;
+
+    if (enable_pcie_relaxed_ordering == 0 || enable_pcie_relaxed_ordering > 2u) {
+        if (enable_pcie_relaxed_ordering > 2u) {
+            dev_warn(&pdev->dev,
+                     "nvidia_rs: ignoring unsupported PCIe Relaxed Ordering mode=%u (valid: 0..2)\n",
+                     enable_pcie_relaxed_ordering);
+        }
+        if (pending)
+            nv_rs_pci_retry_pending_clear(pdev, pending);
+        return;
+    }
+    if (!pci_is_pcie(pdev)) {
+        nv_rs_pci_ro_pending_drop(pending);
+        dev_info(&pdev->dev,
+                 "nvidia_rs: PCIe Relaxed Ordering requested (mode=%u) on non-PCIe device; skipping\n",
+                 enable_pcie_relaxed_ordering);
+        return;
+    }
+    if (enable_pcie_relaxed_ordering != 2u &&
+        nv_rs_pci_upstream_forbids_relaxed_ordering(pdev)) {
+        dev_warn(&pdev->dev,
+                 "nvidia_rs: PCIe Relaxed Ordering skipped (PCI_DEV_FLAGS_NO_RELAXED_ORDERING quirk; set NVreg_EnablePCIERelaxedOrderingMode=2 to override)\n");
+        if (pending)
+            nv_rs_pci_retry_pending_clear(pdev, pending);
+        return;
+    }
+    rc = pcie_capability_read_word(pdev, PCI_EXP_DEVCTL, &devctl);
+    if (rc != 0 || devctl == 0xffffu) {
+        if (pending)
+            nv_rs_pci_ro_pending_push(pending);
+        dev_warn(&pdev->dev,
+                 "nvidia_rs: failed to read PCI_EXP_DEVCTL for Relaxed Ordering (%d, devctl=0x%04x)\n",
+                 rc, devctl);
+        return;
+    }
+    if (devctl & PCI_EXP_DEVCTL_RELAX_EN) {
+        if (pending) {
+            /* Bit remained set from our own earlier failed release clear, not firmware.
+             * Release the pending-list pci_dev ref (lease already holds one) and retain
+             * the preallocated node for this lease's release path. */
+            pci_dev_put(pending->pdev);
+            pending->pdev = NULL;
+            pending->next = NULL;
+            p->ro_pending_slot = pending;
+            p->relaxed_ordering_changed = true;
+            p->relaxed_ordering_was_enabled = false;
+            p->relaxed_ordering_active = true;
+            dev_info(&pdev->dev,
+                     "nvidia_rs: retaining restoration ownership of stale PCIe Relaxed Ordering bit (mode=%u)\n",
+                     enable_pcie_relaxed_ordering);
+        } else {
+            p->relaxed_ordering_was_enabled = true;
+            p->relaxed_ordering_active = true;
+            dev_info(&pdev->dev,
+                     "nvidia_rs: PCIe Relaxed Ordering already enabled in DEVCTL (mode=%u)\n",
+                     enable_pcie_relaxed_ordering);
+        }
+        return;
+    }
+    if (pending) {
+        pci_dev_put(pending->pdev);
+        pending->pdev = NULL;
+        pending->next = NULL;
+    } else {
+        pending = kzalloc(sizeof(*pending), GFP_KERNEL);
+        if (!pending) {
+            dev_warn(&pdev->dev,
+                     "nvidia_rs: failed to reserve PCIe Relaxed Ordering recovery slot; skipping\n");
+            return;
+        }
+    }
+    rc = pcie_capability_set_word(pdev, PCI_EXP_DEVCTL, PCI_EXP_DEVCTL_RELAX_EN);
+    if (rc != 0) {
+        kfree(pending);
+        dev_warn(&pdev->dev,
+                 "nvidia_rs: failed to set PCI_EXP_DEVCTL_RELAX_EN (%d)\n",
+                 rc);
+        return;
+    }
+    rc = pcie_capability_read_word(pdev, PCI_EXP_DEVCTL, &readback);
+    if (rc != 0 || readback == 0xffffu) {
+        /* Set succeeded but readback failed or returned all-ones: retain restoration
+         * responsibility so release still clears RELAX_EN if config access recovers,
+         * without claiming confirmed active. */
+        p->ro_pending_slot = pending;
+        p->relaxed_ordering_changed = true;
+        p->relaxed_ordering_was_enabled = false;
+        dev_warn(&pdev->dev,
+                 "nvidia_rs: PCI_EXP_DEVCTL_RELAX_EN set succeeded but verification read failed (%d, devctl=0x%04x); will restore on release\n",
+                 rc, readback);
+        return;
+    }
+    if (readback & PCI_EXP_DEVCTL_RELAX_EN) {
+        p->ro_pending_slot = pending;
+        p->relaxed_ordering_changed = true;
+        p->relaxed_ordering_was_enabled = false;
+        p->relaxed_ordering_active = true;
+        dev_info(&pdev->dev,
+                 "nvidia_rs: enabled PCIe Relaxed Ordering in DEVCTL (mode=%u)\n",
+                 enable_pcie_relaxed_ordering);
+    } else {
+        kfree(pending);
+        dev_warn(&pdev->dev,
+                 "nvidia_rs: PCI_EXP_DEVCTL_RELAX_EN readback did not stick (devctl=0x%04x)\n",
+                 readback);
+    }
+}
+
+static void nv_rs_pci_restore_relaxed_ordering(struct nv_rs_pci *p)
+{
+    struct nv_rs_ro_pending *slot = p->ro_pending_slot;
+    int rc;
+
+    p->ro_pending_slot = NULL;
+    if (!p->relaxed_ordering_changed) {
+        kfree(slot);
+        return;
+    }
+    if (!pci_dev_is_disconnected(p->pdev) && !p->relaxed_ordering_was_enabled) {
+        rc = nv_rs_pci_clear_relaxed_ordering_with_retry(p->pdev);
+        if (rc != 0) {
+            if (slot) {
+                slot->pdev = pci_dev_get(p->pdev);
+                nv_rs_pci_ro_pending_push(slot);
+                slot = NULL;
+            }
+            dev_warn(&p->pdev->dev,
+                     "nvidia_rs: failed to restore PCI_EXP_DEVCTL_RELAX_EN on release (%d); deferred to next open\n",
+                     rc);
+        } else {
+            nv_rs_pci_ro_pending_drop(nv_rs_pci_ro_pending_take(p->pdev));
+        }
+    }
+    kfree(slot);
+    p->relaxed_ordering_changed = false;
+    p->relaxed_ordering_active = false;
+}
+
+bool nv_rs_pci_relaxed_ordering_active(struct nv_rs_pci *p)
+{
+    return p != NULL && p->relaxed_ordering_active;
+}
+#else
+static void nv_rs_pci_configure_relaxed_ordering(struct nv_rs_pci *p) { (void)p; }
+static void nv_rs_pci_restore_relaxed_ordering(struct nv_rs_pci *p) { (void)p; }
+bool nv_rs_pci_relaxed_ordering_active(struct nv_rs_pci *p) { (void)p; return false; }
+void nv_rs_pci_ro_exit(void) {}
+#endif
 
 /* Track the old lease until its BAR0 claim is released. */
 static DEFINE_MUTEX(retained_lock);
@@ -240,6 +628,7 @@ static void nv_rs_pci_release(struct kref *ref)
     if (p->bar1_wc) iounmap(p->bar1_wc);
     if (p->bar1) pci_iounmap(p->pdev, p->bar1);
     pci_iounmap(p->pdev, p->bar0);
+    nv_rs_pci_restore_relaxed_ordering(p);
     pci_disable_device(p->pdev);
     pci_release_region(p->pdev, 0);
     if (p->retained_dma) {
@@ -555,7 +944,7 @@ void nv_rs_pci_mark_removed(struct nv_rs_pci *p)
         int error = nv_rs_pci_quiesce_dma_locked(p);
         WRITE_ONCE(p->removed_dma_drained, !error);
         if (error)
-            dev_warn(&p->pdev->dev, "Retained DMA drain failed during removal (%d)\n", error);
+            dev_warn(&p->pdev->dev, "Retained DMA drain failed during removal (%d); this PCI function remains pinned, and unbind alone did not drain DMA\n", error);
     }
     mutex_unlock(&p->access);
 #ifndef NV_RS_PCI_HOST_FIXTURE
@@ -725,9 +1114,7 @@ int nv_rs_pci_open(struct pci_dev *pdev, struct nv_rs_pci **out)
                             /* Reassign only this PF's moved BARs so sibling devices and
                              * unassigned VF BARs are not disturbed during shrink; restore
                              * any VF BAR metadata that pci_resize_resource() may have cleared. */
-                            (void)pci_assign_resource(pdev, bar1);
-                            if (release_bar3)
-                                (void)pci_assign_resource(pdev, bar3);
+                            nv_rs_pci_reassign_moved_bars(pdev, bar1, bar3, release_bar3);
 #ifdef CONFIG_PCI_IOV
                             nv_rs_pci_restore_cleared_vf_bars(pdev, vf_snaps);
 #endif
@@ -762,15 +1149,10 @@ int nv_rs_pci_open(struct pci_dev *pdev, struct nv_rs_pci **out)
                                     nv_rs_pci_restore_cleared_bar_metadata(pdev, bar1, &orig_bar1);
                                     if (release_bar3)
                                         nv_rs_pci_restore_cleared_bar_metadata(pdev, bar3, &orig_bar3);
-                                    (void)pci_assign_resource(pdev, bar1);
-                                    if (release_bar3)
-                                        (void)pci_assign_resource(pdev, bar3);
                                 } else {
                                     nv_rs_pci_restore_cleared_bar_metadata(pdev, bar1, &orig_bar1);
-                                    (void)pci_assign_resource(pdev, bar1);
-                                    if (release_bar3)
-                                        (void)pci_assign_resource(pdev, bar3);
                                 }
+                                nv_rs_pci_reassign_moved_bars(pdev, bar1, bar3, release_bar3);
 #ifdef CONFIG_PCI_IOV
                                 nv_rs_pci_restore_cleared_vf_bars(pdev, vf_snaps);
 #endif
@@ -1003,6 +1385,7 @@ int nv_rs_pci_open(struct pci_dev *pdev, struct nv_rs_pci **out)
     p->dma_bits = 32;
     /* as the original probe (620.73.04 nv-pci.c:1277): DMA segments of a scatterlist may be as long as the mapping needs */
     dma_set_max_seg_size(&pdev->dev, U32_MAX);
+    nv_rs_pci_configure_relaxed_ordering(p);
     mutex_init(&p->access);
 #if !defined(NV_RS_PCI_HOST_FIXTURE) && defined(CONFIG_PM)
     INIT_WORK(&p->pm_runtime_err_work, nv_rs_pci_pm_runtime_err_work_fn);
@@ -1301,7 +1684,7 @@ void nv_rs_pci_retain_devinit_dma(struct nv_rs_pci *p)
         }
         p->devinit_dma_retained = true;
         nv_rs_pci_track_retained_dma_locked(p);
-        dev_warn(&p->pdev->dev, "Devinit DMA retained; unbind to drain before module unload\n");
+        dev_warn(&p->pdev->dev, "Devinit DMA retained on this PCI function; unbind this function before unloading and verify Devinit DMA cleanup complete; unbind may not drain DMA\n");
     }
     mutex_unlock(&p->access);
 }
@@ -1684,17 +2067,40 @@ static inline void nv_rs_pci_write_pte64(u64 pte, void __iomem *dst)
     writel_relaxed((u32)(pte >> 32), (char __iomem *)dst + 4);
 #endif
 }
+/*
+ * 64-bit BAR1 WC PTE write/zero with a single trailing WC flush.
+ * Non-tearing per PTE on native 64-bit kernel builds (`CONFIG_64BIT`, via
+ * `writeq_relaxed`); the 32-bit/host-fixture `writel_relaxed` fallback emits
+ * two 32-bit stores and is not atomic across DWORDs.
+ */
+static int nv_rs_pci_bar1_wc_write64_common(struct nv_rs_pci *p, u64 rel_off,
+                                            const u64 *vals, u32 count, bool zero)
+{
+    u32 i;
+    char __iomem *dst;
+    if (!p || (!zero && !vals) || (rel_off & 7)) return -EINVAL;
+    if (nv_rs_pci_is_removed(p) || !p->bar1_wc) return -ENODEV;
+    if (!count) return 0;
+    if (rel_off > p->bar1_wc_length || (u64)count * 8 > p->bar1_wc_length - rel_off)
+        return -ERANGE;
+    dst = (char __iomem *)p->bar1_wc + rel_off;
+    for (i = 0; i < count; i++)
+        nv_rs_pci_write_pte64(zero ? 0 : vals[i], dst + (u64)i * 8);
+    nv_rs_pci_context_wc_flush();
+    return 0;
+}
 int nv_rs_pci_bar1_wc_write64(struct nv_rs_pci *p, u64 rel_off, u64 value)
 {
-    if (!p || (rel_off & 7)) return -EINVAL;
-    if (nv_rs_pci_is_removed(p) || !p->bar1_wc) return -ENODEV;
-    if (p->bar1_wc_length < 8 || rel_off > p->bar1_wc_length - 8) return -ERANGE;
-    {
-        char __iomem *dst = (char __iomem *)p->bar1_wc + rel_off;
-        nv_rs_pci_write_pte64(value, dst);
-        nv_rs_pci_context_wc_flush();
-    }
-    return 0;
+    return nv_rs_pci_bar1_wc_write64_common(p, rel_off, &value, 1, false);
+}
+int nv_rs_pci_bar1_wc_write64_batch(struct nv_rs_pci *p, u64 rel_off,
+                                    const u64 *vals, u32 count)
+{
+    return nv_rs_pci_bar1_wc_write64_common(p, rel_off, vals, count, false);
+}
+int nv_rs_pci_bar1_wc_zero64_batch(struct nv_rs_pci *p, u64 rel_off, u32 count)
+{
+    return nv_rs_pci_bar1_wc_write64_common(p, rel_off, NULL, count, true);
 }
 int nv_rs_pci_bar1_wc_write_words(struct nv_rs_pci *p, u64 rel_off, const u32 *words, u32 count)
 {

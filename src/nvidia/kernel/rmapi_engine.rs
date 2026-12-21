@@ -15,7 +15,8 @@ use nv_rs_core::gpu::gv100_irq_service::{
     clear_pgraph_exceptions_capturing, clear_pgraph_exceptions_into, FatalFaultSink,
     PgraphClearPhaseError, PgraphExceptionSummary, ServiceOutcome, StormGuardedServicer,
     PFIFO_INTR_0_PBDMA_INTR, PFIFO_INTR_0_RUNLIST_EVENT, PFIFO_SCHED_ERROR_CTXSW_TIMEOUT,
-    PMC_BIT_PFIFO, PMC_BIT_PGRAPH, PMC_INTR_0, PMC_INTR_EN_SET_0, XID_FIFO_CTXSW_TIMEOUT, XVE_EOI,
+    PMC_BIT_PFIFO, PMC_BIT_PGRAPH, PMC_INTR_0, PMC_INTR_EN_SET_0, PPBDMA_INTR_0_DEVICE,
+    XID_FIFO_CTXSW_TIMEOUT, XID_PBDMA_ERROR, XVE_EOI,
 };
 use nv_rs_core::gpu::legacy_hal::{
     self,
@@ -30,19 +31,16 @@ use nv_rs_core::gpu::thermal_power::{
     ClockPerfTable, FanPolicyState, NvTemp, PowerPolicyState, ThermalPolicyState,
     ThermalThrottleLevel, NV_THERM_TEMP1_SENSOR_TSENSE_BASE,
 };
-use nv_rs_core::mmu::bar1_dynamic::{
-    dual_pde_words, force_64k_for_aperture, huge_pde_words, leaf_pte,
-    Bar1Chunk, Bar1PageSize, Bar1PteOp, DynamicBar1Allocator, BAR1_PAGE_2M, BAR1_PAGE_4K,
-    BAR1_PAGE_64K, BAR1_SPARSE_ENTRY,
-};
-use nv_rs_core::mmu::bar2_setup::directory_pointer;
+use crate::bar1_dynamic_hw::{DynBar1Io, DynamicBar1Hw};
+use nv_rs_core::mmu::bar1_dynamic::{force_64k_for_aperture, BAR1_MAILBOX_RESERVED};
+#[cfg(test)]
+use nv_rs_core::mmu::bar1_dynamic::{leaf_pte, BAR1_PAGE_4K, BAR1_SPARSE_ENTRY};
 use nv_rs_core::mmu::ramin::Aperture;
 use nv_rs_core::rmapi::channel::{
     ContextBuffer, Engine, GrObject, Instance, KernelIds, Phase, PromoteEntry, RamfcPolicy,
     RunlistOwner, CONTEXT_BUFFERS, RUNQUEUES,
 };
 use nv_rs_core::rmapi::memory::Extent;
-use nv_rs_core::rmapi::slab::DynVec;
 use nv_rs_core::rmapi::status;
 use nv_rs_core::uvm::interface_dispatch::UvmPageDirectoryRoot;
 use nv_rs_core::uvm::replayable_faults::{
@@ -219,6 +217,11 @@ impl FatalFaultBatch {
             let slot = unsafe { self.faults[i].assume_init_mut() };
             if slot.inst_ptr == inst_ptr && slot.xid_code == xid_code {
                 slot.ex_mask |= summary.exception;
+                if xid_code == XID_PBDMA_ERROR {
+                    slot.detail |= summary.gpc_detail;
+                    slot.warp_esr |= summary.warp_esr;
+                    return;
+                }
                 if slot.detail == 0 {
                     slot.detail = summary.gpc_detail;
                 }
@@ -376,7 +379,7 @@ fn log_gv100_service_outcome(
     err: u32,
     pmc0: u32,
 ) {
-    if outcome.pbdma_id_mask != 0 || outcome.pbdma_intr0 != 0 || outcome.pbdma_intr1 != 0 {
+    if (outcome.pbdma_intr0 & !PPBDMA_INTR_0_DEVICE) != 0 || outcome.pbdma_intr1 != 0 {
         unsafe {
             nv_rs_gv100_irq_diag_log(
                 gpu_id,
@@ -408,7 +411,9 @@ fn log_gv100_service_outcome(
         }
     }
     let gr_other = outcome.pgraph_serviced & !(0x10 | 0x0020_0000);
-    let pgraph_fatal = outcome.fatal_xid != 0 && outcome.fatal_xid != XID_FIFO_CTXSW_TIMEOUT;
+    let pgraph_fatal = outcome.fatal_xid != 0
+        && outcome.fatal_xid != XID_FIFO_CTXSW_TIMEOUT
+        && outcome.fatal_xid != XID_PBDMA_ERROR;
     if gr_other != 0
         || (!pgraph_fatal
             && (outcome.pgraph_exception != 0 || outcome.pgraph_sm_global_esr != 0))
@@ -535,7 +540,8 @@ impl LiveIrqContext {
                 }
             }
         }
-        if outcome.pgraph_serviced != 0 || outcome.sw_methods_serviced != 0 {
+        if outcome.should_note_irq_serviced(succeeded) {
+            // SAFETY: The IRQ context pins this non-null PCI handle until the thread quiesces.
             unsafe { nv_rs_bringup_note(pci, NOTE_IRQ_SERVICED, outcome.pgraph_serviced) };
         }
         if outcome.pgraph_exception != 0 {
@@ -1407,74 +1413,152 @@ pub struct Bar2MethodBuf {
     pub inv_pending: bool,
 }
 
-/// One 512 MiB `PDE0` directory backing a slice of the dynamic BAR1 VA space.
-#[derive(Clone, Copy)]
-struct DynBar1Dir {
-    dir_idx: u32,
-    pde0_phys: u64,
-    owned_pde0: bool,
-    pde1_linked: bool,
+/// GV100 hardware I/O adapter for shared [`DynamicBar1Hw`].
+struct Gv100Bar1Io<'a> {
+    pci: *mut c_void,
+    live: bool,
+    vram_floor: u64,
+    vram_cursor: &'a mut u64,
+    last_alloc: Option<(u64, u64)>,
 }
 
-/// Cached 64 KiB / 4 KiB page tables and active group masks for one 2 MiB `PDE0` slot.
-#[derive(Clone, Copy)]
-struct DynBar1Slot {
-    slot_key: u32,
-    pt64k_phys: u64,
-    pt4k_phys: u64,
-    big_groups: u32,
-    small_groups: u32,
-    huge_active: bool,
-    touched: bool,
-}
+impl DynBar1Io for Gv100Bar1Io<'_> {
+    fn hw_live(&self) -> bool {
+        self.live
+    }
 
-/// Runtime hardware state for GV100 dynamic BAR1 (`kbusInitBar1_GM107` / `kbusMapFbAperture_GM107`).
-struct DynamicBar1Hw {
-    pde3: u64,
-    pde1: u64,
-    alloc: DynamicBar1Allocator<crate::rmapi_node::kernel_alloc::KernelAlloc>,
-    dirs: KernelVec<DynBar1Dir>,
-    slots: KernelVec<DynBar1Slot>,
-    pt64k_slab_page: u64,
-    pt64k_slab_next: u8,
-    scratch_chunks: DynVec<Bar1Chunk, crate::rmapi_node::kernel_alloc::KernelAlloc>,
-    scratch_ops: DynVec<Bar1PteOp, crate::rmapi_node::kernel_alloc::KernelAlloc>,
-    scratch_unmap: DynVec<Bar1PteOp, crate::rmapi_node::kernel_alloc::KernelAlloc>,
-    /// Persistent quarantine for unmap ops whose hardware re-sparsification or BAR1 TLB
-    /// invalidation failed; retried until cleanup + invalidation succeed before freeing VA.
-    pending_unmap_ops: KernelVec<Bar1PteOp>,
-}
+    fn read64_checked(&self, phys: u64) -> Result<u64, NvStatus> {
+        let entry = pramin_read64_checked_pci(self.pci, phys)?;
+        if LiveEngine::mmu_entry_half_all_ones(entry) {
+            return Err(status::INVALID_STATE);
+        }
+        Ok(entry)
+    }
 
-impl DynamicBar1Hw {
-    const fn new() -> Self {
-        Self {
-            pde3: 0,
-            pde1: 0,
-            alloc: DynamicBar1Allocator::new(),
-            dirs: KernelVec::new(),
-            slots: KernelVec::new(),
-            pt64k_slab_page: 0,
-            pt64k_slab_next: 16,
-            scratch_chunks: DynVec::new(),
-            scratch_ops: DynVec::new(),
-            scratch_unmap: DynVec::new(),
-            pending_unmap_ops: KernelVec::new(),
+    fn write64_checked(&self, phys: u64, value: u64) -> Result<(), (NvStatus, bool)> {
+        pramin_write_pair_checked_pci(
+            self.pci,
+            (phys, value as u32),
+            (phys + 4, (value >> 32) as u32),
+        )
+    }
+
+    fn alloc_pt_page(&mut self) -> Option<u64> {
+        let saved = *self.vram_cursor;
+        let next = saved.checked_sub(0x1000)? & !0xfff;
+        if next < self.vram_floor {
+            return None;
+        }
+        *self.vram_cursor = next;
+        self.last_alloc = Some((next, saved));
+        Some(next)
+    }
+
+    fn free_pt_page(&mut self, phys: u64) {
+        if let Some((allocated, saved)) = self.last_alloc
+            && allocated == phys
+            && *self.vram_cursor == phys
+        {
+            *self.vram_cursor = saved;
+            self.last_alloc = None;
         }
     }
 
-    fn clear_and_free(&mut self) {
-        self.pde3 = 0;
-        self.pde1 = 0;
-        self.alloc.clear_and_free();
-        self.dirs.clear_and_free();
-        self.slots.clear_and_free();
-        self.pt64k_slab_page = 0;
-        self.pt64k_slab_next = 16;
-        self.scratch_chunks.clear_and_free();
-        self.scratch_ops.clear_and_free();
-        self.scratch_unmap.clear_and_free();
-        self.pending_unmap_ops.clear_and_free();
+    fn invalidate_bar1(&self, pde3: u64) -> Result<(), NvStatus> {
+        invalidate_gv100_bar1_pci(self.pci, pde3)
     }
+}
+
+fn pramin_read64_checked_pci(pci: *mut c_void, phys: u64) -> Result<u64, NvStatus> {
+    let saved = pci_read32_checked(pci, PRAMIN_WIN_REG)?;
+    if saved == u32::MAX {
+        return Err(status::INVALID_STATE);
+    }
+    let win_lo = (phys >> 16) as u32;
+    let win_hi = ((phys + 4) >> 16) as u32;
+    let res = (|| {
+        pci_write32_checked(pci, PRAMIN_WIN_REG, win_lo)?;
+        let lo = pci_read32_checked(pci, PRAMIN_BASE + (phys & 0xffff))?;
+        if win_hi != win_lo {
+            pci_write32_checked(pci, PRAMIN_WIN_REG, win_hi)?;
+        }
+        let hi = pci_read32_checked(pci, PRAMIN_BASE + ((phys + 4) & 0xffff))?;
+        Ok(u64::from(lo) | (u64::from(hi) << 32))
+    })();
+    let restore = pci_write32_checked(pci, PRAMIN_WIN_REG, saved);
+    let val = res?;
+    restore?;
+    Ok(val)
+}
+
+fn pramin_write_pair_checked_pci(
+    pci: *mut c_void,
+    first: (u64, u32),
+    second: (u64, u32),
+) -> Result<(), (NvStatus, bool)> {
+    let saved = pci_read32_checked(pci, PRAMIN_WIN_REG).map_err(|st| (st, false))?;
+    if saved == u32::MAX {
+        return Err((status::INVALID_STATE, false));
+    }
+    let win_first = (first.0 >> 16) as u32;
+    let win_second = (second.0 >> 16) as u32;
+    let mut may_have_stored = false;
+    let res = (|| {
+        pci_write32_checked(pci, PRAMIN_WIN_REG, win_first)?;
+        may_have_stored = true;
+        pci_write32_checked(pci, PRAMIN_BASE + (first.0 & 0xffff), first.1)?;
+        if win_second != win_first {
+            pci_write32_checked(pci, PRAMIN_WIN_REG, win_second)?;
+        }
+        pci_write32_checked(pci, PRAMIN_BASE + (second.0 & 0xffff), second.1)
+    })();
+    let restore = pci_write32_checked(pci, PRAMIN_WIN_REG, saved);
+    if let Err(st) = res {
+        return Err((st, may_have_stored));
+    }
+    restore.map_err(|st| (st, true))
+}
+
+fn flush_bus_mask_checked_pci(pci: *mut c_void, mask: u32) -> Result<(), NvStatus> {
+    pci_write32_checked(pci, BUS_FLUSH_REG, 1)?;
+    for _ in 0..10_000 {
+        let v = pci_read32_checked(pci, BUS_FLUSH_REG)?;
+        if v == u32::MAX || v >> 20 == 0xbad {
+            return Err(status::INVALID_STATE);
+        }
+        if v & mask == 0 {
+            return Ok(());
+        }
+    }
+    Err(status::TIMEOUT)
+}
+
+fn wait_gv100_mmu_pci(pci: *mut c_void, mask: u32) -> Result<(), NvStatus> {
+    for _ in 0..10_000 {
+        let state = pci_read32_checked(pci, 0x10_0c80)?;
+        if state == u32::MAX || state >> 20 == 0xbad {
+            return Err(status::INVALID_STATE);
+        }
+        if state & mask != 0 {
+            return Ok(());
+        }
+    }
+    Err(status::TIMEOUT)
+}
+
+#[inline(never)]
+fn invalidate_gv100_bar1_pci(pci: *mut c_void, pdb: u64) -> Result<(), NvStatus> {
+    if pci.is_null() || pdb == 0 {
+        return Err(status::INVALID_STATE);
+    }
+    flush_bus_mask_checked_pci(pci, 3)?;
+    wait_gv100_mmu_pci(pci, 0x00ff_0000)?;
+    pci_write32_checked(pci, MMU_INVALIDATE_PDB_REG, ((pdb >> 12) as u32) << 4)?;
+    pci_write32_checked(pci, MMU_INVALIDATE_UPPER_REG, ((pdb >> 40) & 0xf_ffff) as u32)?;
+    pci_write32_checked(pci, MMU_INVALIDATE_REG, 0x8000_00c5)?;
+    wait_gv100_mmu_pci(pci, 0x8000)?;
+    flush_bus_mask_checked_pci(pci, 3)?;
+    flush_bus_mask_checked_pci(pci, 3)
 }
 
 /// Live hardware state of one initialized GPU behind the RM API node.
@@ -2442,25 +2526,7 @@ impl LiveEngine {
     }
 
     fn pramin_read64_checked(&self, phys: u64) -> Result<u64, NvStatus> {
-        let saved = self.pci_read32_checked(PRAMIN_WIN_REG)?;
-        if saved == u32::MAX {
-            return Err(status::INVALID_STATE);
-        }
-        let win_lo = (phys >> 16) as u32;
-        let win_hi = ((phys + 4) >> 16) as u32;
-        let res = (|| {
-            self.pci_write32_checked(PRAMIN_WIN_REG, win_lo)?;
-            let lo = self.pci_read32_checked(PRAMIN_BASE + (phys & 0xffff))?;
-            if win_hi != win_lo {
-                self.pci_write32_checked(PRAMIN_WIN_REG, win_hi)?;
-            }
-            let hi = self.pci_read32_checked(PRAMIN_BASE + ((phys + 4) & 0xffff))?;
-            Ok(u64::from(lo) | (u64::from(hi) << 32))
-        })();
-        let restore = self.pci_write32_checked(PRAMIN_WIN_REG, saved);
-        let val = res?;
-        restore?;
-        Ok(val)
+        pramin_read64_checked_pci(self.pci, phys)
     }
 
     /// Returns true if either 32-bit half of an MMU v2 PDE/PTE read via `pramin_read64_checked`
@@ -2481,29 +2547,7 @@ impl LiveEngine {
         first: (u64, u32),
         second: (u64, u32),
     ) -> Result<(), (NvStatus, bool)> {
-        let saved = self
-            .pci_read32_checked(PRAMIN_WIN_REG)
-            .map_err(|st| (st, false))?;
-        if saved == u32::MAX {
-            return Err((status::INVALID_STATE, false));
-        }
-        let win_first  = (first.0 >> 16) as u32;
-        let win_second = (second.0 >> 16) as u32;
-        let mut may_have_stored = false;
-        let res = (|| {
-            self.pci_write32_checked(PRAMIN_WIN_REG, win_first)?;
-            may_have_stored = true;
-            self.pci_write32_checked(PRAMIN_BASE + (first.0 & 0xffff), first.1)?;
-            if win_second != win_first {
-                self.pci_write32_checked(PRAMIN_WIN_REG, win_second)?;
-            }
-            self.pci_write32_checked(PRAMIN_BASE + (second.0 & 0xffff), second.1)
-        })();
-        let restore = self.pci_write32_checked(PRAMIN_WIN_REG, saved);
-        if let Err(st) = res {
-            return Err((st, may_have_stored));
-        }
-        restore.map_err(|st| (st, true))
+        pramin_write_pair_checked_pci(self.pci, first, second)
     }
 
     fn pramin_zero_checked(&self, phys: u64, bytes: u64) -> Result<(), NvStatus> {
@@ -6028,7 +6072,7 @@ impl LiveEngine {
         self.flush_bus();
 
         if self.arch_mode.is_pascal() {
-            let _ = self.flush_tlb_checked(pde3);
+            self.flush_tlb_checked(pde3).ok()?;
         } else {
             // Invalidate MMU TLB for this PDB (`bar1_setup.rs` INVALIDATE_ENTRIES = 0x8000_00c5).
             self.wr32(MMU_INVALIDATE_PDB_REG, ((pde3 >> 12) as u32) << 4);
@@ -6052,17 +6096,7 @@ impl LiveEngine {
     }
 
     fn flush_bus_mask_checked(&self, mask: u32) -> Result<(), NvStatus> {
-        self.pci_write32_checked(BUS_FLUSH_REG, 1)?;
-        for _ in 0..10_000 {
-            let v = self.pci_read32_checked(BUS_FLUSH_REG)?;
-            if v == u32::MAX || v >> 20 == 0xbad {
-                return Err(status::INVALID_STATE);
-            }
-            if v & mask == 0 {
-                return Ok(());
-            }
-        }
-        Err(status::TIMEOUT)
+        flush_bus_mask_checked_pci(self.pci, mask)
     }
 
     fn flush_bus_checked(&self) -> Result<(), NvStatus> {
@@ -6082,8 +6116,26 @@ impl LiveEngine {
     /// W1C-clears any pending PBDMA (`0x40108`/`0x40148`), PFIFO (`0x2100`), and HUB
     /// MMU fault (`0x100e60`/`0x259c`) interrupt bits so subsequent runlists and unload
     /// see a clean PFIFO state.
+    ///
+    /// On Pascal the MMU fault units are not cleared here: they are first queued for RC
+    /// ([`Self::queue_pascal_mmu_faults`], which W1C-clears exactly the units it queued), and
+    /// `0x2100` bit 28 is not acknowledged (it follows `0x259c`; stock 580.178.04 never writes it
+    /// [A]). A unit the RC ring has no room for, one that faults meanwhile, or all of them when
+    /// the bitmap read fails, stay pending for the next poll instead of being dropped unreported.
     #[inline(never)]
     fn clear_pfifo_pbdma_intrs(&self) {
+        self.clear_pfifo_pbdma_intrs_inner(self.arch_mode.is_pascal());
+    }
+
+    /// [`Self::clear_pfifo_pbdma_intrs`] that drops pending MMU faults unreported: for teardown,
+    /// where no channel is left to notify.
+    #[inline(never)]
+    fn clear_pfifo_pbdma_intrs_dropping_mmu_faults(&self) {
+        self.clear_pfifo_pbdma_intrs_inner(false);
+    }
+
+    #[inline(never)]
+    fn clear_pfifo_pbdma_intrs_inner(&self, capture_mmu_faults: bool) {
         if self.pci.is_null() {
             return;
         }
@@ -6107,16 +6159,22 @@ impl LiveEngine {
         if intr == u32::MAX {
             return;
         }
-        if intr != 0 {
-            self.wr32(0x2100, intr);
+        if capture_mmu_faults {
+            self.queue_pascal_mmu_faults();
+        }
+        let intr_ack = if capture_mmu_faults { intr & !(1 << 28) } else { intr };
+        if intr_ack != 0 {
+            self.wr32(0x2100, intr_ack);
         }
         let fstat = self.rd32(0x10_0e60);
         if fstat != 0 && fstat != u32::MAX {
             self.wr32(0x10_0e60, 0x8000_0000);
         }
-        let fid = self.rd32(0x259c);
-        if fid != 0 && fid != u32::MAX {
-            self.wr32(0x259c, fid);
+        if !capture_mmu_faults {
+            let fid = self.rd32(0x259c);
+            if fid != 0 && fid != u32::MAX {
+                self.wr32(0x259c, fid);
+            }
         }
         self.flush_bus();
     }
@@ -6388,25 +6446,27 @@ impl LiveEngine {
             return Err(-5);
         };
         let force_64k = force_64k_for_aperture(aperture);
-        if self.dyn_bar1.alloc.init(aperture, force_64k).is_err() {
+        if self
+            .dyn_bar1
+            .init_range(pde3, pde1, BAR1_MAILBOX_RESERVED, aperture, force_64k)
+            .is_err()
+        {
             return Err(-12);
         }
-        self.dyn_bar1.pde3 = pde3;
-        self.dyn_bar1.pde1 = pde1;
         unsafe { nv_rs_bringup_note(self.pci, NOTE_BAR1_DYNAMIC, (aperture >> 20) as u32) };
         Ok(())
     }
 
     #[inline]
     pub fn has_dynamic_bar1(&self) -> bool {
-        self.active && self.dyn_bar1.alloc.is_active() && self.dyn_bar1.pde3 != 0
+        self.active && self.dyn_bar1.is_active()
     }
 
     /// True when this engine owns any live or unretired-quarantined dynamic BAR1 hardware
     /// translation whose VRAM backing must remain pinned against reallocation and scrubbing.
     #[inline]
     pub fn has_bar1_pinned_vram(&self) -> bool {
-        self.dyn_bar1.alloc.active_span_count() != 0 || !self.dyn_bar1.pending_unmap_ops.is_empty()
+        self.dyn_bar1.has_pinned_vram()
     }
 
     /// Retries any deferred dynamic BAR1 hardware unmaps so recovered hardware releases both
@@ -6414,550 +6474,40 @@ impl LiveEngine {
     #[inline(never)]
     pub fn retry_bar1_pending_unmaps(&mut self) {
         if self.has_dynamic_bar1() && !self.dyn_bar1.pending_unmap_ops.is_empty() {
-            self.retry_pending_dyn_bar1_unmaps();
+            let io = Gv100Bar1Io {
+                pci: self.pci,
+                live: self.active && !self.pci.is_null(),
+                vram_floor: self.vram_floor,
+                vram_cursor: &mut self.vram_cursor,
+                last_alloc: None,
+            };
+            self.dyn_bar1.retry_pending_unmaps(&io);
         }
     }
 
     /// Visits every VRAM physical range `(base, bytes)` currently referenced by a live or
     /// unretired-quarantined dynamic BAR1 hardware translation on this engine.
-    pub fn visit_bar1_pinned_vram(&self, mut visit: impl FnMut(u64, u64) -> bool) -> bool {
-        if !self.dyn_bar1.alloc.visit_active_vram_ranges(&mut visit) {
-            return false;
-        }
-        for op in self.dyn_bar1.pending_unmap_ops.as_slice() {
-            if op.mapped_bytes != 0 && !visit(op.vram_phys_aligned, op.mapped_bytes) {
-                return false;
-            }
-        }
-        true
+    pub fn visit_bar1_pinned_vram(&self, visit: impl FnMut(u64, u64) -> bool) -> bool {
+        self.dyn_bar1.visit_pinned_vram(visit)
     }
 
     pub fn bar1_dynamic_stats(&self) -> Option<(u64, u64)> {
-        if !self.has_dynamic_bar1() {
+        if !self.active {
             return None;
         }
-        Some((
-            self.dyn_bar1.alloc.avail_bytes(),
-            self.dyn_bar1.alloc.max_contiguous_avail_bytes(),
-        ))
+        self.dyn_bar1.stats()
     }
 
-    #[inline(never)]
+    #[cfg(test)]
     fn ensure_dyn_bar1_dir(&mut self, dir_idx: u32) -> Result<u64, NvStatus> {
-        if dir_idx >= 512 {
-            return Err(status::INVALID_ADDRESS);
-        }
-        let pde1_entry_addr = self.dyn_bar1.pde1 + u64::from(dir_idx) * 8;
-        let cached = self
-            .dyn_bar1
-            .dirs
-            .as_slice()
-            .iter()
-            .enumerate()
-            .find(|(_, d)| d.dir_idx == dir_idx)
-            .map(|(idx, d)| (idx, d.pde0_phys, d.pde1_linked));
-        if let Some((idx, pde0_phys, pde1_linked)) = cached {
-            if pde1_linked {
-                return Ok(pde0_phys);
-            }
-            // Previous PDE1 link write failed with `may_have_stored`; establish/repair
-            // the PDE1 link via a checked write before allowing leaf PTEs under this PDE0.
-            self.pramin_write64_checked(pde1_entry_addr, directory_pointer(pde0_phys))
-                .map_err(|(st, _)| st)?;
-            self.dyn_bar1.dirs.as_mut_slice()[idx].pde1_linked = true;
-            return Ok(pde0_phys);
-        }
-        let existing = self.uvm_read_pde_checked(pde1_entry_addr)?;
-        if (existing & 0x7) == 2 {
-            // Reuse `Space::init`'s pre-allocated `PDE0` (256 MiB BAR1 boards).
-            let addr = ((existing >> 8) & 0x0fff_ffff) << 12;
-            if addr == 0 {
-                return Err(status::INVALID_STATE);
-            }
-            self.dyn_bar1
-                .dirs
-                .push(DynBar1Dir {
-                    dir_idx,
-                    pde0_phys: addr,
-                    owned_pde0: false,
-                    pde1_linked: true,
-                })
-                .ok_or(status::NO_MEMORY)?;
-            return Ok(addr);
-        }
-        // Only allocate a new `PDE0` when `PDE1[dir_idx]` is empty (`0`) or the exact MMU v2
-        // PDE1 sparse encoding (`BAR1_SPARSE_ENTRY == 8`, written by `bar1_setup::Space::init`).
-        if existing != 0 && existing != BAR1_SPARSE_ENTRY {
-            return Err(status::INVALID_STATE);
-        }
-        let saved_cursor = self.vram_cursor;
-        let pde0 = self.alloc_vram(0x1000, 0x1000).ok_or(status::NO_MEMORY)?;
-        for s in 0..256u64 {
-            if let Err((st, _)) = self.pramin_write64_checked(pde0 + s * 16, BAR1_SPARSE_ENTRY) {
-                self.vram_cursor = saved_cursor;
-                return Err(st);
-            }
-            if let Err((st, _)) = self.pramin_write64_checked(pde0 + s * 16 + 8, 0) {
-                self.vram_cursor = saved_cursor;
-                return Err(st);
-            }
-        }
-        // Record `owned_pde0 = true, pde1_linked = false` BEFORE writing `PDE1` so even a
-        // torn write (`may_have_stored`) is restored to `SPARSE` by `restore_dynamic_bar1()`.
-        let Some(dir_slot) = self.dyn_bar1.dirs.push(DynBar1Dir {
-            dir_idx,
-            pde0_phys: pde0,
-            owned_pde0: true,
-            pde1_linked: false,
-        }) else {
-            self.vram_cursor = saved_cursor;
-            return Err(status::NO_MEMORY);
+        let mut io = Gv100Bar1Io {
+            pci: self.pci,
+            live: self.active && !self.pci.is_null(),
+            vram_floor: self.vram_floor,
+            vram_cursor: &mut self.vram_cursor,
+            last_alloc: None,
         };
-        if let Err((st, may_have_stored)) =
-            self.pramin_write64_checked(pde1_entry_addr, directory_pointer(pde0))
-        {
-            if !may_have_stored {
-                let _ = self.dyn_bar1.dirs.pop_owned();
-                self.vram_cursor = saved_cursor;
-            }
-            return Err(st);
-        }
-        self.dyn_bar1.dirs.as_mut_slice()[dir_slot].pde1_linked = true;
-        Ok(pde0)
-    }
-
-    fn find_dyn_bar1_dir_pde0(&self, dir_idx: u32) -> Option<u64> {
-        for d in self.dyn_bar1.dirs.as_slice() {
-            if d.dir_idx == dir_idx {
-                return Some(d.pde0_phys);
-            }
-        }
-        None
-    }
-
-    fn find_dyn_bar1_slot(&self, slot_key: u32) -> Option<usize> {
-        for (i, s) in self.dyn_bar1.slots.as_slice().iter().enumerate() {
-            if s.slot_key == slot_key {
-                return Some(i);
-            }
-        }
-        None
-    }
-
-    #[inline(never)]
-    fn ensure_dyn_bar1_slot(&mut self, slot_key: u32) -> Result<usize, NvStatus> {
-        if let Some(idx) = self.find_dyn_bar1_slot(slot_key) {
-            return Ok(idx);
-        }
-        self.dyn_bar1
-            .slots
-            .push(DynBar1Slot {
-                slot_key,
-                pt64k_phys: 0,
-                pt4k_phys: 0,
-                big_groups: 0,
-                small_groups: 0,
-                huge_active: false,
-                touched: false,
-            })
-            .ok_or(status::NO_MEMORY)
-    }
-
-    #[inline(never)]
-    fn ensure_dyn_bar1_pt64k(&mut self, slot_idx: usize) -> Result<u64, NvStatus> {
-        let existing = self.dyn_bar1.slots.as_slice()[slot_idx].pt64k_phys;
-        if existing != 0 {
-            return Ok(existing);
-        }
-        let small_groups = self.dyn_bar1.slots.as_slice()[slot_idx].small_groups;
-        let saved_cursor = self.vram_cursor;
-        let saved_page = self.dyn_bar1.pt64k_slab_page;
-        let saved_next = self.dyn_bar1.pt64k_slab_next;
-        let allocated_new_page = saved_next >= 16 || saved_page == 0;
-        let (slab_page, chunk_idx) = if allocated_new_page {
-            let page = self.alloc_vram(0x1000, 0x1000).ok_or(status::NO_MEMORY)?;
-            (page, 0u8)
-        } else {
-            (saved_page, saved_next)
-        };
-        let pt64k = slab_page + u64::from(chunk_idx) * 256;
-        // Preserve fall-through (`0`, NOT `SPARSE`) for any 64 KiB group already mapped in `pt4k`.
-        for g in 0..32u32 {
-            let entry = if (small_groups >> g) & 1 != 0 {
-                0
-            } else {
-                BAR1_SPARSE_ENTRY
-            };
-            if let Err((st, _)) = self.pramin_write64_checked(pt64k + u64::from(g) * 8, entry) {
-                if allocated_new_page {
-                    self.vram_cursor = saved_cursor;
-                }
-                return Err(st);
-            }
-        }
-        self.dyn_bar1.pt64k_slab_page = slab_page;
-        self.dyn_bar1.pt64k_slab_next = chunk_idx + 1;
-        self.dyn_bar1.slots.as_mut_slice()[slot_idx].pt64k_phys = pt64k;
-        Ok(pt64k)
-    }
-
-    #[inline(never)]
-    fn ensure_dyn_bar1_pt4k(&mut self, slot_idx: usize) -> Result<u64, NvStatus> {
-        let existing = self.dyn_bar1.slots.as_slice()[slot_idx].pt4k_phys;
-        if existing != 0 {
-            return Ok(existing);
-        }
-        let saved_cursor = self.vram_cursor;
-        let pt4k = self.alloc_vram(0x1000, 0x1000).ok_or(status::NO_MEMORY)?;
-        for i in 0..512u64 {
-            if let Err((st, _)) = self.pramin_write64_checked(pt4k + i * 8, BAR1_SPARSE_ENTRY) {
-                self.vram_cursor = saved_cursor;
-                return Err(st);
-            }
-        }
-        self.dyn_bar1.slots.as_mut_slice()[slot_idx].pt4k_phys = pt4k;
-        Ok(pt4k)
-    }
-
-    #[inline(never)]
-    fn write_dyn_bar1_pde0(
-        &self,
-        pde0_phys: u64,
-        slot_in_dir: u64,
-        lo: u64,
-        hi: u64,
-    ) -> Result<(), NvStatus> {
-        let addr = pde0_phys + slot_in_dir * 16;
-        if lo == BAR1_SPARSE_ENTRY && hi == 0 {
-            // Tearing down to SPARSE: write low half (`SPARSE = 8`) BEFORE clearing high half
-            // so a `pt4k`-only slot never passes through a transient `(0, 0)` INVALID-PDE window.
-            self.pramin_write64_checked(addr, lo)
-                .map_err(|(st, _)| st)?;
-            self.pramin_write64_checked(addr + 8, hi)
-                .map_err(|(st, _)| st)
-        } else {
-            // Installing/updating: write high half (`pt4k`) before low half (`pt64k` / huge PTE).
-            self.pramin_write64_checked(addr + 8, hi)
-                .map_err(|(st, _)| st)?;
-            self.pramin_write64_checked(addr, lo)
-                .map_err(|(st, _)| st)
-        }
-    }
-
-    #[inline(never)]
-    fn install_dyn_bar1_op(&mut self, op: Bar1PteOp) -> Result<(), NvStatus> {
-        match op.page_size {
-            Bar1PageSize::M2 => {
-                let mut va = op.bar1_va;
-                let mut phys = op.vram_phys_aligned;
-                let end = op.bar1_va.saturating_add(op.mapped_bytes);
-                while va < end {
-                    let slot_key = (va >> 21) as u32;
-                    let dir_idx = slot_key >> 8;
-                    let slot_in_dir = u64::from(slot_key & 0xff);
-                    let pde0_phys = self.ensure_dyn_bar1_dir(dir_idx)?;
-                    let s_idx = self.ensure_dyn_bar1_slot(slot_key)?;
-                    let slot = self.dyn_bar1.slots.as_slice()[s_idx];
-                    if slot.big_groups != 0 || slot.small_groups != 0 || slot.huge_active {
-                        return Err(status::INVALID_STATE);
-                    }
-                    // Mark `touched` before writing hardware so a torn write is always restored.
-                    self.dyn_bar1.slots.as_mut_slice()[s_idx].touched = true;
-                    let (lo, hi) = huge_pde_words(phys, op.read_only);
-                    self.write_dyn_bar1_pde0(pde0_phys, slot_in_dir, lo, hi)?;
-                    self.dyn_bar1.slots.as_mut_slice()[s_idx].huge_active = true;
-                    va += BAR1_PAGE_2M;
-                    phys += BAR1_PAGE_2M;
-                }
-            }
-            Bar1PageSize::K64 => {
-                let mut va = op.bar1_va;
-                let mut phys = op.vram_phys_aligned;
-                let end = op.bar1_va.saturating_add(op.mapped_bytes);
-                while va < end {
-                    let slot_key = (va >> 21) as u32;
-                    let dir_idx = slot_key >> 8;
-                    let slot_in_dir = u64::from(slot_key & 0xff);
-                    let grp = ((va >> 16) & 0x1f) as u32;
-                    let pde0_phys = self.ensure_dyn_bar1_dir(dir_idx)?;
-                    let s_idx = self.ensure_dyn_bar1_slot(slot_key)?;
-                    if self.dyn_bar1.slots.as_slice()[s_idx].huge_active {
-                        return Err(status::INVALID_STATE);
-                    }
-                    let pt64k = self.ensure_dyn_bar1_pt64k(s_idx)?;
-                    self.pramin_write64_checked(
-                        pt64k + u64::from(grp) * 8,
-                        leaf_pte(phys, op.read_only),
-                    )
-                    .map_err(|(st, _)| st)?;
-                    let (pt4k_opt, new_big) = {
-                        let s = &mut self.dyn_bar1.slots.as_mut_slice()[s_idx];
-                        s.big_groups |= 1u32 << grp;
-                        s.touched = true;
-                        ((s.small_groups != 0).then_some(s.pt4k_phys), s.big_groups)
-                    };
-                    let (lo, hi) = dual_pde_words((new_big != 0).then_some(pt64k), pt4k_opt);
-                    self.write_dyn_bar1_pde0(pde0_phys, slot_in_dir, lo, hi)?;
-                    va += BAR1_PAGE_64K;
-                    phys += BAR1_PAGE_64K;
-                }
-            }
-            Bar1PageSize::K4 => {
-                let pages = op.mapped_bytes.div_ceil(BAR1_PAGE_4K);
-                if pages == 0 {
-                    return Err(status::INVALID_ARGUMENT);
-                }
-                let num_groups = op.va_bytes >> 16;
-                let mut grp_off = 0u64;
-                while grp_off < num_groups {
-                    let va = op.bar1_va + (grp_off << 16);
-                    let slot_key = (va >> 21) as u32;
-                    let dir_idx = slot_key >> 8;
-                    let slot_in_dir = u64::from(slot_key & 0xff);
-                    let grp = ((va >> 16) & 0x1f) as u32;
-                    let pde0_phys = self.ensure_dyn_bar1_dir(dir_idx)?;
-                    let s_idx = self.ensure_dyn_bar1_slot(slot_key)?;
-                    if self.dyn_bar1.slots.as_slice()[s_idx].huge_active {
-                        return Err(status::INVALID_STATE);
-                    }
-                    let pt4k = self.ensure_dyn_bar1_pt4k(s_idx)?;
-                    // Match stock `bar1_setup::Space::map_small` (`bar1_setup.rs:1770-1782`):
-                    // entries past the descriptor's last 4 KiB page repeat from its first page
-                    // via modulo-page indexing across the 64 KiB group.
-                    for p in 0..16u64 {
-                        let page = ((grp_off << 4) + p) % pages;
-                        let pte =
-                            leaf_pte(op.vram_phys_aligned + page * BAR1_PAGE_4K, op.read_only);
-                        self.pramin_write64_checked(pt4k + (u64::from(grp) * 16 + p) * 8, pte)
-                            .map_err(|(st, _)| st)?;
-                    }
-                    let (pt64k_phys, pt64k_opt) = {
-                        let s = &mut self.dyn_bar1.slots.as_mut_slice()[s_idx];
-                        s.small_groups |= 1u32 << grp;
-                        s.touched = true;
-                        (s.pt64k_phys, (s.big_groups != 0).then_some(s.pt64k_phys))
-                    };
-                    let (lo, hi) = dual_pde_words(pt64k_opt, Some(pt4k));
-                    // Link `pt4k` into `PDE0.hi` BEFORE clearing `pt64k[grp]` to `0` (fall-through).
-                    self.write_dyn_bar1_pde0(pde0_phys, slot_in_dir, lo, hi)?;
-                    if pt64k_phys != 0 {
-                        self.pramin_write64_checked(pt64k_phys + u64::from(grp) * 8, 0)
-                            .map_err(|(st, _)| st)?;
-                    }
-                    grp_off += 1;
-                }
-            }
-        }
-        Ok(())
-    }
-
-    /// Re-sparsifies hardware PTEs/PDE0 for `op`. Returns `true` ONLY when every PRAMIN
-    /// write succeeded; any failed slot stays quarantined (bits retained) so its BAR1 VA
-    /// cannot be recycled while live hardware PTEs might still reference old VRAM.
-    #[inline(never)]
-    fn unmap_dyn_bar1_op(&mut self, op: Bar1PteOp) -> bool {
-        let mut all_ok = true;
-        match op.page_size {
-            Bar1PageSize::M2 => {
-                let mut va = op.bar1_va;
-                let end = op.bar1_va.saturating_add(op.va_bytes);
-                while va < end {
-                    let slot_key = (va >> 21) as u32;
-                    let dir_idx = slot_key >> 8;
-                    let slot_in_dir = u64::from(slot_key & 0xff);
-                    if let (Some(pde0_phys), Some(s_idx)) = (
-                        self.find_dyn_bar1_dir_pde0(dir_idx),
-                        self.find_dyn_bar1_slot(slot_key),
-                    ) {
-                        let s = self.dyn_bar1.slots.as_slice()[s_idx];
-                        if s.big_groups == 0 && s.small_groups == 0 {
-                            if self
-                                .write_dyn_bar1_pde0(pde0_phys, slot_in_dir, BAR1_SPARSE_ENTRY, 0)
-                                .is_ok()
-                            {
-                                self.dyn_bar1.slots.as_mut_slice()[s_idx].huge_active = false;
-                            } else {
-                                all_ok = false;
-                            }
-                        }
-                    }
-                    va += BAR1_PAGE_2M;
-                }
-            }
-            Bar1PageSize::K64 => {
-                let mut va = op.bar1_va;
-                let end = op.bar1_va.saturating_add(op.va_bytes);
-                while va < end {
-                    let slot_key = (va >> 21) as u32;
-                    let dir_idx = slot_key >> 8;
-                    let slot_in_dir = u64::from(slot_key & 0xff);
-                    let grp = ((va >> 16) & 0x1f) as u32;
-                    if let Some(s_idx) = self.find_dyn_bar1_slot(slot_key) {
-                        let s = self.dyn_bar1.slots.as_slice()[s_idx];
-                        if s.huge_active {
-                            va += BAR1_PAGE_64K;
-                            continue;
-                        }
-                        let next_big = s.big_groups & !(1u32 << grp);
-                        let mut grp_ok = true;
-                        if s.pt64k_phys != 0
-                            && self
-                                .pramin_write64_checked(
-                                    s.pt64k_phys + u64::from(grp) * 8,
-                                    BAR1_SPARSE_ENTRY,
-                                )
-                                .is_err()
-                        {
-                            grp_ok = false;
-                        }
-                        if let Some(pde0_phys) = self.find_dyn_bar1_dir_pde0(dir_idx) {
-                            let (lo, hi) = if next_big == 0 && s.small_groups == 0 {
-                                (BAR1_SPARSE_ENTRY, 0)
-                            } else {
-                                dual_pde_words(
-                                    (next_big != 0).then_some(s.pt64k_phys),
-                                    (s.small_groups != 0).then_some(s.pt4k_phys),
-                                )
-                            };
-                            if self.write_dyn_bar1_pde0(pde0_phys, slot_in_dir, lo, hi).is_err() {
-                                grp_ok = false;
-                            }
-                        }
-                        if grp_ok {
-                            self.dyn_bar1.slots.as_mut_slice()[s_idx].big_groups = next_big;
-                        } else {
-                            all_ok = false;
-                        }
-                    }
-                    va += BAR1_PAGE_64K;
-                }
-            }
-            Bar1PageSize::K4 => {
-                let mut va = op.bar1_va;
-                let end = op.bar1_va.saturating_add(op.va_bytes);
-                while va < end {
-                    let slot_key = (va >> 21) as u32;
-                    let dir_idx = slot_key >> 8;
-                    let slot_in_dir = u64::from(slot_key & 0xff);
-                    let grp = ((va >> 16) & 0x1f) as u32;
-                    if let Some(s_idx) = self.find_dyn_bar1_slot(slot_key) {
-                        let s = self.dyn_bar1.slots.as_slice()[s_idx];
-                        if s.huge_active {
-                            va += BAR1_PAGE_64K;
-                            continue;
-                        }
-                        let next_small = s.small_groups & !(1u32 << grp);
-                        let mut grp_ok = true;
-                        if s.pt4k_phys != 0 {
-                            for p in 0..16u64 {
-                                if self
-                                    .pramin_write64_checked(
-                                        s.pt4k_phys + (u64::from(grp) * 16 + p) * 8,
-                                        BAR1_SPARSE_ENTRY,
-                                    )
-                                    .is_err()
-                                {
-                                    grp_ok = false;
-                                }
-                            }
-                        }
-                        if s.pt64k_phys != 0
-                            && self
-                                .pramin_write64_checked(
-                                    s.pt64k_phys + u64::from(grp) * 8,
-                                    BAR1_SPARSE_ENTRY,
-                                )
-                                .is_err()
-                        {
-                            grp_ok = false;
-                        }
-                        if let Some(pde0_phys) = self.find_dyn_bar1_dir_pde0(dir_idx) {
-                            let (lo, hi) = if s.big_groups == 0 && next_small == 0 {
-                                (BAR1_SPARSE_ENTRY, 0)
-                            } else {
-                                dual_pde_words(
-                                    (s.big_groups != 0).then_some(s.pt64k_phys),
-                                    (next_small != 0).then_some(s.pt4k_phys),
-                                )
-                            };
-                            if self.write_dyn_bar1_pde0(pde0_phys, slot_in_dir, lo, hi).is_err() {
-                                grp_ok = false;
-                            }
-                        }
-                        if grp_ok {
-                            self.dyn_bar1.slots.as_mut_slice()[s_idx].small_groups = next_small;
-                        } else {
-                            all_ok = false;
-                        }
-                    }
-                    va += BAR1_PAGE_64K;
-                }
-            }
-        }
-        all_ok
-    }
-
-    #[inline(never)]
-    fn retry_pending_dyn_bar1_unmaps(&mut self) {
-        let pending_count = self.dyn_bar1.pending_unmap_ops.len();
-        if pending_count == 0 {
-            return;
-        }
-        let mut all_hw_ok = true;
-        for i in 0..pending_count {
-            let op = self.dyn_bar1.pending_unmap_ops.as_slice()[i];
-            if !self.unmap_dyn_bar1_op(op) {
-                all_hw_ok = false;
-            }
-        }
-        if all_hw_ok && self.invalidate_gv100_bar1(self.dyn_bar1.pde3).is_ok() {
-            let hw = &mut self.dyn_bar1;
-            hw.alloc.finish_unmap_va(hw.pending_unmap_ops.as_slice());
-            hw.pending_unmap_ops.clear();
-        }
-    }
-
-    #[inline(never)]
-    fn quarantine_scratch_unmap(&mut self) {
-        let hw = &mut self.dyn_bar1;
-        for &op in hw.scratch_unmap.as_slice() {
-            let _ = hw.pending_unmap_ops.push(op);
-        }
-    }
-
-    #[inline(never)]
-    fn rollback_dyn_bar1_va(&mut self, cookie: u64, out_extents: &mut KernelVec<Extent>) {
-        // Allocation-free rollback for reservations that have not touched hardware PTEs.
-        self.dyn_bar1.alloc.rollback_uninstalled(cookie);
-        out_extents.clear();
-    }
-
-    #[inline(never)]
-    fn rollback_dyn_bar1_hw(
-        &mut self,
-        cookie: u64,
-        undo_count: usize,
-        out_extents: &mut KernelVec<Extent>,
-    ) {
-        let mut all_hw_ok = true;
-        for j in 0..undo_count {
-            let undo = self.dyn_bar1.scratch_ops.as_slice()[j];
-            if !self.unmap_dyn_bar1_op(undo) {
-                all_hw_ok = false;
-            }
-        }
-        let inv_ok = self.invalidate_gv100_bar1(self.dyn_bar1.pde3).is_ok();
-        {
-            let hw = &mut self.dyn_bar1;
-            let _ = hw.alloc.begin_unmap(cookie, &mut hw.scratch_unmap);
-        }
-        if all_hw_ok && inv_ok {
-            let hw = &mut self.dyn_bar1;
-            hw.alloc.finish_unmap_va(hw.scratch_unmap.as_slice());
-        } else {
-            self.quarantine_scratch_unmap();
-        }
-        out_extents.clear();
+        self.dyn_bar1.ensure_dir(&mut io, dir_idx)
     }
 
     /// Maps one or more contiguous VRAM `(phys, len)` extents into the GPU's dynamic BAR1 VA
@@ -6971,195 +6521,44 @@ impl LiveEngine {
         allow_discontig: bool,
         out_extents: &mut KernelVec<Extent>,
     ) -> Result<u64, NvStatus> {
-        out_extents.clear();
-        if !self.has_dynamic_bar1() {
-            return Err(status::NOT_SUPPORTED);
-        }
-        self.retry_pending_dyn_bar1_unmaps();
-        let cookie = {
-            let hw = &mut self.dyn_bar1;
-            hw.alloc.reserve(
-                extents,
-                read_only,
-                allow_discontig,
-                &mut hw.scratch_chunks,
-                &mut hw.scratch_ops,
-            )?
+        let mut io = Gv100Bar1Io {
+            pci: self.pci,
+            live: self.active && !self.pci.is_null(),
+            vram_floor: self.vram_floor,
+            vram_cursor: &mut self.vram_cursor,
+            last_alloc: None,
         };
-        let chunk_count = self.dyn_bar1.scratch_chunks.len();
-        let quarantine_need = self
-            .dyn_bar1
-            .pending_unmap_ops
-            .len()
-            .saturating_add(self.dyn_bar1.alloc.active_span_count());
-        // Pre-reserve unmap scratch and quarantine capacity upfront so hardware rollback or
-        // later unmap quarantine can never OOM.
-        if !self.dyn_bar1.scratch_unmap.reserve_total(chunk_count)
-            || !self.dyn_bar1.pending_unmap_ops.reserve_total(quarantine_need)
-        {
-            self.rollback_dyn_bar1_va(cookie, out_extents);
-            return Err(status::NO_MEMORY);
-        }
-        for i in 0..chunk_count {
-            let c = self.dyn_bar1.scratch_chunks.as_slice()[i];
-            let Some(last) = c.bar1_offset.checked_add(c.length.saturating_sub(1)) else {
-                self.rollback_dyn_bar1_va(cookie, out_extents);
-                return Err(status::INVALID_ADDRESS);
-            };
-            if out_extents
-                .push(Extent {
-                    base: c.bar1_offset,
-                    last,
-                })
-                .is_none()
-            {
-                self.rollback_dyn_bar1_va(cookie, out_extents);
-                return Err(status::NO_MEMORY);
-            }
-        }
-        let op_count = self.dyn_bar1.scratch_ops.len();
-        if op_count != 0 {
-            for i in 0..op_count {
-                let op = self.dyn_bar1.scratch_ops.as_slice()[i];
-                if let Err(err) = self.install_dyn_bar1_op(op) {
-                    self.rollback_dyn_bar1_hw(cookie, i + 1, out_extents);
-                    return Err(err);
-                }
-            }
-            if let Err(err) = self.invalidate_gv100_bar1(self.dyn_bar1.pde3) {
-                self.rollback_dyn_bar1_hw(cookie, op_count, out_extents);
-                return Err(err);
-            }
-        }
-        Ok(cookie)
+        self.dyn_bar1
+            .map(&mut io, extents, read_only, allow_discontig, out_extents)
     }
 
     /// Unmaps `cookie` from dynamic BAR1: decrements refcounts, re-sparsifies any spans whose
     /// refcount reached zero, flushes + invalidates BAR1 TLBs, and returns VA ranges only after
-    /// both hardware re-sparsification and TLB invalidation succeed. Any failed unmap/invalidation
-    /// — or an unmap arriving while the engine is parked in retained recovery without a PCI lease
-    /// — is retained in `pending_unmap_ops` and retried once hardware is accessible again.
+    /// both hardware re-sparsification and TLB invalidation succeed.
     #[inline(never)]
     pub fn bar1_unmap_dynamic(&mut self, cookie: u64) {
-        if !self.dyn_bar1.alloc.is_active() || self.dyn_bar1.pde3 == 0 || cookie == 0 {
-            return;
-        }
-        let hw_live = self.active && !self.pci.is_null();
-        if hw_live {
-            self.retry_pending_dyn_bar1_unmaps();
-        }
-        let found = {
-            let hw = &mut self.dyn_bar1;
-            matches!(hw.alloc.begin_unmap(cookie, &mut hw.scratch_unmap), Ok(true))
+        let io = Gv100Bar1Io {
+            pci: self.pci,
+            live: self.active && !self.pci.is_null(),
+            vram_floor: self.vram_floor,
+            vram_cursor: &mut self.vram_cursor,
+            last_alloc: None,
         };
-        if !found {
-            return;
-        }
-        let unmap_count = self.dyn_bar1.scratch_unmap.len();
-        if unmap_count == 0 {
-            return;
-        }
-        if !hw_live {
-            self.quarantine_scratch_unmap();
-            return;
-        }
-        let mut all_hw_ok = true;
-        for i in 0..unmap_count {
-            let op = self.dyn_bar1.scratch_unmap.as_slice()[i];
-            if !self.unmap_dyn_bar1_op(op) {
-                all_hw_ok = false;
-            }
-        }
-        if all_hw_ok && self.invalidate_gv100_bar1(self.dyn_bar1.pde3).is_ok() {
-            let hw = &mut self.dyn_bar1;
-            hw.alloc.finish_unmap_va(hw.scratch_unmap.as_slice());
-        } else {
-            self.quarantine_scratch_unmap();
-        }
+        self.dyn_bar1.unmap(&io, cookie);
     }
 
     /// Restores every `PDE0` slot / `PDE1` entry touched by dynamic BAR1 back to `SPARSE (8)`
     /// before `bar1_bringup` tears down `bar1_setup::Space`.
-    ///
-    /// Refuses to release dynamic BAR1 spans/pending ops or report clean teardown while any
-    /// caller (e.g. an NVKMS entry) still holds a live cookie or any quarantined unmap has not
-    /// yet been re-sparsified and TLB-invalidated in hardware.
     #[inline(never)]
     fn restore_dynamic_bar1(&mut self) -> Result<(), NvStatus> {
-        if self.active
-            && !self.pci.is_null()
-            && self.dyn_bar1.pde3 != 0
-            && !self.dyn_bar1.pending_unmap_ops.is_empty()
-        {
-            self.retry_pending_dyn_bar1_unmaps();
-        }
-        if self.dyn_bar1.alloc.active_span_count() != 0 {
-            return Err(status::IN_USE);
-        }
-        if !self.dyn_bar1.pending_unmap_ops.is_empty() {
-            return Err(status::INVALID_STATE);
-        }
-        let pde3 = self.dyn_bar1.pde3;
-        let pde1 = self.dyn_bar1.pde1;
-        let mut any = false;
-        let mut first_err: Option<NvStatus> = None;
-        if pde3 != 0 && pde1 != 0 {
-            if self.pci.is_null() {
-                return Err(status::INVALID_STATE);
-            }
-            let slot_count = self.dyn_bar1.slots.len();
-            for i in 0..slot_count {
-                let s = self.dyn_bar1.slots.as_slice()[i];
-                if !s.touched {
-                    continue;
-                }
-                let dir_idx = s.slot_key >> 8;
-                let slot_in_dir = u64::from(s.slot_key & 0xff);
-                for d in self.dyn_bar1.dirs.as_slice() {
-                    if d.dir_idx == dir_idx && !d.owned_pde0 {
-                        if let Err(err) = self.write_dyn_bar1_pde0(
-                            d.pde0_phys,
-                            slot_in_dir,
-                            BAR1_SPARSE_ENTRY,
-                            0,
-                        ) {
-                            if first_err.is_none() {
-                                first_err = Some(err);
-                            }
-                        }
-                        any = true;
-                        break;
-                    }
-                }
-            }
-            let dir_count = self.dyn_bar1.dirs.len();
-            for i in 0..dir_count {
-                let d = self.dyn_bar1.dirs.as_slice()[i];
-                if d.owned_pde0 {
-                    if let Err((err, _)) = self.pramin_write64_checked(
-                        pde1 + u64::from(d.dir_idx) * 8,
-                        BAR1_SPARSE_ENTRY,
-                    ) {
-                        if first_err.is_none() {
-                            first_err = Some(err);
-                        }
-                    }
-                    any = true;
-                }
-            }
-            if any {
-                if let Err(err) = self.invalidate_gv100_bar1(pde3) {
-                    if first_err.is_none() {
-                        first_err = Some(err);
-                    }
-                }
-            }
-        }
-        if let Some(err) = first_err {
-            return Err(err);
-        }
-        self.dyn_bar1.clear_and_free();
-        Ok(())
+        let io = Gv100Bar1Io {
+            pci: self.pci,
+            live: !self.pci.is_null(),
+            vram_floor: self.vram_floor,
+            vram_cursor: &mut self.vram_cursor,
+            last_alloc: None,
+        };
+        self.dyn_bar1.restore(&io)
     }
 
     /// Extends GV100 BAR1's 1:1 2 MiB huge-page identity map beyond `bar1_bringup`'s initial
@@ -7268,16 +6667,7 @@ impl LiveEngine {
     }
 
     fn wait_gv100_mmu(&self, mask: u32) -> Result<(), NvStatus> {
-        for _ in 0..10_000 {
-            let state = self.pci_read32_checked(0x10_0c80)?;
-            if state == u32::MAX || state >> 20 == 0xbad {
-                return Err(status::INVALID_STATE);
-            }
-            if state & mask != 0 {
-                return Ok(());
-            }
-        }
-        Err(status::TIMEOUT)
+        wait_gv100_mmu_pci(self.pci, mask)
     }
 
     /// Flushes FB writes, invalidates GV100 BAR1 HUB TLBs for VID_MEM `pdb`
@@ -7285,17 +6675,7 @@ impl LiveEngine {
     /// `NV_PBUS_FB_FLUSH` (GV100 HSHUB bug 1975028).
     #[inline(never)]
     fn invalidate_gv100_bar1(&self, pdb: u64) -> Result<(), NvStatus> {
-        if self.pci.is_null() || pdb == 0 {
-            return Err(status::INVALID_STATE);
-        }
-        self.flush_gv100_bar1_bus_checked()?;
-        self.wait_gv100_mmu(0x00ff_0000)?;
-        self.pci_write32_checked(MMU_INVALIDATE_PDB_REG, ((pdb >> 12) as u32) << 4)?;
-        self.pci_write32_checked(MMU_INVALIDATE_UPPER_REG, ((pdb >> 40) & 0xf_ffff) as u32)?;
-        self.pci_write32_checked(MMU_INVALIDATE_REG, 0x8000_00c5)?;
-        self.wait_gv100_mmu(0x8000)?;
-        self.flush_gv100_bar1_bus_checked()?;
-        self.flush_gv100_bar1_bus_checked()
+        invalidate_gv100_bar1_pci(self.pci, pdb)
     }
 
     #[inline(never)]
@@ -8150,7 +7530,7 @@ impl LiveEngine {
                 let _ = self.rd32(0x200);
                 unsafe { nv_rs_os_busy_us(20) };
             }
-            self.clear_pfifo_pbdma_intrs();
+            self.clear_pfifo_pbdma_intrs_dropping_mmu_faults();
             // If a recovery step (fault cancel or CE reset) ran after an initial runlist
             // preempt timeout, clear the runlist failure ONLY when `RUNLIST_PREEMPT_REG`
             // independently confirms that all used runlist bits have retired. Never treat
@@ -8347,7 +7727,7 @@ impl LiveEngine {
                 quiesced && bar2_method_bufs_clean,
             );
         }
-        self.clear_pfifo_pbdma_intrs();
+        self.clear_pfifo_pbdma_intrs_dropping_mmu_faults();
         let bar1_clean = match self.restore_pascal_userd_bar1() {
             Ok(()) => true,
             Err(error) => {
@@ -9453,6 +8833,54 @@ impl LiveEngine {
         self.rc_clear_pgraph_exceptions_into(true, 0, None) == PgraphClearStatus::Cleared
     }
 
+    /// Step 3 of [`Self::rc_clear_engine_faults`]: trigger an MMU fault on the engine
+    /// (`NV_PFIFO_TRIGGER_MMU_FAULT` at `eng_reg`: ENABLE with fault id 0) and W1C it once it shows
+    /// in `0x259c`. On Pascal, real faults still pending are queued for RC first and only the
+    /// triggered unit is cleared, so a unit the RC ring has no room for, one that faults meanwhile,
+    /// and every unit when the bitmap cannot be read stay pending for the RC poll. The triggered
+    /// unit (fault id 0, GRAPHICS) is cleared only when its record names a channel of the TSG under
+    /// recovery (`is_recovering`), which the trigger's record does: a real GR fault of another
+    /// channel that lands there meanwhile is queued instead, and an unreadable record stays pending.
+    #[inline(never)]
+    fn rc_trigger_engine_mmu_fault(&self, eng_reg: u64, is_recovering: &dyn Fn(u64) -> bool) {
+        const TRIGGER: u32 = 0x100;
+        let triggered_unit = 1u32 << (TRIGGER & 0x1f);
+        let pascal = self.arch_mode.is_pascal();
+        let uncaptured = if pascal { self.queue_pascal_mmu_faults() } else { 0 };
+        self.wr32(eng_reg, TRIGGER);
+        for _ in 0..10_000 {
+            if pascal {
+                if let Some(fault_id) = self.read_pri_register(0x259c)
+                    && fault_id & triggered_unit != 0
+                {
+                    if uncaptured & triggered_unit == 0 {
+                        let record = 0x2800 + (TRIGGER & 0x1f) * 0x10;
+                        match self.read_pri_register(record) {
+                            Some(inst) if is_recovering(u64::from(inst & 0x0fff_ffff) << 12) => {
+                                self.wr32(0x259c, triggered_unit);
+                            }
+                            Some(_) => {
+                                self.queue_pascal_mmu_faults();
+                            }
+                            None => {}
+                        }
+                    }
+                    break;
+                }
+            } else {
+                let fault_id = self.rd32(0x259c);
+                if fault_id == u32::MAX {
+                    break;
+                }
+                if fault_id != 0 {
+                    self.wr32(0x259c, fault_id);
+                    break;
+                }
+            }
+            unsafe { nv_rs_os_busy_us(1) };
+        }
+    }
+
     /// Clears post-fault PFIFO/PGRAPH (and, when `cancel_mmu_faults` is true, HUB MMU)
     /// exception interrupts, resets stuck PGRAPH ctxsw state (only when `allow_gr0_reset`
     /// is true, `is_faulting_context` confirms the resident context belongs to the faulting
@@ -9539,18 +8967,9 @@ impl LiveEngine {
             return (u32::MAX, u32::MAX, u32::MAX, gr_reset_in_flight);
         }
         self.wr32(0x2140, saved_intr_en & 0xefff_ffff);
-        self.wr32(eng_reg, 0x100);
-        for _ in 0..10_000 {
-            let fault_id = self.rd32(0x259c);
-            if fault_id == u32::MAX {
-                break;
-            }
-            if fault_id != 0 {
-                self.wr32(0x259c, fault_id);
-                break;
-            }
-            unsafe { nv_rs_os_busy_us(1) };
-        }
+        self.rc_trigger_engine_mmu_fault(eng_reg, &|inst| {
+            inst == skip_inst_ptr || is_faulting_context(inst)
+        });
         self.wr32(0x2140, saved_intr_en);
 
         // 4. Exact 580.178.04 `_nv033167rm` (`grHaltAndReset`): if PGRAPH is still busy
@@ -9683,6 +9102,72 @@ impl LiveEngine {
                 false,
             )
         }
+    }
+
+    /// Pascal MMU faults: `NV_PFIFO_INTR_0` bit 28 with the faulting units in `0x259c` and each unit's
+    /// record at `0x2800 + unit * 0x10` (INST: pointer `27:0` in 4 KiB units, VA_LO, VA_HI, INFO).
+    /// Stock 580.178.04 `_nv027958rm` [A] reads `0x2100`, tests bit 28, then walks the 32 unit bits of
+    /// `0x259c`: each record is filled through a HAL read (`+0x570`), logged, `0x259c` is W1C-cleared and
+    /// the record goes to the fault service (`+0x138`, the RC path). Here each faulting unit is queued
+    /// for the deferred RC worker as Xid 31 (`rc_recover_by_instance`: error notifier, channel/TSG
+    /// disable), with the faulting VA as `ex_mask:detail` and INFO as `warp_esr`. No MMU cancel: these
+    /// faults are not replayable, and in a stock trace the W1C of `0x259c` is followed by the engine
+    /// reset (`NV_PMC_ENABLE`), not by an invalidate with cancel (that is UVM's, for replayable ones). A
+    /// unit the RC ring has no room for stays pending (returned, as all bits when the bitmap cannot
+    /// be read; no other Pascal path clears an uncaptured unit); the reservation then marks a retry
+    /// poll, so the worker queues it again.
+    #[inline(never)]
+    fn queue_pascal_mmu_faults(&self) -> u32 {
+        let Some(units) = self.read_pri_register(0x259c) else {
+            return u32::MAX;
+        };
+        if units == 0 {
+            return 0;
+        }
+        let mut queued = 0u32;
+        for unit in 0..32u32 {
+            if units & (1 << unit) == 0 {
+                continue;
+            }
+            let base = 0x2800 + unit * 0x10;
+            // The PRI-error heuristic fits the INST word (bits 31:30 unused) but not the payload:
+            // a fault VA such as 0x1_bad00000 is data.
+            let (Some(inst), Some(va_lo), Some(va_hi), Some(info)) = (
+                self.read_pri_register(base),
+                self.read_pci_checked(u64::from(base + 4)),
+                self.read_pci_checked(u64::from(base + 8)),
+                self.read_pci_checked(u64::from(base + 0xc)),
+            ) else {
+                continue;
+            };
+            let inst_ptr = u64::from(inst & 0x0fff_ffff) << 12;
+            #[cfg(not(nv_rs_edu_guest))]
+            if inst_ptr != 0 && self.gpu_id != 0 {
+                let epoch = unsafe { nv_rs_rmapi_pgraph_rc_reserve_slot(self.gpu_id, true) };
+                if epoch == 0 {
+                    continue;
+                }
+                unsafe {
+                    nv_rs_rmapi_schedule_pgraph_rc_fault(
+                        self.gpu_id,
+                        self.runtime_gen,
+                        inst_ptr,
+                        nv_rs_core::gpu::rc_recovery::xid::FIFO_MMU_FAULT,
+                        va_hi,
+                        va_lo,
+                        info,
+                        epoch,
+                    );
+                }
+            }
+            #[cfg(nv_rs_edu_guest)]
+            let _ = (inst_ptr, va_lo, va_hi, info);
+            queued |= 1 << unit;
+        }
+        if queued != 0 {
+            let _ = self.write_pascal_register(0x259c, queued);
+        }
+        units & !queued
     }
 
     /// Services pending PFIFO runlist events (`0x2a00`, `_nv028258rm`) and PGRAPH
@@ -10305,6 +9790,13 @@ impl Engine for LiveEngine {
 
     fn dummy_page(&mut self, _gpu: u32) -> Option<u64> {
         (self.dummy_page != 0).then_some(self.dummy_page)
+    }
+
+    /// Maxwell has no replayable faults, and on Pascal nothing programs the GP10x replayable
+    /// buffer (`NV_PFIFO` `0x2a70..0x2a80`, which stock 580.178.04 enables for UVM [A]), so a
+    /// replayable fault there would stall the SM with no report (#2037).
+    fn services_replayable_faults(&mut self, _gpu: u32) -> bool {
+        !self.arch_mode.is_legacy_8b_runlist()
     }
 
     fn default_page_dir(&mut self, _gpu: u32) -> Option<u64> {
@@ -11404,6 +10896,10 @@ impl LiveEnginePool {
         self.engines
             .iter()
             .any(|e| e.active && e.fault_ring.enabled)
+    }
+
+    pub fn gpu_fault_buffer_enabled(&self, gpu_id: u32) -> bool {
+        self.by_gpu(gpu_id).is_some_and(|e| e.fault_ring.enabled)
     }
 
     pub fn service_all_replayable_faults(
@@ -13193,6 +12689,11 @@ impl Engine for LiveEnginePool {
         self.by_gpu_mut(gpu)?.dummy_page(gpu)
     }
 
+    fn services_replayable_faults(&mut self, gpu: u32) -> bool {
+        self.by_gpu_mut(gpu)
+            .is_none_or(|e| e.services_replayable_faults(gpu))
+    }
+
     fn method_buffers_alloc(&mut self, gpu: u32, group: u32) -> Result<[u64; RUNQUEUES], NvStatus> {
         match self.by_gpu_mut(gpu) {
             Some(e) => e.method_buffers_alloc(gpu, group),
@@ -13767,12 +13268,23 @@ impl Engine for LiveEnginePool {
         if let Some(e) = self.by_gpu_mut(gpu) {
             LiveEngine::retry_bar1_pending_unmaps(e);
         }
+        #[cfg(not(nv_rs_edu_guest))]
+        crate::ga10x::retry_bar1_pending_unmaps(gpu);
     }
 
     fn has_bar1_pinned_vram(&self, gpu: u32) -> bool {
-        self.engines
+        if self
+            .engines
             .iter()
             .any(|e| e.gpu_id == gpu && LiveEngine::has_bar1_pinned_vram(e))
+        {
+            return true;
+        }
+        #[cfg(not(nv_rs_edu_guest))]
+        if crate::ga10x::has_bar1_pinned_vram(gpu) {
+            return true;
+        }
+        false
     }
 
     fn visit_bar1_pinned_vram(&self, gpu: u32, visit: &mut dyn FnMut(u64, u64) -> bool) -> bool {
@@ -13780,6 +13292,10 @@ impl Engine for LiveEnginePool {
             if e.gpu_id == gpu && !LiveEngine::visit_bar1_pinned_vram(e, &mut *visit) {
                 return false;
             }
+        }
+        #[cfg(not(nv_rs_edu_guest))]
+        if !crate::ga10x::visit_bar1_pinned_vram(gpu, visit) {
+            return false;
         }
         true
     }
@@ -14184,7 +13700,7 @@ mod tests {
 
     #[unsafe(no_mangle)]
     extern "C" fn nv_rs_rmapi_pgraph_rc_reserve_slot(_gpu_id: u32, _mark_poll_retry: bool) -> u64 {
-        1
+        if RC_RING_FULL.with(Cell::get) { 0 } else { 1 }
     }
 
     #[unsafe(no_mangle)]
@@ -14202,13 +13718,21 @@ mod tests {
     extern "C" fn nv_rs_rmapi_schedule_pgraph_rc_fault(
         _gpu_id: u32,
         _runtime_gen: u64,
-        _inst_ptr: u64,
-        _xid_code: u32,
-        _ex_mask: u32,
-        _detail: u32,
-        _warp_esr: u32,
+        inst_ptr: u64,
+        xid_code: u32,
+        ex_mask: u32,
+        detail: u32,
+        warp_esr: u32,
         _reservation_epoch: u64,
     ) {
+        SCHEDULED_RC.with(|v| v.borrow_mut().push((inst_ptr, xid_code, ex_mask, detail, warp_esr)));
+    }
+
+    std::thread_local! {
+        /// RC faults the engine queued, as `(inst_ptr, xid, ex_mask, detail, warp_esr)`.
+        static SCHEDULED_RC: RefCell<Vec<(u64, u32, u32, u32, u32)>> = const { RefCell::new(Vec::new()) };
+        /// Makes the RC slot reservation fail, as with a full per-GPU ring.
+        static RC_RING_FULL: Cell<bool> = const { Cell::new(false) };
     }
 
     #[unsafe(no_mangle)]
@@ -14287,6 +13811,11 @@ mod tests {
         win: u32,
         removed: bool,
         vram: BTreeMap<u64, u32>,
+        /// Plain registers a test sets (read before any modelled register) and every write seen.
+        plain_regs: BTreeMap<u64, u32>,
+        /// Values a register returns on its next reads, before `plain_regs`.
+        read_seq: BTreeMap<u64, std::collections::VecDeque<u32>>,
+        reg_writes: Vec<(u64, u32)>,
         bar1_bytes: Option<u64>,
         bar1_bytes_queries: usize,
         bar1_block: u32,
@@ -14356,6 +13885,9 @@ mod tests {
                 win: 0,
                 removed: false,
                 vram: BTreeMap::new(),
+                plain_regs: BTreeMap::new(),
+                read_seq: BTreeMap::new(),
+                reg_writes: Vec::new(),
                 bar1_bytes: None,
                 bar1_bytes_queries: 0,
                 bar1_block: 0,
@@ -14432,6 +13964,12 @@ mod tests {
         }
 
         fn pci_read32(&mut self, offset: u64) -> Result<u32, NvStatus> {
+            if let Some(v) = self.read_seq.get_mut(&offset).and_then(|q| q.pop_front()) {
+                return Ok(v);
+            }
+            if let Some(&v) = self.plain_regs.get(&offset) {
+                return Ok(v);
+            }
             if offset == PRAMIN_WIN_REG {
                 if self.fail_pramin_win_read_armed {
                     return Err(status::INVALID_STATE);
@@ -14488,10 +14026,15 @@ mod tests {
             if offset == 0x10_0e60 {
                 return Ok(self.hub_fault_status);
             }
-            if self.fail_gr_cur_ctx_read
-                && offset as u32 == nv_rs_core::gpu::gr_golden::GR_CUR_CTX
-            {
-                return Err(status::INVALID_STATE);
+            if self.fail_gr_cur_ctx_read {
+                use nv_rs_core::gpu::gr_golden as gg;
+                // GR is out of reset, so `wait_gr_idle` goes on to read `GR_CUR_CTX`: it
+                // treats a clear `PMC_ENABLE_GR` as idle without reading PGRAPH.
+                match offset as u32 {
+                    gg::PMC_ENABLE => return Ok(gg::PMC_ENABLE_GR),
+                    gg::GR_CUR_CTX => return Err(status::INVALID_STATE),
+                    _ => {}
+                }
             }
             if self.gr_busy_forever {
                 use nv_rs_core::gpu::gr_golden as gg;
@@ -14562,6 +14105,7 @@ mod tests {
 
         fn pci_write32(&mut self, offset: u64, val: u32) -> Result<(), NvStatus> {
             use nv_rs_core::gpu::gr_golden as gg;
+            self.reg_writes.push((offset, val));
             if offset as u32 == gg::FECS_METHOD_PUSH {
                 self.fecs_last_method = val;
                 return Ok(());
@@ -15484,6 +15028,164 @@ mod tests {
         assert_eq!(eng.alloc_vram_pt(0x1000), Some(p1));
         assert_eq!(eng.alloc_vram_pt(0x1000), None);
         eng.clear_and_free();
+    }
+
+    /// Engine on a mock GP10x with an MMU fault pending on unit 3: `0x2100` bit 28, `0x259c` bit 3 and
+    /// the unit's record at `0x2830` (INST pointer 0x12345 in 4 KiB units, VA 0x0_dead0000, INFO 0x80).
+    fn pascal_engine_with_mmu_fault(mock: &MockPraminGuard, overrides: &[(u64, u32)]) -> LiveEngine {
+        MOCK_PRAMIN.with(|m| {
+            let mut b = m.borrow_mut();
+            let p = b.as_mut().unwrap();
+            for (reg, val) in [
+                (0x2100, 1u32 << 28),
+                (0x259c, 1 << 3),
+                (0x2830, 0x1001_2345),
+                (0x2834, 0xdead_0000),
+                (0x2838, 0),
+                (0x283c, 0x80),
+            ]
+            .into_iter()
+            .chain(overrides.iter().copied())
+            {
+                p.plain_regs.insert(reg, val);
+            }
+        });
+        SCHEDULED_RC.with(|v| v.borrow_mut().clear());
+        let mut eng = LiveEngine::new();
+        eng.active = true;
+        eng.pci = mock.pci();
+        eng.gpu_id = 0x100;
+        eng.arch_mode = EngineArchMode::Pascal(ChipId::Gp100);
+        eng
+    }
+
+    fn mock_writes_to(reg: u64) -> Vec<u32> {
+        MOCK_PRAMIN.with(|m| {
+            m.borrow().as_ref().unwrap().reg_writes.iter().filter(|w| w.0 == reg).map(|w| w.1).collect()
+        })
+    }
+
+    /// A Pascal MMU fault reaches the RC worker as Xid 31 with the channel's instance pointer and the
+    /// faulting VA, and its unit is W1C-cleared; before, the bulk PFIFO clear dropped it unreported.
+    #[test]
+    fn pascal_mmu_fault_is_queued_for_rc_before_the_pfifo_clear() {
+        let mock = MockPraminGuard::install();
+        RC_RING_FULL.with(|f| f.set(false));
+        let mut eng = pascal_engine_with_mmu_fault(&mock, &[]);
+        eng.service_interrupts();
+        assert_eq!(
+            SCHEDULED_RC.with(|v| v.borrow().clone()),
+            vec![(0x1234_5000, nv_rs_core::gpu::rc_recovery::xid::FIFO_MMU_FAULT, 0, 0xdead_0000, 0x80)]
+        );
+        assert!(mock_writes_to(0x259c).contains(&(1 << 3)));
+        eng.clear_and_free();
+    }
+
+    /// With no room in the RC ring the fault is not lost: the unit stays pending in `0x259c` and
+    /// `0x2100` bit 28 is not acknowledged, so the worker's retry poll can queue it.
+    #[test]
+    fn pascal_mmu_fault_stays_pending_while_the_rc_ring_is_full() {
+        let mock = MockPraminGuard::install();
+        RC_RING_FULL.with(|f| f.set(true));
+        let mut eng = pascal_engine_with_mmu_fault(&mock, &[]);
+        eng.service_interrupts();
+        RC_RING_FULL.with(|f| f.set(false));
+        assert!(SCHEDULED_RC.with(|v| v.borrow().is_empty()));
+        assert!(mock_writes_to(0x259c).iter().all(|&w| w & (1 << 3) == 0));
+        assert!(mock_writes_to(0x2100).iter().all(|&w| w & (1 << 28) == 0));
+        eng.clear_and_free();
+    }
+
+    /// The fault VA is data: a VA_LO of 0xbad00000 is not taken for a PRI error, so the fault is
+    /// still queued.
+    #[test]
+    fn pascal_mmu_fault_with_a_bad_looking_va_is_still_queued() {
+        let mock = MockPraminGuard::install();
+        RC_RING_FULL.with(|f| f.set(false));
+        let mut eng = pascal_engine_with_mmu_fault(&mock, &[(0x2834, 0xbad0_0000), (0x2838, 1)]);
+        eng.service_interrupts();
+        assert_eq!(
+            SCHEDULED_RC.with(|v| v.borrow().clone()),
+            vec![(0x1234_5000, nv_rs_core::gpu::rc_recovery::xid::FIFO_MMU_FAULT, 1, 0xbad0_0000, 0x80)]
+        );
+        eng.clear_and_free();
+    }
+
+    /// When the unit bitmap reads as a PRI error nothing is captured, and nothing is cleared
+    /// either: no `0x259c` write and no `0x2100` bit 28 acknowledge.
+    #[test]
+    fn pascal_mmu_faults_stay_pending_when_the_unit_bitmap_read_fails() {
+        let mock = MockPraminGuard::install();
+        RC_RING_FULL.with(|f| f.set(false));
+        let mut eng = pascal_engine_with_mmu_fault(&mock, &[(0x259c, 0xbadf_5040)]);
+        eng.service_interrupts();
+        assert!(SCHEDULED_RC.with(|v| v.borrow().is_empty()));
+        assert!(mock_writes_to(0x259c).is_empty());
+        assert!(mock_writes_to(0x2100).iter().all(|&w| w & (1 << 28) == 0));
+        eng.clear_and_free();
+    }
+
+    /// The instance the RC isolate tests recover; the trigger's record (unit 0) names it.
+    const RECOVERING_INST: u64 = 0x7_7918_000;
+
+    /// Runs the RC isolate step on a mock GP10x whose `0x259c` reads return `reads` in turn
+    /// (then 0), with the unit-3 record and a unit-0 record naming `unit0_inst`, while
+    /// recovering [`RECOVERING_INST`]; returns the `0x259c` writes.
+    fn trigger_engine_mmu_fault_writes(reads: &[u32], ring_full: bool, unit0_inst: u64) -> Vec<u32> {
+        let mock = MockPraminGuard::install();
+        RC_RING_FULL.with(|f| f.set(ring_full));
+        let unit0 = 0x1000_0000 | (unit0_inst >> 12) as u32;
+        let eng = pascal_engine_with_mmu_fault(
+            &mock,
+            &[(0x259c, 0), (0x2800, unit0), (0x2804, 0x4000), (0x280c, 0x10100)],
+        );
+        MOCK_PRAMIN.with(|m| {
+            let mut b = m.borrow_mut();
+            let p = b.as_mut().unwrap();
+            p.read_seq.insert(0x259c, reads.iter().copied().collect());
+        });
+        eng.rc_trigger_engine_mmu_fault(0x2a30, &|inst| inst == RECOVERING_INST);
+        RC_RING_FULL.with(|f| f.set(false));
+        let writes = mock_writes_to(0x259c);
+        let mut eng = eng;
+        eng.clear_and_free();
+        writes
+    }
+
+    /// The isolate step clears only the unit its trigger raised (fault id 0): not a unit the RC
+    /// ring had no room for, and not a real fault that arrived after the snapshot.
+    #[test]
+    fn rc_isolate_step_clears_only_the_triggered_unit() {
+        // Unit 3 pending and the ring full; the trigger raises unit 0; unit 5 faults meanwhile.
+        assert_eq!(
+            trigger_engine_mmu_fault_writes(&[1 << 3, (1 << 3) | (1 << 5) | 1], true, RECOVERING_INST),
+            [1]
+        );
+        assert!(SCHEDULED_RC.with(|v| v.borrow().is_empty()));
+    }
+
+    /// A failed bitmap read before the trigger leaves every unit pending, even when the read
+    /// after the trigger succeeds: nothing was captured, so nothing is cleared.
+    #[test]
+    fn rc_isolate_step_clears_nothing_after_a_failed_bitmap_read() {
+        assert!(
+            trigger_engine_mmu_fault_writes(&[0xbadf_5040, (1 << 3) | 1], false, RECOVERING_INST)
+                .is_empty()
+        );
+        assert!(SCHEDULED_RC.with(|v| v.borrow().is_empty()));
+    }
+
+    /// A real GR fault of another channel that lands on unit 0 while the isolate step waits is not
+    /// taken for the trigger's: it is queued for RC with its own instance, not cleared unreported.
+    #[test]
+    fn rc_isolate_step_queues_a_real_unit0_fault_of_another_channel() {
+        let other = 0x5_0000_000;
+        // Nothing pending at the snapshot; unit 0 shows up; the capture reads it again.
+        trigger_engine_mmu_fault_writes(&[0, 1, 1], false, other);
+        assert_eq!(
+            SCHEDULED_RC.with(|v| v.borrow().clone()),
+            vec![(other, nv_rs_core::gpu::rc_recovery::xid::FIFO_MMU_FAULT, 0, 0x4000, 0x10100)]
+        );
     }
 
     #[test]
@@ -24758,5 +24460,40 @@ mod tests {
         eng.vram_floor = leg_floor;
         assert_eq!(eng.vram_cursor_init - eng.vram_floor, 464 << 20);
         assert_eq!(eng.internal_window_used_bytes(), 0);
+    }
+
+    #[test]
+    fn pascal_golden_instance_block_fails_closed_on_tlb_flush_error() {
+        let mock = MockPraminGuard::install();
+        let mut eng = LiveEngine::new();
+        eng.active = true;
+        eng.pci = mock.pci();
+        eng.arch_mode = EngineArchMode::Pascal(ChipId::Gp106);
+        let (cursor, floor, _) = nv_rs_core::mmu::vram::gv100_vram_window(6u64 << 30);
+        eng.vram_cursor = cursor;
+        eng.vram_cursor_init = cursor;
+        eng.vram_floor = floor;
+        let scratch = eng.alloc_vram(0x1000, 0x1000).expect("scratch inst");
+        let ctx_vram = eng.alloc_vram(0x1000, 0x1000).expect("ctx vram");
+
+        mock.with(|m| {
+            m.fail_tlb_flush = true;
+        });
+        assert!(
+            eng.setup_golden_instance_block(scratch, ctx_vram, 0x1000)
+                .is_none(),
+            "Pascal golden setup must fail closed when checked TLB invalidation fails"
+        );
+
+        mock.with(|m| {
+            m.fail_tlb_flush = false;
+            m.mmu_ctrl_val = 0x0001_8000;
+        });
+        assert!(
+            eng.setup_golden_instance_block(scratch, ctx_vram, 0x1000)
+                .is_some(),
+            "Pascal golden setup must succeed once checked TLB invalidation passes"
+        );
+        eng.clear_and_free();
     }
 }

@@ -46,6 +46,13 @@ else ifeq ($(shell grep -qs 'extern struct screen_info screen_info' $(srctree)/i
 ccflags-y += -DNV_RS_HAVE_SCREEN_INFO
 endif
 
+# The root request_firmware() opens /lib/firmware from: kernels that keep userspace init's filesystem state apart
+# from init_task's (userspace_init_fs, exported GPL; seen on 7.3) resolve it there, older ones through init_task.fs,
+# which PID 1 shares. ga10x_adapter.c's firmware presence check (ga10x_gsp_rm) follows the same root.
+ifeq ($(shell grep -qs 'extern struct fs_struct \*userspace_init_fs;' $(srctree)/include/linux/fs_struct.h && grep -qsw 'userspace_init_fs' $(objtree)/Module.symvers && echo y),y)
+ccflags-y += -DNV_RS_HAVE_USERSPACE_INIT_FS
+endif
+
 # class_create() lost its owner argument in 6.4 and class.devnode took a const device in 6.2;
 # RHEL 9 backports both to 5.14, so probe the header instead of LINUX_VERSION_CODE.
 NV_RS_CLASS_H := $(srctree)/include/linux/device/class.h
@@ -102,6 +109,12 @@ endif
 NV_RS_DRM_ATOMIC_H := $(srctree)/include/drm/drm_atomic.h
 ifeq ($(shell grep -Eq '^struct[[:space:]]+drm_atomic_commit[[:space:]]*\{' $(NV_RS_DRM_ATOMIC_H) 2>/dev/null && echo y),y)
 ccflags-y += -DNV_RS_HAVE_DRM_ATOMIC_COMMIT
+endif
+
+# Plane and CRTC initial state comes from .atomic_create_state (7.3); 7.4 removed .reset and
+# drm_atomic_helper_{plane,crtc}_reset.
+ifeq ($(shell grep -q 'drm_atomic_helper_plane_create_state' $(srctree)/include/drm/drm_atomic_state_helper.h 2>/dev/null && echo y),y)
+ccflags-y += -DNV_RS_HAVE_DRM_ATOMIC_CREATE_STATE
 endif
 
 NV_RS_DRM_MODESET_HELPER_H := $(srctree)/include/drm/drm_modeset_helper_vtables.h
@@ -183,4 +196,12 @@ endif
 # struct drm_display_info::has_audio was introduced in Linux 6.5
 ifeq ($(shell grep -Eq 'bool[[:space:]]+has_audio;' $(srctree)/include/drm/drm_connector.h 2>/dev/null && echo y),y)
 ccflags-y += -DNV_RS_HAVE_DRM_DISPLAY_INFO_HAS_AUDIO
+endif
+
+# x86 PAT Write-Combining direct-map support (`set_pages_array_wc` + `pat_enabled`)
+# for the WC-only PAT sysmem page pool; requires both declarations and Module.symvers exports.
+ifeq ($(SRCARCH),x86)
+ifeq ($(shell grep -qs 'int set_pages_array_wc' $(srctree)/arch/x86/include/asm/set_memory.h && grep -qsw 'set_pages_array_wc' $(objtree)/Module.symvers && grep -qs 'bool pat_enabled' $(srctree)/arch/x86/include/asm/memtype.h && grep -qsw 'pat_enabled' $(objtree)/Module.symvers && echo y),y)
+ccflags-y += -DNV_RS_HAVE_PAT_WC_POOL
+endif
 endif

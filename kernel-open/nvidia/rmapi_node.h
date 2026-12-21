@@ -49,6 +49,8 @@ void nv_rs_rmapi_node_exit(void);
 void nv_rs_rmapi_stop_backing_reclaim(void);
 /* Query after RM node initialization, before publishing UVM compatibility names. */
 bool nv_rs_rmapi_owns_standard_nodes(void);
+/* Initial devtmpfs mode derived from NVreg_DeviceFile{Mode,UID,GID} (#1955). */
+u16 nv_rs_device_file_initial_mode(void);
 /* A PCI function this driver has bound becomes visible to NV_ESC_CARD_INFO and the
  * probed-GPU controls and gets its device node. `boot0` is PMC_BOOT_0 as the probe read
  * it. Returns the minor number assigned to it or a negative errno. */
@@ -76,6 +78,9 @@ bool nv_rs_rmapi_defer_pci_dma_unmap(struct nv_rs_pci *pci);
 bool nv_rs_rmapi_gp104_ce_config(u32 gpu_id, u32 *value);
 void nv_rs_rmapi_revoke_runtime_userd(u32 gpu_id, bool pm_lost);
 void nv_rs_rmapi_runtime_userd_ready(u32 gpu_id, bool verified_pm_resume);
+bool nv_rs_rmapi_dyn_bar1_is_live(u32 gpu_id);
+bool nv_rs_rmapi_pdev_bar1_static_limit(struct pci_dev *pdev, u64 *limit_out);
+void nv_rs_rmapi_drop_revoked_dmabuf_pins(u32 gpu_id);
 struct device *nv_rs_rmapi_gpu_device_get(u32 gpu_id);
 void nv_rs_rmapi_file_post(u64 owner);
 bool nv_rs_rmapi_file_post_data(u64 owner, u32 h_object, u32 notify_index, u32 info32, u16 info16);
@@ -98,6 +103,9 @@ static inline void nv_rs_rmapi_engine_events_later(void) {}
 void nv_rs_rmapi_update_power_telemetry(u32 gpu_id, u8 idle_mode, u64 transitions,
                                         u64 idle_secs, u32 power_cap_mw);
 void nv_rs_rmapi_set_power_cap_mw(u32 gpu_id, u32 power_cap_mw);
+void nv_rs_rmapi_set_laptop_tgp_status(u32 gpu_id, u8 state, u32 applied_mw, u32 last_status,
+                                       u32 gen, u32 target_mw, u32 failclosed_epoch,
+                                       bool rollback_owned);
 void nv_rs_rmapi_set_tensor_fp32_rate(u32 gpu_id, u8 rate);
 void nv_rs_rmapi_set_gcx_support(u32 gpu_id, bool gc6, bool gcoff);
 u32 nv_rs_rmapi_handle_rc_fault(u32 gpu_id, u64 inst_ptr, u64 fault_va, u32 xid_code);
@@ -106,6 +114,7 @@ u64 nv_rs_rmapi_os_ctl_fd_owner(s32 descriptor);
 u32 nv_rs_rmapi_os_ns_pid(u32 pid);
 u32 nv_rs_rmapi_os_acquire_cap(u32 expected_minor, s32 fd, u64 *token_out);
 void nv_rs_rmapi_os_release_cap(u64 token);
-int nv_rs_rmapi_kernel_open_gpu(u32 gpu_id);
-void nv_rs_rmapi_kernel_close_gpu(u32 gpu_id);
+/* external_client: the open counts as an external kernel client (nvidia_dev_get without reset_aware). */
+int nv_rs_rmapi_kernel_open_gpu(u32 gpu_id, bool external_client);
+void nv_rs_rmapi_kernel_close_gpu(u32 gpu_id, bool external_client);
 #endif

@@ -32,6 +32,7 @@ unsafe extern "C" {
     fn nv_rs_bringup_level() -> u32;
     fn nv_rs_bringup_bar1() -> bool;
     fn nv_rs_runtime_engines() -> bool;
+    fn nv_rs_pascal_cold_post_unverified() -> bool;
     fn nv_rs_nvlink_enabled() -> bool;
     fn nv_rs_bringup_note(pci: *mut core::ffi::c_void, code: u32, value: u32);
     fn nv_rs_legacy_fw_log(pci: *mut core::ffi::c_void, what: *const u8, err: i32);
@@ -2551,10 +2552,20 @@ fn boot_maxwell_pascal_pre_gsp_inner(
         && matches!(
             profile.id,
             nv_rs_core::gpu::legacy_hal::chip::ChipId::Gp104
+                | nv_rs_core::gpu::legacy_hal::chip::ChipId::Gp106
                 | nv_rs_core::gpu::legacy_hal::chip::ChipId::Gp107
+                | nv_rs_core::gpu::legacy_hal::chip::ChipId::Gp108
         )
     {
-        crate::devinit_bringup::gp104_runtime_vram(&mut guard, lease.device()?, &legacy_fw)?
+        // SAFETY: nv_rs_pascal_cold_post_unverified (gpu_owner.c) takes no arguments and only
+        // returns a read-only (0400) module parameter that is fixed once the module is loaded.
+        let allow_unverified = unsafe { nv_rs_pascal_cold_post_unverified() };
+        crate::devinit_bringup::gp104_runtime_vram(
+            &mut guard,
+            lease.device()?,
+            allow_unverified,
+            &legacy_fw,
+        )?
     } else {
         None
     };
@@ -2748,10 +2759,13 @@ fn boot_maxwell_pascal_pre_gsp_inner(
             && fecs_size != u32::MAX
             && (fecs_size & 0xffff_0000) != 0xbadf_0000
         {
-            // Trigger golden GR context save via FECS when FECS responded with a valid image size.
-            let save_ops =
-                pre_gsp_boot::fecs_method_push_mmio(pre_gsp_boot::FECS_METHOD_GOLDEN_IMAGE_SAVE, 0);
-            let _ = exec_legacy_mmio_ops(&mut guard, &save_ops);
+            // Existing pre-GSP bring-up pushes FECS method 0x04 (`halt_pipeline`, not
+            // `FECS_METHOD_WFI_GOLDEN_SAVE` 0x09) with data 0 when FECS returned a valid size.
+            // Keep the wire sequence unchanged until stock 580 evidence settles whether 0x04
+            // should be dropped (#1918); full golden-save bring-up is tracked separately.
+            let halt_ops =
+                pre_gsp_boot::fecs_method_push_mmio(pre_gsp_boot::FECS_METHOD_HALT_PIPELINE, 0);
+            let _ = exec_legacy_mmio_ops(&mut guard, &halt_ops);
             u64::from(fecs_size)
         } else {
             0x18_0000
