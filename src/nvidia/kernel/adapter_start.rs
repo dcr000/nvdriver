@@ -2792,16 +2792,31 @@ fn serve_gp107_runtime(
             None
         };
         // `deactivate_runtime_checked` clears both under the node lock.
-        let stopped = park_legacy_runtime(pci, clock, hold, power.as_mut()).unwrap_or(true);
+        let parked = park_legacy_runtime(pci, clock, hold, power.as_mut());
+        let stopped = parked.unwrap_or(true);
         if let Some(power) = &power {
             power.finish();
         }
         if gp100 {
             crate::gp100_events::stop(pci);
         }
-        crate::rmapi_node::deactivate_runtime_checked(pci, !stopped)
-            .map_err(Gp107RuntimeError::Uncertain)
+        let retired = crate::rmapi_node::deactivate_runtime_checked(pci, !stopped);
+        served_runtime_result(parked, retired)
     }
+}
+
+/// How a signed Pascal runtime ended: a teardown that did not finish says so whatever came
+/// before it (the caller keeps the runtime's memory), then a runtime that was never served
+/// because its readiness was not published (`park_legacy_runtime`) is that error, after the
+/// full teardown.
+#[cfg(not(nv_rs_edu_guest))]
+fn served_runtime_result(
+    parked: Result<bool, i32>,
+    retired: Result<(), i32>,
+) -> Result<(), crate::gp107_firmware::Gp107RuntimeError> {
+    use crate::gp107_firmware::Gp107RuntimeError;
+    retired.map_err(Gp107RuntimeError::Uncertain)?;
+    parked.map(|_| ()).map_err(Gp107RuntimeError::Clean)
 }
 
 #[cfg(not(nv_rs_edu_guest))]
@@ -4530,6 +4545,20 @@ mod pm_verify_tests {
             assert!(torn_down);
             assert_eq!(result, expected);
         }
+    }
+
+    #[test]
+    fn a_runtime_that_never_published_readiness_ends_as_that_error() {
+        use super::served_runtime_result;
+        use crate::gp107_firmware::Gp107RuntimeError::{Clean, Uncertain};
+
+        assert!(matches!(served_runtime_result(Ok(true), Ok(())), Ok(())));
+        assert!(matches!(served_runtime_result(Ok(false), Ok(())), Ok(())));
+        // Suspend revoked the PCI lease before the first park, the teardown finished.
+        assert!(matches!(served_runtime_result(Err(-19), Ok(())), Err(Clean(-19))));
+        // An unfinished teardown is the one that counts.
+        assert!(matches!(served_runtime_result(Err(-19), Err(-5)), Err(Uncertain(-5))));
+        assert!(matches!(served_runtime_result(Ok(true), Err(-5)), Err(Uncertain(-5))));
     }
 
     #[test]
