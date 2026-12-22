@@ -3225,6 +3225,21 @@ fn try_gp100_signed_runtime(
     note_gp107_firmware(pci, &firmware)?;
     {
         let mut guard = unsafe { lease.lock_register_io()? };
+        // `force_pcie_gen` / `force_pcie_gen_map`, as on the unsigned path (#168). Without them
+        // the link stays as it is here: the automatic training of that path is not run.
+        if let nv_rs_core::gpu::pcie_bif::LegacyPcieGenAction::OptInOverride(_) =
+            effective_pcie_gen_action(pci)
+        {
+            if let Some((before, target, after)) = apply_opt_in_pcie_gen_override(
+                pci,
+                &mut guard,
+                nv_rs_core::gpu::pcie_bif::PcieSpeed::Gen3,
+                |us| unsafe { nv_rs_os_busy_us(us) },
+            ) {
+                let speeds = ((before as u32) << 16) | ((target as u32) << 8) | (after as u32);
+                unsafe { nv_rs_bringup_note(pci, NOTE_LEGACY_PCIE_GEN, speeds) };
+            }
+        }
         tune_gp100_hbm(lease, pci, &mut guard)?;
         note_gp100_copy_engines(pci, &mut guard);
     }
