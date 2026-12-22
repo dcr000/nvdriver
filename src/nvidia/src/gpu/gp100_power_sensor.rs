@@ -638,16 +638,18 @@ impl<R: RegisterIo, D: FnMut(u32)> Lines<'_, R, D> {
         Ok(v)
     }
 
-    /// STOP: SCL low, SDA low, SCL high, SDA high. Best effort: errors are ignored.
-    fn stop(&mut self) {
+    /// STOP: SCL low, SDA low, SCL high, SDA high. Every step is tried, whatever the one before
+    /// it did; the first error is returned.
+    fn stop(&mut self) -> Result<(), BusError> {
+        let mut result = Ok(());
         if self.scl {
-            let _ = self.set(false, self.sda);
+            result = result.and(self.set(false, self.sda).map(drop));
         }
         if self.sda {
-            let _ = self.set(false, false);
+            result = result.and(self.set(false, false).map(drop));
         }
-        let _ = self.clock_high();
-        let _ = self.set(true, true);
+        result = result.and(self.clock_high().map(drop));
+        result.and(self.set(true, true).map(drop))
     }
 
     /// Lets go of both lines without driving anything low (after an arbitration loss).
@@ -665,7 +667,8 @@ impl<R: RegisterIo, D: FnMut(u32)> Lines<'_, R, D> {
 /// START, `addr << 1` (write), `reg`, repeated START, `addr << 1 | 1` (read), two bytes in
 /// (ACK, NACK), STOP. A NACK ends it with a STOP at once. Before anything is written the port is
 /// checked: CNTL not busy, no unknown override bit, both lines high. The override register is
-/// written back to the value found (bits 2:0) at the end, whatever happened.
+/// written back to the value found (bits 2:0) at the end, whatever happened. A value is returned
+/// only when its STOP and that write went through too: the port was left as it was found.
 #[inline(never)]
 pub fn read_reg<R: RegisterIo, D: FnMut(u32)>(
     regs: &mut R,
@@ -712,16 +715,25 @@ pub fn read_reg<R: RegisterIo, D: FnMut(u32)>(
         Ok(v) => Err(BusError::NotIdle(v)),
         Err(e) => Err(e),
     };
-    match result {
-        Ok(_) => {}
-        Err(BusError::Arbitration | BusError::NoControl { .. }) => lines.release(),
-        Err(_) => lines.stop(),
-    }
+    let result = match result {
+        Ok(value) => lines.stop().map(|()| value),
+        Err(e @ (BusError::Arbitration | BusError::NoControl { .. })) => {
+            lines.release();
+            Err(e)
+        }
+        Err(e) => {
+            let _ = lines.stop();
+            Err(e)
+        }
+    };
     let restore = found & (ENABLE | SCL_OUT | SDA_OUT);
-    let _ = lines.regs.write32(reg_ovr, restore);
-    result
+    let restored = lines.regs.write32(reg_ovr, restore);
+    let value = result?;
+    restored.map_err(|_| BusError::Io)?;
+    Ok(value)
 }
 
+/// The transaction up to our NACK of the last byte; the caller sends the STOP.
 fn transfer<R: RegisterIo, D: FnMut(u32)>(
     lines: &mut Lines<'_, R, D>,
     addr: u8,
@@ -740,7 +752,6 @@ fn transfer<R: RegisterIo, D: FnMut(u32)>(
     }
     let msb = lines.byte_in(true)?;
     let lsb = lines.byte_in(false)?;
-    lines.stop();
     Ok(u16::from(msb) << 8 | u16::from(lsb))
 }
 
