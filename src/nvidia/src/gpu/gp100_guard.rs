@@ -202,6 +202,9 @@ pub struct Window {
     vid_snapshot: [u32; 7],
     vid_code: u32,
     vid_floor: u32,
+    /// The channel 1 duty at the snapshot, which `restore` writes back: what `verify` expects
+    /// once `allow_duty_rise` raised the watched value.
+    duty: u32,
     /// Restore writes of registers added with `push`, written last.
     extra: [Write; MAX_WATCHED],
     extras: usize,
@@ -284,6 +287,7 @@ impl Window {
         self.vid_snapshot = *vid;
         self.vid_code = code;
         self.vid_floor = vid_floor;
+        self.duty = pwm.duty1();
         Ok(())
     }
 
@@ -301,7 +305,7 @@ impl Window {
 
     /// Stage 3 step 3.4c: the channel 1 duty may rise `steps` above the snapshot before
     /// `DUTY_ROSE` trips (the cap rule is unchanged, so a rise above the cap still trips first
-    /// as `ABOVE_CAP`). The restore writes stay the snapshot's.
+    /// as `ABOVE_CAP`). The restore writes, `verify` and `duty_snapshot` stay the snapshot's.
     pub fn allow_duty_rise(&mut self, steps: u32) {
         let watched = &mut self.watched[PWM_DUTY_INDEX];
         let duty = (watched.expected & DUTY_MASK).saturating_add(steps) & DUTY_MASK;
@@ -311,6 +315,11 @@ impl Window {
     /// The channel 1 duty cap in force.
     pub fn pwm_cap(&self) -> u32 {
         self.watched[PWM_DUTY_INDEX].limit
+    }
+
+    /// The channel 1 duty of the snapshot (`rails`), whatever rise is allowed since.
+    pub fn duty_snapshot(&self) -> u32 {
+        self.duty
     }
 
     pub fn vid_code(&self) -> u32 {
@@ -361,7 +370,8 @@ impl Window {
     }
 
     /// Mask of watched registers not back to the snapshot (bit n = `watched()[n]`; for a VID
-    /// line OUT counts too), 0 when everything is back.
+    /// line OUT counts too, and the channel 1 duty is the snapshot's, not the rise
+    /// `allow_duty_rise` lets it make), 0 when everything is back.
     pub fn verify(&self, values: &[u32]) -> u32 {
         let mut mismatch = 0;
         for (index, (watched, value)) in self.watched().iter().zip(values).enumerate() {
@@ -371,7 +381,12 @@ impl Window {
             } else {
                 watched.mask
             };
-            if (value ^ watched.expected) & mask != 0 {
+            let expected = if self.vid != 0 && index == PWM_DUTY_INDEX {
+                self.duty
+            } else {
+                watched.expected
+            };
+            if (value ^ expected) & mask != 0 {
                 mismatch |= 1 << index;
             }
         }
@@ -558,8 +573,8 @@ pub fn restore<I: RegisterIo>(io: &mut I, window: &Window) -> Restored {
 
 /// The trip-test cap: one below the snapshot's channel 1 duty, so the unchanged duty is out of
 /// window. None when the duty is 0 (no lower cap exists; the test cannot trip).
-pub const fn test_cap(snapshot: &Pwm) -> Option<u32> {
-    snapshot.duty1().checked_sub(1)
+pub const fn test_cap(duty: u32) -> Option<u32> {
+    duty.checked_sub(1)
 }
 
 /// The trip-test floor: one above the snapshot's GPIO-VID code. None at code 127.
@@ -720,6 +735,32 @@ mod tests {
             .any(|write| write.register == PWM[3] && write.value & DUTY_MASK == 0x3b));
     }
 
+    /// The rise is for `check` only: back to the snapshot means the snapshot's duty.
+    #[test]
+    fn an_allowed_rise_does_not_change_what_back_to_the_snapshot_means() {
+        let mut window = window_0a();
+        window.allow_duty_rise(62 - 0x3b);
+        let at = |duty: u32| ordered(&Pwm([0xa0, 0x50, 0xa0, duty]), &LINES_0A);
+        for duty in 0x3b..=62 {
+            assert_eq!(window.check(&at(duty)), None);
+            let expected = u32::from(duty != 0x3b) << PWM_DUTY_INDEX;
+            assert_eq!(window.verify(&at(duty)), expected, "{duty:x}");
+            assert_eq!(window.verify(&at(duty | TRIGGER)), expected, "{duty:x}");
+        }
+        assert_eq!(window.duty_snapshot(), 0x3b);
+        // A restore from the raised duty is seen as complete.
+        let mut board = Board::new(&Pwm([0xa0, 0x50, 0xa0, 62]), &LINES_0A, false);
+        let restored = restore(&mut board, &window);
+        assert!(restored.back(), "{restored:?}");
+        assert_eq!(board.registers[&PWM[3]], TRIGGER | 0x3b);
+        // The trip test's cap is below the snapshot's duty, so the unchanged duty trips it.
+        window.set_pwm_cap(test_cap(window.duty_snapshot()).unwrap());
+        assert_eq!(
+            window.check(&at(0x3b)).map(|b| b.code),
+            Some(code::ABOVE_CAP)
+        );
+    }
+
     #[test]
     fn caps_and_floors_follow_the_parameters_within_the_absolute_limits() {
         assert_eq!(pwm_cap(0, 62), 62);
@@ -732,8 +773,8 @@ mod tests {
         assert_eq!(vid_floor(0, 20), VID_CODE_FLOOR);
         assert_eq!(test_floor(85), Some(86));
         assert_eq!(test_floor(127), None);
-        assert_eq!(test_cap(&PWM_0A), Some(0x3a));
-        assert_eq!(test_cap(&Pwm([0xa0, 0x50, 0xa0, 0])), None);
+        assert_eq!(test_cap(PWM_0A.duty1()), Some(0x3a));
+        assert_eq!(test_cap(0), None);
     }
 
     #[test]
@@ -835,7 +876,7 @@ mod tests {
     fn the_trip_test_windows_trip_the_unchanged_readings() {
         let reading = ordered(&PWM_0A, &LINES_0A);
         let mut pwm = window_0a();
-        pwm.set_pwm_cap(test_cap(&PWM_0A).unwrap());
+        pwm.set_pwm_cap(test_cap(pwm.duty_snapshot()).unwrap());
         assert_eq!(
             pwm.check(&reading),
             Some(Breach {

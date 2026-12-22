@@ -351,7 +351,9 @@ impl Guard {
             let test = &mut *(&raw mut (*d).test_window);
             let armed = match test_rail {
                 _ if test_ms == 0 => false,
-                0 => window_test_cap(window).map(|cap| test.set_pwm_cap(cap)).is_some(),
+                0 => gp100_guard::test_cap(window.duty_snapshot())
+                    .map(|cap| test.set_pwm_cap(cap))
+                    .is_some(),
                 1 => gp100_guard::test_floor(window.vid_code())
                     .map(|floor| test.set_vid_floor(floor))
                     .is_some(),
@@ -507,12 +509,6 @@ impl Guard {
             }
         }
     }
-}
-
-/// The PWM test cap: one below the channel 1 duty the window expects.
-fn window_test_cap(window: &Window) -> Option<u32> {
-    let duty = window.watched().get(gp100_guard::PWM_DUTY_INDEX)?;
-    (duty.expected & 0x7fff_ffff).checked_sub(1)
 }
 
 fn note_start(pci: *mut c_void, test_ms: u32, test_rail: u32, test_armed: bool, data: &Data) {
