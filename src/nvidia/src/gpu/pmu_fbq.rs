@@ -93,6 +93,9 @@ pub const BUILD_FIELDS: [u32; 2] = [0x1_0624, 0x1_0634];
 pub const BUILD_FIELD_BYTES: usize = 0x10;
 pub const HPQ_HEAD: u32 = 0x10_a800;
 pub const LPQ_HEAD: u32 = 0x10_a804;
+/// The command queue heads of a Pascal PMU. Its message queue is where GV100 has it.
+const PASCAL_HPQ_HEAD: u32 = 0x10_a4a0;
+const PASCAL_LPQ_HEAD: u32 = 0x10_a4a4;
 pub const MSGQ_HEAD: u32 = 0x10_a4c8;
 pub const MSGQ_TAIL: u32 = 0x10_a4cc;
 pub const INIT_MESSAGE_BYTES: usize = 0x3c;
@@ -567,6 +570,8 @@ pub struct Transport {
     /// Per-instance transport ID distinguishing distinct allocations and
     /// same-storage `Transport::default()` replacements.
     transport_id: u64,
+    /// The command queues have their heads where a Pascal PMU has them.
+    pascal_heads: bool,
     memory: Option<CommandMemory>,
     ready: bool,
     failed: bool,
@@ -627,6 +632,7 @@ impl Default for Transport {
     fn default() -> Self {
         Self {
             transport_id: NEXT_TRANSPORT_ID.fetch_add(1, Ordering::Relaxed),
+            pascal_heads: false,
             memory: None,
             ready: false,
             failed: false,
@@ -658,6 +664,19 @@ impl Default for Transport {
 }
 
 impl Transport {
+    /// For the PMU of a Pascal GPU, before its first message is received.
+    pub fn use_pascal_heads(&mut self) {
+        self.pascal_heads = true;
+    }
+
+    fn command_head(&self, queue: Queue) -> u32 {
+        match (self.pascal_heads, queue) {
+            (false, queue) => queue.head(),
+            (true, Queue::High) => PASCAL_HPQ_HEAD,
+            (true, Queue::Low) => PASCAL_LPQ_HEAD,
+        }
+    }
+
     pub fn is_ready(&self) -> bool {
         self.ready
     }
@@ -983,7 +1002,7 @@ impl Transport {
             None => Ok(()),
         };
         self.elements[slot.queue as usize].in_use &= !Elements::bit(slot.index);
-        let head = io.read32(slot.queue.head())?;
+        let head = io.read32(self.command_head(slot.queue))?;
         self.elements[slot.queue as usize].advance(head);
         released
     }
@@ -1273,9 +1292,10 @@ impl Transport {
         timeout: &mut S::Timeout,
     ) -> Result<Option<Slot>, NvStatus> {
         let heap_offset = u16::try_from(reserved).map_err(|_| INVALID_STATE)?;
-        let index = io.read32(queue.head())?;
-        io.read32(queue.head())?;
-        io.read32(queue.head())?;
+        let head = self.command_head(queue);
+        let index = io.read32(head)?;
+        io.read32(head)?;
+        io.read32(head)?;
         if index >= ELEMENTS {
             return Err(INVALID_STATE);
         }
@@ -1297,7 +1317,7 @@ impl Transport {
                 .ok_or(INVALID_STATE)?;
         io.surface_write_command(queue.offset() + index * COMMAND_ELEMENT, &header, request)?;
         io.bus_flush()?;
-        io.write32(queue.head(), (index + 1) % ELEMENTS)?;
+        io.write32(head, (index + 1) % ELEMENTS)?;
         Ok(Some(Slot {
             queue,
             index,
@@ -1516,4 +1536,4 @@ impl Transport {
 
 #[cfg(test)]
 #[path = "pmu_fbq_tests.rs"]
-mod tests;
+pub(super) mod tests;

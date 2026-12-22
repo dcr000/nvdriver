@@ -73,7 +73,9 @@ impl Model {
     }
 }
 
-fn init_message(fields: &BTreeMap<String, u32>) -> [u8; MESSAGE_ELEMENT as usize] {
+pub(in crate::gpu) fn init_message(
+    fields: &BTreeMap<String, u32>,
+) -> [u8; MESSAGE_ELEMENT as usize] {
     let get = |name: &str, default: u32| fields.get(name).copied().unwrap_or(default);
     let mut message = [0u8; MESSAGE_ELEMENT as usize];
     message[0] = get("unit", 0xf) as u8;
@@ -89,7 +91,7 @@ fn init_message(fields: &BTreeMap<String, u32>) -> [u8; MESSAGE_ELEMENT as usize
 /// Build a 64-byte MSGQ element with arbitrary size, declared length,
 /// classification bytes, sequence, flags, message number and checksum error.
 #[allow(clippy::too_many_arguments)]
-fn message_element(
+pub(in crate::gpu) fn message_element(
     unit: u8,
     size: u8,
     length: u16,
@@ -4071,4 +4073,14 @@ mod fan_session_tests {
         ack_unload(&mut s, &mut t, &mut io);
         assert_eq!(session_tuple(&s, &t, &io), FREE_PASSIVE);
     }
+}
+
+#[test]
+fn a_pascal_pmu_has_other_command_heads() {
+    let (_, mut transport) = ready();
+    let heads =
+        |transport: &Transport| [Queue::High, Queue::Low].map(|q| transport.command_head(q));
+    assert_eq!(heads(&transport), [0x10_a800, 0x10_a804]);
+    transport.use_pascal_heads();
+    assert_eq!(heads(&transport), [0x10_a4a0, 0x10_a4a4]);
 }
