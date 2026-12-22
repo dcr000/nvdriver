@@ -36,9 +36,11 @@ const BETA_MAX: u32 = 0x660;
 const RECORD_BYTES: u32 = 32;
 
 /// Words of a copied MAIN image, `(offset, value)`, that make it the context of a new channel
-/// group. `0x84` is `compute_preemption_options` of nvgpu's `hw_ctxsw_prog_gp10b.h`: 1 is CTA,
-/// the mode CUDA ends up with (it asks for CILP, which this path does not offer).
-pub const CLONED_CONTEXT_HEADER: [(u64, u32); 12] = [
+/// group, except for the compute preemption mode of a group whose client asked for one
+/// ([`pascal_cilp::COMPUTE_MODE`], here 1 for CTA). `0xd0` to `0xdc` count the saves of each kind.
+///
+/// [`pascal_cilp::COMPUTE_MODE`]: crate::gpu::pascal_cilp::COMPUTE_MODE
+pub const CLONED_CONTEXT_HEADER: [(u64, u32); 16] = [
     (0x10, 0),
     (0x14, 0),
     (0x18, 0),
@@ -49,6 +51,10 @@ pub const CLONED_CONTEXT_HEADER: [(u64, u32); 12] = [
     (0x84, 1),
     (0xa4, 0),
     (0xa8, 0),
+    (0xd0, 0),
+    (0xd4, 0),
+    (0xd8, 0),
+    (0xdc, 0),
     (0xf4, 0),
     (0xf8, 0),
 ];
