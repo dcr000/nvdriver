@@ -22,8 +22,10 @@ use super::{
     registers::RegisterIo,
 };
 use crate::{
+    fifo::load::BAR1_USERD_BASE,
     le::idx,
     mmu::{
+        bar1_setup::{BAR1_BLOCK, BAR1_BLOCK_ENABLE},
         pramin::{self, Window},
         v2_map::encode_v2_pte,
     },
@@ -37,6 +39,10 @@ const PMC_ENABLE_FIFO: u32 = 1 << 8;
 const PMC_ENABLE_PMU: u32 = 1 << 13;
 const PRAMIN_WINDOW: u32 = 0x1700;
 const PTOP_DEVICE_INFO: u32 = 0x2_2700;
+/// One register for each runlist, 8 bytes apart: entries in 15:0, update pending in bit 20.
+const RUNLIST_STATUS: u32 = 0x2284;
+const RUNLIST_BUSY: u32 = 0x0010_ffff;
+const BAR1_USERD_ENABLE: u32 = 1 << 28;
 const FB_MMU_CTRL: u32 = 0x10_0c80;
 const FB_MMU_BUFFER_SIZE: u32 = 0x10_0cc4;
 const FB_MMU_WRITE: u32 = 0x10_0cc8;
@@ -61,6 +67,8 @@ pub mod note {
     pub const FECS_READY: u32 = 0x4c47_0046;
     /// FECS mailbox 0, FECS and GPCCS CPUCTL when they do not get ready.
     pub const FECS_TIMEOUT: u32 = 0x4c47_0047;
+    /// Status of the runlist that made the start refuse the card as busy.
+    pub const BUSY_RUNLIST: u32 = 0x4c47_0061;
     /// Context sizes: main image, zcull, PM.
     pub const CONTEXT_SIZES: u32 = 0x4c47_004a;
     /// `NV_PMC_ENABLE` after every engine was enabled.
@@ -124,6 +132,8 @@ pub enum Error {
     Timeout,
     /// A region was protected before the start, or stays protected after the unload.
     Protected,
+    /// PFIFO is in use: a runlist has entries, or BAR1 or its USERD window is bound.
+    Busy,
     /// The PMU is off, or the device table names no graphics engine.
     Absent,
     /// The firmware images do not fit the falcon.
@@ -148,7 +158,7 @@ impl Error {
     pub const fn errno(self) -> i32 {
         match self {
             Self::Timeout => -110,
-            Self::Protected => -16,
+            Self::Protected | Self::Busy => -16,
             Self::Absent => -19,
             Self::Firmware => -22,
             Self::Register(_) | Self::Fault | Self::Memory | Self::Refused | Self::Acr(_) => -5,
@@ -426,26 +436,53 @@ fn readouts<H: Host>(host: &mut H) {
     let _ = host.write32(WPR_INFO, index);
 }
 
-/// The reset bit of graphics (device type 0) in the device table, as Nouveau's
-/// `nvkm/subdev/top/gk104.c` decodes it.
-fn graphics_reset_mask<H: Host>(host: &mut H) -> Result<u32, Error> {
-    let (mut reset, mut kind) = (None, None);
+/// What the device table says, as Nouveau's `nvkm/subdev/top/gk104.c` decodes it: the reset bit of
+/// graphics (device type 0), 0 if there is none, and a bit for each runlist in use.
+fn devices<H: Host>(host: &mut H) -> Result<(u32, u32), Error> {
+    let (mut graphics, mut runlists) = (0, 0);
+    let (mut reset, mut kind) = (0, None);
     for index in 0..64 {
         let entry = host.read32(PTOP_DEVICE_INFO + index * 4)?;
         match entry & 3 {
             0 => continue,
-            2 if entry & 4 != 0 => reset = Some(1 << (entry >> 9 & 31)),
+            2 => {
+                if entry & 4 != 0 {
+                    reset = 1 << (entry >> 9 & 31);
+                }
+                if entry & 0x10 != 0 {
+                    runlists |= 1 << (entry >> 21 & 15);
+                }
+            }
             3 => kind = Some((entry & 0x7fff_fffc) >> 2),
             _ => {}
         }
         if entry >> 31 == 0 {
-            if kind == Some(0) {
-                return reset.ok_or(Error::Absent);
+            if kind == Some(0) && graphics == 0 {
+                graphics = reset;
             }
-            (reset, kind) = (None, None);
+            (reset, kind) = (0, None);
         }
     }
-    Err(Error::Absent)
+    Ok((graphics, runlists))
+}
+
+/// Refuses a card whose PFIFO is in use; its reset would cut off whoever uses it.
+#[inline(never)]
+fn check_idle<H: Host>(host: &mut H) -> Result<(), Error> {
+    if read(host, BAR1_BLOCK)? & BAR1_BLOCK_ENABLE != 0
+        || read(host, BAR1_USERD_BASE)? & BAR1_USERD_ENABLE != 0
+    {
+        return Err(Error::Busy);
+    }
+    let (_, runlists) = devices(host)?;
+    for id in (0..16).filter(|id| runlists >> id & 1 != 0) {
+        let status = read(host, RUNLIST_STATUS + id * 8)?;
+        if status & RUNLIST_BUSY != 0 {
+            host.note(note::BUSY_RUNLIST, status);
+            return Err(Error::Busy);
+        }
+    }
+    Ok(())
 }
 
 /// `gm200_flcn_disable` and `gm200_flcn_enable` for this PMU, which has no engine reset of its own:
@@ -695,7 +732,11 @@ fn prove_pmu<H: Host>(host: &mut H, layout: Layout, unload: Unload<'_>) -> Resul
 }
 
 fn cycle_graphics<H: Host>(host: &mut H, session: &mut Session) -> Result<(), Error> {
-    let bits = graphics_reset_mask(host)? | PMC_ENABLE_FIFO;
+    let (graphics, _) = devices(host)?;
+    if graphics == 0 {
+        return Err(Error::Absent);
+    }
+    let bits = graphics | PMC_ENABLE_FIFO;
     session.reset_mask = bits;
     for value in [0, bits] {
         mask(host, PMC_ENABLE, bits, value)?;
@@ -789,6 +830,7 @@ pub fn start<H: Host>(
         if session.protected {
             return Err(Error::Protected);
         }
+        check_idle(host)?;
         Ok((found, read(host, PMC_ENABLE)?))
     })?;
     session.layout = layout;

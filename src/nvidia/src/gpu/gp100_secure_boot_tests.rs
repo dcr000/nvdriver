@@ -52,11 +52,14 @@ impl Card {
             (PMC_ENABLE, PMC),
             (PRAMIN_WINDOW, 0x0003_fff0),
             (PMU + 0x108, 0x40),
-            // A copy engine with reset bit 6, then graphics with bit 12.
+            // A copy engine with reset bit 6 on runlist 2, then graphics with bit 12 on runlist 0.
             (PTOP_DEVICE_INFO, 0x8000_0001),
-            (PTOP_DEVICE_INFO + 4, 0x8000_0002 | 4 | 6 << 9),
+            (
+                PTOP_DEVICE_INFO + 4,
+                0x8000_0002 | 2 << 21 | 0x10 | 6 << 9 | 4,
+            ),
             (PTOP_DEVICE_INFO + 8, 3 | 1 << 2),
-            (PTOP_DEVICE_INFO + 16, 0x8000_0002 | 4 | 12 << 9),
+            (PTOP_DEVICE_INFO + 16, 0x8000_0002 | 0x10 | 12 << 9 | 4),
             (PTOP_DEVICE_INFO + 20, 3),
             (FECS + CPUCTL, 0x40),
             (GPCCS + CPUCTL, 0x40),
@@ -447,6 +450,50 @@ fn a_protected_card_is_left_alone() {
                 assert!(card.memory.is_empty());
             },
         );
+    }
+}
+
+#[test]
+fn a_card_in_use_is_left_alone() {
+    let start_with = |register, value| {
+        let mut card = Card::new();
+        card.set(register, value);
+        let mut outcome = Ok(());
+        with_images(
+            &mut card,
+            |_| Ok(()),
+            |card, session, unload, result| {
+                outcome = result.map(|_| ());
+                if outcome.is_err() {
+                    assert!(!session.still_protected());
+                    assert_eq!(stop(card, session, unload), Ok(()));
+                    assert!(card.writes.iter().all(|write| write.0 == WPR_INFO));
+                    assert!(card.memory.is_empty());
+                    assert_eq!(card.note_values(note::FAILED_STAGE), [11]);
+                }
+            },
+        );
+        (outcome, card.note_values(note::BUSY_RUNLIST))
+    };
+    // Entries or a pending update, on the graphics and on the copy runlist.
+    for (register, value) in [(0x2284, 1), (0x2284, 0x0010_0000), (0x2294, 0x0300_0002)] {
+        let refused = (Err(Error::Busy), vec![value]);
+        assert_eq!(start_with(register, value), refused, "{register:#x}");
+    }
+    // BAR1, then its USERD window.
+    for (register, value) in [(0x1704, 0x8001_0000), (0x2254, 0x1000_ff00)] {
+        let refused = (Err(Error::Busy), vec![]);
+        assert_eq!(start_with(register, value), refused, "{register:#x}");
+    }
+    assert_eq!(start_with(0x2284, 0xbadf_1100).0, Err(Error::Fault));
+    // An idle runlist with other bits, one that no engine has, and addresses without the enable.
+    for (register, value) in [
+        (0x2284, 0x0300_0000),
+        (0x228c, 5),
+        (0x1704, 0x0001_0000),
+        (0x2254, 0x0000_ff00),
+    ] {
+        assert_eq!(start_with(register, value), (Ok(()), vec![]));
     }
 }
 

@@ -312,6 +312,9 @@ pub(super) fn start(
             Error::Refused => {
                 c"gp100_signed_gr: this board refuses the signed ACR firmware (PMU mailbox 0x10)"
             }
+            Error::Busy => {
+                c"gp100_signed_gr: a runlist or BAR1 is in use, the card was left as it was"
+            }
             Error::Protected => c"gp100_signed_gr: not started, the card was left as it was",
             _ => c"gp100_signed_gr: FECS and GPCCS did not start, see bringup notes 4c47033x",
         };
