@@ -194,3 +194,110 @@ fn boot_descriptor_points_at_the_bound_address() {
         Err(Error::Placement)
     );
 }
+
+/// The records of a 580 load image: code at 0x000, data at 0x200, secure code at 0x700, and the
+/// signature behind the version-1 descriptor.
+pub(in crate::gpu) struct Records {
+    image: Vec<u8>,
+    layout: Vec<u8>,
+    production: Vec<u8>,
+    debug: Vec<u8>,
+    patch_location: Vec<u8>,
+    signature_index: Vec<u8>,
+}
+
+impl Records {
+    pub(in crate::gpu) fn new() -> Self {
+        let words = |words: &[u32]| words.iter().flat_map(|word| word.to_le_bytes()).collect();
+        Self {
+            image: vec![0x22; 0x800],
+            layout: words(&[0, 0x100, 0x200, 0x400, 1, 0x700, 0x100, 0, 0]),
+            production: vec![0xa5; 16],
+            debug: vec![0xdb; 16],
+            patch_location: words(&[0x480]),
+            signature_index: words(&[0]),
+        }
+    }
+
+    pub(in crate::gpu) fn get(&self) -> LoadRecords<'_> {
+        LoadRecords {
+            image: &self.image,
+            layout: &self.layout,
+            production: &self.production,
+            debug: &self.debug,
+            patch_location: &self.patch_location,
+            signature_index: &self.signature_index,
+        }
+    }
+}
+
+const SHADOW: u64 = WPR - 0x10_0000;
+
+#[test]
+fn the_580_load_image_names_the_region_and_its_copy() {
+    let (records, boot) = (Records::new(), bootloader());
+    let acr = AcrFirmware::from_records(&records.get(), &boot).unwrap();
+    let mut out = vec![0u8; 0x800];
+    acr.load_image_with_shadow(SHADOW, WPR, 0x10_0000, true, &mut out)
+        .unwrap();
+    let mut expected = vec![0x22u8; 0x800];
+    expected[0x480..0x490].fill(0xdb);
+    for (offset, value) in [
+        (0x210, 1),
+        (0x21c, 2),
+        (0x220, (WPR >> 8) as u32),
+        (0x224, (WPR >> 8) as u32 + 0x1000),
+        (0x228, 1),
+        (0x22c, 0xc),
+        (0x230, 0xc),
+        (0x234, 2),
+        (0x238, (SHADOW >> 8) as u32),
+    ] {
+        le::set::u32(&mut expected, 0x200 + offset, value);
+    }
+    assert_eq!(out, expected);
+
+    let mut descriptor = [0; BOOT_DESCRIPTOR_WORDS];
+    acr.boot_descriptor(0x1_0000, &mut descriptor).unwrap();
+    assert_eq!(
+        descriptor[8..],
+        [1, 0x1_0000, 0, 0, 0x100, 0x700, 0x100, 0, 0x1_0200, 0, 0x400]
+    );
+
+    for (shadow, wpr, bytes) in [
+        (SHADOW - 0x4_0000, WPR, 0x10_0000), // a gap
+        (SHADOW + 0x1000, WPR + 0x1000, 0x10_0000),
+        (WPR, WPR, 0),
+        (0xff_fff0_0000, 0x100_0000_0000, 0x10_0000), // end above 40 bits
+    ] {
+        let result = acr.load_image_with_shadow(shadow, wpr, bytes, false, &mut out);
+        assert_eq!(result, Err(Error::Placement), "{shadow:#x} {wpr:#x}");
+    }
+}
+
+#[test]
+fn damaged_580_records_are_refused() {
+    let boot = bootloader();
+    let damage: [fn(&mut Records); 7] = [
+        |records| records.production.truncate(8),
+        |records| records.debug.clear(),
+        |records| records.signature_index = vec![1, 0, 0, 0],
+        |records| records.patch_location.clear(),
+        |records| records.patch_location = vec![0xf8, 5, 0, 0], // across the end of the data
+        |records| records.layout[16] = 2,                       // two apps
+        |records| records.layout.truncate(24),
+    ];
+    for (index, damage) in damage.into_iter().enumerate() {
+        let mut records = Records::new();
+        damage(&mut records);
+        let result = AcrFirmware::from_records(&records.get(), &boot).err();
+        assert_eq!(result, Some(Error::Firmware), "{index}");
+    }
+    // A signature on top of the descriptor.
+    let mut records = Records::new();
+    records.patch_location = vec![0x70, 4, 0, 0];
+    let acr = AcrFirmware::from_records(&records.get(), &boot).unwrap();
+    let mut out = vec![0u8; 0x800];
+    let result = acr.load_image_with_shadow(SHADOW, WPR, 0x10_0000, false, &mut out);
+    assert_eq!(result, Err(Error::Firmware));
+}
