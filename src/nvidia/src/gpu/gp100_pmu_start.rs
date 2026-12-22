@@ -4,9 +4,10 @@
 //! authenticated and left ready in the PMU, then loads FECS and GPCCS out of the region when it is
 //! asked to. This module starts it, takes its first message, and sends it exactly the requests of
 //! [`REQUESTS`]: the region, FECS, GPCCS. It never sends another one, and it writes no clock,
-//! voltage, power or fan register. The firmware could change the voltage by itself, so the voltage
-//! registers are read before it starts and compared until the graphics falcons run; a change stops
-//! the PMU at once.
+//! voltage, power or fan register (stock divergence SD-61). The firmware could change the voltage
+//! by itself, so the voltage registers are read before it starts and compared until the graphics
+//! falcons run, and by [`check_in_use`](super::check_in_use) from then on; a change stops the PMU
+//! at once.
 use super::{
     bind_pmu, note, read, reset_pmu, start_falcon, store, windowed, Error, Host, Layout, Session,
     CPUCTL, MAILBOX0, PMU,

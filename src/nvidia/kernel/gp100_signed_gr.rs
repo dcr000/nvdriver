@@ -116,6 +116,7 @@ const FILES: [&CStr; 15] = [
     c"nvidia/gp100/gr/gpccs_sig.bin",
     c"nvidia/gp100/acr/bl.bin",
     c"nvidia/gp100/acr/ucode_load.bin",
+    // Releases the region of the 580.178.04 images too: stock divergence SD-61.
     c"nvidia/gp100/acr/ucode_unload.bin",
     c"nvidia/gp100/gr/sw_nonctx.bin",
     c"nvidia/gp100/gr/sw_ctx.bin",

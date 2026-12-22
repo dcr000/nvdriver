@@ -56,6 +56,18 @@ a new entry starts at SD-26.
 
 ---
 
+### SD-61 — GP100: the PMU firmware loads FECS and GPCCS and does nothing else, and linux-firmware's image releases the region
+
+- **Stock**: 580.178.04 starts the PMU firmware on a Tesla P100, has it load FECS and GPCCS, and goes on using it for clocks, voltage, power and temperature. It releases the protected region with what it carries itself; where that is in the driver is not known to us.
+- **nvdriver**: With `gp100_signed_gr=1`, the same firmware from `gp100.fw` gets three requests: the region, FECS, GPCCS. It gets no other one and runs on until the card is released, when the PMU is reset. Clocks and voltage stay as the card's own firmware set them. nvdriver writes no register of the two voltage regulators but compares both during the start, every 200 ms while the card is open, and at the release. On a change it resets the PMU, leaves the voltage as it is, and refuses every later open of a GP100 with `-EIO` until the module is loaded again. It refuses them too when the firmware does not answer as expected or cannot be stopped. The region is released with `acr/ucode_unload.bin` and `acr/bl.bin` of linux-firmware's `nvidia/gp100`.
+- **Why**: Nothing in nvdriver can check yet what a GP100's PMU firmware does with a clock or voltage request, and a wrong one can damage the card. No unload image for a GP100 is known in 580.178.04.
+- **Stock's likely reason**: Guess: the firmware is there for clocks and power in the first place, and loading the falcons is one more task.
+- **Suspect it when**: A P100 is slower than with the stock driver or stays at one clock; anything that asks the PMU gets no answer on a GP100. The log says `a voltage register CHANGED`, `STOPPED` or `open REFUSED`. It says that a region of video memory is still protected, or the stock driver does not start the card afterwards.
+- **Code**: `src/nvidia/src/gpu/gp100_pmu_start.rs` (`REQUESTS`, `check_voltage`), `src/nvidia/src/gpu/gp100_secure_boot.rs` (`check_in_use`, `stop`), `src/nvidia/kernel/gp100_signed_gr.rs` (`FILES`), `kernel-open/nvidia/gpu_owner.c` (`nv_rs_gp100_check_stopped`).
+- **Status**: Open.
+
+---
+
 ## Memory and BAR1
 
 ### SD-31 — GV100 automatic internal VRAM reserve rounds to 2 MiB (`212 MiB + FB / 512`) instead of stock's exact per-heap split
