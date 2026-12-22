@@ -2849,6 +2849,7 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                 main_ctx_size,
                 vram_bytes,
                 userd_eligible,
+                signed_gr.as_ref(),
             ) {
                 let _ = restore_legacy_memory_baselines(pci, lease, profile.id.is_pascal());
                 let _ = retire_signed_gr(lease, signed_gr);

@@ -3856,6 +3856,7 @@ pub(crate) unsafe fn activate_legacy_runtime(
     main_ctx_size: u64,
     vram_bytes: u64,
     vram_probed: bool,
+    signed_gr: Option<&crate::gp100_signed_gr::SignedGr>,
 ) -> Result<(), i32> {
     unsafe {
         unsafe extern "C" {
@@ -3883,6 +3884,14 @@ pub(crate) unsafe fn activate_legacy_runtime(
         );
         let effective_vram_probed =
             vram_probed && !nv_rs_rmapi_pascal_bar1_identity_exposed(gpu_id);
+        let regions = signed_gr.map(|gr| gr.golden_regions());
+        let graphics = match (&regions, signed_gr) {
+            (Some(regions), Some(gr)) => Some(crate::rmapi_engine::SignedGraphics {
+                regions,
+                pascal: &gr.topology().pascal,
+            }),
+            _ => None,
+        };
         (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).activate_legacy(
             gpu_id,
             pci,
@@ -3890,6 +3899,7 @@ pub(crate) unsafe fn activate_legacy_runtime(
             main_ctx_size,
             total_vram,
             effective_vram_probed,
+            graphics.as_ref(),
         )?;
         let (_legacy_cursor, legacy_floor, legacy_video_last) =
             nv_rs_core::mmu::vram::legacy_vram_window(total_vram);
