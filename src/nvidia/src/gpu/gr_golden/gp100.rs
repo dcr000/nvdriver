@@ -57,6 +57,9 @@ const FIFO_ACCESS: u32 = 0x40_0500;
 const FIFO_ACCESS_ENABLE: u32 = 0x0001_0001;
 /// Written between the ctxsw reset and the bind.
 const SCC_CTXSW_INIT: u32 = 0x40_802c;
+/// Factor of [`Patient`].
+const DELAY_SCALE: u32 = 10;
+const _: () = assert!(MAX_POLLS * DELAY_SCALE >= 2_000_000);
 /// Records in one init list, at most.
 const MAX_RECORDS: usize = 4096;
 
@@ -265,6 +268,27 @@ fn replay_init_lists<I: Io>(
     NvStatus::OK
 }
 
+/// `Io` with longer delays. The parent module's waits give up after `MAX_POLLS` polls 1 us apart,
+/// which is 0.2 s and the register reads. The code of #332 gives GP100's FECS and GR 2 s, and so
+/// does this, with the waits and the limits of the other chips left alone. The ctxsw reset's two
+/// pauses grow from 3 to 30 us with it; #332 has 10 us there.
+struct Patient<'a, I>(&'a mut I);
+
+impl<I: Io> Io for Patient<'_, I> {
+    fn read32(&mut self, offset: u32) -> u32 {
+        self.0.read32(offset)
+    }
+    fn read32_diag(&mut self, offset: u32) -> u32 {
+        self.0.read32_diag(offset)
+    }
+    fn write32(&mut self, offset: u32, value: u32) {
+        self.0.write32(offset, value);
+    }
+    fn delay_us(&mut self, microseconds: u32) {
+        self.0.delay_us(microseconds * DELAY_SCALE);
+    }
+}
+
 /// Creates the GP100 golden context in the context buffer of `inst_block_phys`, with FECS and
 /// GPCCS running. Step 0 means the inputs were refused and no register was accessed.
 pub fn create_golden_diag<I: Io>(
@@ -284,7 +308,7 @@ pub fn create_golden_diag<I: Io>(
         };
     }
     create_golden_diag_with(
-        io,
+        &mut Patient(io),
         inst_block_phys,
         ctxsw_reset_gm107,
         |io| io.write32(SCC_CTXSW_INIT, 1),

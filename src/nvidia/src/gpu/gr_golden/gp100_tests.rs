@@ -86,6 +86,12 @@ struct Gr {
     registers: BTreeMap<u32, u32>,
     accesses: usize,
     drops_writes: bool,
+    /// Microseconds spent in delays, in all and when the last FECS method came.
+    clock: u32,
+    asked: u32,
+    /// Microseconds FECS takes to answer `slow_method`.
+    slow_method: u32,
+    answer_takes: u32,
 }
 
 impl Gr {
@@ -107,6 +113,12 @@ impl Io for Gr {
             PMC_ENABLE => PMC_ENABLE_GR,
             GR_STATUS | GR_ACTIVITY_PENDING | FE_CTXSW_USER_STATE => 0,
             FECS_MAILBOX0 => match self.last(FECS_METHOD_PUSH) {
+                Some(method)
+                    if method == self.slow_method
+                        && self.clock - self.asked < self.answer_takes =>
+                {
+                    0
+                }
                 Some(FECS_METHOD_BIND) => 0x10,
                 Some(_) => 1,
                 None => 0,
@@ -117,11 +129,16 @@ impl Io for Gr {
     fn write32(&mut self, offset: u32, value: u32) {
         self.accesses += 1;
         self.writes.push((offset, value));
+        if offset == FECS_METHOD_PUSH {
+            self.asked = self.clock;
+        }
         if !self.drops_writes {
             self.registers.insert(offset, value);
         }
     }
-    fn delay_us(&mut self, _us: u32) {}
+    fn delay_us(&mut self, us: u32) {
+        self.clock += us;
+    }
 }
 
 fn create(masks: &[[u8; 2]]) -> Gr {
@@ -258,6 +275,29 @@ fn replay_keeps_the_order_the_context_controllers_need() {
     // The ctxsw reset touches no clock override.
     let forced = [FECS_FORCE_CLK, GPCCS_FORCE_CLK, BE_FORCE_CLK];
     assert!(gr.writes.iter().all(|(reg, _)| !forced.contains(reg)));
+}
+
+#[test]
+fn fecs_has_two_seconds_to_answer() {
+    let lists = lists();
+    let (regions, pascal) = card(&P100_A, &lists);
+    for (method, step) in [(FECS_METHOD_BIND, 3), (FECS_METHOD_GOLDEN_SAVE, 5)] {
+        for (answer_takes, status) in [(1_900_000, NvStatus::OK), (u32::MAX, TIMEOUT)] {
+            let mut gr = Gr {
+                slow_method: method,
+                answer_takes,
+                ..Gr::default()
+            };
+            let outcome =
+                create_golden_diag(&mut gr, 0x10_0000, &regions, &pascal, &CONTEXT_BUFFERS);
+            assert_eq!(outcome.status, status);
+            if status == TIMEOUT {
+                assert_eq!(outcome.step, step);
+                // One wait of 2 s for the bind or the save, and short ones.
+                assert!((2_000_000..2_001_000).contains(&gr.clock), "{}", gr.clock);
+            }
+        }
+    }
 }
 
 #[test]
