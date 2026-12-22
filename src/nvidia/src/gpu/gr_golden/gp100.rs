@@ -7,7 +7,9 @@
 //! - the SM ids, numbered as stock 580.178.04 numbers them ([`pascal_sm_order`]);
 //! - PGRAPH FIFO access is enabled again before `sw_ctx_load`: starting FECS and GPCCS clears it,
 //!   and FE then never drains the first bundle;
-//! - `GR_CLK_GATE_CTRL` is left alone during the bundle replay.
+//! - `GR_CLK_GATE_CTRL` is left alone during the bundle replay, and the ctxsw reset does not force
+//!   the FECS, GPCCS and BE clocks on: the code of #332 saves its context on a Tesla P100 without
+//!   either.
 //!
 //! `sw_ctx_load`, `sw_bundle_init` and `sw_method_init` have the record layout of Nouveau's
 //! `gr/sw_ctx.bin`, `gr/sw_bundle_init.bin` and `gr/sw_method_init.bin`.
@@ -284,6 +286,7 @@ pub fn create_golden_diag<I: Io>(
     create_golden_diag_with(
         io,
         inst_block_phys,
+        ctxsw_reset_gm107,
         |io| io.write32(SCC_CTXSW_INIT, 1),
         |io| replay_init_lists(io, regions, pascal, cb),
     )

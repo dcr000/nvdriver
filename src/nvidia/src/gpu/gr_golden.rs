@@ -947,10 +947,12 @@ pub struct GoldenOutcome {
     pub unload_failed: bool,
 }
 
-/// `prepare` runs between the ctxsw reset and the bind, `replay` on the bound context.
+/// `reset` is the chip's ctxsw reset; `prepare` runs between it and the bind, `replay` on the
+/// bound context.
 fn create_golden_diag_with<I: Io>(
     io: &mut I,
     inst_block_phys: u64,
+    reset: impl Fn(&mut I) -> NvStatus,
     prepare: impl FnOnce(&mut I),
     replay: impl FnOnce(&mut I) -> NvStatus,
 ) -> GoldenOutcome {
@@ -965,7 +967,7 @@ fn create_golden_diag_with<I: Io>(
     if st != NvStatus::OK {
         return finish(io, st, 1, false);
     }
-    let st = ctxsw_reset(io);
+    let st = reset(io);
     if st != NvStatus::OK {
         return finish(io, st, 2, false);
     }
@@ -975,7 +977,7 @@ fn create_golden_diag_with<I: Io>(
         // Bind may have already been accepted by FECS before polling failed; attempt
         // ctxsw reset and verify GR idle so callers know whether scratch state is still live.
         let mut diag = finish(io, st, 3, false);
-        let reset_ok = ctxsw_reset(io) == NvStatus::OK;
+        let reset_ok = reset(io) == NvStatus::OK;
         let idle_ok = wait_gr_idle(io) == NvStatus::OK;
         // Reset and idle alone do not prove the scratch context is unloaded:
         // GR_CUR_CTX bit 31 stays set while it is live.
@@ -992,7 +994,7 @@ fn create_golden_diag_with<I: Io>(
         if fecs_unload_ctx(io, inst_block_phys) != NvStatus::OK || wait_gr_idle(io) != NvStatus::OK
         {
             diag.unload_failed = true;
-            let _ = ctxsw_reset(io);
+            let _ = reset(io);
         }
         return diag;
     }
@@ -1002,7 +1004,7 @@ fn create_golden_diag_with<I: Io>(
         if fecs_unload_ctx(io, inst_block_phys) != NvStatus::OK || wait_gr_idle(io) != NvStatus::OK
         {
             diag.unload_failed = true;
-            let _ = ctxsw_reset(io);
+            let _ = reset(io);
         }
         return diag;
     }
@@ -1010,7 +1012,7 @@ fn create_golden_diag_with<I: Io>(
     let st = fecs_unload_ctx(io, inst_block_phys);
     if st != NvStatus::OK {
         let diag = finish(io, st, 6, true);
-        let _ = ctxsw_reset(io);
+        let _ = reset(io);
         let _ = wait_gr_idle(io);
         return diag;
     }
@@ -1028,6 +1030,7 @@ pub fn create_golden_diag<I: Io>(
     create_golden_diag_with(
         io,
         inst_block_phys,
+        ctxsw_reset,
         |_| {},
         |io| replay_init_lists(io, regions, global_cbs),
     )
@@ -1505,6 +1508,7 @@ pub fn create_golden_diag_gp10x<I: Io>(
     create_golden_diag_with(
         io,
         inst_block_phys,
+        ctxsw_reset,
         |_| {},
         |io| replay_init_lists_gp10x(io, regions, pascal, global_cbs),
     )

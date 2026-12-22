@@ -255,6 +255,9 @@ fn replay_keeps_the_order_the_context_controllers_need() {
         gr.position((FECS_METHOD_PUSH, FECS_METHOD_GOLDEN_SAVE)),
     ];
     assert!(order.is_sorted(), "{order:?}");
+    // The ctxsw reset touches no clock override.
+    let forced = [FECS_FORCE_CLK, GPCCS_FORCE_CLK, BE_FORCE_CLK];
+    assert!(gr.writes.iter().all(|(reg, _)| !forced.contains(reg)));
 }
 
 #[test]
