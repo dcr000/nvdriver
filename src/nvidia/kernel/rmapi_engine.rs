@@ -7757,7 +7757,12 @@ impl LiveEngine {
                     continue;
                 }
                 if signed {
-                    drained &= self.preempt_group_checked(entry.tsg_id, true, None) == status::OK;
+                    // One that stays pending keeps the register: every later one would only wait
+                    // for it in vain. The reset below stops them all.
+                    if self.preempt_group_checked(entry.tsg_id, true, None) != status::OK {
+                        drained = false;
+                        break;
+                    }
                     continue;
                 }
                 self.wr32(TSG_PREEMPT_REG, 0x0100_0000 | (entry.tsg_id & 0xfff));
@@ -25433,6 +25438,28 @@ mod tests {
         assert!(!retire_hung_gp100(true, dead).0);
         // Without the signed firmware nothing changes: no reset, not retired.
         assert_eq!(retire_hung_gp100(false, preempt), (false, vec![]));
+    }
+
+    #[test]
+    fn a_hung_gp100_preempt_is_waited_for_once() {
+        let mock = MockPraminGuard::install();
+        mock.with(|m| {
+            m.mmu_ctrl_val = 0x0001_8000;
+            m.plain_regs.insert(0x200, 0x0000_1100);
+            // Free, then pending for as long as one wait lasts, then free again.
+            let pending = std::iter::repeat_n(1 << 20, 50_001);
+            m.read_seq.insert(TSG_PREEMPT_REG, std::iter::once(0).chain(pending).collect());
+            m.tsg_preempt_read = Ok(0);
+        });
+        let mut eng = signed_gp100_engine(&mock);
+        for tsg_id in [3, 4, 5] {
+            assert!(eng.tracked_tsgs.push(TsgTrack { tsg_id, runlist: 0 }).is_some());
+        }
+        eng.used_runlists = 1;
+        assert!(eng.deactivate());
+        eng.clear_and_free();
+        assert_eq!(mock_writes_to(TSG_PREEMPT_REG), [0x0100_0003]);
+        assert_eq!(mock_writes_to(0x200).len(), 2);
     }
 
     #[test]
