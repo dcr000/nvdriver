@@ -2276,11 +2276,18 @@ pub struct UvmPin {
     pub address: u64,
 }
 
+/// The instance block of a channel UVM has pinned, reserved by [`Table::uvm_pin`] and filled in
+/// when the channel is freed first: what [`Engine::instance_release`] needs once the last pin
+/// is gone.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct DeferredInstance {
-    gpu: u32,
-    id: u32,
-    instance: Instance,
+pub struct DeferredInstance {
+    pub gpu: u32,
+    pub id: u32,
+    pub instance: Instance,
+    /// Whether the channel's teardown proved that the GPU can no longer reach the block.
+    pub reusable: bool,
+    /// The channel's `instance_epoch`.
+    pub epoch: u32,
     retired: bool,
 }
 
@@ -2419,6 +2426,8 @@ impl<A: RmAlloc> Table<A> {
                 gpu: ch.gpu,
                 id: ch.id,
                 instance: ch.instance,
+                reusable: false,
+                epoch: ch.instance_epoch,
                 retired: false,
             }) {
                 Some(slot) => Some(slot),
@@ -2444,7 +2453,7 @@ impl<A: RmAlloc> Table<A> {
     /// Drops the pin of UVM retain `retained` and returns any retired instance block
     /// whose final pin just ended so the caller can return it to the engine pool.
     /// Reclaims any unused reservation when release precedes channel retirement.
-    pub fn uvm_unpin(&mut self, retained: u64) -> Option<(u32, u32, Instance)> {
+    pub fn uvm_unpin(&mut self, retained: u64) -> Option<DeferredInstance> {
         let mut removed = None;
         for slot in self.uvm_pins.iter_mut() {
             if let Some(p) = *slot
@@ -2464,11 +2473,7 @@ impl<A: RmAlloc> Table<A> {
                 && d.instance.address == address
             {
                 *slot = None;
-                return if d.retired {
-                    Some((d.gpu, d.id, d.instance))
-                } else {
-                    None
-                };
+                return d.retired.then_some(d);
             }
         }
         None
@@ -2484,11 +2489,12 @@ impl<A: RmAlloc> Table<A> {
         }
     }
 
-    /// Drops the pin of UVM retain `retained` and recycles any retired instance block
-    /// through `engine` once the last pin on `(gpu, address)` ends.
+    /// Drops the pin of UVM retain `retained` and releases any retired instance block
+    /// through `engine` once the last pin on `(gpu, address)` ends, with the proof its
+    /// channel's teardown left.
     pub fn uvm_unpin_with_engine(&mut self, engine: &mut dyn Engine, retained: u64) {
-        if let Some((gpu, ch_id, inst)) = self.uvm_unpin(retained) {
-            engine.instance_free(gpu, ch_id, inst);
+        if let Some(d) = self.uvm_unpin(retained) {
+            engine.instance_release(d.gpu, d.id, d.instance, d.reusable, d.epoch);
         }
     }
 
@@ -6198,6 +6204,8 @@ impl<A: RmAlloc> Table<A> {
                     && d.instance.address == channel.instance.address
                 {
                     d.retired = true;
+                    d.reusable = reusable;
+                    d.epoch = channel.instance_epoch;
                     marked = true;
                     break;
                 }

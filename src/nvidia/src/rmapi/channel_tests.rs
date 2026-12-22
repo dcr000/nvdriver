@@ -8015,19 +8015,77 @@ fn f17_instance_frees(world: &World) -> usize {
 fn uvm_retained_channel_keeps_its_instance_block_on_free() {
     let mut world = f17_base();
     let client = world.client;
+    let address = world
+        .node
+        .classes
+        .channels
+        .channel(client, CH0)
+        .unwrap()
+        .instance
+        .address;
     assert_eq!(
         world.node.classes.channels.uvm_pin(7, client, CH0),
         status::OK
     );
     assert_eq!(world.free(CH0), 0);
     assert_eq!(f17_instance_frees(&world), 0);
-    // Release after free: the deferred instance block is now recycled back to the pool.
+    // Release after free: the deferred instance block goes back to the pool, with the proof
+    // the channel's teardown left (never scheduled: nothing can reach it).
     world
         .node
         .classes
         .channels
         .uvm_unpin_with_engine(&mut world.engine, 7);
     assert_eq!(f17_instance_frees(&world), 1);
+    assert_eq!(world.engine.releases, [(address, true)]);
+    let counts = world.engine.arena.as_ref().unwrap().list.counts();
+    assert_eq!((counts.freed, counts.leaked, counts.dropped), (1, 0, 0));
+}
+
+// The block of a retained channel whose stop was not proven stays out of reuse after the
+// release too, and one of an earlier activation of the arena is refused by its epoch.
+#[test]
+fn uvm_retained_channel_releases_its_block_with_the_teardown_proof() {
+    for (timeout, reactivate) in [(false, false), (true, false), (false, true)] {
+        let mut world = gp100_world();
+        world.engine.arena = Some(ArenaModel::boxed());
+        let (x, _, _) = scheduled_compute(&mut world, DEVICE, CH0, 0);
+        let client = world.client;
+        assert_eq!(
+            world.node.classes.channels.uvm_pin(7, client, CH0),
+            status::OK
+        );
+        if timeout {
+            world.engine.fail = Some(("preempt", NvStatus(0x65)));
+        }
+        assert_eq!(world.free(CH0), 0);
+        world.engine.fail = None;
+        assert!(world.engine.releases.is_empty());
+        if reactivate {
+            world.engine.arena.as_mut().unwrap().reactivate();
+        }
+        let before = world.engine.arena.as_ref().unwrap().list.counts();
+        world
+            .node
+            .classes
+            .channels
+            .uvm_unpin_with_engine(&mut world.engine, 7);
+        assert_eq!(world.engine.releases, [(x, !timeout)]);
+        let after = world.engine.arena.as_ref().unwrap().list.counts();
+        assert_eq!(
+            (
+                after.freed - before.freed,
+                after.leaked - before.leaked,
+                after.dropped - before.dropped
+            ),
+            match (timeout, reactivate) {
+                (false, false) => (1, 0, 0),
+                (true, _) => (0, 1, 0),
+                (false, true) => (0, 0, 1),
+            },
+            "timeout={timeout} reactivate={reactivate}"
+        );
+    }
 }
 
 #[test]
