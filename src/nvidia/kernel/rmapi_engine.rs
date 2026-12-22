@@ -2049,7 +2049,14 @@ impl LiveEngine {
                 u32::MAX
             }
         });
-        legacy_fifo::pascal_copy_runlists(words)
+        let table = legacy_fifo::pascal_copy_runlists(words)?;
+        if !self.signed_gr {
+            return Some(table);
+        }
+        // PTOP lists six copy engines on a Tesla P100, but no PCE serves LCE 3..5: a channel
+        // there hangs at its first method. The RM's CE map leaves them out as well.
+        let present = nv_rs_core::rmapi::providers::kernel_ce::GP100_PCIE_PRESENT;
+        Some(legacy_fifo::keep_copy_engines(table, present))
     }
 
     /// Returns decoded PTOP copy-engine runlists for pre-Volta GPUs whose CE routing
@@ -8853,6 +8860,11 @@ impl LiveEngine {
         }
         self.gr_ctx_count = sizes.len();
         saved
+    }
+
+    /// Whether channels run on a GP100 whose FECS and GPCCS this driver started.
+    pub(crate) fn has_signed_gr(&self) -> bool {
+        self.signed_gr
     }
 
     /// Configures MIG hardware capability based on GPU architecture family:
@@ -25012,7 +25024,7 @@ mod tests {
                 Ok(())
             );
         });
-        assert!(eng.active && eng.signed_gr);
+        assert!(eng.active && eng.has_signed_gr());
         // The RC reset path of GV100 must not take the scratch context of a GP100.
         assert_eq!(GOLDEN_SCRATCH_INST.load(Ordering::Acquire), scratch);
         mock.with(|m| {
@@ -25055,7 +25067,7 @@ mod tests {
             Ok((vram, size))
         );
         assert!(eng.deactivate());
-        assert!(!eng.signed_gr);
+        assert!(!eng.has_signed_gr());
         eng.clear_and_free();
     }
 
@@ -25090,7 +25102,7 @@ mod tests {
             Ok(())
         );
         let eng = pool.by_gpu_mut(81).unwrap();
-        assert!(!eng.signed_gr);
+        assert!(!eng.has_signed_gr());
         assert_eq!((eng.gr_ctx_count, eng.gr_ctx_sizes[0].size), (2, 0x2600));
         let golden = eng.gr_ctx_vram;
         mock.with(|m| {
