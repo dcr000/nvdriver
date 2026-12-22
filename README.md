@@ -314,7 +314,7 @@ Key module parameters:
 - `force_p2p=0x11` *(default)*: Enables PCIe P2P Read+Write (`0x211` adds PCIe P2P Atomics).
 - `force_pcie_gen=0` *(opt-in, runtime-writable `0644`; plus `force_pcie_gen_map`)*: Overrides target PCIe link generation, clamped to upstream bridge `LNKCAP`.
 - `vram_limit_mb=0` *(opt-in)*: Caps exposed VRAM size in MiB (useful for testing or isolating bad memory regions).
-- `v100_internal_vram_mb=512` *(default, read-only `0444`, requires module reload)*: GV100/V100 top-of-VRAM region kept for the driver's own page tables, instance blocks, runlists, and GR contexts, in MiB (`0` = default `512`, clamped to `192..1024`, rounded up to an even MiB; e.g. `256` returns +256 MiB per V100 to CUDA; ignored when `vram_limit_mb` clamps below 1 GiB). Bring-up notes `0x4957_0001` / `0x4957_0002` log the allocator window size excluding the 48 MiB top guard (`effective_reserve - 48 MiB`, e.g. `464 MiB` at default `512`, `208 MiB` at `256`) and bump-cursor usage in KiB at activate/deactivate.
+- `v100_internal_vram_mb=0` *(default, read-only `0444`, requires module reload)*: GV100/V100 top-of-VRAM region kept for the driver's own page tables, instance blocks, runlists, and GR contexts, in MiB (`0` = automatic stock-aligned FB-scaled reserve `212 MiB + ceil(FB / 512)` rounded up to an even MiB: `276 MiB` on 32 GiB and `244 MiB` on 16 GiB; explicit non-zero values are clamped to `192..1024` and rounded up to an even MiB, e.g. `512` restores the historical 512 MiB layout while `192` trims the reserve to the floor, returning +84 MiB on 32 GiB vs automatic `276 MiB`; ignored when `vram_limit_mb` clamps below 1 GiB). Bring-up notes `0x4957_0001` / `0x4957_0002` log the allocator window size excluding the 48 MiB top guard (`effective_reserve - 48 MiB`, e.g. `228 MiB` at default `276 MiB` on 32 GiB, `196 MiB` at default `244 MiB` on 16 GiB, `464 MiB` at explicit `512`) and bump-cursor usage in KiB at activate/deactivate.
 - `idle_pstate=1` *(default, runtime-writable `0644`; plus `idle_pstate_delay_s=5`, `idle_pstate_gpc_khz=0`)*: Built-in headless idle P-state governor (steps GPC & LOGIC rail to P8 `300 MHz / 650 mV` after `idle_pstate_delay_s` and wakes immediately on activity).
 - `hwmon_poll_ms` *(runtime-writable `0644`)*: Cache TTL in ms for on-demand GSP-RM `hwmon` telemetry polling.
 - `gsp_abi=620` *(default)*: Selects R620 MCTP+NVDM framing (`580` for `580.178.04` compat). In auto mode the separate GSP path reports `620.85.02` to userspace and probes compatible `620.70.06`, `620.73.04`, or `620.85.02` firmware in that order; the default GA10x path uses R580 firmware. See [GSP firmware](docs/GSP_FIRMWARE.md).
@@ -323,7 +323,8 @@ Key module parameters:
   Set `driver_version=<ver>` to pin the fallback. The separate `strict_version_check=1` option restores strict stock version matching.
 - `ga10x_gsp=1` *(default)*: Boots Turing through Blackwell (`TU10x`/`TU11x`, `GA100`/`GA10x`, `AD10x`, `GH100`, `GB10x`/`GB20x`) on GSP-RM `580.178.04` through `ga10x_gsp.rs` regardless of `gsp_abi`; with `driver_version=580.196.07`, TU102/TU116 and GA102-class GPUs boot GSP-RM `580.196.07` instead. Set `0` to use `gsp_bringup`.
 - `ga10x_events=1` *(default)*: Delivers RM events from GR and copy-engine non-stall interrupts on GA10x and GV100 so blocking-sync waits wake right away instead of hitting `libcuda`'s 100 ms fallback timer.
-- `system_memory_pool_retain_mb=0` *(default)*: Trims cached system-memory pages on client close so `MemAvailable` stays accurate.
+- `system_memory_pool_retain_mb=0` *(default)*: Trims cached order-0 system-memory pages on client close so `MemAvailable` stays accurate.
+- `wb_highorder_pool_mb=-1` *(default, runtime-writable `0644`)*: Shrinker-backed high-order (orders 4–9) cached WB system-memory pool (`-1` auto = `256` MiB when only live GSP-RM GPUs (Turing+) are present and running an active R620+ release; `0` MiB whenever any pre-GSP GPU such as GV100 is present — including mixed hosts — or on R580/R615 GSP-RM paths such as default `ga10x_gsp=1, ga10x_gsp_rm=580`; `0` = disabled everywhere; `> 0` = explicit MiB cap everywhere). Retained high-order WB chunks are reclaimed under OS shrinker or RMAPI budget pressure, on cap reduction, or on module unload.
 
 ### Bare-Metal Setup (GV100 / Pre-GSP)
 1. **Extract signed GV100 firmware** from your installed stock `580.178.04` package (auto-detects `/usr/src/nvidia-srv-580.178.04/` and `/usr/src/nvidia-580.178.04/`):
@@ -384,6 +385,18 @@ sudo python3 tools/vm/run_vfio_guest.py --bdf 0000:b3:00.0 --driver rust
 
 Independent installs on real hardware: environment, measurements, and the rough edges hit
 along the way. Host identifiers redacted.
+
+### NVIDIA CMP 50HX (TU102-100, 10 GiB, 64 MiB BAR1), CachyOS kernel 7.3.9 (`580.178.04` GSP-RM; bare `master` and #1858) — [full report](docs/FIELD-REPORT-cmp-50hx-tu102.md)
+
+On bare `master` `f0d31766` the R580 firmware boots GSP-RM in 1.19 s and `bar1_identity()` then fails with EINVAL (-22),
+because the 64 MiB BAR1 does not reach the 74.375 MiB GSP-RM `heap_base`. The card was booted three times (one bare-master
+boot and two boots of the same #1858 module: first bring-up/`nvidia-smi`/CUDA smoke, second CUDA Parity Suite/stress/telemetry).
+With the unmerged PR #1858 head (`17b6178b`, merged locally on `f0d31766`) the dynamic BAR1 window is installed and its
+loopback check passes (`6a102b1a` / `51de0ba1`); session open,
+`nvidia-smi -L` (`GPU 0: NVIDIA CMP 50HX`) and `nvidia-smi --query-gpu` (10240 MiB), `rm_issue_rate`, a CUDA smoke
+(`cuInit` 0, `cuCtxCreate_v2` 0) and the in-tree CUDA Parity Suite (`passed: true`, 37/37 checks; all 25 digests equal to stock `620.85.02`, three identical repeats), the in-tree multi-thread stress/leak test (JSON identical to stock) and `nvidia-smi`/`nvidia-smi -q` (telemetry gaps noted: temperature/power-draw/max-clocks `Invalid Argument`, hwmon `nvdriver`) all pass,
+teardown is clean (`rmmod` rc=0, no Xid) and stock `620.85.02` restores.
+The card's compute speed-select lock was released before boot by a community EFI unlock (outside nvdriver).
 
 ### V100-SXM2-32GB, Ubuntu 26.04, kernel 7.0.0-44 — [full report](docs/FIELD-REPORT-v100-sxm2.md)
 
