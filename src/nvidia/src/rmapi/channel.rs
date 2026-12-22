@@ -2121,15 +2121,16 @@ pub struct Channel {
     /// Teardown could not yet confirm runlist removal because an earlier runlist submission was
     /// still pending; `unbind` and `instance_free` are deferred until recovery completes both.
     pub retire_pending: bool,
-    // GP107 hardware TSG still referenced by a channel pending retirement.
+    // Hardware TSG still referenced by a channel pending retirement.
     retire_group: Option<u32>,
     // Sticky: a stop of this channel, while the hardware could see it (bound or on a runlist),
     // skipped the teardown or did not get a confirmed group preempt. Its instance block is
     // then never reused.
     preempt_unconfirmed: bool,
-    // Sticky: a stop or an RC recovery of this channel, while the hardware could see it, could
-    // not confirm the runlist removal. The retirement path (`finalize_retired_on_runlist_with`)
-    // does not consult it: it runs only after a confirmed submission without the channel.
+    // A stop or an RC recovery of this channel, while the hardware could see it, could not
+    // confirm the runlist removal. Stays set until a later stop has a runlist without the channel
+    // confirmed. The retirement path (`finalize_retired_on_runlist_with`) does not consult it:
+    // it runs only after such a submission.
     removal_unconfirmed: bool,
     // `Engine::arena_epoch` right after `instance_alloc`: the arena activation the instance
     // block belongs to, passed back to `Engine::instance_release`.
@@ -5908,19 +5909,29 @@ impl<A: RmAlloc> Table<A> {
     ) {
         // Only scalars are taken out: a copy of the whole record made this frame larger
         // than the kernel build allows.
-        let Some((gpu, id, client, group_handle, runlist, on_runlist, bound, flag_3b0)) =
-            self.channels[index].as_ref().map(|channel| {
-                (
-                    channel.gpu,
-                    channel.id,
-                    channel.client,
-                    channel.group,
-                    channel.runlist,
-                    channel.on_runlist,
-                    channel.bound,
-                    channel.flag_3b0,
-                )
-            })
+        let Some((
+            gpu,
+            id,
+            client,
+            group_handle,
+            runlist,
+            on_runlist,
+            removal_pending,
+            bound,
+            flag_3b0,
+        )) = self.channels[index].as_ref().map(|channel| {
+            (
+                channel.gpu,
+                channel.id,
+                channel.client,
+                channel.group,
+                channel.runlist,
+                channel.on_runlist,
+                channel.runlist_removal_state != 0,
+                channel.bound,
+                channel.flag_3b0,
+            )
+        })
         else {
             return;
         };
@@ -5939,12 +5950,24 @@ impl<A: RmAlloc> Table<A> {
         let allow_shared_gr_reset = runlist != 0
             || !self.has_other_active_group_on_runlist(gpu, runlist, Some((client, group_handle)));
         let mut removal_confirmed = true;
-        let mut preempt_confirmed = !engine.uses_gp107_ramfc(gpu) || (!bound && !on_runlist);
+        let hw_visible = bound || on_runlist || removal_pending;
+        // An unconfirmed preempt leaves the channel bound and on its runlist until the recovery
+        // submits a list without it. The signed Pascal runtimes differ: GP107 removes it from
+        // the runlist and only keeps it bound, GP100 also unbinds it and keeps its pages out
+        // of reuse (`preempt_unconfirmed`).
+        let gp107 = engine.uses_gp107_ramfc(gpu);
+        let gp100_runtime = !gp107 && engine.uses_pascal_runtime_ramfc(gpu);
+        let mut preempt_confirmed = if gp107 {
+            !hw_visible
+        } else {
+            gp100_runtime || group_id.is_none()
+        };
         // For the instance release only (`Engine::instance_release`): whether this stop
-        // proved, on every architecture, the group preempt and the runlist removal.
-        let hw_visible = bound || on_runlist;
+        // proved, on every architecture, the group preempt and the runlist removal, and
+        // whether it had a runlist without the channel confirmed.
         let mut group_preempted = false;
         let mut removal_proven = false;
+        let mut runlist_replaced = false;
         if !flag_3b0 {
             if several {
                 self.for_each_member_in_order(client, group_handle, count, |member| {
@@ -5972,24 +5995,22 @@ impl<A: RmAlloc> Table<A> {
                 channel.enable_staged = false;
             }
             if let Some(group_id) = group_id {
-                group_preempted = engine.preempt_group(gpu, group_id, true, None) == status::OK;
-                if !group_preempted {
-                    // A timed-out group preempt can still be confirmed through RC recovery.
-                    // Fold the retry into the single proof with `|=` so a non-GP107 GPU — whose
-                    // `preempt_confirmed` is already true — is never blocked from its runlist
-                    // removal and unbind by a failed preempt.
-                    preempt_confirmed |= engine.rc_recover_preempt_timeout_for_context(
+                // A timed-out group preempt can still be confirmed through RC recovery.
+                group_preempted = engine.preempt_group(gpu, group_id, true, None) == status::OK
+                    || (engine.rc_recover_preempt_timeout_for_context(
                         gpu,
                         runlist,
                         allow_shared_gr_reset,
                         &|inst| self.group_owns_instance(gpu, client, group_handle, 0, inst),
-                    ) && engine.preempt_group(gpu, group_id, true, None)
-                        == status::OK;
-                }
+                    ) && engine.preempt_group(gpu, group_id, true, None) == status::OK);
                 preempt_confirmed |= group_preempted;
                 engine.bus_flush(gpu);
             }
-            if on_runlist {
+            if !preempt_confirmed && !gp107 {
+                removal_confirmed = false;
+            } else if on_runlist || removal_pending {
+                // A removal an earlier stop could not confirm is still open: the list the
+                // hardware has may name the channel until a replacement is confirmed.
                 if engine.runlist_wait(gpu, runlist) == status::OK {
                     if on_runlist {
                         if let Some(channel) = self.channels[index].as_mut() {
@@ -6000,6 +6021,7 @@ impl<A: RmAlloc> Table<A> {
                     let (rm_st, _, submit_attempted) =
                         self.submit_runlist_internal(engine, gpu, runlist);
                     if rm_st == status::OK {
+                        runlist_replaced = true;
                         for idx in 0..self.channels.len() {
                             if let Some(ch) = self.channels[idx].as_mut() {
                                 if ch.gpu == gpu && ch.runlist == runlist && !ch.on_runlist {
@@ -6045,10 +6067,11 @@ impl<A: RmAlloc> Table<A> {
         if hw_visible {
             if let Some(channel) = self.channels[index].as_mut() {
                 channel.preempt_unconfirmed |= !group_preempted;
-                channel.removal_unconfirmed |= !removal_proven;
+                channel.removal_unconfirmed =
+                    !runlist_replaced && (channel.removal_unconfirmed || !removal_proven);
             }
         }
-        if several && !flag_3b0 && preempt_confirmed {
+        if several && !flag_3b0 && (preempt_confirmed || !gp107) {
             self.for_each_member_in_order(client, group_handle, count, |member| {
                 engine.channel_status(gpu, member.id);
                 if member.enabled && member.id != id {
@@ -6240,19 +6263,10 @@ impl<A: RmAlloc> Table<A> {
         let group_handle = channel.group;
         if channel.bound {
             // Retain the instance until recovery confirms runlist removal
-            // and, on GP107, preemption of its original hardware group.
-            let retire_group = if engine.uses_gp107_ramfc(channel.gpu) {
-                self.group(client, group_handle).map(|group| group.id)
-            } else {
-                None
-            };
-            // Without a kept group (every engine but GP107) the group may go before this
-            // channel's removal is confirmed: its method buffers are then not proven free.
-            if retire_group.is_none() {
-                if let Some(group) = self.group_mut(client, group_handle) {
-                    group.buffers_unconfirmed = true;
-                }
-            }
+            // and, on GP107, preemption of its original hardware group. The group keeps its
+            // hardware id and its method buffers stay mapped as long (`group_free`): the
+            // hardware can reach both through the bound channel.
+            let retire_group = self.group(client, group_handle).map(|group| group.id);
             if let Some(ch) = self.channels[index].as_mut() {
                 ch.retire_pending = true;
                 ch.retire_group = retire_group;

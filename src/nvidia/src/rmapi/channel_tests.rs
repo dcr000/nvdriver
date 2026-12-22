@@ -69,6 +69,10 @@ pub(super) struct RecordingEngine {
     pub native_pdb: Option<u64>,
     pascal_pool: Option<u64>,
     gp107_ramfc: bool,
+    /// The signed GP100 runtime is up (`uses_pascal_runtime_ramfc` without `uses_gp107_ramfc`).
+    gp100_runtime: bool,
+    /// `rc_recover_preempt_timeout` succeeds and ends the failure set in `fail`.
+    preempt_recovers: bool,
     ce2_runlist: Option<u32>,
     unavailable_userd_block: Option<u32>,
     pinned_userd_block_owner: Option<(u32, u64)>,
@@ -159,6 +163,8 @@ impl Default for RecordingEngine {
             native_pdb: None,
             pascal_pool: None,
             gp107_ramfc: false,
+            gp100_runtime: false,
+            preempt_recovers: false,
             ce2_runlist: None,
             unavailable_userd_block: None,
             reused: Vec::new(),
@@ -204,6 +210,9 @@ impl Engine for RecordingEngine {
     }
     fn uses_gp107_ramfc(&self, _: u32) -> bool {
         self.gp107_ramfc
+    }
+    fn uses_pascal_runtime_ramfc(&self, _: u32) -> bool {
+        self.gp107_ramfc || self.gp100_runtime
     }
     fn timestamp(&mut self, _: u32) -> [u32; 2] {
         [(self.time >> 32) as u32, self.time as u32]
@@ -504,6 +513,12 @@ impl Engine for RecordingEngine {
             u8::from(wait)
         ));
         self.result("preempt")
+    }
+    fn rc_recover_preempt_timeout(&mut self, _: u32, _: u32, _: bool) -> bool {
+        if self.preempt_recovers {
+            self.fail = None;
+        }
+        self.preempt_recovers
     }
     fn gr_object_alloc(&mut self, _: u32, object: &GrObject) -> NvStatus {
         self.log.push(format!(
@@ -5604,7 +5619,7 @@ fn gp107_device_parent_channels_preempt_their_implicit_tsg_before_free() {
 /// teardown proved the preempt and the runlist removal (`Engine::instance_release`).
 #[test]
 fn teardown_releases_pages_reusable_only_after_a_proven_stop() {
-    // (GP107 RAMFC, preempt times out, expected reusable)
+    // (GP107 or signed GP100 runtime, preempt times out, expected reusable)
     for (gp107, timeout, reusable) in [
         (false, false, true),
         (false, true, false),
@@ -5617,6 +5632,7 @@ fn teardown_releases_pages_reusable_only_after_a_proven_stop() {
         facts.video = v100().facts.unwrap().video;
         world.node.gpus.set_facts(GPU, facts).unwrap();
         world.engine.gp107_ramfc = gp107;
+        world.engine.gp100_runtime = !gp107;
         let client = world.client;
         world.populate(client);
         let mut params = ChannelParams::workload(0, NOTIFIER, 0);
@@ -5727,9 +5743,11 @@ fn unscheduled_and_failed_channels_release_reusable() {
         .all(|(_, reusable)| *reusable));
 }
 
-/// A GP100 world (`uses_gp107_ramfc` false) with device, address space and notifier.
+/// A GP100 world with its signed runtime up (`uses_gp107_ramfc` false), a device, an address
+/// space and a notifier.
 fn gp100_world() -> World {
     let mut world = World::bare();
+    world.engine.gp100_runtime = true;
     let mut facts = GpuFacts::new(0x1300_00a1, 0x15f8_10de, 0x0000_10de, 0xa1);
     facts.video = v100().facts.unwrap().video;
     world.node.gpus.set_facts(GPU, facts).unwrap();
@@ -5990,10 +6008,10 @@ fn group_with_one_unproven_member_keeps_its_method_buffers() {
     assert_eq!(world.engine.buffer_releases, [(group, false)]);
 }
 
-/// GP100: the runlist submit without the channel fails during the stop. The stop leaves the
-/// channel bound; the physical channel's own stop then finds it off the software runlist,
-/// waits and unbinds without a confirmed removal. The sticky `removal_unconfirmed` keeps the
-/// block and the group's method buffers out of use, and a later reap releases nothing again.
+/// GP100: the runlist submit without the channel fails during the stop. The hardware may still
+/// have a list that names the channel, so neither this stop nor the physical channel's own stop
+/// unbinds it: the record, its block and the group's method buffers stay until a later
+/// submission is confirmed. Then the removal and the preempt are both proven.
 #[test]
 fn gp100_runlist_failure_in_the_stop_keeps_the_pages() {
     let mut world = gp100_world();
@@ -6001,26 +6019,129 @@ fn gp100_runlist_failure_in_the_stop_keeps_the_pages() {
     world.engine.fail = Some(("runlist-submit", NvStatus(0x65)));
     assert_eq!(world.free(CH0), 0);
     world.engine.fail = None;
-    assert_eq!(world.engine.releases, [(x, false)]);
-    assert_eq!(world.engine.buffer_releases, [(group, false)]);
+    assert!(world.engine.releases.is_empty());
+    assert!(world.engine.buffer_releases.is_empty());
+    assert!(!world.engine.log.iter().any(|l| l.starts_with("unbind ")));
     world
         .node
         .classes
         .channels
         .reap_retired_channels(&mut world.engine, GPU, runlist);
-    assert_eq!(world.engine.releases, [(x, false)]);
+    assert_eq!(world.engine.releases, [(x, true)]);
+    assert_eq!(world.engine.buffer_releases, [(group, true)]);
+}
+
+/// A group preempt that times out and is confirmed after the RC recovery proves the stop as a
+/// first one does: the block and the method buffers are reusable.
+#[test]
+fn preempt_confirmed_after_the_recovery_proves_the_stop() {
+    let mut world = gp100_world();
+    let (x, group, _) = scheduled_compute(&mut world, DEVICE, CH0, 0);
+    world.engine.preempt_recovers = true;
+    world.engine.fail = Some(("preempt", NvStatus(0x65)));
+    world.engine.take();
+    assert_eq!(world.free(CH0), 0);
+    let preempt = format!("preempt group={group:x} wait=1");
+    let log = &world.engine.log;
+    assert!(log.iter().filter(|l| l.starts_with(&preempt)).count() >= 2);
+    assert_eq!(world.engine.releases, [(x, true)]);
+    assert_eq!(world.engine.buffer_releases, [(group, true)]);
+}
+
+/// The first stop's runlist submit fails, the physical channel's own stop finds the channel off
+/// the software runlist with the removal still open: it submits again instead of only waiting,
+/// and the confirmed replacement also settles the first stop's open question.
+#[test]
+fn gp100_second_stop_retries_an_unconfirmed_removal() {
+    let mut world = gp100_world();
+    let (x, group, runlist) = scheduled_compute(&mut world, DEVICE, CH0, 0);
+    let client = world.client;
+    let physical = world
+        .node
+        .classes
+        .channels
+        .channel(client, CH0)
+        .unwrap()
+        .physical;
+    world.engine.fail = Some(("runlist-submit", NvStatus(0x65)));
+    world
+        .node
+        .classes
+        .channels
+        .internal_free(&mut world.engine, client, physical);
+    let ch = world.node.classes.channels.channel(client, CH0).unwrap();
+    assert!(ch.bound && !ch.on_runlist && ch.physical == physical);
+    world.engine.fail = None;
+    world.engine.take();
+    world
+        .node
+        .classes
+        .channels
+        .internal_free(&mut world.engine, client, physical);
+    let ch = world.node.classes.channels.channel(client, CH0).unwrap();
+    assert!(!ch.bound);
+    let submit = format!("runlist-submit rl={runlist:x}");
+    let at = |name: &str| world.engine.log.iter().position(|l| l.starts_with(name));
+    assert!(at(&submit).unwrap() < at("unbind ").unwrap());
+    assert_eq!(world.free(CH0), 0);
+    assert_eq!(world.engine.releases, [(x, true)]);
+    assert_eq!(world.engine.buffer_releases, [(group, true)]);
+}
+
+/// Without a signed Pascal runtime (GV100, Maxwell, the other Pascals) a stop whose group
+/// preempt is not confirmed leaves the channel bound and on the runlist, and gives its siblings
+/// their channel enable back. The recovery's confirmed submission without it ends that.
+#[test]
+fn unconfirmed_preempt_without_a_pascal_runtime_leaves_the_runlist_alone() {
+    let mut world = gp100_world();
+    world.engine.gp100_runtime = false;
+    world.compute_group(TSG, SHARE);
+    compute_channel(&mut world, TSG, CH0, 0);
+    compute_channel(&mut world, TSG, CH1, 1);
+    let (x0, group, runlist) = schedule_channel(&mut world, CH0);
+    let (x1, _, _) = schedule_channel(&mut world, CH1);
+    let client = world.client;
+    let sibling = world
+        .node
+        .classes
+        .channels
+        .channel_info(client, CH1)
+        .unwrap()
+        .id;
+    world.engine.take();
+    world.engine.fail = Some(("preempt", NvStatus(0x65)));
+    assert_eq!(world.free(CH0), 0);
+    world.engine.fail = None;
+    let log = world.engine.take();
+    assert!(!log.iter().any(|l| l.starts_with("runlist-submit")));
+    assert!(!log.iter().any(|l| l.starts_with("unbind ")));
+    assert!(log.contains(&format!("enable ch={sibling:x}")), "{log:?}");
+    assert!(world.engine.releases.is_empty());
+    // The group goes while the hardware can still reach it: its id and buffers stay.
+    assert_eq!(world.free(CH1), 0);
+    assert_eq!(world.free(TSG), 0);
+    world
+        .node
+        .classes
+        .channels
+        .reap_retired_channels(&mut world.engine, GPU, runlist);
+    let mut releases = world.engine.releases.clone();
+    releases.sort_unstable();
+    let mut expected = [(x0, false), (x1, true)];
+    expected.sort_unstable();
+    assert_eq!(releases, expected);
     assert_eq!(world.engine.buffer_releases, [(group, false)]);
 }
 
-/// RC recovery records what it could prove; the later free of the recovered channel (no
-/// longer bound) releases its block reusable only if the recovery's preempt and runlist
-/// submit both succeeded.
+/// RC recovery records what it could prove; the later free of the recovered channel releases
+/// its block reusable only if the preempt succeeded and a runlist without the channel was
+/// confirmed. A submit that failed in the recovery is made up for by the one of the free.
 #[test]
 fn rc_recovery_then_free_releases_by_the_recovery_proof() {
     for (failing, reusable) in [
         (None, true),
         (Some("preempt"), false),
-        (Some("runlist-submit"), false),
+        (Some("runlist-submit"), true),
     ] {
         let mut world = gp100_world();
         let (x, group, _) = scheduled_compute(&mut world, DEVICE, CH0, 0);
@@ -7729,7 +7850,8 @@ fn group_free_hands_its_method_buffers_back_for_reuse() {
 }
 
 // While a retired channel may still be on an in-flight runlist, its RAMFC still
-// names the group's method buffers; they must not be reused.
+// names the group's method buffers; they stay mapped and are not handed out until the
+// recovery has a runlist without the channel confirmed.
 #[test]
 fn group_free_keeps_method_buffers_while_a_retired_channel_may_reach_them() {
     let mut world = f17_world();
@@ -7751,11 +7873,32 @@ fn group_free_keeps_method_buffers_while_a_retired_channel_may_reach_them() {
         .flatten()
         .any(|c| c.retire_pending));
     assert_eq!(world.free(TSG), 0);
-    // The retired channel may still reach the buffers, so they are released but held out
-    // of reuse: the arena leaks them instead of listing them.
-    assert_eq!(world.engine.buffer_releases, [(group_id, false)]);
-    let arena = world.engine.arena.as_ref().unwrap();
-    assert!(arena.list.counts().leaked >= 2);
+    assert!(world.engine.buffer_releases.is_empty());
+    // The hardware group id is not given to a new group either.
+    assert!(!world
+        .engine
+        .log
+        .iter()
+        .any(|l| l.starts_with("method-buffers-free")));
+    let gpu = world
+        .node
+        .classes
+        .channels
+        .channels
+        .iter()
+        .flatten()
+        .next()
+        .unwrap()
+        .gpu;
+    world.engine.fail = None;
+    world
+        .node
+        .classes
+        .channels
+        .recover_retired_channels(&mut world.engine, gpu);
+    assert_eq!(world.engine.buffer_releases, [(group_id, true)]);
+    let counts = world.engine.arena.as_ref().unwrap().list.counts();
+    assert_eq!((counts.freed, counts.leaked), (3, 0));
 }
 
 // The engine takes a freed block back only if the arena handed it out and it is
