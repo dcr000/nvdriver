@@ -10897,7 +10897,7 @@ impl LiveEnginePool {
     /// Page directory of a new UVM address space, as `(pde3, pde0, lifetime)`. `Ok(None)`: the GPU
     /// has no live engine, so there is no hardware directory. `NO_MEMORY`: the engine's internal
     /// VRAM arena is full, and nothing was taken from it.
-    #[cfg_attr(nv_rs_edu_guest, allow(dead_code))]
+    #[cfg(not(nv_rs_edu_guest))]
     pub(crate) fn uvm_create_vas(
         &mut self,
         gpu_id: u32,
