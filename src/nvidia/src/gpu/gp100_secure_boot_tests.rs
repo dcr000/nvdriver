@@ -353,7 +353,7 @@ fn start_boots_both_falcons_and_stop_takes_it_back() {
         assert_eq!(card.note_values(note::FAILED_STAGE), []);
 
         card.writes.clear();
-        assert_eq!(stop(card, session, unload), Ok(()));
+        assert_eq!(stop(card, session, Some(unload)), Ok(()));
         card.assert_restored();
         // GR and PFIFO are off before the unload image runs, and stay off until it is done.
         assert_eq!(card.writes[0], (PMC_ENABLE, PMC_BITS & !0x1100));
@@ -364,7 +364,7 @@ fn start_boots_both_falcons_and_stop_takes_it_back() {
         assert_eq!(card.note_values(note::WPR_BEFORE_AFTER + 2), [0xf_ffff]);
 
         card.writes.clear();
-        assert_eq!(stop(card, session, unload), Ok(()));
+        assert_eq!(stop(card, session, Some(unload)), Ok(()));
         assert_eq!(card.writes, []);
     });
 }
@@ -382,7 +382,7 @@ fn a_failed_step_is_named_and_rolled_back() {
             let errno = error.errno() as u32;
             assert_eq!(card.note_values(note::FAILED_ERROR), [errno]);
             card.writes.clear();
-            assert_eq!(stop(card, session, unload), Ok(()));
+            assert_eq!(stop(card, session, Some(unload)), Ok(()));
             assert_eq!(card.writes, []);
         });
     };
@@ -445,7 +445,7 @@ fn a_protected_card_is_left_alone() {
             |card, session, unload, result| {
                 assert_eq!(result, Err(Error::Protected));
                 assert!(session.still_protected());
-                assert_eq!(stop(card, session, unload), Ok(()));
+                assert_eq!(stop(card, session, Some(unload)), Ok(()));
                 assert!(card.writes.iter().all(|write| write.0 == WPR_INFO));
                 assert!(card.memory.is_empty());
             },
@@ -466,7 +466,7 @@ fn a_card_in_use_is_left_alone() {
                 outcome = result.map(|_| ());
                 if outcome.is_err() {
                     assert!(!session.still_protected());
-                    assert_eq!(stop(card, session, unload), Ok(()));
+                    assert_eq!(stop(card, session, Some(unload)), Ok(()));
                     assert!(card.writes.iter().all(|write| write.0 == WPR_INFO));
                     assert!(card.memory.is_empty());
                     assert_eq!(card.note_values(note::FAILED_STAGE), [11]);
@@ -509,7 +509,7 @@ fn a_failed_unload_is_tried_once_more() {
             |card, session, unload, started| {
                 assert!(started.is_ok());
                 assert!(!session.still_protected());
-                assert_eq!(stop(card, session, unload), result);
+                assert_eq!(stop(card, session, Some(unload)), result);
                 assert_eq!(card.note_values(note::UNLOAD_RESULT), tries);
                 assert_eq!(card.protected(), result.is_err());
                 assert_eq!(session.still_protected(), result.is_err());
@@ -547,6 +547,31 @@ fn a_failed_unload_is_tried_once_more() {
         &|card| card.unload_mailboxes = vec![0x10],
         Err(Error::Refused),
         &[FAILED],
+    );
+}
+
+#[test]
+fn without_an_unload_image_the_falcons_still_stop() {
+    let mut card = Card::new();
+    with_images(
+        &mut card,
+        |_| Ok(()),
+        |card, session, _, started| {
+            assert!(started.is_ok());
+            card.writes.clear();
+            assert_eq!(stop(card, session, None), Err(Error::Firmware));
+            assert_eq!(card.writes[0], (PMC_ENABLE, PMC_BITS & !0x1100));
+            assert!(!card.pmu_live);
+            assert!(card.protected() && session.still_protected());
+            // Only the load ran.
+            assert_eq!(card.note_values(note::ACR_MAILBOX), [0]);
+            let bits = 1 << 2 | 1 << 3;
+            assert_eq!(card.note_values(note::STOP_FAILURES), [bits]);
+            assert_eq!(card.get(PMC_ENABLE), PMC);
+            for (register, value) in MMU {
+                assert_eq!(card.get(register), value);
+            }
+        },
     );
 }
 

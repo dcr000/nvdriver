@@ -330,7 +330,8 @@ pub(super) fn start(
     })
 }
 
-/// Stops the falcons and releases the region. The caller has stopped every channel.
+/// Stops the falcons and releases the region. The caller has stopped every channel. No error
+/// returns before the falcons are stopped.
 #[inline(never)]
 pub(super) fn retire(guard: &mut LockedGpuRegisters, gr: SignedGr) -> Result<(), i32> {
     let SignedGr {
@@ -339,13 +340,16 @@ pub(super) fn retire(guard: &mut LockedGpuRegisters, gr: SignedGr) -> Result<(),
         ..
     } = gr;
     let State { files, session, .. } = state.get();
-    // `start` has parsed the same bytes.
-    let firmware = AcrFirmware::parse(files[ACR_UNLOAD].bytes(), files[ACR_BL].bytes());
-    let firmware = firmware.map_err(|_| -22)?;
-    let unload = secure_boot::Unload {
+    // `start` has parsed the same bytes. Should they have changed, the falcons are stopped anyway.
+    let firmware = AcrFirmware::parse(files[ACR_UNLOAD].bytes(), files[ACR_BL].bytes()).ok();
+    if firmware.is_none() {
+        let what = c"gp100_signed_gr: the unload firmware in memory is damaged";
+        log(guard.pci_token(), what, -22);
+    }
+    let unload = firmware.as_ref().map(|firmware| secure_boot::Unload {
         image: unload_image.as_slice(),
-        firmware: &firmware,
-    };
+        firmware,
+    });
     secure_boot::stop(guard, session, unload).map_err(|error| {
         let what = c"gp100_signed_gr: the graphics engine was not released cleanly";
         log(guard.pci_token(), what, error.errno());

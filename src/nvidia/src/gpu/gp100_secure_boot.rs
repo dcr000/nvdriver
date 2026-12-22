@@ -842,7 +842,7 @@ pub fn start<H: Host>(
     session.acr_ran = false;
     let result = run(host, session, images, init_graphics);
     if result.is_err() {
-        let _ = stop(host, session, images.unload);
+        let _ = stop(host, session, Some(images.unload));
     }
     result
 }
@@ -898,11 +898,14 @@ fn restore_enables<H: Host>(host: &mut H, value: u32) -> Result<(), Error> {
 fn release<H: Host>(
     host: &mut H,
     session: &Session,
-    unload: Unload<'_>,
+    unload: Option<Unload<'_>>,
 ) -> (Result<(), Error>, Result<(), Error>) {
     let mut attempt = || {
         let unloaded = if session.acr_ran {
-            let unloaded = unload_acr(host, session.layout, unload);
+            let unloaded = match unload {
+                Some(unload) => unload_acr(host, session.layout, unload),
+                None => reset_pmu(host).and(Err(Error::Firmware)),
+            };
             let errno = unloaded.map_or_else(Error::errno, |()| 0);
             host.note(note::UNLOAD_RESULT, errno as u32);
             unloaded
@@ -919,9 +922,13 @@ fn release<H: Host>(
 
 /// Stops the falcons, releases the region and restores the registers. The caller has stopped every
 /// channel. Every step runs even when an earlier one failed; the first error is returned. A second
-/// call does nothing.
+/// call does nothing. Without `unload` the falcons still stop, but the region stays protected.
 #[inline(never)]
-pub fn stop<H: Host>(host: &mut H, session: &mut Session, unload: Unload<'_>) -> Result<(), Error> {
+pub fn stop<H: Host>(
+    host: &mut H,
+    session: &mut Session,
+    unload: Option<Unload<'_>>,
+) -> Result<(), Error> {
     // The first use of the PMU comes before every other change that needs undoing.
     if !session.pmu_used {
         return Ok(());
