@@ -1,6 +1,7 @@
 extern crate std;
 use super::*;
 use std::vec;
+use std::vec::Vec;
 
 #[test]
 fn registers_are_nvgpus_idle_counts() {
@@ -122,7 +123,14 @@ fn gpumon_answer_has_the_controls_layout() {
     );
     assert_eq!(word(first + 8), 0); // fb: not known
     assert_eq!(word(first + 8 + ENGINE_BYTES), 8700); // gr
-    assert_eq!(word(first + 8 + 8), PID_INVALID);
+
+    // No process and no sub-process is named, in any engine of any slot.
+    for slot in 0..SAMPLES {
+        for engine in 0..ENGINES {
+            let at = HEADER_BYTES + slot * SAMPLE_BYTES + 8 + engine * ENGINE_BYTES;
+            assert_eq!((word(at + 8), word(at + 12)), (PID_INVALID, PID_INVALID));
+        }
+    }
     // Clamped to 100 %.
     assert_eq!(word(first + SAMPLE_BYTES + 8 + ENGINE_BYTES), 10_000);
     // An empty slot: util 0, no timestamp.
@@ -130,6 +138,58 @@ fn gpumon_answer_has_the_controls_layout() {
     assert_eq!(word(empty), 0);
     assert_eq!(word(empty + 8 + ENGINE_BYTES), 0);
     assert!(!gpumon_samples(&ring, &mut params[..100]));
+}
+
+/// A tick that found the node lock held is skipped, and `Reader` still gives the next one's
+/// deltas, over all the seconds since: each of them gets a slot, and the samples before the gap
+/// keep their times.
+#[test]
+fn samples_keep_their_times_over_a_gap() {
+    let start = 10 * SAMPLE_NS;
+    let at = |ms: u64| start + ms * 1_000_000;
+    let mut ring = Ring::NEW;
+    // Reads 1 s apart (the later ones a little late), then one after 3 s, then one after 2 s.
+    for (time, pct) in [
+        (0, 10),
+        (1_001, 20),
+        (2_003, 30),
+        (5_004, 40),
+        (7_006, 50),
+        (8_007, 60),
+    ] {
+        ring.push(at(time), pct);
+        // Whatever was read since, a sample's time is its second.
+        for slot in 0..ring.len() {
+            assert_eq!(ring.stamp(slot), start + slot as u64 * SAMPLE_NS);
+        }
+    }
+    assert_eq!(ring.len(), 9);
+    let gr: Vec<u32> = (0..9).map(|slot| ring.gr(slot)).collect();
+    assert_eq!(gr, [10, 20, 30, 40, 40, 40, 50, 50, 60]);
+
+    // A tick that is late every time: the timestamps stay within half a second of the reads,
+    // and none changes.
+    let mut ring = Ring::NEW;
+    let mut newest = 0;
+    for read in 0..500u64 {
+        let time = start + read * (SAMPLE_NS + 10_000_000);
+        ring.push(time, 50);
+        let slot = (usize::from(ring.next) + SAMPLES - 1) % SAMPLES;
+        assert!(ring.stamp(slot).abs_diff(time) <= SAMPLE_NS / 2);
+        assert!(ring.stamp(slot) > newest);
+        newest = ring.stamp(slot);
+        assert_eq!((newest - start) % SAMPLE_NS, 0);
+    }
+    // 500 reads over 504 seconds.
+    assert_eq!(newest, start + 504 * SAMPLE_NS);
+
+    // Emptied after a longer pause, the times start again from the next read.
+    ring.clear();
+    ring.push(at(900_123), 70);
+    assert_eq!(
+        (ring.len(), ring.stamp(0), ring.gr(0)),
+        (1, at(900_123), 70)
+    );
 }
 
 #[test]
