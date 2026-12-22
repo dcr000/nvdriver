@@ -1073,8 +1073,10 @@ fn both_voltage_regulators_are_compared() {
     let mut before = [0; pmu_start::VOLTAGE.len()];
     assert_eq!(pmu_start::voltage(&mut card, &mut before), Ok(()));
     assert_eq!(before, VOLTAGE_AT_REST);
-    // The level read back from a pin is no setting.
+    // The level read back from a pin and the trigger of a duty are no settings.
     card.set(0xd610, 0x7000);
+    card.set(0x2_0344, 0x8000_0050);
+    card.set(0x2_034c, 0x8000_003b);
     assert_eq!(pmu_start::check_voltage(&mut card, &before), Ok(()));
     assert!(card.writes.is_empty() && card.notes.is_empty());
     for (index, (register, _)) in pmu_start::VOLTAGE.into_iter().enumerate() {

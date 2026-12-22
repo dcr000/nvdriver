@@ -443,6 +443,12 @@ fn mask<H: Host>(host: &mut H, register: u32, mask: u32, value: u32) -> Result<(
     Ok(host.write32(register, previous & !mask | value & mask)?)
 }
 
+/// As [`mask`], for a register whose value does not matter: whatever it reads as goes back.
+fn touch<H: Host>(host: &mut H, register: u32, bits: u32) -> Result<(), Error> {
+    let previous = host.read32(register)?;
+    Ok(host.write32(register, previous | bits)?)
+}
+
 /// Up to 10 ms in steps of 10 us, for the states a falcon reaches at once.
 fn settle<H: Host>(
     host: &mut H,
@@ -641,7 +647,7 @@ fn reset_pmu<H: Host>(host: &mut H) -> Result<(), Error> {
     }
     mask(host, PMC_ENABLE, PMC_ENABLE_PMU, PMC_ENABLE_PMU)?;
     host.read32(PMC_ENABLE)?;
-    mask(host, PMU + MAILBOX0, 0, 0)?;
+    touch(host, PMU + MAILBOX0, 0)?;
     settle(host, |host| Ok(host.read32(PMU + DMACTL)? & 6 == 0))?;
     let boot0 = host.read32(0)?;
     Ok(host.write32(PMU + 0x084, boot0)?)
@@ -666,7 +672,8 @@ fn bind_pmu<H: Host>(host: &mut H, instance: u64) -> Result<(), Error> {
     mask(host, PMU + 0x090, 1 << 16, 1 << 16)?;
     host.write32(PMU + 0x480, 1 << 30 | (instance >> 12) as u32)?;
     wait_bind(host, 5)?;
-    mask(host, PMU + 0x004, 8, 8)?;
+    // A write-only register of interrupts to clear.
+    touch(host, PMU + 0x004, 8)?;
     mask(host, PMU + 0x058, 2, 2)?;
     wait_bind(host, 0)
 }

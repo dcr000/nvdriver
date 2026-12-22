@@ -37,14 +37,16 @@ const SURFACE_ADDRESS: u64 = 0x1_0600;
 /// The fields of a GPIO line that set its pin: special function, mode, output, output enable and
 /// inverted output. Bit 14 is the level read back.
 const LINE_SETTING: u32 = 0xb0df;
+/// The duty of a PWM channel. Bit 31 is its update trigger, which clears by itself.
+const PWM_DUTY: u32 = 0x7fff_ffff;
 /// The settings of the board's two voltage regulators with the bits that are compared: period and
 /// duty of the two PWM channels, then the GPIO lines 0, 1, 2, 6, 7, 10 and 27, which carry the
 /// voltage code of the other regulator. Only ever read here.
 pub(super) const VOLTAGE: [(u32, u32); 11] = [
     (0x2_0340, u32::MAX),
-    (0x2_0344, u32::MAX),
+    (0x2_0344, PWM_DUTY),
     (0x2_0348, u32::MAX),
-    (0x2_034c, u32::MAX),
+    (0x2_034c, PWM_DUTY),
     (0xd610, LINE_SETTING),
     (0xd614, LINE_SETTING),
     (0xd618, LINE_SETTING),
