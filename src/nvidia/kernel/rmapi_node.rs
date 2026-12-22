@@ -4870,18 +4870,29 @@ pub(crate) unsafe fn flush_gpu_tlb_trylock(gpu_id: u32, pdb_phys: u64) -> bool {
 /// `Ok(None)`: no live engine for `gpu_id` (no hardware page directory, as before);
 /// `Err(NO_MEMORY)`: the internal arena is full and nothing was allocated.
 #[cfg(not(nv_rs_edu_guest))]
-pub(crate) unsafe fn uvm_hw_create_vas(gpu_id: u32) -> Option<(u64, u64, u64)> {
+pub(crate) unsafe fn uvm_hw_create_vas(
+    gpu_id: u32,
+) -> Result<Option<(u64, u64, u64)>, nv_rs_abi::NvStatus> {
     unsafe {
         let _node_guard = RmapiNodeLockGuard::acquire();
-        let (lifetime, engine) = (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).uvm_engine(gpu_id)?;
-        let (pde3, pde0) = engine.uvm_create_vas()?;
-        Some((pde3, pde0, lifetime))
+        let Some((lifetime, engine)) = (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).uvm_engine(gpu_id)
+        else {
+            return Ok(None);
+        };
+        match engine.uvm_create_vas() {
+            Some((pde3, pde0)) => Ok(Some((pde3, pde0, lifetime))),
+            // `uvm_engine` only returns an active engine; without a PCI device it has no tables.
+            None if engine.pci.is_null() => Ok(None),
+            None => Err(nv_rs_core::rmapi::status::NO_MEMORY),
+        }
     }
 }
 
 #[cfg(nv_rs_edu_guest)]
-pub(crate) unsafe fn uvm_hw_create_vas(_gpu_id: u32) -> Option<(u64, u64, u64)> {
-    None
+pub(crate) unsafe fn uvm_hw_create_vas(
+    _gpu_id: u32,
+) -> Result<Option<(u64, u64, u64)>, nv_rs_abi::NvStatus> {
+    Ok(None)
 }
 
 #[cfg(not(nv_rs_edu_guest))]
