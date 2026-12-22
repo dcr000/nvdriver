@@ -4104,7 +4104,8 @@ impl Rtos {
     /// Controllers on: both regulators as the host reads them, each against the held target
     /// (`gp100_ladder::below_held`). A regulator below its target on two reads in a row is
     /// outside the mode's window: `CTRL_LOW`, then the trip (PMU stopped, boot voltages back).
-    /// True when it tripped.
+    /// The two reads may find different regulators low; both reports name the one of the second
+    /// read (`gp100_ladder::still_below`). True when it tripped.
     #[inline(never)]
     fn ctrl_low(&mut self, guard: &mut LockedGpuRegisters) -> bool {
         let Some(held) = self.held_point() else {
@@ -4113,15 +4114,15 @@ impl Rtos {
         let want = held.rails.map(|rail| rail.target_uv);
         // Two reads: a GPIO-VID code read between two line writes is not a level.
         let first = host_rails(guard).ok().and_then(|uv| ladder::below_held(uv, want));
-        let Some(rail) = first else {
+        let Some(first) = first else {
             return false;
         };
         let Ok(now) = host_rails(guard) else {
             return false;
         };
-        if ladder::below_held(now, want).is_none() {
+        let Some(rail) = ladder::still_below(first, now, want) else {
             return false;
-        }
+        };
         for value in [rail as u32, now[rail], want[rail], elapsed_ms(self.hold_ns)] {
             note(self.pci, note::CTRL_LOW, value);
         }

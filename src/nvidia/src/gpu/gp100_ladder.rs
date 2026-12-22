@@ -1158,6 +1158,18 @@ pub fn below_held(host_uv: [u32; RAILS], target_uv: [u32; RAILS]) -> Option<usiz
     (0..RAILS).find(|&rail| host_uv[rail] < target_uv[rail])
 }
 
+/// The second read after `below_held` gave `first`: the regulator that is below its held target
+/// now, `first` when it still is, otherwise the other one (None: neither, no trip). Two reads in
+/// a row with a regulator low trip whichever it is; the report names one that is low now.
+pub fn still_below(first: usize, host_uv: [u32; RAILS], target_uv: [u32; RAILS]) -> Option<usize> {
+    let low = |rail: usize| rail < RAILS && host_uv[rail] < target_uv[rail];
+    if low(first) {
+        Some(first)
+    } else {
+        below_held(host_uv, target_uv)
+    }
+}
+
 /// Hold sampling (`gp100_pmu_sample`): ms between two samples of the held clock and both rails.
 pub const SAMPLE_PERIOD_MS: u32 = 2000;
 
@@ -2338,6 +2350,20 @@ mod tests {
         assert_eq!(below_held([850_000, 806_250], held), None);
         assert_eq!(below_held([793_750, 850_000], held), Some(0));
         assert_eq!(below_held([800_000, 793_750], held), Some(1));
+    }
+
+    #[test]
+    fn the_second_low_read_names_the_regulator_that_is_low_now() {
+        let held = [800_000, 806_250];
+        // The same regulator, alone or with the other one.
+        assert_eq!(still_below(0, [793_750, 806_250], held), Some(0));
+        assert_eq!(still_below(1, [793_750, 800_000], held), Some(1));
+        // The first is back, the other one is low now: still a trip, for the other one.
+        assert_eq!(still_below(0, [800_000, 800_000], held), Some(1));
+        assert_eq!(still_below(1, [793_750, 806_250], held), Some(0));
+        // Both back: a value read between two line writes, no trip.
+        assert_eq!(still_below(0, held, held), None);
+        assert_eq!(still_below(1, [806_250, 812_500], held), None);
     }
 
     #[test]
