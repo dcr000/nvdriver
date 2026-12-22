@@ -557,7 +557,7 @@ pub trait Engine {
     ) -> NvStatus;
 
     /// Whether a client's compute preemption mode goes into the context image: on a GP100 that runs
-    /// channels.
+    /// channels. There FECS saves a context whenever its group leaves the engine, however late.
     fn sets_compute_preemption(&self, _gpu: u32) -> bool {
         false
     }
@@ -5485,6 +5485,14 @@ impl<A: RmAlloc> Table<A> {
                 continue;
             };
             if ch.retire_pending && ch.gpu == gpu && ch.runlist == runlist {
+                // The preempt of this group may have timed out. Until one succeeds, the context can
+                // still be saved: the channel keeps its instance, and its group the context.
+                // The preempt register is the same for the channels after it.
+                if engine.sets_compute_preemption(gpu)
+                    && engine.preempt_group(gpu, ch.group_id, true, None) != status::OK
+                {
+                    break;
+                }
                 if ch.bound {
                     if engine.unbind(ch.gpu, ch.id) != status::OK {
                         // Keep the channel, its group_id, and its BAR2 method buffers
@@ -6533,6 +6541,10 @@ mod unit_tests {
         fail_mode_writes: u32,
         fail_submit: Option<NvStatus>,
         fail_first_preempt: bool,
+        /// A group that does not leave the engine.
+        stuck_group: Option<u32>,
+        signed_gp100: bool,
+        freed_buffers: std::vec::Vec<u32>,
         gr_reset_busy: bool,
         fail_unbind_channel: Option<u32>,
         preempt_calls: u32,
@@ -6553,6 +6565,9 @@ mod unit_tests {
                 fail_mode_writes: 0,
                 fail_submit,
                 fail_first_preempt: false,
+                stuck_group: None,
+                signed_gp100: false,
+                freed_buffers: std::vec::Vec::new(),
                 gr_reset_busy: false,
                 fail_unbind_channel: None,
                 preempt_calls: 0,
@@ -6595,7 +6610,12 @@ mod unit_tests {
         fn method_buffers_alloc(&mut self, _: u32, _: u32) -> Result<[u64; RUNQUEUES], NvStatus> {
             Ok([0x2000, 0x3000])
         }
-        fn method_buffers_free(&mut self, _: u32, _: u32) {}
+        fn method_buffers_free(&mut self, _: u32, group: u32) {
+            self.freed_buffers.push(group);
+        }
+        fn sets_compute_preemption(&self, _: u32) -> bool {
+            self.signed_gp100
+        }
         fn instance_alloc(&mut self, _: u32, _: u32) -> Result<Instance, NvStatus> {
             Ok(Instance {
                 address: 0x4000,
@@ -6696,7 +6716,8 @@ mod unit_tests {
         fn preempt_group(&mut self, _: u32, group: u32, _: bool, _: Option<u32>) -> NvStatus {
             self.preempt_calls += 1;
             self.mode_ops.push(ModeOp::Preempt(group));
-            if self.fail_first_preempt && self.preempt_calls == 1 {
+            let first = self.fail_first_preempt && self.preempt_calls == 1;
+            if first || self.stuck_group == Some(group) {
                 NvStatus(0x65) // NV_ERR_TIMEOUT
             } else {
                 status::OK
@@ -8360,6 +8381,35 @@ mod unit_tests {
             table.schedule(&mut eng, &resolver, client, group, &enable_params),
             status::OK
         );
+    }
+
+    #[test]
+    fn a_gp100_keeps_a_retired_channel_until_its_group_left_the_engine() {
+        let (client, group, channel) = (0xc1d0_0001u32, 0xa06c_0001u32, 0xc06f_0001u32);
+        for signed in [true, false] {
+            let mut table = Table::new();
+            seed_group_and_channel(&mut table, client, group, channel);
+            let slot = table.channels.iter_mut().flatten().next().unwrap();
+            (slot.group_id, slot.physical, slot.bound) = (1, 0xc572_0001, true);
+            let mut eng = ScheduleRetryEngine::new(None);
+            eng.signed_gp100 = signed;
+            eng.stuck_group = Some(1);
+            table.channel_free(&mut eng, client, channel);
+            table.group_free(&mut eng, client, group);
+            let kept = |table: &Table| table.channels.iter().flatten().any(|ch| ch.bound);
+            assert!(kept(&table) && eng.freed_buffers.is_empty());
+
+            // Another group submits the runlist while this one is still on the engine.
+            table.reap_retired_channels(&mut eng, 0, 0);
+            assert_eq!(kept(&table), signed);
+            assert_eq!(eng.freed_buffers.is_empty(), signed);
+
+            // It left: now the channel goes, and with it the context of the group.
+            eng.stuck_group = None;
+            table.reap_retired_channels(&mut eng, 0, 0);
+            assert!(table.channels.iter().flatten().next().is_none());
+            assert_eq!(eng.freed_buffers, [1]);
+        }
     }
 
     #[test]
