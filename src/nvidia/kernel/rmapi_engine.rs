@@ -2340,13 +2340,14 @@ impl LiveEngine {
             .with_pascal_mmu_records(self.signed_gr)
             .with_cilp_saves(self.signed_gr);
         let _ = StormGuardedServicer::mask_all(self);
+        let mut outcome = ServiceOutcome::default();
         if let Some(batch) = follow_up {
             batch.set_gpu_id(self.gpu_id);
-            let mut outcome = ServiceOutcome::default();
             let _ = servicer.thread_service_into_with_sink(self, &mut outcome, batch);
         } else {
-            let _ = servicer.thread_service(self);
+            let _ = servicer.thread_service_into(self, &mut outcome);
         }
+        self.count_cilp_saves(&outcome);
         self.irq_servicer = servicer;
         if self.irq_servicer.active_mask != 0 && self.irq_servicer.stuck_mask == 0 {
             let (raw, r#gen) = lookup_cold_irq_handle(self.pci);
@@ -2426,6 +2427,13 @@ impl LiveEngine {
         LIVE_IRQ_CONTEXTS.get(slot)
     }
 
+    /// The saves that a service outside the interrupt thread cleared.
+    fn count_cilp_saves(&self, outcome: &ServiceOutcome) {
+        if let Some(irq) = self.live_irq_ctx() {
+            irq.count_cilp_saves(self.pci, outcome.cilp_saves);
+        }
+    }
+
     /// Disarms all PMC interrupts and quiesces the bound Linux IRQ handle before teardown.
     #[inline(never)]
     pub fn disarm_pgraph_irq(&mut self) {
@@ -2478,6 +2486,7 @@ impl LiveEngine {
         batch.set_gpu_id(self.gpu_id);
         let mut outcome = ServiceOutcome::default();
         let _ = servicer.thread_service_into_with_sink(self, &mut outcome, batch);
+        self.count_cilp_saves(&outcome);
         self.irq_servicer = servicer;
         if let Some(irq_ctx) = self.live_irq_ctx() {
             irq_ctx.sync_from_engine(
@@ -8941,6 +8950,9 @@ impl LiveEngine {
         };
         self.signed_gr = graphics.is_some();
         self.context_saves_noted = 0;
+        if let Some(irq) = self.live_irq_ctx() {
+            irq.cilp_saves_reported.store(0, Ordering::Relaxed);
+        }
         self.bar2_plan = None;
         self.bar2_hidden_next = 0;
         self.method_buf_bytes = 0x1000;
@@ -25611,6 +25623,38 @@ mod tests {
         assert_eq!(preempt(true, &[], 0xbadf_1100, true), (NvStatus(0x65), vec![]));
         // Without the signed firmware the preempt is written as before.
         assert_eq!(preempt(false, &[], PENDING, true), (NvStatus(0x65), vec![command]));
+    }
+
+    #[test]
+    fn signed_gp100_counts_the_saves_it_clears_and_restarts_the_count() {
+        const SAVE_DONE: u32 = 0x4349_0014;
+        let mock = MockPraminGuard::install();
+        LIVE_PCI_IRQ.with(|on| on.set(true));
+        let mut eng = signed_gp100_engine(&mock);
+        // No other test uses this slot.
+        eng.irq_ctx_slot = (MAX_LIVE_GPUS - 1) as u8;
+        let mut batch = FatalFaultBatch::new(0x100);
+        for _ in 0..2 {
+            mock.with(|m| {
+                m.plain_regs.insert(u64::from(PMC_INTR_0), 0);
+                m.read_seq.insert(0x40_0100, [0x8_0000, 0].into());
+                m.plain_regs.insert(0x40_9c18, 0x2);
+            });
+            eng.refresh_pgraph_irq_servicer(false, &mut batch);
+        }
+        LIVE_PCI_IRQ.with(|on| on.set(false));
+        let count = |eng: &LiveEngine| {
+            eng.live_irq_ctx().unwrap().cilp_saves_reported.load(Ordering::Relaxed)
+        };
+        assert_eq!(count(&eng), 2);
+        let noted = mock.with(|m| m.notes.iter().filter(|n| n.0 == SAVE_DONE).count());
+        assert_eq!(noted, 1);
+        eng.clear_and_free();
+        let gp100 = legacy_hal::chip::profile_for_chip(ChipId::Gp100);
+        let _ = eng.activate_legacy(80, mock.pci(), gp100, 0x1000, 0x1000_0000, false, None);
+        assert_eq!(count(&eng), 0);
+        eng.active = false;
+        eng.clear_and_free();
     }
 
     #[test]
