@@ -7582,6 +7582,20 @@ impl LiveEngine {
         status::OK
     }
 
+    /// `Engine::disable` of a GP100 that runs channels: a failed register access is an error.
+    fn disable_checked(&self, channel: u32) -> NvStatus {
+        let reg = (CCSR_BASE + 4) as u32 + 8 * channel;
+        let disabled = self.read_pri_register(reg).is_some_and(|cur| {
+            let op = legacy_fifo::ccsr_disable_mmio(channel, cur);
+            self.exec_legacy_mmio_checked(op).is_ok()
+        });
+        if disabled {
+            status::OK
+        } else {
+            status::INVALID_STATE
+        }
+    }
+
     fn unbind_tracked_channels(&self) -> bool {
         let mut clean = true;
         for &ch in self.tracked_channels.as_slice() {
@@ -10606,6 +10620,9 @@ impl Engine for LiveEngine {
     }
 
     fn disable(&mut self, _gpu: u32, channel: u32) -> NvStatus {
+        if self.signed_gr {
+            return self.disable_checked(channel);
+        }
         let reg = CCSR_BASE + 4 + 8 * u64::from(channel);
         let cur = self.rd32(reg);
         if self.arch_mode.is_legacy_8b_runlist() {
@@ -11093,9 +11110,17 @@ impl Engine for LiveEngine {
         // Disable channel and preempt its TSG BEFORE clearing NV_RAMIN_ENGINE_WFI_PTR
         // (instance + 0x210/0x214), so FECS cleanly saves/unloads any resident GR context
         // instead of faulting with NV_PGRAPH_INTR_FECS_ERROR (0x80000) on later preemption.
-        let _ = self.disable(gpu, channel);
-        let _ = self.preempt_group(gpu, group, true, None);
+        let disabled = self.disable(gpu, channel);
+        if self.signed_gr && disabled != status::OK {
+            return disabled;
+        }
+        let preempted = self.preempt_group(gpu, group, true, None);
         self.flush_bus();
+        // A context that did not leave the GP100 in time is saved when its work ends: without
+        // the pointer FECS would write that image to address 0.
+        if self.signed_gr && preempted != status::OK {
+            return preempted;
+        }
         self.pramin_write32(instance.address + 0x210, 0x4);
         self.pramin_write32(instance.address + 0x214, 0);
         self.flush_bus();
@@ -25124,6 +25149,52 @@ mod tests {
         });
         assert!(pool.deactivate_gpu(81));
         pool.clear_and_free();
+    }
+
+    /// Engine on a mock GP100 that runs channels.
+    fn signed_gp100_engine(mock: &MockPraminGuard) -> LiveEngine {
+        let mut eng = LiveEngine::new();
+        eng.active = true;
+        eng.signed_gr = true;
+        eng.gpu_id = 0x100;
+        eng.pci = mock.pci();
+        eng.arch_mode = EngineArchMode::Pascal(ChipId::Gp100);
+        eng
+    }
+
+    #[test]
+    fn signed_gp100_keeps_the_context_pointer_of_a_channel_that_did_not_stop() {
+        use nv_rs_core::rmapi::channel::{Engine, Instance};
+        const POINTER: u64 = 0x10_0210;
+        let channel_status = CCSR_BASE + 4 + 8 * 5;
+        let evict = |signed: bool, preempt: u32, channel: u32| {
+            let mock = MockPraminGuard::install();
+            mock.with(|m| {
+                m.tsg_preempt_read = Ok(preempt);
+                m.plain_regs.insert(channel_status, channel);
+                m.vram.insert(POINTER, 0x1234_5004);
+            });
+            let mut eng = signed_gp100_engine(&mock);
+            eng.signed_gr = signed;
+            let instance = Instance {
+                address: 0x10_0000,
+                aperture: Aperture::Video,
+            };
+            let result = eng.evict_ctx(0x100, 3, 5, instance);
+            eng.clear_and_free();
+            (
+                result,
+                mock.with(|m| m.vram[&POINTER]),
+                mock_writes_to(TSG_PREEMPT_REG).len(),
+            )
+        };
+        assert_eq!(evict(true, 0, 1), (status::OK, 4, 1));
+        // The preempt stays pending: the context may still be resident.
+        assert_eq!(evict(true, 1 << 20, 1), (NvStatus(0x65), 0x1234_5004, 1));
+        // The channel could not be disabled.
+        assert_eq!(evict(true, 0, u32::MAX), (status::INVALID_STATE, 0x1234_5004, 0));
+        // Without the signed firmware nothing changes.
+        assert_eq!(evict(false, 1 << 20, 1), (status::OK, 4, 1));
     }
 
     #[test]
