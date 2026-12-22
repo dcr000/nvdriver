@@ -518,8 +518,11 @@ const GP104_ALTERNATE: Records = Records {
 // their roles. The roles here follow the order of the GV100 and GP104 records, and the composer
 // checks them: a signature names its Falcon, and sizes and layouts must fit. The patch also lists
 // NVDEC and SEC2 records. `gp100.fw` carries those too, but this image has no such client.
+/// The graphics netlist of `gp100.fw`.
+pub const GP100_NETLIST: u32 = 0x1147e20;
+
 const GP100_RECORDS: Records = Records {
-    netlist: 0x1147e20,
+    netlist: GP100_NETLIST,
     fecs: FalconRecords {
         image: 0x11492f0,
         layout: 0x11493f8,

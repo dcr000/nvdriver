@@ -254,7 +254,7 @@ fn prepare(
     };
     Ok(Buffers {
         region: region_image(files, layout).map_err(|error| (Prepare::RegionImage, error))?,
-        tables: image(Prepare::PageTables, secure_boot::TABLE_BYTES, &|buffer| {
+        tables: image(Prepare::PageTables, layout.table_bytes(), &|buffer| {
             layout.page_tables(buffer).is_ok()
         })?,
         load: image(Prepare::LoadImage, load.image_size(), &|buffer| {
@@ -303,7 +303,7 @@ pub(super) fn start(
         },
     };
     let sw_nonctx = files[SW_NONCTX].bytes();
-    let started = secure_boot::start(guard, session, layout, &images, |guard| {
+    let started = secure_boot::start(guard, session, layout, &images, None, |guard| {
         *topology = gp100_gr_init::init(&mut RegsGoldenIo(guard), sw_nonctx)?;
         Ok(())
     });

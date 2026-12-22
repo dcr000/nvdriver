@@ -1,7 +1,9 @@
-//! Starts FECS and GPCCS on a GP100 with the signed firmware of linux-firmware `nvidia/gp100`, and
-//! takes everything back.
+//! Starts FECS and GPCCS on a GP100 with signed firmware, and takes everything back.
 //!
-//! The sequence is Linux v6.8 Nouveau's for this chip (`nv130_chipset`: `gm200_acr` on
+//! The firmware is linux-firmware's `nvidia/gp100`, or that of driver 580.178.04. The sequence is the
+//! same up to the ACR; with the 580 images [`pmu_start`] follows it.
+//!
+//! It is Linux v6.8 Nouveau's for this chip (`nv130_chipset`: `gm200_acr` on
 //! `gm200_pmu`, no SEC2): reset GR and PFIFO, set PGRAPH up, let the high-secure ACR on the PMU
 //! protect the region ([`gp100_wpr`](super::gp100_wpr)) and load both falcons out of it, then
 //! start them. [`stop`] puts GR in reset, runs the ACR's unload image, which releases the region,
@@ -32,6 +34,10 @@ use crate::{
     rmapi::status::TIMEOUT,
 };
 use nv_rs_abi::NvStatus;
+
+#[path = "gp100_pmu_start.rs"]
+mod pmu_start;
+pub use pmu_start::{boot_vector, PmuFirmware};
 
 const PMC_ENABLE: u32 = 0x200;
 const PMC_ENABLE_FIFO: u32 = 1 << 8;
@@ -76,7 +82,9 @@ pub mod note {
     /// 1 when the PMU wants debug signatures.
     pub const PMU_DEBUG: u32 = 0x4c47_0300;
     /// ACR load: 1 PMU reset, 2 instance bound, 3 bootloader staged, 4 ACR halted with mailbox 0,
-    /// 5 region 1 is the one asked for.
+    /// 5 region 1 is the one asked for. With the PMU's firmware also: 6 the PMU is halted in
+    /// light-secure mode, 7 bound, 8 arguments written, 9 firmware started, 10 its first message
+    /// taken, then the requests: 11 region, 12 FECS, 13 GPCCS.
     pub const LOAD_STAGE: u32 = 0x4c47_0310;
     /// Region asked for, then region 1 as read back: start and end, start and limit, >> 16.
     pub const WPR_REQUESTED: u32 = 0x4c47_0313;
@@ -93,8 +101,41 @@ pub mod note {
     /// Regions 1 and 2 >> 16: start and limit before the load, then after the unload.
     pub const WPR_BEFORE_AFTER: u32 = 0x4c47_0344;
     /// Steps of [`stop`](super::stop) that failed, 0 for none: bit 0 GR and PFIFO reset, 1 MMU
-    /// buffers, 2 PMU reset or ACR unload, 3 a region is still protected, 4 `NV_PMC_ENABLE`.
+    /// buffers, 2 PMU reset or ACR unload, 3 a region is still protected, 4 `NV_PMC_ENABLE`,
+    /// 5 the reset that stops the PMU's firmware, 6 a voltage register changed.
     pub const STOP_FAILURES: u32 = 0x4c47_0350;
+
+    // The start of the PMU's firmware.
+    /// The four voltage words before the ACR runs.
+    pub const VOLTAGE_BEFORE: u32 = 0x4c47_0367;
+    /// PMU SCTL and CPUCTL after the ACR.
+    pub const PMU_SCTL: u32 = 0x4c47_036b;
+    pub const PMU_CPUCTL: u32 = 0x4c47_036c;
+    /// Bit 0 the instance block was bound again, bit 1 the transfer indices were written again.
+    pub const PMU_BIND_REPAIRED: u32 = 0x4c47_036e;
+    pub const PMU_BOOT_VECTOR: u32 = 0x4c47_0370;
+    /// The PMU's clock in kHz.
+    pub const PMU_CLOCK: u32 = 0x4c47_0371;
+    /// Words of the argument block that read back wrong; all ones when none can be read.
+    pub const PMU_ARGUMENTS_WRONG: u32 = 0x4c47_0373;
+    /// PMU CPUCTL, mailboxes 0 and 1 and IRQSTAT two seconds after the start.
+    pub const PMU_RUNNING: u32 = 0x4c47_0374;
+    /// From the first message.
+    pub const PMU_FALCON_VALUE: u32 = 0x4c47_0377;
+    /// Milliseconds until the first message.
+    pub const PMU_ANSWER_MS: u32 = 0x4c47_037a;
+    /// Comparisons of the voltage words in the two seconds after the start.
+    pub const VOLTAGE_CHECKS: u32 = 0x4c47_037b;
+    /// The four voltage words that differ from the first ones, then the errno of the PMU reset.
+    pub const VOLTAGE_CHANGED: u32 = 0x4c47_037c;
+    /// Status of the first message and of each request; bit 16 for an error on the driver's side.
+    pub const PMU_FIRST_MESSAGE: u32 = 0x4c47_0381;
+    pub const REGION_REQUEST: u32 = 0x4c47_0382;
+    pub const BOOTSTRAP_REQUEST: u32 = 0x4c47_0383;
+    /// SCTL of FECS and GPCCS after the requests.
+    pub const GRAPHICS_SCTL: u32 = 0x4c47_0384;
+    /// Type of an unexpected event message.
+    pub const PMU_EVENT: u32 = 0x4c47_0385;
 }
 
 /// The steps of [`start`] as `note::STAGE` reports them. `Check` comes first; the gaps are steps of
@@ -111,6 +152,8 @@ pub enum Stage {
     AcrLoad = 9,
     Falcons = 10,
     Check = 11,
+    PmuFirmware = 12,
+    Requests = 13,
 }
 
 /// Register access with time and notes. `monotonic_ns` must advance across `tick`.
@@ -142,6 +185,10 @@ pub enum Error {
     Refused,
     /// Any other nonzero ACR mailbox 0.
     Acr(u32),
+    /// The PMU's firmware is not in the expected state, or answered something unexpected.
+    PmuFirmware,
+    /// A voltage register changed while the PMU's firmware ran. The PMU was stopped.
+    Voltage,
 }
 
 impl From<NvStatus> for Error {
@@ -161,7 +208,13 @@ impl Error {
             Self::Protected | Self::Busy => -16,
             Self::Absent => -19,
             Self::Firmware => -22,
-            Self::Register(_) | Self::Fault | Self::Memory | Self::Refused | Self::Acr(_) => -5,
+            Self::PmuFirmware => -71,
+            Self::Register(_)
+            | Self::Fault
+            | Self::Memory
+            | Self::Refused
+            | Self::Acr(_)
+            | Self::Voltage => -5,
         }
     }
 }
@@ -171,7 +224,13 @@ const PAGE: u64 = 0x1000;
 pub const CODE_BYTES: usize = 0x1_0000;
 const CODE_VA: u64 = 0x1_0000;
 /// The instance block, one page for each of the four directory levels, and the page table.
-pub const TABLE_BYTES: usize = 6 * PAGE as usize;
+const TABLE_BYTES: usize = 6 * PAGE as usize;
+/// Two more page tables map the surface of the PMU's firmware.
+const PMU_TABLE_BYTES: usize = TABLE_BYTES + 2 * PAGE as usize;
+/// What one page table maps.
+const TABLE_SPAN: u64 = 512 * PAGE;
+/// Size of the 580 region: the PMU's firmware is in it as well.
+const PMU_REGION_BYTES: u32 = 0x10_0000;
 const MMU_BUFFER_BYTES: u64 = 0x2_0000;
 /// Below this the top guard of [`legacy_vram_window`](crate::mmu::vram::legacy_vram_window) is
 /// smaller than 48 MiB.
@@ -180,11 +239,13 @@ const MIN_VRAM: u64 = 512 << 20;
 const BELOW_TOP: u64 = 32 << 20;
 
 /// Video memory of one start: the region, the ACR's code, its instance block and page tables, and
-/// the MMU's two debug buffers. All of it lies in the top 48 MiB, which the legacy runtime leaves
-/// out of its allocator.
+/// the MMU's two debug buffers. With the PMU's firmware there are also an unprotected copy of the
+/// region below it and the firmware's surface behind the rest. All of it lies in the top 48 MiB,
+/// which the legacy runtime leaves out of its allocator.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Layout {
     wpr: u64,
+    pmu_firmware: bool,
 }
 
 impl Layout {
@@ -196,7 +257,39 @@ impl Layout {
         let below = vram_bytes - BELOW_TOP;
         Some(Self {
             wpr: below - below % u64::from(REGION_BYTES),
+            pmu_firmware: false,
         })
+    }
+
+    /// The layout for the images of driver 580.178.04.
+    pub fn with_pmu_firmware(vram_bytes: u64) -> Option<Self> {
+        let shadow = Self::new(vram_bytes)?.wpr;
+        Some(Self {
+            wpr: shadow + u64::from(PMU_REGION_BYTES),
+            pmu_firmware: true,
+        })
+    }
+
+    pub fn region_bytes(self) -> u32 {
+        if self.pmu_firmware {
+            PMU_REGION_BYTES
+        } else {
+            REGION_BYTES
+        }
+    }
+
+    /// The unprotected copy of the 580 region.
+    pub fn shadow(self) -> Option<u64> {
+        let size = u64::from(self.region_bytes());
+        self.pmu_firmware.then(|| self.wpr - size)
+    }
+
+    pub fn table_bytes(self) -> usize {
+        if self.pmu_firmware {
+            PMU_TABLE_BYTES
+        } else {
+            TABLE_BYTES
+        }
     }
 
     pub fn wpr(self) -> u64 {
@@ -204,7 +297,7 @@ impl Layout {
     }
 
     fn code(self) -> u64 {
-        self.wpr + u64::from(REGION_BYTES)
+        self.wpr + u64::from(self.region_bytes())
     }
 
     fn instance(self) -> u64 {
@@ -219,11 +312,15 @@ impl Layout {
         self.mmu_write() + MMU_BUFFER_BYTES
     }
 
+    fn surface(self) -> u64 {
+        self.mmu_read() + MMU_BUFFER_BYTES
+    }
+
     /// The instance block and tables that map `CODE_BYTES` of code at `CODE_VA`, in the word layout
     /// Nouveau's PMU instance has on this chip. `legacy_hal`'s `encode_inst_pdb` also turns
     /// replayable faults on, which the ACR's address space must not have.
     pub fn page_tables(self, output: &mut [u8]) -> Result<(), Error> {
-        if output.len() != TABLE_BYTES {
+        if output.len() != self.table_bytes() {
             return Err(Error::Firmware);
         }
         idx::zero(output);
@@ -245,7 +342,27 @@ impl Layout {
                 encode_v2_pte(address, 0, 0, false, false),
             );
         }
+        if self.pmu_firmware {
+            self.map_surface(output);
+        }
         Ok(())
+    }
+
+    fn map_surface(self, output: &mut [u8]) {
+        let first = pmu_start::SURFACE_VA / TABLE_SPAN;
+        for table in 0..pmu_start::SURFACE_BYTES.div_ceil(TABLE_SPAN) {
+            let entry = 4 * PAGE + (first + table) * 16 + 8;
+            let next = self.instance() + (6 + table) * PAGE;
+            idx::put_u64(output, entry as usize, next >> 4 | 2);
+        }
+        for index in 0..pmu_start::SURFACE_BYTES / PAGE {
+            let address = self.surface() + index * PAGE;
+            idx::put_u64(
+                output,
+                (6 * PAGE + index * 8) as usize,
+                encode_v2_pte(address, 0, 0, false, false),
+            );
+        }
     }
 }
 
@@ -278,6 +395,11 @@ pub struct Session {
     mmu_changed: bool,
     pmu_used: bool,
     acr_ran: bool,
+    /// The PMU's firmware was started and not stopped since.
+    pmu_runs: bool,
+    /// `pmu_start::VOLTAGE` before the ACR ran, once `voltage_known`.
+    voltage: [u32; 4],
+    voltage_known: bool,
     protected: bool,
 }
 
@@ -342,6 +464,28 @@ fn wait<H: Host>(
     }
 }
 
+impl From<pramin::Error> for Error {
+    fn from(error: pramin::Error) -> Self {
+        match error {
+            pramin::Error::Register(status) => Self::Register(status),
+            pramin::Error::Address | pramin::Error::Busy => Self::Memory,
+        }
+    }
+}
+
+/// Lends the PRAMIN window out and puts it back.
+fn windowed<H: Host>(
+    host: &mut H,
+    run: impl FnOnce(&mut H, &mut Window) -> Result<(), Error>,
+) -> Result<(), Error> {
+    let previous = host.read32(PRAMIN_WINDOW)?;
+    // A zero window is the state `Window::new` stands for.
+    host.write32(PRAMIN_WINDOW, 0)?;
+    let result = run(host, &mut Window::new());
+    host.write32(PRAMIN_WINDOW, previous)?;
+    result
+}
+
 /// Writes `words` at `address` of video memory and compares what the memory holds then.
 #[inline(never)]
 fn store<H: Host>(
@@ -349,22 +493,11 @@ fn store<H: Host>(
     address: u64,
     words: impl Iterator<Item = u32> + Clone,
 ) -> Result<(), Error> {
-    let window_error = |error| match error {
-        pramin::Error::Register(status) => Error::Register(status),
-        pramin::Error::Address | pramin::Error::Busy => Error::Memory,
-    };
-    let previous = host.read32(PRAMIN_WINDOW)?;
-    // A zero window is the state `Window::new` stands for.
-    host.write32(PRAMIN_WINDOW, 0)?;
-    let mut window = Window::new();
-    let result = (|| {
+    windowed(host, |host, window| {
         for check in [false, true] {
             let mut at = address;
             for word in words.clone() {
-                let mut bus = Bus(&mut *host);
-                window
-                    .set_base(&mut bus, at & !0xffff)
-                    .map_err(window_error)?;
+                window.set_base(&mut Bus(&mut *host), at & !0xffff)?;
                 let register = PRAMIN + (at & 0xffff) as u32;
                 if !check {
                     host.write32(register, word)?;
@@ -375,9 +508,7 @@ fn store<H: Host>(
             }
         }
         Ok(())
-    })();
-    host.write32(PRAMIN_WINDOW, previous)?;
-    result
+    })
 }
 
 fn store_image<H: Host>(host: &mut H, address: u64, image: &[u8]) -> Result<(), Error> {
@@ -546,12 +677,16 @@ fn load_bootloader<H: Host>(host: &mut H, firmware: &AcrFirmware<'_>) -> Result<
     firmware
         .boot_descriptor(CODE_VA, &mut descriptor)
         .map_err(|_| Error::Firmware)?;
+    let words = || {
+        let arguments = (0..firmware.boot_arguments).map(|_| 0);
+        descriptor.iter().copied().chain(arguments)
+    };
     host.write32(PMU + 0x1c0, 1 << 24)?;
-    for &word in &descriptor {
+    for word in words() {
         host.write32(PMU + 0x1c4, word)?;
     }
     host.write32(PMU + 0x1c0, 1 << 25)?;
-    for &word in &descriptor {
+    for word in words() {
         if host.read32(PMU + 0x1c4)? != word {
             return Err(Error::Fault);
         }
@@ -582,7 +717,8 @@ fn run_acr<H: Host>(host: &mut H, boot_address: u32) -> Result<(), Error> {
     }
 }
 
-/// `nvkm_acr_load` with `gm200_acr_wpr_check`. The ACR also copies FECS and GPCCS out of the region.
+/// `nvkm_acr_load` with `gm200_acr_wpr_check`. Linux-firmware's ACR also copies FECS and GPCCS out
+/// of the region.
 #[inline(never)]
 fn load_acr<H: Host>(
     host: &mut H,
@@ -590,7 +726,7 @@ fn load_acr<H: Host>(
     firmware: &AcrFirmware<'_>,
 ) -> Result<(), Error> {
     let start = session.layout.wpr();
-    let end = start + u64::from(REGION_BYTES);
+    let end = start + u64::from(session.layout.region_bytes());
     host.note(note::WPR_REQUESTED, (start >> 16) as u32);
     host.note(note::WPR_REQUESTED + 1, (end >> 16) as u32);
     reset_pmu(host)?;
@@ -705,11 +841,15 @@ fn step<H: Host, T>(
 #[inline(never)]
 fn write_memory<H: Host>(host: &mut H, layout: Layout, images: &Images<'_>) -> Result<(), Error> {
     let room = images.load.len().max(images.unload.image.len());
-    if images.region.len() != REGION_BYTES as usize
-        || images.tables.len() != TABLE_BYTES
+    if images.region.len() != layout.region_bytes() as usize
+        || images.tables.len() != layout.table_bytes()
         || room > CODE_BYTES
     {
         return Err(Error::Firmware);
+    }
+    if let Some(shadow) = layout.shadow() {
+        store_image(host, shadow, images.region)?;
+        pmu_start::write_surface(host, layout.surface())?;
     }
     store_image(host, layout.wpr(), images.region)?;
     store_image(host, layout.code(), images.load)?;
@@ -784,6 +924,7 @@ fn run<H: Host>(
     host: &mut H,
     session: &mut Session,
     images: &Images<'_>,
+    pmu: Option<PmuFirmware<'_>>,
     init_graphics: impl FnOnce(&mut H) -> Result<(), Error>,
 ) -> Result<ContextSizes, Error> {
     let layout = session.layout;
@@ -805,14 +946,36 @@ fn run<H: Host>(
         set_mmu_buffers(host, session)
     })?;
     step(host, Stage::GraphicsInit, init_graphics)?;
+    let Some(mut pmu) = pmu else {
+        step(host, Stage::AcrLoad, |host| {
+            load_acr(host, session, images.load_firmware)
+        })?;
+        return step(host, Stage::Falcons, start_graphics_falcons);
+    };
     step(host, Stage::AcrLoad, |host| {
+        session.voltage = pmu_start::voltage(host)?;
+        session.voltage_known = true;
+        for word in session.voltage {
+            host.note(note::VOLTAGE_BEFORE, word);
+        }
         load_acr(host, session, images.load_firmware)
     })?;
-    step(host, Stage::Falcons, start_graphics_falcons)
+    step(host, Stage::PmuFirmware, |host| {
+        pmu_start::start(host, session, &mut pmu)
+    })?;
+    step(host, Stage::Requests, |host| {
+        pmu_start::request_graphics(host, session, pmu.transport)
+    })?;
+    step(host, Stage::Falcons, |host| {
+        let sizes = start_graphics_falcons(host)?;
+        pmu_start::check_voltage(host, &session.voltage)?;
+        Ok(sizes)
+    })
 }
 
 /// Starts FECS and GPCCS. `init_graphics` is PGRAPH's setup
-/// ([`gp100_gr_init::init`](super::gp100_gr_init::init)). No channel may exist.
+/// ([`gp100_gr_init::init`](super::gp100_gr_init::init)). No channel may exist. `pmu` belongs to a
+/// layout [with the PMU's firmware](Layout::with_pmu_firmware) and to no other.
 ///
 /// An error leaves nothing behind that [`stop`] can undo: it has run by then, and its own error is
 /// in the notes. `session` keeps what a later `stop` needs.
@@ -822,9 +985,13 @@ pub fn start<H: Host>(
     session: &mut Session,
     layout: Layout,
     images: &Images<'_>,
+    pmu: Option<PmuFirmware<'_>>,
     init_graphics: impl FnOnce(&mut H) -> Result<(), Error>,
 ) -> Result<ContextSizes, Error> {
     let (found, pmc_enable) = step(host, Stage::Check, |host| {
+        if pmu.is_some() != layout.pmu_firmware {
+            return Err(Error::Firmware);
+        }
         let found = regions(host)?;
         session.protected = found.into_iter().any(protects);
         if session.protected {
@@ -840,7 +1007,9 @@ pub fn start<H: Host>(
     session.mmu_changed = false;
     session.pmu_used = false;
     session.acr_ran = false;
-    let result = run(host, session, images, init_graphics);
+    session.pmu_runs = false;
+    session.voltage_known = false;
+    let result = run(host, session, images, pmu, init_graphics);
     if result.is_err() {
         let _ = stop(host, session, Some(images.unload));
     }
@@ -941,6 +1110,10 @@ pub fn stop<H: Host>(
             result = result.and(outcome);
         }
     };
+    // The PMU's firmware goes first: nothing else may change under it.
+    if session.pmu_runs {
+        keep(5, reset_pmu(host));
+    }
     if session.reset_mask != 0 {
         keep(0, reset_graphics(host, session.reset_mask));
     }
@@ -951,6 +1124,9 @@ pub fn stop<H: Host>(
     keep(2, unloaded);
     keep(3, released);
     session.protected = released.is_err();
+    if session.voltage_known {
+        keep(6, pmu_start::check_voltage(host, &session.voltage));
+    }
     if session.reset_mask != 0 {
         keep(4, restore_enables(host, session.pmc_enable));
     }
@@ -958,6 +1134,8 @@ pub fn stop<H: Host>(
     session.mmu_changed = false;
     session.pmu_used = false;
     session.acr_ran = false;
+    session.pmu_runs = false;
+    session.voltage_known = false;
     host.note(note::STOP_FAILURES, failures);
     if result.is_err() {
         readouts(host);
