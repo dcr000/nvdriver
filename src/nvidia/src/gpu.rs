@@ -173,6 +173,7 @@ pub mod nvlink_telemetry;
 pub mod nvls_multicast;
 pub mod nvpcf;
 pub mod ofa_nvjpg;
+pub mod pascal_sm_order;
 pub mod pcie_bif;
 pub mod pf;
 pub mod pf_construct;
