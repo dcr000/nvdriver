@@ -5344,6 +5344,8 @@ impl Rtos {
             self.latched = bits;
             note(self.pci, note::GUARD_LATCH, bits);
             note(self.pci, note::GUARD_LATCH, 12);
+            // `latched` is set now, so `check` below no longer does this.
+            self.pmgr_halted(guard, bits, 12);
             if bits & gp100_guard::state::TRIPPED != 0 {
                 self.restore_rails(guard);
             }
