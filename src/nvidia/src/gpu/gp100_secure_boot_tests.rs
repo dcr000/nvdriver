@@ -38,6 +38,10 @@ struct Card {
     load_mailbox: u32,
     /// What the unload answers, one entry for each run and 0 after them.
     unload_mailboxes: Vec<u32>,
+    /// The first register the PMU's reset reads is hidden while `pmu_live`.
+    pmu_hides: bool,
+    /// The PMU's bit of `NV_PMC_ENABLE` cannot be cleared.
+    pmu_stays_on: bool,
     /// The unload answers 0 and releases nothing.
     unload_does_nothing: bool,
     /// The load protects the region and then never halts.
@@ -87,6 +91,8 @@ impl Card {
             clock: 0,
             load_mailbox: 0,
             unload_mailboxes: Vec::new(),
+            pmu_hides: false,
+            pmu_stays_on: false,
             unload_does_nothing: false,
             load_hangs: false,
             pmu_live: false,
@@ -231,6 +237,7 @@ impl RegisterIo for Card {
                 self.data_port += 1;
                 self.data[self.data_port - 1]
             }
+            0x10_a048 if self.pmu_hides && self.pmu_live => 0xbadf_1100,
             _ => self.get(register),
         })
     }
@@ -256,6 +263,9 @@ impl RegisterIo for Card {
         match register {
             PMC_ENABLE if value & !PMC_BITS != 0 => {
                 self.regs.insert(PMC_ENABLE, value & PMC_BITS);
+            }
+            PMC_ENABLE if self.pmu_stays_on && value & PMC_ENABLE_PMU == 0 => {
+                self.regs.insert(PMC_ENABLE, value | PMC_ENABLE_PMU);
             }
             PMC_ENABLE if value & PMC_ENABLE_PMU == 0 => {
                 self.regs.insert(PMU + 0x20c, 0);
@@ -630,6 +640,49 @@ fn without_an_unload_image_the_falcons_still_stop() {
             for (register, value) in MMU {
                 assert_eq!(card.get(register), value);
             }
+        },
+    );
+}
+
+#[test]
+fn a_pmu_that_hides_its_registers_is_reset_all_the_same() {
+    for load_hangs in [false, true] {
+        let mut card = Card::new();
+        card.pmu_hides = true;
+        card.load_hangs = load_hangs;
+        with_images(
+            &mut card,
+            |_| Ok(()),
+            |card, session, unload, started| {
+                if load_hangs {
+                    // The rollback of the failed start.
+                    assert_eq!(started, Err(Error::Timeout));
+                } else {
+                    assert!(started.is_ok() && card.protected());
+                    assert_eq!(card.read32(PMU + 0x048), Ok(0xbadf_1100));
+                    assert_eq!(stop(card, session, Some(unload)), Ok(()));
+                }
+                card.assert_restored();
+                assert!(!card.pmu_live && !session.still_protected());
+                assert_eq!(card.note_values(note::UNLOAD_RESULT), [0]);
+                assert_eq!(card.note_values(note::STOP_FAILURES), [0]);
+            },
+        );
+    }
+}
+
+#[test]
+fn a_pmu_that_stays_on_was_not_reset() {
+    let mut card = Card::new();
+    card.pmu_stays_on = true;
+    with_images(
+        &mut card,
+        |_| unreachable!(),
+        |card, _, _, result| {
+            assert_eq!(result, Err(Error::Fault));
+            let stage = Stage::PmuProof as u32;
+            assert_eq!(card.note_values(note::FAILED_STAGE), [stage]);
+            assert!(!card.protected());
         },
     );
 }

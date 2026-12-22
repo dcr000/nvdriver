@@ -617,15 +617,20 @@ fn check_idle<H: Host>(host: &mut H) -> Result<(), Error> {
 }
 
 /// `gm200_flcn_disable` and `gm200_flcn_enable` for this PMU, which has no engine reset of its own:
-/// interrupts off, a cycle of its `NV_PMC_ENABLE` bit, memory scrubbing, the chip id.
+/// interrupts off, a cycle of its `NV_PMC_ENABLE` bit, memory scrubbing, the chip id. Signed code in
+/// the PMU may hide its registers, so the cycle, which stops that code, waits for none of them.
 #[inline(never)]
 fn reset_pmu<H: Host>(host: &mut H) -> Result<(), Error> {
-    mask(host, PMU + 0x048, 3, 0)?;
-    host.write32(PMU + 0x014, u32::MAX)?;
-    for value in [0, PMC_ENABLE_PMU] {
-        mask(host, PMC_ENABLE, PMC_ENABLE_PMU, value)?;
-        host.read32(PMC_ENABLE)?;
+    if let Ok(value) = read(host, PMU + 0x048) {
+        let _ = host.write32(PMU + 0x048, value & !3);
     }
+    let _ = host.write32(PMU + 0x014, u32::MAX);
+    mask(host, PMC_ENABLE, PMC_ENABLE_PMU, 0)?;
+    if host.read32(PMC_ENABLE)? & PMC_ENABLE_PMU != 0 {
+        return Err(Error::Fault);
+    }
+    mask(host, PMC_ENABLE, PMC_ENABLE_PMU, PMC_ENABLE_PMU)?;
+    host.read32(PMC_ENABLE)?;
     mask(host, PMU + MAILBOX0, 0, 0)?;
     settle(host, |host| Ok(host.read32(PMU + DMACTL)? & 6 == 0))?;
     let boot0 = host.read32(0)?;
