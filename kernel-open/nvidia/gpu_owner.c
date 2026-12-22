@@ -217,6 +217,10 @@ static bool pascal_cold_post_unverified;
 module_param(pascal_cold_post_unverified, bool, 0400);
 MODULE_PARM_DESC(pascal_cold_post_unverified, "Opt in to Pascal cold POST on GP104 (except GTX 1080), GP106, GP107, and GP108 boards beyond the verified GTX 1070, Tesla P4, and Quadro P400 (default: 0)");
 bool nv_rs_pascal_cold_post_unverified(void) { return pascal_cold_post_unverified; }
+static bool gp100_signed_gr;
+module_param(gp100_signed_gr, bool, 0400);
+MODULE_PARM_DESC(gp100_signed_gr, "Opt in to starting FECS and GPCCS on a Tesla P100 PCIe 16 GB (10de:15f8) with the signed firmware of linux-firmware nvidia/gp100 (default: 0)");
+bool nv_rs_gp100_signed_gr(void) { return gp100_signed_gr; }
 static bool live_pci_irq = true;
 module_param(live_pci_irq, bool, 0444);
 MODULE_PARM_DESC(live_pci_irq, "Storm-guarded PCI IRQ arming in LiveEngine (default on; pass 0 to disable)");
