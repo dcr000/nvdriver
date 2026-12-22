@@ -3655,14 +3655,12 @@ fn refresh_live_pcie_link_caps(
     facts.pcie_link_caps = (caps.gpu != 0 && caps.gpu_ctrl_status != 0).then_some(caps);
 }
 
-/// Refreshes live per-GPU temperature, NAFLL clocks, HBM2 MCLK, hardware GPU/memory
-/// utilization, rail voltage, and hardware board power draw into `GpuFacts`.
-#[cfg(not(nv_rs_edu_guest))]
-#[inline(never)]
 /// hwmon only: reads the thermal sensor (`0x20400`, as [`update_live_telemetry`] does) and
 /// publishes the temperature without touching the node's facts, so the runtime park loop
 /// can call it on a tick where an ioctl holds the node mutex. An out-of-range or unreadable
 /// sensor publishes nothing, and hwmon then ages the last value out.
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
 pub(crate) unsafe fn publish_temperature_only(pci: *mut core::ffi::c_void) {
     unsafe {
         unsafe extern "C" {
@@ -3783,6 +3781,10 @@ pub(crate) unsafe fn gp100_plan_state(
     }
 }
 
+/// Refreshes live per-GPU temperature, NAFLL clocks, HBM2 MCLK, hardware GPU/memory
+/// utilization, rail voltage, and hardware board power draw into `GpuFacts`.
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
 pub(crate) unsafe fn update_live_telemetry(
     pci: *mut core::ffi::c_void,
     mclk_khz: u32,
@@ -9788,17 +9790,24 @@ unsafe extern "C" {
 
 /// Report 89 (diagnostic): a file close whose client free ran this long or longer splits its
 /// time in notes `0x4c47_03fb..0x4c47_03fd`.
+#[cfg(not(nv_rs_edu_guest))]
 const CLOSE_NOTE_MIN_NS: u64 = 200_000_000;
 /// Slow closes noted per module load, so a run of slow closes cannot flood the log.
+#[cfg(not(nv_rs_edu_guest))]
 const CLOSE_NOTE_CAP: u32 = 16;
+#[cfg(not(nv_rs_edu_guest))]
 static CLOSE_NOTES: AtomicU32 = AtomicU32::new(0);
 /// Milliseconds of each step of a slow close, step id in bits 31:24.
+#[cfg(not(nv_rs_edu_guest))]
 const NOTE_CLOSE_STEP_MS: u32 = 0x4c47_03fb;
 /// Counts of a slow close, count id in bits 31:24 (value saturates at 24 bits).
+#[cfg(not(nv_rs_edu_guest))]
 const NOTE_CLOSE_COUNT: u32 = 0x4c47_03fc;
 /// Classes of a slow close, id in bits 31:24 as in the matching `3fc` count.
+#[cfg(not(nv_rs_edu_guest))]
 const NOTE_CLOSE_CLASS: u32 = 0x4c47_03fd;
 
+#[cfg(not(nv_rs_edu_guest))]
 fn close_note(code: u32, id: u32, value: u64) {
     let low = value.min(0x00ff_ffff) as u32;
     unsafe { nv_rs_rmapi_close_note(code, (id << 24) | low) };

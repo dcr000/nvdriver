@@ -3281,6 +3281,8 @@ fn gp100_plan_choice(lease: &GpuLease) -> Gp100PlanChoice {
     }
 }
 
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
 fn poll_legacy_ina3221(
     lease: &GpuLease,
     cfg: nv_rs_core::rmapi::nvml_ctrl::VbiosIna3221,
