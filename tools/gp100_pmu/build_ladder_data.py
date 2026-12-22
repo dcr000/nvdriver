@@ -434,6 +434,15 @@ def ladder_fits_check(h, rec):
     return errs
 
 
+def ladder_fits_summary(hash41):
+    """ladder_fits_check over every #41 reply (hash41: evaluate_hash41's result or None)."""
+    fits = []
+    for rec in hash41["records"] if hash41 else []:
+        errs = ladder_fits_check(hash41, rec)
+        fits.append({"t": rec["t"], "words": rec["words"], "ok": not errs, "errors": errs})
+    return {"all_ok": all(f["ok"] for f in fits) if fits else None, "records": fits}
+
+
 def readback_summary(regs):
     states = defaultdict(lambda: {"count": 0, "vid_mv": None, "pwm_mv": None})
     max_vid = max_pwm = max_duty = None
@@ -521,6 +530,7 @@ def analyze_card(card_dir, sample_dir, bus, root, extra_dirs, smi_rows_all):
         "points": points,
         "hash41_sources": h41_sources,
         "hash41": hash41,
+        "ladder_fits": ladder_fits_summary(hash41),
         "smi_samples": len(smi_rows), "regs_samples": len(regs),
         "window": parse_window_log(root / "window.log"),
         "warnings": [],
@@ -633,12 +643,6 @@ def analyze_card(card_dir, sample_dir, bus, root, extra_dirs, smi_rows_all):
     rb = readback_summary(regs)
     idle_states = [s for s in rb["states"] if s["gpc_ndiv"] == 32]
     idle_state = max(idle_states, key=lambda s: s["samples"]) if idle_states else None
-    fits = []
-    if hash41:
-        for rec in hash41["records"]:
-            errs = ladder_fits_check(hash41, rec)
-            fits.append({"t": rec["t"], "words": rec["words"], "ok": not errs, "errors": errs})
-
     result.update({
         "first_point_uv": first_uv,
         "first_point_candidates": first_modes,
@@ -661,8 +665,6 @@ def analyze_card(card_dir, sample_dir, bus, root, extra_dirs, smi_rows_all):
             first_uv is not None and idle_state is not None
             and abs(idle_state["vid_mv"] * 1000 - first_uv[0]) <= 6250
             and abs(idle_state["pwm_mv"] * 1000 - first_uv[1]) <= 1),
-        "ladder_fits": {"all_ok": all(f["ok"] for f in fits) if fits else None,
-                        "records": fits},
     })
     if not second:
         warnings.append("second_point_uv (1037 MHz) not found in CLK SET; readback at -ac 715,1037: "
@@ -671,6 +673,22 @@ def analyze_card(card_dir, sample_dir, bus, root, extra_dirs, smi_rows_all):
     if ramp_gpcs:
         warnings.append(f"transition (ramp) points GPC={ramp_gpcs} must not be included in LADDER")
     return result
+
+
+# Every name rust_snippets can return: one file rust/<bus>_<name>.txt each.
+SNIPPETS = ("first_point_uv", "duty_cap", "evaluated_range", "ladder", "todos")
+
+
+def write_snippets(rust_dir, bus, snippets):
+    """Write this build's snippets of one bus and remove those of an earlier build that this
+    one did not produce (all of them for a card with no data); other files are left alone."""
+    assert set(snippets) <= set(SNIPPETS), sorted(snippets)
+    for name in SNIPPETS:
+        path = rust_dir / f"{bus}_{name}.txt"
+        if name in snippets:
+            path.write_text(snippets[name] + "\n", encoding="utf-8")
+        else:
+            path.unlink(missing_ok=True)
 
 
 def rust_snippets(result):
@@ -782,8 +800,8 @@ def selftest():
             "valid": True}) + "\n")
         (sample / "smi.jsonl").write_text(json.dumps({
             "t": 2.0, "rows": [
-                "0, 00000000:02:00.0, 0323017057593, P0, 1328 MHz, 715 MHz, 1189 MHz, 70.02 W, 32, 100 %",
-                "1, 00000000:03:00.0, 0323616004194, P0, 405 MHz, 715 MHz, 835 MHz, 27.11 W, 30, 0 %"]}) + "\n")
+                "0, 00000000:02:00.0, 0000000000001, P0, 1328 MHz, 715 MHz, 1189 MHz, 70.02 W, 32, 100 %",
+                "1, 00000000:03:00.0, 0000000000002, P0, 405 MHz, 715 MHz, 835 MHz, 27.11 W, 30, 0 %"]}) + "\n")
         (sample / "regs.jsonl").write_text(json.dumps({
             "t": 2.0, "bdf": "0000:02:00.0", "pwm": {"period": 160, "duty": 66, "mv": 712.5},
             "vid": {"code": 79, "mv": 706.25},
@@ -800,6 +818,24 @@ def selftest():
         assert res["plan_top_khz"] == 2379000
         assert res["stage2_2657_present"] is False
         assert res["outer_limit_uv_from_target"] is None
+        # a build with every snippet, then one that has only the #41 replies (no CLK SET
+        # points) next to the same output: nothing of the first one stays
+        rust = root / "out" / "rust"
+        rust.mkdir(parents=True)
+        (rust / "02_notes.txt").write_text("mine\n")
+        write_snippets(rust, "02", rust_snippets(res))
+        write_snippets(rust, "03", rust_snippets(res))
+        assert len(list(rust.iterdir())) == 2 * len(SNIPPETS) + 1
+        window = root / "only41"
+        (window / "02").mkdir(parents=True)
+        (window / "02" / "hash41.jsonl").write_text((card / "hash41.jsonl").read_text())
+        assert main(["--dir", str(window), "--out", str(root / "out")]) == 0
+        only = json.loads((root / "out" / "ladder_data.json").read_text())
+        assert list(only) == ["02"] and only["02"]["points"] == []
+        assert only["02"]["hash41"]["count"] == 1
+        assert only["02"]["ladder_fits"]["all_ok"] is True
+        assert sorted(p.name for p in rust.iterdir()) == [
+            "02_evaluated_range.txt", "02_notes.txt", "02_todos.txt"]
         print("SELFTEST OK", json.dumps({"own_range": res["hash41"]["own_range"],
                                          "ladder_uv": res["hash41"]["ladder_difference_uv"],
                                          "rungs": gpc}))
@@ -830,6 +866,7 @@ def main(argv=None):
     for bus in ("02", "03"):
         card = root / bus
         if not card.is_dir():
+            write_snippets(rust_dir, bus, {})
             continue
         smi_all = parse_smi_rows(load_jsonl(sample_dir / "smi.jsonl"), bus)
         for extra in extra_dirs:
@@ -838,8 +875,7 @@ def main(argv=None):
                 smi_all = smi_all + parse_smi_rows(load_jsonl(ex_smi), bus)
         res = analyze_card(card, sample_dir, bus, root, extra_dirs, smi_all)
         all_res[bus] = res
-        for name, text in rust_snippets(res).items():
-            (rust_dir / f"{bus}_{name}.txt").write_text(text + "\n", encoding="utf-8")
+        write_snippets(rust_dir, bus, rust_snippets(res))
         h = res.get("hash41")
         print(f"bus {bus}: points={len(res.get('points', []))} rungs={len(res.get('rungs', []))} "
               f"stable={len(res.get('rungs_stable', []))} hash41={(h['count'] if h else 0)} "
