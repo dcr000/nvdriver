@@ -220,10 +220,19 @@ impl Engine for RecordingEngine {
     fn dummy_page(&mut self, _: u32) -> Option<u64> {
         self.dummy
     }
-    fn native_space_pdb(&mut self, gpu: u32, space_id: u64) -> Option<u64> {
+    fn native_space_pdb(&mut self, gpu: u32, space_id: u64) -> Result<Option<u64>, NvStatus> {
+        let again = self.log.iter().any(|l| l.starts_with("native-pdb "));
         self.log
             .push(format!("native-pdb gpu={gpu:x} space={space_id}"));
-        self.native_pdb
+        let name = if again {
+            "native-pdb-again"
+        } else {
+            "native-pdb"
+        };
+        match self.result(name) {
+            status::OK => Ok(self.native_pdb),
+            failed => Err(failed),
+        }
     }
     fn services_replayable_faults(&mut self, _: u32) -> bool {
         !self.no_replayable_faults
@@ -1751,6 +1760,51 @@ fn native_explicit_space_channel_uses_per_space_page_dir() {
         "native_space_pdb was not called: {:?}",
         world.engine.log
     );
+}
+
+/// A private root that cannot be made refuses the channel: it never runs on the shared default
+/// directory, where the mappings of its space are not. The channel's own space fails first,
+/// then the space of another context share of the group, which is resolved while the instance
+/// block is built: every phase begun on that block is ended.
+#[test]
+fn failed_native_space_root_refuses_the_channel() {
+    let mut world = World::new();
+    let mut space_p = [0u8; 56];
+    space_p[8..16].copy_from_slice(&0x0000_0100_0000_0000u64.to_le_bytes()); // vaSize
+    space_p[40..48].copy_from_slice(&0x0010_0000u64.to_le_bytes()); // vaBase
+    let spaces = [0x5c00_0090u32, 0x5c00_0091];
+    for space in spaces {
+        let made = world.alloc(DEVICE, space, vaspace::CLASS_VASPACE, &space_p);
+        assert_eq!(made.0, 0);
+    }
+    world.engine.dummy = Some(0x7_fdf6_4000);
+    world.engine.native_pdb = Some(0x7_fde1_2000);
+    let group = group_params(0, 0, 1);
+    assert_eq!(world.alloc(DEVICE, TSG, channel::CLASS_GROUP, &group).0, 0);
+    for (share, space) in [(SHARE, spaces[0]), (SHARE + 1, spaces[1])] {
+        let params = share_params(space, 1, 0);
+        assert_eq!(world.alloc(TSG, share, channel::CLASS_SHARE, &params).0, 0);
+    }
+    let params = ChannelParams::workload(0, NOTIFIER, SHARE);
+    for failing in ["native-pdb", "native-pdb-again"] {
+        world.engine.take();
+        world.engine.fail = Some((failing, status::NO_MEMORY));
+        assert_eq!(
+            world.channel(TSG, CH0, &params).0,
+            status::NO_MEMORY.0,
+            "{failing}"
+        );
+        let client = world.client;
+        assert!(world.node.classes.channels.channel(client, CH0).is_none());
+        let log = world.engine.take();
+        let count = |name: &str| log.iter().filter(|l| l.starts_with(name)).count();
+        assert_eq!(count("begin "), count("end "), "{failing}: {log:?}");
+        assert_eq!(count("instance-alloc"), count("instance-free"));
+        assert_eq!(count("bind "), 0);
+    }
+    world.engine.fail = None;
+    world.engine.take();
+    assert_eq!(world.channel(TSG, CH0, &params).0, 0);
 }
 
 /// An engine that services no replayable faults (legacy Pascal: no GP10x fault buffer) gets

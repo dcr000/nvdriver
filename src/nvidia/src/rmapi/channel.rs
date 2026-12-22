@@ -966,8 +966,15 @@ pub trait Engine {
     /// Root page directory for one explicitly owned native VA space on a pre-GSP GPU
     /// (`LiveEngine::ensure_native_space_pdb`): stock keeps one directory per space, so two
     /// clients of one process cannot collide at the same VA in the shared default root.
-    /// `None` keeps the shared default root.
-    fn native_space_pdb(&mut self, _gpu: u32, _space_id: u64) -> Option<u64> {
+    /// `Ok(None)`: this engine has no per-space roots, the shared default root is used.
+    /// An error is a root that could not be made: the caller must not fall back to the shared
+    /// default root, where the space's mappings are not.
+    fn native_space_pdb(&mut self, _gpu: u32, _space_id: u64) -> Result<Option<u64>, NvStatus> {
+        Ok(None)
+    }
+
+    /// The root [`Engine::native_space_pdb`] has made for this space, if it has: a lookup only.
+    fn native_space_root(&self, _gpu: u32, _space_id: u64) -> Option<u64> {
         None
     }
 
@@ -3155,7 +3162,13 @@ impl<A: RmAlloc> Table<A> {
             dir
         } else if !space.space.externally_owned {
             let native_pdb = if space.space.native_default_root {
-                engine.native_space_pdb(request.gpu, space.space_id)
+                match engine.native_space_pdb(request.gpu, space.space_id) {
+                    Ok(pdb) => pdb,
+                    Err(status) => {
+                        cleanup_rm_group(self, engine);
+                        return status;
+                    }
+                }
             } else {
                 None
             };
@@ -3510,16 +3523,11 @@ impl<A: RmAlloc> Table<A> {
         if !roots.try_push((physical.directory.address, physical.directory.sysmem)) {
             return Err(status::NO_MEMORY);
         }
-        // `_nv019335rm` -> `_nv040832rm`.
-        let result = engine.instance_begin(gpu, instance, Phase::Directory);
-        if result != status::OK {
-            return Err(result);
-        }
         let shares = &self.shares;
         let group = physical.group;
-        let dummy = engine.dummy_page(gpu);
         // Resolve per-space native roots for other context shares before the closures below
-        // borrow `engine` for `apply`: `space_of` cannot call `engine.native_space_pdb`.
+        // borrow `engine` for `apply`: `space_of` cannot call `engine.native_space_pdb`. Before
+        // the instance block is mapped: a failure here has nothing to unmap.
         // Use the table allocator `A` explicitly: `DefaultAlloc` is `NoAlloc` outside tests
         // (`EmptyVec::try_push` always fails), so a bare `DynVec<(u32, PageDir)>` made every
         // channel in a native explicit space fail with NO_MEMORY (0x51, P0-3 regression).
@@ -3542,7 +3550,7 @@ impl<A: RmAlloc> Table<A> {
             }
             let directory = if share.space == physical.space.handle {
                 physical.directory
-            } else if let Some(pdb) = engine.native_space_pdb(gpu, info.space_id) {
+            } else if let Some(pdb) = engine.native_space_pdb(gpu, info.space_id)? {
                 PageDir {
                     address: pdb,
                     entries: 0,
@@ -3557,6 +3565,12 @@ impl<A: RmAlloc> Table<A> {
                 return Err(status::NO_MEMORY);
             }
         }
+        // `_nv019335rm` -> `_nv040832rm`.
+        let result = engine.instance_begin(gpu, instance, Phase::Directory);
+        if result != status::OK {
+            return Err(result);
+        }
+        let dummy = engine.dummy_page(gpu);
         let mut space_of = |veid: u32| {
             if physical.legacy {
                 return Ok((veid < LEGACY_SUBCONTEXTS).then_some(base));

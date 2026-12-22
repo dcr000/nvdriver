@@ -17521,7 +17521,7 @@ mod pr10_tests {
         native_pdb_calls: Vec<(u32, u64)>,
         /// Allocated native per-space roots: `(space_id, pdb)`.
         native_pdbs: Vec<(u64, u64)>,
-        /// When set, `native_space_pdb` fails with `None` (allocation failure).
+        /// When set, `native_space_pdb` fails (allocation failure).
         fail_native_pdb: bool,
     }
 
@@ -17551,17 +17551,25 @@ mod pr10_tests {
         fn default_page_dir(&mut self, _: u32) -> Option<u64> {
             self.allow_channel_alloc.then_some(0x7_fdf6_4000)
         }
-        fn native_space_pdb(&mut self, gpu: u32, space_id: u64) -> Option<u64> {
+        fn native_space_pdb(
+            &mut self,
+            gpu: u32,
+            space_id: u64,
+        ) -> Result<Option<u64>, nv_rs_abi::NvStatus> {
             self.native_pdb_calls.push((gpu, space_id));
             if self.fail_native_pdb {
-                return None;
+                return Err(status::NO_MEMORY);
             }
-            if let Some(&(_, pdb)) = self.native_pdbs.iter().find(|&&(id, _)| id == space_id) {
-                return Some(pdb);
+            if let Some(pdb) = self.native_space_root(gpu, space_id) {
+                return Ok(Some(pdb));
             }
             let pdb = 0x7_fdf7_0000u64 + space_id * 0x1000;
             self.native_pdbs.push((space_id, pdb));
-            Some(pdb)
+            Ok(Some(pdb))
+        }
+        fn native_space_root(&self, _: u32, space_id: u64) -> Option<u64> {
+            let root = self.native_pdbs.iter().find(|&&(id, _)| id == space_id);
+            root.map(|&(_, pdb)| pdb)
         }
         fn ramfc_policy(&mut self, _: u32) -> RamfcPolicy {
             RamfcPolicy {
@@ -18223,6 +18231,40 @@ mod pr10_tests {
         map_top[8..12].copy_from_slice(&dma.to_le_bytes());
         map_top[12..16].copy_from_slice(&mem.to_le_bytes());
         map_top[0x18..0x20].copy_from_slice(&0x1_0000u64.to_le_bytes());
+        // A request the checks refuse (an offset past the memory) makes no root.
+        let mut refused = map_top;
+        refused[0x10..0x18].copy_from_slice(&0x10_0000u64.to_le_bytes());
+        assert_ne!(
+            run_escape(
+                &mut node,
+                &mut os,
+                &mut eng,
+                who,
+                0x57,
+                &mut refused,
+                &mut []
+            ),
+            0
+        );
+        assert!(eng.native_pdb_calls.is_empty());
+        // A root that cannot be made is the caller's error, never a map in the shared root.
+        eng.fail_native_pdb = true;
+        let mut failed = map_top;
+        assert_eq!(
+            run_escape(
+                &mut node,
+                &mut os,
+                &mut eng,
+                who,
+                0x57,
+                &mut failed,
+                &mut []
+            ),
+            status::NO_MEMORY.0
+        );
+        assert!(eng.vram_maps.is_empty());
+        eng.fail_native_pdb = false;
+        eng.native_pdb_calls.clear();
         assert_eq!(
             run_escape(
                 &mut node,
@@ -18392,6 +18434,72 @@ mod pr10_tests {
             (0, va_default),
             "device default space must keep the shared default root (pdb 0)"
         );
+        assert_eq!(eng.native_pdb_calls.len(), 2);
+
+        // A sparse reservation of a native space ends in that space's root, or, when the space
+        // never got one, nowhere. The mapping of the default space at the same VA stays.
+        let mut idle_p = vas_p;
+        assert_eq!(
+            alloc_with(
+                &mut node,
+                &mut os,
+                &mut eng,
+                who,
+                cl,
+                dev,
+                0x9013,
+                0x90f1,
+                &mut idle_p
+            ),
+            0
+        );
+        for (reservation, vas) in [(0x5001u32, 0x9011u32), (0x5002, 0x9013)] {
+            let mut p = [0u8; memory::PARAMS];
+            p[0..4].copy_from_slice(&1u32.to_le_bytes());
+            p[8..12].copy_from_slice(
+                &(memory::FLAG_VIRTUAL | memory::FLAG_FIXED | memory::FLAG_SPARSE).to_le_bytes(),
+            );
+            p[64..72].copy_from_slice(&0x1_0000u64.to_le_bytes());
+            p[80..88].copy_from_slice(&va_default.to_le_bytes());
+            p[108..112].copy_from_slice(&vas.to_le_bytes());
+            assert_eq!(
+                alloc_with(
+                    &mut node,
+                    &mut os,
+                    &mut eng,
+                    who,
+                    cl,
+                    dev,
+                    reservation,
+                    memory::CLASS_VIRTUAL,
+                    &mut p
+                ),
+                0
+            );
+            eng.unmap_sparse_log.clear();
+            let mut free_top = [0u8; 16];
+            free_top[0..4].copy_from_slice(&cl.to_le_bytes());
+            free_top[4..8].copy_from_slice(&dev.to_le_bytes());
+            free_top[8..12].copy_from_slice(&reservation.to_le_bytes());
+            assert_eq!(
+                run_escape(
+                    &mut node,
+                    &mut os,
+                    &mut eng,
+                    who,
+                    escape::RM_FREE,
+                    &mut free_top,
+                    &mut []
+                ),
+                0
+            );
+            let expected = if vas == 0x9011 {
+                vec![(gpu_id, pdb_a, va_default, 0x1_0000, false)]
+            } else {
+                vec![]
+            };
+            assert_eq!(eng.unmap_sparse_log, expected, "space {vas:#x}");
+        }
         assert_eq!(eng.native_pdb_calls.len(), 2);
     }
 

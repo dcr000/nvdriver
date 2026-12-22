@@ -11780,8 +11780,15 @@ impl Engine for LiveEngine {
         self.ensure_rm_default_pdb()
     }
 
-    fn native_space_pdb(&mut self, _gpu: u32, space_id: u64) -> Option<u64> {
-        self.ensure_native_space_pdb(space_id)
+    fn native_space_pdb(&mut self, _gpu: u32, space_id: u64) -> Result<Option<u64>, NvStatus> {
+        if space_id == 0 || !self.active || self.pci.is_null() {
+            return Ok(None);
+        }
+        self.ensure_native_space_pdb(space_id).map(Some).ok_or(status::NO_MEMORY)
+    }
+
+    fn native_space_root(&self, _gpu: u32, space_id: u64) -> Option<u64> {
+        self.native_space_pdbs.iter().find(|&&(id, _)| id == space_id).map(|&(_, pdb)| pdb)
     }
 
     fn map_default_sysmem(
@@ -15741,9 +15748,13 @@ impl Engine for LiveEnginePool {
         self.by_gpu_mut(gpu).and_then(|e| e.default_page_dir(gpu))
     }
 
-    fn native_space_pdb(&mut self, gpu: u32, space_id: u64) -> Option<u64> {
+    fn native_space_pdb(&mut self, gpu: u32, space_id: u64) -> Result<Option<u64>, NvStatus> {
         self.by_gpu_mut(gpu)
-            .and_then(|e| e.ensure_native_space_pdb(space_id))
+            .map_or(Ok(None), |e| e.native_space_pdb(gpu, space_id))
+    }
+
+    fn native_space_root(&self, gpu: u32, space_id: u64) -> Option<u64> {
+        self.by_gpu(gpu).and_then(|e| e.native_space_root(gpu, space_id))
     }
 
     fn map_default_sysmem(

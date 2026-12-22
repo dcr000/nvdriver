@@ -12480,27 +12480,38 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                         object.parent,
                         object.handle,
                     );
-                    let space_pdb_opt = match resolved_dir {
-                        Ok(Some((_, dir))) if dir.sysmem => None,
-                        Ok(Some((_, dir))) => Some(dir.address),
-                        // Destroy has no engine handle to allocate/query a native per-space
-                        // root; sparse virtual reservations are still recorded under the
-                        // default-key `(gpu, 0)` stamp, so cleanup matches allocation.
-                        Ok(None) => Some(0),
-                        Err(_) => None,
-                    };
                     let space_id = self.classes.resolve_space_id(
                         object.client,
                         space,
                         object.parent,
                         object.handle,
                     );
+                    let native = self
+                        .classes
+                        .space(object.client, space)
+                        .is_some_and(|space| space.native_default_root);
+                    // The reservations themselves are stamped `(gpu, 0)` for the shared default
+                    // root and for a native explicit space alike.
+                    let mut stamp_pdb = 0;
+                    let space_pdb_opt = match resolved_dir {
+                        Ok(Some((_, dir))) if dir.sysmem => None,
+                        Ok(Some((_, dir))) => {
+                            stamp_pdb = dir.address;
+                            Some(dir.address)
+                        }
+                        // A native explicit space has its mappings in its own root; without one
+                        // it never had any. Never the shared default root: another client's
+                        // mapping may sit there at the same VA.
+                        Ok(None) if native => self.engine.native_space_root(mem.gpu, space_id),
+                        Ok(None) => Some(0),
+                        Err(_) => None,
+                    };
                     let other_ref = self.classes.has_other_sparse_virtual_ref(
                         object.client,
                         object.handle,
                         mem.gpu,
                         space,
-                        space_pdb_opt.unwrap_or(0),
+                        stamp_pdb,
                         space_id,
                         ext,
                         mem.duped,

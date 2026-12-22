@@ -2114,7 +2114,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         let space_id = self
             .classes
             .resolve_space_id(client, va_space_handle, dev_handle, dma);
-        let (mut space_dir_gpu, mut space_pdb) = match self
+        let (space_dir_gpu, mut space_pdb) = match self
             .classes
             .resolve_space_page_dir_checked_with_gpu(client, va_space_handle, dev_handle, dma)
         {
@@ -2123,33 +2123,6 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             Ok(None) => (0, 0),
             Err(st) => return st,
         };
-        // P0-3: on a pre-GSP GPU an explicit native space (`native_default_root`) gets its own
-        // root page directory in VRAM instead of sharing the GPU default root, so two clients
-        // cannot collide at the same VA (0x51 NO_MEMORY in the shared default root). This runs
-        // before any VA accounting so records key `(gpu, space_pdb)` per space.
-        if space_pdb == 0
-            && va_space_handle != 0
-            && self
-                .classes
-                .space(client, va_space_handle)
-                .is_some_and(|s| s.native_default_root)
-        {
-            let space_gpu = self
-                .classes
-                .find(client, va_space_handle)
-                .map(|e| e.gpu_id)
-                .or_else(|| {
-                    self.classes
-                        .ancestor_device(client, va_space_handle)
-                        .map(|d| d.gpu_id)
-                })
-                .unwrap_or(0);
-            let Some(pdb) = engine.native_space_pdb(space_gpu, space_id) else {
-                return status::NO_MEMORY;
-            };
-            space_dir_gpu = space_gpu;
-            space_pdb = pdb;
-        }
         let (mem_h, ctx_off) = self.classes.resolve_memory_with_offset(client, handle);
         let Some(eff_offset) = mem_offset.checked_add(ctx_off) else {
             return status::INVALID_ARGUMENT;
@@ -2242,6 +2215,38 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             )
         {
             return status::INVALID_ARGUMENT;
+        }
+        // P0-3: on a pre-GSP GPU an explicit native space (`native_default_root`) gets its own
+        // root page directory in VRAM instead of sharing the GPU default root, so two clients
+        // cannot collide at the same VA (0x51 NO_MEMORY in the shared default root). This runs
+        // before any VA accounting so records key `(gpu, space_pdb)` per space, and after the
+        // checks of the handles, the length and the backing: the engine keeps the root until it
+        // is deactivated, so a request they refuse must not make one.
+        if space_pdb == 0
+            && va_space_handle != 0
+            && self
+                .classes
+                .space(client, va_space_handle)
+                .is_some_and(|s| s.native_default_root)
+        {
+            let space_gpu = self
+                .classes
+                .find(client, va_space_handle)
+                .map(|e| e.gpu_id)
+                .or_else(|| {
+                    self.classes
+                        .ancestor_device(client, va_space_handle)
+                        .map(|d| d.gpu_id)
+                })
+                .unwrap_or(0);
+            if space_gpu != 0 && space_gpu != gpu {
+                return status::INVALID_ARGUMENT;
+            }
+            space_pdb = match engine.native_space_pdb(space_gpu, space_id) {
+                Ok(Some(pdb)) => pdb,
+                Ok(None) => return status::NO_MEMORY,
+                Err(st) => return st,
+            };
         }
         // Without GSP-RM, scope cross-client overlap checks to the target hardware page
         // directory: `(gpu, 0)` is the shared default directory, while `(gpu, space_pdb)`
