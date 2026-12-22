@@ -318,6 +318,35 @@ where
     result
 }
 
+/// Writes `words`, pairs of a byte offset from `base` and a value, through PRAMIN in their
+/// order. Selects a window only when the next word lies in another one than the word before it,
+/// and at the end selects `saved`, the `NV_PBUS_BAR0_WINDOW` value the caller read before
+/// (`None`: the caller puts the window back itself, later).
+///
+/// The words, their values and their order are those of one select, write and restore per word;
+/// only the window moves between words of one window are left out.
+pub fn write_words_with(
+    base: u64,
+    words: &[(u32, u32)],
+    saved: Option<u32>,
+    mut write_window: impl FnMut(u32),
+    mut write_data: impl FnMut(u32, u32),
+) {
+    let mut current = None;
+    for &(offset, value) in words {
+        let address = base + u64::from(offset);
+        let window = (address >> 16) as u32;
+        if current != Some(window) {
+            write_window(window);
+            current = Some(window);
+        }
+        write_data((address & PRAMIN_WINDOW_MASK) as u32, value);
+    }
+    if let Some(saved) = saved {
+        write_window(saved);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     extern crate alloc;
@@ -930,5 +959,85 @@ mod tests {
             verify_zero_words_pascal_with(2, [0u32], || Some(0), |_| Ok(()), |_| Some(0)),
             Err(-22)
         );
+    }
+
+    /// The data words `(address, value)` that reach VRAM, in order, and every window select.
+    type Trace = (Vec<(u64, u32)>, Vec<u32>);
+
+    fn trace_batched(base: u64, words: &[(u32, u32)], before: u32, saved: Option<u32>) -> Trace {
+        use core::cell::{Cell, RefCell};
+        let window = Cell::new(before);
+        let data = RefCell::new(Vec::new());
+        let mut selects = Vec::new();
+        write_words_with(
+            base,
+            words,
+            saved,
+            |win| {
+                selects.push(win);
+                window.set(win);
+            },
+            |offset, value| {
+                assert!(u64::from(offset) < PRAMIN_WINDOW_BYTES);
+                let address = u64::from(window.get()) << 16 | u64::from(offset);
+                data.borrow_mut().push((address, value));
+            },
+        );
+        if let Some(saved) = saved {
+            assert_eq!(window.get(), saved, "the saved window is back");
+        }
+        (data.into_inner(), selects)
+    }
+
+    /// One window save, select, write and restore per word.
+    fn trace_per_word(base: u64, words: &[(u32, u32)], saved: u32) -> Trace {
+        let (mut data, mut selects) = (Vec::new(), Vec::new());
+        for &(offset, value) in words {
+            let address = base + u64::from(offset);
+            let window = (address >> 16) as u32;
+            data.push((u64::from(window) << 16 | address & 0xffff, value));
+            selects.extend([window, saved]);
+        }
+        (data, selects)
+    }
+
+    #[test]
+    fn write_words_with_writes_the_same_words_in_the_same_order_with_fewer_selects() {
+        // The RAMFC words of a channel, which are not in ascending order.
+        let ramfc = [
+            (0x48, 0x1000),
+            (0x4c, 0x0009_0002),
+            (0x10, 0xface),
+            (0x84, 0x2040_0000),
+            (0x94, 0x3000_0001),
+            (0x30, 0xf),
+            (0xf8, 0x1000_3080),
+            (0xe8, 5),
+            (0xe4, 0),
+            (0xf4, 0),
+            (0x9c, 0x100),
+            // The same word again: both writes stay.
+            (0xf4, 0x1000),
+        ];
+        // An instance block inside one window, one that ends with its window, and one across two.
+        for base in [0x3_f012_3000u64, 0x3_f012_f000, 0x3_f012_ff80] {
+            let (data, selects) = trace_batched(base, &ramfc, 0x3ff0, Some(0x3ff0));
+            let (expected, per_word) = trace_per_word(base, &ramfc, 0x3ff0);
+            assert_eq!(data, expected, "{base:#x}");
+            assert_eq!(per_word.len(), 2 * ramfc.len());
+            let mut windows: Vec<u32> = expected.iter().map(|w| (w.0 >> 16) as u32).collect();
+            windows.dedup();
+            // Without a saved window the last one stays selected.
+            assert_eq!(
+                trace_batched(base, &ramfc, 0x3ff0, None),
+                (expected, windows.clone())
+            );
+            windows.push(0x3ff0);
+            assert_eq!(
+                selects, windows,
+                "{base:#x}: one select per run of a window"
+            );
+        }
+        assert_eq!(trace_batched(0x1000, &[], 7, None), (vec![], vec![]));
     }
 }

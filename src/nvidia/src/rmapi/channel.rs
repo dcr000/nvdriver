@@ -3569,6 +3569,7 @@ impl<A: RmAlloc> Table<A> {
             if !native_dirs.iter().any(|&(veid, _)| veid == share.veid)
                 && !native_dirs.try_push((share.veid, directory))
             {
+                engine.instance_end(gpu, instance, Phase::Directory);
                 return Err(status::NO_MEMORY);
             }
         }

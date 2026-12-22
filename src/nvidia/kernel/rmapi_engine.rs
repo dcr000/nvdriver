@@ -12252,6 +12252,24 @@ impl Engine for LiveEngine {
     }
 
     fn instance_write(&mut self, _gpu: u32, instance: Instance, words: &[(u32, u32)]) -> NvStatus {
+        // A channel's instance block takes about 70 of these calls, 64 of them for the subcontext table: on GP100 the
+        // window moves once per call, not once per word.
+        if self.arch_mode == EngineArchMode::Pascal(ChipId::Gp100) {
+            if words.is_empty() {
+                return status::OK;
+            }
+            // Between `instance_begin` and `instance_end` the window is theirs to save and put back: no read and no
+            // restore per call. Everyone who goes through the window selects it first, so nobody sees the difference.
+            let saved = (self.pramin_depth == 0).then(|| self.rd32(PRAMIN_WIN_REG));
+            nv_rs_core::gpu::pramin_plan::write_words_with(
+                instance.address,
+                words,
+                saved,
+                |window| self.wr32(PRAMIN_WIN_REG, window),
+                |offset, val| self.wr32(PRAMIN_BASE + u64::from(offset), val),
+            );
+            return status::OK;
+        }
         for &(offset, val) in words {
             self.pramin_write32(instance.address + u64::from(offset), val);
         }
@@ -12260,15 +12278,13 @@ impl Engine for LiveEngine {
 
     fn instance_write64(
         &mut self,
-        _gpu: u32,
+        gpu: u32,
         instance: Instance,
         offset: u32,
         value: u64,
     ) -> NvStatus {
-        let base = instance.address + u64::from(offset);
-        self.pramin_write32(base, value as u32);
-        self.pramin_write32(base + 4, (value >> 32) as u32);
-        status::OK
+        let words = [(offset, value as u32), (offset + 4, (value >> 32) as u32)];
+        self.instance_write(gpu, instance, &words)
     }
 
     fn instance_flush(&mut self, _gpu: u32, _instance: Instance) {
@@ -17861,6 +17877,103 @@ mod tests {
         eng.gpu_id = 0x100;
         eng.arch_mode = EngineArchMode::Pascal(ChipId::Gp100);
         eng
+    }
+
+    /// `instance_write` on GP100 writes the words other chips write, in the same order, and leaves the window as it
+    /// was; only the window moves between the words are fewer.
+    #[test]
+    fn gp100_instance_write_batches_the_window_and_writes_the_same_words() {
+        let words = [(0x208, 0xffff_ffff), (0x20c, 0xffff), (0x204, 3), (0x200, 0x1234_5c02), (0x10, 0xface)];
+        // the second block starts 0x20c bytes before the end of a window
+        for (address, selects) in [(0x3_f012_3000u64, 2), (0x3_f012_fdf4, 4)] {
+            let run = |chip: ChipId| {
+                let mock = MockPraminGuard::install();
+                let mut eng = LiveEngine::new();
+                eng.active = true;
+                eng.pci = mock.pci();
+                eng.arch_mode = EngineArchMode::Pascal(chip);
+                eng.wr32(PRAMIN_WIN_REG, 0x77);
+                mock.with(|m| m.reg_writes.clear());
+                let instance = Instance { address, aperture: Aperture::Video };
+                assert_eq!(eng.instance_write(0, instance, &words), status::OK);
+                let writes = mock.with(|m| core::mem::take(&mut m.reg_writes));
+                assert_eq!(eng.rd32(PRAMIN_WIN_REG), 0x77);
+                eng.clear_and_free();
+                let mut window = 0x77;
+                let mut data = Vec::new();
+                let mut selects = 0;
+                for (reg, val) in writes {
+                    if reg == PRAMIN_WIN_REG {
+                        window = val;
+                        selects += 1;
+                    } else {
+                        assert!((PRAMIN_BASE..PRAMIN_BASE + 0x1_0000).contains(&reg));
+                        data.push((u64::from(window) << 16 | (reg - PRAMIN_BASE), val));
+                    }
+                }
+                (data, selects)
+            };
+            let (gp100, gp100_selects) = run(ChipId::Gp100);
+            let (gp104, gp104_selects) = run(ChipId::Gp104);
+            let expected: Vec<_> = words.iter().map(|&(o, v)| (address + u64::from(o), v)).collect();
+            assert_eq!(gp100, expected);
+            assert_eq!(gp104, expected);
+            assert_eq!(gp104_selects, 2 * words.len());
+            assert_eq!(gp100_selects, selects, "{address:#x}");
+        }
+    }
+
+    /// Between `instance_begin` and `instance_end` GP100 does not read or restore the window per call: the same words
+    /// go out, and the window the block began with is back at its end, also when blocks nest.
+    #[test]
+    fn gp100_instance_block_keeps_the_window_until_its_end() {
+        use nv_rs_core::rmapi::channel::Phase;
+        let mock = MockPraminGuard::install();
+        let mut eng = LiveEngine::new();
+        eng.active = true;
+        eng.pci = mock.pci();
+        eng.arch_mode = EngineArchMode::Pascal(ChipId::Gp100);
+        eng.wr32(PRAMIN_WIN_REG, 0x77);
+        let instance = Instance { address: 0x3_f012_3000, aperture: Aperture::Video };
+        mock.with(|m| m.reg_writes.clear());
+        assert_eq!(eng.instance_begin(0, instance, Phase::Directory), status::OK);
+        assert_eq!(eng.instance_write64(0, instance, 0x208, 0x7f_ffff_ffff), status::OK);
+        for veid in 0..64u32 {
+            let offset = 0x2a0 + 16 * veid;
+            assert_eq!(eng.instance_write(0, instance, &[(offset + 4, veid), (offset, 1)]), status::OK);
+        }
+        // another writer in between selects its own window and leaves ours
+        eng.pramin_write32(0x5_0000, 9);
+        assert_eq!(eng.rd32(PRAMIN_WIN_REG), 0x3_f012);
+        assert_eq!(eng.instance_begin(0, instance, Phase::Ramfc), status::OK);
+        assert_eq!(eng.instance_write(0, instance, &[(0x10, 0xface)]), status::OK);
+        eng.instance_end(0, instance, Phase::Ramfc);
+        assert_eq!(eng.rd32(PRAMIN_WIN_REG), 0x3_f012);
+        eng.instance_end(0, instance, Phase::Directory);
+        assert_eq!(eng.rd32(PRAMIN_WIN_REG), 0x77);
+        let writes = mock.with(|m| core::mem::take(&mut m.reg_writes));
+        // one select per call (66), a select and a restore of the other writer, one restore at the end
+        assert_eq!(writes.iter().filter(|w| w.0 == PRAMIN_WIN_REG).count(), 66 + 2 + 1);
+        let mut window = 0x77;
+        let mut data = Vec::new();
+        for (reg, val) in writes {
+            if reg == PRAMIN_WIN_REG {
+                window = val;
+            } else if (PRAMIN_BASE..PRAMIN_BASE + 0x1_0000).contains(&reg) {
+                data.push((u64::from(window) << 16 | (reg - PRAMIN_BASE), val));
+            }
+        }
+        let mut expected = vec![(0x3_f012_3208, 0xffff_ffff), (0x3_f012_320c, 0x7f)];
+        for veid in 0..64u32 {
+            let entry = 0x3_f012_32a0 + 16 * u64::from(veid);
+            expected.extend([(entry + 4, veid), (entry, 1)]);
+        }
+        expected.extend([(0x5_0000, 9), (0x3_f012_3010, 0xface)]);
+        assert_eq!(data, expected);
+        // outside a block a call puts the window back itself
+        assert_eq!(eng.instance_write(0, instance, &[(0x10, 1)]), status::OK);
+        assert_eq!(eng.rd32(PRAMIN_WIN_REG), 0x77);
+        eng.clear_and_free();
     }
 
     fn mock_writes_to(reg: u64) -> Vec<u32> {

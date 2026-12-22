@@ -1,8 +1,14 @@
 extern crate std;
 
 use super::*;
-use crate::gpu::gp100_ladder::{self, Left, PlanTop};
-use crate::gpu::gp100_move_watch::{Step, Watch, HELD_LOW_CODE};
+use crate::gpu::gp100_app_clock::{target_rung, Blocked, UpFailures};
+use crate::gpu::gp100_idle::target_limit;
+use crate::gpu::gp100_ladder::{self, Left, Outcome, PlanTop};
+use crate::gpu::gp100_move_watch::{
+    after_leg, Leg, LegEnd, LimitLeg, Step, Then, Watch, HELD_LOW_CODE,
+};
+use crate::gpu::gp100_operating_point::Order;
+use std::vec::Vec;
 
 fn plan_0a() -> gp100_ladder::Plan {
     gp100_ladder::plan(0, 0x0a, 0, 0, PlanTop::Stock).unwrap()
@@ -366,4 +372,264 @@ fn anything_else_at_stage_1_stays_a_failure() {
 fn the_stage_candidate_stays_small_and_shares_the_held_low_code() {
     assert!(core::mem::size_of::<Stage>() <= 64);
     assert_eq!(Left::HeldLow as u32, HELD_LOW_CODE);
+}
+
+/// One card that holds the plan, as `Rtos::follow_limit`, `leg_begin`, `watch_step` and
+/// `leg_ended` run its limit moves (no application clock limit, no power cap): every move goes
+/// through `Plan::check_limit_jump`, `Low`, `Watch`, `after_leg`, `UpFailures` and `Blocked`, and
+/// the 0x1000 counter reads the last clock until its next update, then the clock the chip gives.
+struct Hold<'a> {
+    plan: &'a gp100_ladder::Plan,
+    /// The rung the climb held (`Rtos::plan_rung`).
+    plan_rung: usize,
+    /// GPC clocks (kHz, doubled) that the warm chip runs one step of 25312.5 kHz lower.
+    one_step_low: &'a [u32],
+    now: u64,
+    rung: usize,
+    idle: bool,
+    moving: Option<(LimitLeg, Point, Order, Low, Watch)>,
+    failures: UpFailures,
+    blocked: Option<Blocked>,
+    /// The counter's value before and after the last clock request, and when that went out.
+    counter: (u32, u32, u64),
+    /// (leg, from, to, code) of every leg that ended (`LIMIT_DONE`, `LIMIT_BACK`).
+    ended: Vec<(Leg, usize, usize, u32)>,
+    /// Every point asked for.
+    asked: Vec<Point>,
+    /// `Then::Release`: the plan ended, the card stays at its boot clocks until the next load.
+    released: bool,
+}
+
+impl<'a> Hold<'a> {
+    fn new(plan: &'a gp100_ladder::Plan, plan_rung: usize, one_step_low: &'a [u32]) -> Self {
+        let mut hold = Self {
+            plan,
+            plan_rung,
+            one_step_low,
+            now: 1_000_000,
+            rung: plan_rung,
+            idle: false,
+            moving: None,
+            failures: UpFailures::NONE,
+            blocked: None,
+            counter: (0, 0, 0),
+            ended: Vec::new(),
+            asked: Vec::new(),
+            released: false,
+        };
+        let clock = hold.settled(plan.rungs[plan_rung].clocks[0]);
+        hold.counter = (clock, clock, 0);
+        hold
+    }
+
+    /// The clock the chip gives for a request: a whole number of steps, one less for a clock in
+    /// `one_step_low`; the boot value at rung 0 (open loop).
+    fn settled(&self, clock: u32) -> u32 {
+        if clock <= gp100_ladder::FFR_LIMIT_KHZ {
+            return 479_123;
+        }
+        let low = self.one_step_low.contains(&clock);
+        let steps = (clock * 2).div_ceil(50_625) - u32::from(low);
+        steps * 50_625 / 2
+    }
+
+    fn sample(&self) -> u32 {
+        let (before, after, since) = self.counter;
+        if self.now < since + 1020 {
+            before
+        } else {
+            after
+        }
+    }
+
+    fn begin(&mut self, leg: LimitLeg, at: Point) {
+        let (from, to) = leg.rungs();
+        let (plan, cap) = (self.plan, [u32::MAX; RAILS]);
+        let checked = plan.check_limit_jump(from, to, leg.ceiling, &at, cap);
+        let (target, order) = checked.unwrap();
+        self.asked.push(target);
+        let clock = target.clocks[0];
+        self.counter = (self.sample(), self.settled(clock), self.now);
+        let low = Low::begin(true, to > from, &at, &target);
+        let watch = Watch::new(clock, self.now);
+        self.moving = Some((leg, target, order, low, watch));
+        self.watch();
+    }
+
+    /// The next sample of the move watched, and its end.
+    fn watch(&mut self) {
+        let Some((leg, target, order, mut low, mut watch)) = self.moving.take() else {
+            return;
+        };
+        let khz = self.sample();
+        low.span.feed(khz);
+        let step = watch.feed(self.now, khz);
+        // `missed_move`: all rails read the targets when the voltage went first.
+        let rails = order == Order::VoltageFirst;
+        let end = match step {
+            Step::Wait => {
+                self.moving = Some((leg, target, order, low, watch));
+                return;
+            }
+            Step::Arrived => LegEnd::Arrived,
+            Step::NotArrived if rails && low.holds(target.clocks[0]) => LegEnd::HeldLow,
+            Step::NotArrived => LegEnd::Sent(Outcome::NotArrived),
+        };
+        let after = after_leg(leg, end);
+        self.rung = after.rung.unwrap_or(self.rung);
+        let (from, to) = leg.rungs();
+        self.ended.push((leg.leg, from, to, after.code));
+        match after.then {
+            Then::ArrivedUp => self.failures.arrived_up(),
+            Then::BackHeld => {
+                let (held, failed, now) = (leg.from, leg.to, self.now);
+                assert!(failed > held, "the idle drop arrives");
+                self.blocked = Some(Blocked {
+                    rung: failed,
+                    limit: None,
+                    at_ms: now,
+                });
+                self.failures.failed_up(self.plan, held, failed, now);
+            }
+            Then::Back => self.begin(leg.back(), target),
+            Then::Release => self.released = true,
+            Then::Hold | Then::HeldLow => {}
+            Then::Block | Then::Tripped => panic!("{after:?}"),
+        }
+    }
+
+    /// One tick: the watch's sample, then `follow_limit` when no move is watched.
+    fn tick(&mut self) {
+        self.now += 100;
+        self.watch();
+        if self.moving.is_some() || self.released {
+            return;
+        }
+        let (rungs, now) = (self.plan.rungs, self.now);
+        self.failures.expire(now);
+        self.blocked = self.blocked.filter(|b| !b.expired(now));
+        let stopped = self.failures.stopped();
+        let idle = self.idle && !stopped;
+        let limit = target_limit(None, idle, rungs[0].clocks[0]);
+        let ceiling = self.failures.ceiling(self.plan_rung);
+        let to = target_rung(rungs, ceiling, limit, idle);
+        let blocked = self.blocked.is_some_and(|b| b.blocks(to, None));
+        if to == self.rung || blocked || (stopped && to > self.rung) {
+            return;
+        }
+        let at = self.plan.point(self.rung).unwrap();
+        let leg = LimitLeg {
+            leg: Leg::Limit,
+            from: self.rung,
+            to,
+            ceiling: self.plan_rung,
+            limit: None,
+            idle,
+        };
+        self.begin(leg, at);
+    }
+
+    fn run(&mut self, seconds: u64) {
+        for _ in 0..seconds * 10 {
+            self.tick();
+        }
+    }
+
+    /// The legs ended since the last call.
+    fn legs(&mut self) -> Vec<(Leg, usize, usize, u32)> {
+        std::mem::take(&mut self.ended)
+    }
+}
+
+/// The later climb of a card that is still warm (held low at stage 1 since the load): the wake
+/// from the idle point is a limit move from rung 0, whose rails are lower, so it cannot end held
+/// low. It misses stage 1, goes back to rung 0 and takes the twin, which is the clock the chip
+/// gives at the same voltage. The plan does not end, and it does not loop: stage 1 is tried again
+/// after `COOLDOWN_MS`, from the twin, and that move ends held low.
+#[test]
+fn a_warm_wake_takes_the_twin_and_the_plan_goes_on() {
+    for (bus, top, rails) in [(0x0a, 0x2e, 762_500), (0x09, 0x2b, 806_250)] {
+        let plan = card_plan(bus, PlanTop::Stock);
+        let stage = plan.point(top).unwrap();
+        assert_eq!((plan.top, stage.clocks[0]), (top, 2_531_000));
+        assert_eq!(stage.rails.map(|rail| rail.target_uv), [rails; RAILS]);
+        let mut card = Hold::new(&plan, top, &[2_531_000]);
+        assert_eq!(card.sample(), 2_505_937);
+        for _ in 0..20 {
+            card.idle = true;
+            card.run(60);
+            assert_eq!(card.legs(), [(Leg::Limit, top, 0, 0)]);
+            card.idle = false;
+            card.run(13);
+            assert_eq!(
+                card.legs(),
+                [
+                    (Leg::Limit, 0, top, 1),
+                    (Leg::Back, top, 0, 0),
+                    (Leg::Limit, 0, top - 1, 0),
+                ]
+            );
+            assert_eq!((card.rung, card.sample()), (top - 1, 2_505_937));
+            assert_eq!(card.failures.failures(), 0);
+            // Idle and wake inside the cool-down: straight to the twin.
+            card.idle = true;
+            card.run(60);
+            card.idle = false;
+            card.run(60);
+            assert_eq!(
+                card.legs(),
+                [(Leg::Limit, top - 1, 0, 0), (Leg::Limit, 0, top - 1, 0)]
+            );
+            // The cool-down passes under load: held low at stage 1, then nothing moves for the
+            // rest of the hour.
+            card.run(3600);
+            assert_eq!(card.legs(), [(Leg::Limit, top - 1, top, HELD_LOW_CODE)]);
+            assert_eq!((card.rung, card.sample()), (top, 2_505_937));
+            assert!(!card.released && !card.failures.stopped());
+        }
+        // No point past stage 1 was asked for.
+        for point in &card.asked {
+            assert!(point.clocks[0] <= stage.clocks[0]);
+            for rail in 0..RAILS {
+                assert!(point.rails[rail].target_uv <= stage.rails[rail].target_uv);
+            }
+        }
+    }
+}
+
+/// The same wake of a card that was loaded cool and holds stage 2: stage 2 is asked for first.
+/// When the warm chip misses that as well (not seen so far), stage 1 and the twin follow, one
+/// failure short of the hard stop.
+#[test]
+fn a_warm_wake_to_stage_2_goes_on_too() {
+    for bus in [0x0a, 0x09] {
+        let plan = card_plan(bus, PlanTop::Stock);
+        let (top, high) = (plan.top, plan.high.unwrap());
+        let mut card = Hold::new(&plan, high, &[2_531_000]);
+        card.idle = true;
+        card.run(60);
+        card.idle = false;
+        card.run(60);
+        assert_eq!(
+            card.legs(),
+            [(Leg::Limit, high, 0, 0), (Leg::Limit, 0, high, 0)]
+        );
+
+        let misses = [2_531_000, plan.rungs[high].clocks[0]];
+        let mut card = Hold::new(&plan, high, &misses);
+        card.rung = 0;
+        card.run(60);
+        assert_eq!(
+            card.legs(),
+            [
+                (Leg::Limit, 0, high, 1),
+                (Leg::Back, high, 0, 0),
+                (Leg::Limit, 0, top, 1),
+                (Leg::Back, top, 0, 0),
+                (Leg::Limit, 0, top - 1, 0),
+            ]
+        );
+        assert_eq!((card.rung, card.failures.failures()), (top - 1, 0));
+        assert!(!card.released);
+    }
 }
