@@ -7729,15 +7729,21 @@ impl LiveEngine {
     /// an earlier one that is still pending gets the same time first; if it stays pending, nothing
     /// is written.
     fn preempt_group_checked(&self, group: u32, wait: bool, timeout_us: Option<u32>) -> NvStatus {
-        let settled = || {
-            preempt_wait_loop(
+        let settled = |stage: u32| {
+            let result = preempt_wait_loop(
                 timeout_us,
                 || self.read_pri_register(TSG_PREEMPT_REG as u32).unwrap_or(u32::MAX),
                 // SAFETY: a bounded busy wait with no other effect.
                 || unsafe { nv_rs_os_busy_us(1) },
-            )
+            );
+            if result != status::OK {
+                let value = stage << 16 | (group & 0xfff);
+                // SAFETY: `pci` is the live device of this engine; a note only stores the two words.
+                unsafe { nv_rs_bringup_note(self.pci, pascal_cilp::note::PREEMPT_TIMEOUT, value) };
+            }
+            result
         };
-        let earlier = settled();
+        let earlier = settled(1);
         if earlier != status::OK {
             return earlier;
         }
@@ -7746,7 +7752,7 @@ impl LiveEngine {
             return status::INVALID_STATE;
         }
         if wait {
-            settled()
+            settled(2)
         } else {
             status::OK
         }
@@ -14424,7 +14430,15 @@ mod tests {
     }
 
     #[unsafe(no_mangle)]
-    extern "C" fn nv_rs_bringup_note(_pci: *mut c_void, _code: u32, _value: u32) {}
+    extern "C" fn nv_rs_bringup_note(_pci: *mut c_void, code: u32, value: u32) {
+        MOCK_PRAMIN.with(|m| {
+            if let Ok(mut mock) = m.try_borrow_mut() {
+                if let Some(mock) = mock.as_mut() {
+                    mock.notes.push((code, value));
+                }
+            }
+        });
+    }
 
     #[unsafe(no_mangle)]
     extern "C" fn nv_rs_v100_internal_vram_mb() -> u32 {
@@ -14565,6 +14579,7 @@ mod tests {
         /// Values a register returns on its next reads, before `plain_regs`.
         read_seq: BTreeMap<u64, std::collections::VecDeque<u32>>,
         reg_writes: Vec<(u64, u32)>,
+        notes: Vec<(u32, u32)>,
         bar1_bytes: Option<u64>,
         bar1_bytes_queries: usize,
         bar1_block: u32,
@@ -14638,6 +14653,7 @@ mod tests {
                 plain_regs: BTreeMap::new(),
                 read_seq: BTreeMap::new(),
                 reg_writes: Vec::new(),
+                notes: Vec::new(),
                 bar1_bytes: None,
                 bar1_bytes_queries: 0,
                 bar1_block: 0,
@@ -25595,6 +25611,30 @@ mod tests {
         assert_eq!(preempt(true, &[], 0xbadf_1100, true), (NvStatus(0x65), vec![]));
         // Without the signed firmware the preempt is written as before.
         assert_eq!(preempt(false, &[], PENDING, true), (NvStatus(0x65), vec![command]));
+    }
+
+    #[test]
+    fn signed_gp100_notes_the_group_whose_preempt_timed_out() {
+        use nv_rs_core::rmapi::channel::Engine;
+        const PENDING: u32 = 1 << 20;
+        let notes = |signed: bool, reads: &[u32], then: u32| {
+            let mock = MockPraminGuard::install();
+            mock.with(|m| {
+                m.read_seq.insert(TSG_PREEMPT_REG, reads.iter().copied().collect());
+                m.tsg_preempt_read = Ok(then);
+            });
+            let mut eng = signed_gp100_engine(&mock);
+            eng.signed_gr = signed;
+            let _ = eng.preempt_group(0x100, 5, true, Some(10));
+            eng.clear_and_free();
+            mock.with(|m| m.notes.iter().filter(|n| n.0 == 0x4349_0015).map(|n| n.1).collect::<Vec<_>>())
+        };
+        // An earlier preempt stays pending; this one does; both end in time.
+        assert_eq!(notes(true, &[], PENDING), vec![0x1_0005]);
+        assert_eq!(notes(true, &[0], PENDING), vec![0x2_0005]);
+        assert!(notes(true, &[PENDING, 0, PENDING], 0).is_empty());
+        // Without the signed firmware there is no note.
+        assert!(notes(false, &[], PENDING).is_empty());
     }
 
     /// What `nv_rs_rmapi_service_interrupts_for_gpu` does with a quiesced IRQ of a GP100.

@@ -38,6 +38,9 @@ pub mod note {
     pub const FALLBACK: u32 = 0x4349_0012;
     /// How many finished saves FECS reported, at the first and every 1024th.
     pub const SAVE_DONE: u32 = 0x4349_0014;
+    /// A preempt did not finish in time: `stage << 16 | group`. Stage 1: an earlier one was still
+    /// pending and nothing was written; stage 2: the preempt of this group.
+    pub const PREEMPT_TIMEOUT: u32 = 0x4349_0015;
     /// Contexts of one activation that get [`SAVES`] and [`MODE_WFI`].
     pub const CONTEXTS: u32 = 32;
 }
