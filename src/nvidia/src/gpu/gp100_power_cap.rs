@@ -15,8 +15,11 @@
 //! - the mean of the last `WINDOW` readings, taken with the card settled at one rung (a rung
 //!   change or a move in its watch starts the window again, so the governor acts at most once
 //!   per `WINDOW` seconds after the card arrived);
-//! - mean above the cap: the ceiling one rung below the rung held; at the floor rung, hold and
-//!   warn once;
+//! - mean above the cap: the ceiling one rung below the rung held, or below the ceiling in
+//!   force when the card is still above that one (the move down was refused, or did not land:
+//!   a move under way fills no window). It then goes on down every `WINDOW` seconds, so that
+//!   the limit moves get another target; asking for the refused rung again would leave the
+//!   card over the cap. At the floor rung, hold and warn once per stay there;
 //! - mean below the cap by `UP_MARGIN_MW` for `UP_HOLD_S` seconds with the card at the
 //!   ceiling: one rung up (`UP_HOLD_BACK_S` into the rung the governor last left for being
 //!   over: no hunting between two rungs); up to the rung held without the cap: released;
@@ -205,6 +208,11 @@ impl Governor {
         if held != self.held {
             self.restart();
             self.held = held;
+            if input.held > input.floor {
+                // Off the floor: the next stay there that is over the cap warns again. (Idle
+                // and moves return above, so coming back to the floor from them does not.)
+                self.floor_warned = false;
+            }
         }
         self.window[usize::from(self.next)] = reading;
         self.next = ((usize::from(self.next) + 1) % WINDOW) as u8;
