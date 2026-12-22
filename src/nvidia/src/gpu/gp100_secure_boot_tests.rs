@@ -48,6 +48,8 @@ struct Card {
     load_hangs: bool,
     /// The PMU was started and not reset since.
     pmu_live: bool,
+    /// A register that does not answer.
+    dead: Option<u32>,
     /// A write to the ACR's code page came while `pmu_live`.
     code_pulled_away: bool,
     /// Added to the limit the load sets.
@@ -96,6 +98,7 @@ impl Card {
             unload_does_nothing: false,
             load_hangs: false,
             pmu_live: false,
+            dead: None,
             code_pulled_away: false,
             limit_error: 0,
             fecs_answers: true,
@@ -224,6 +227,9 @@ impl RegisterIo for Card {
             if due && register == pmu_start::VOLTAGE[0].0 && self.get(MSGQ_HEAD) != 0 {
                 self.change_voltage();
             }
+        }
+        if self.dead == Some(register) {
+            return Err(NvStatus(0x40));
         }
         Ok(match register {
             WPR_INFO => {
@@ -520,6 +526,23 @@ fn a_protected_card_is_left_alone() {
             },
         );
     }
+}
+
+#[test]
+fn a_card_whose_region_bounds_do_not_read_counts_as_protected() {
+    let mut card = Card::new();
+    card.dead = Some(WPR_INFO);
+    with_images(
+        &mut card,
+        |_| unreachable!(),
+        |card, session, unload, result| {
+            assert_eq!(result, Err(Error::Register(NvStatus(0x40))));
+            assert!(session.still_protected());
+            assert_eq!(stop(card, session, Some(unload)), Ok(()));
+            assert!(card.writes.iter().all(|write| write.0 == WPR_INFO));
+            assert!(card.memory.is_empty());
+        },
+    );
 }
 
 #[test]

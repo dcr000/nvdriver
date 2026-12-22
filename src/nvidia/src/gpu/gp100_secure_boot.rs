@@ -1014,6 +1014,8 @@ pub fn start<H: Host>(
     pmu: Option<PmuFirmware<'_>>,
     init_graphics: impl FnOnce(&mut H) -> Result<(), Error>,
 ) -> Result<ContextSizes, Error> {
+    // Until the bounds are read.
+    session.protected = true;
     let (found, pmc_enable) = step(host, Stage::Check, |host| {
         if pmu.is_some() != layout.pmu_firmware {
             return Err(Error::Firmware);
