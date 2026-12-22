@@ -13857,6 +13857,45 @@ fn gp100_virtual_pstate_answer_ignores_vbios_clocks_and_live_mclk() {
     assert_eq!((word(&virt, 28), word(&virt, 44)), (1_328_000, 715_000));
 }
 
+/// `0x2080a026` by index (virtual pstate 0): the index a named vpstate was answered with gives
+/// the same clocks again, and they are the ones of that row of the vpstates table
+/// (`0x2080a0a4`). Another chip keeps the shared index table.
+#[test]
+fn gp100_virtual_pstate_index_names_the_same_clocks() {
+    let query = |sub: &mut Gp100Subdevice, vpstate: u32, index: u8| {
+        let mut p = std::vec![0u8; 532];
+        p[0..4].copy_from_slice(&vpstate.to_le_bytes());
+        p[4] = index;
+        p[16..20].copy_from_slice(&2u32.to_le_bytes());
+        p[20..24].copy_from_slice(&0x1000u32.to_le_bytes());
+        p[36..40].copy_from_slice(&0x1u32.to_le_bytes());
+        let rc = sub.control(CMD_PERF_GET_VIRTUAL_PSTATE_INFO, &mut p);
+        (rc, p[4], word(&p, 28), word(&p, 44))
+    };
+    let mut p100 = Gp100Subdevice::new();
+    let mut table = std::vec![0u8; 67396];
+    assert_eq!(
+        crate::rmapi::nvml_ctrl::perf_vpstates_info_gp100(&mut table),
+        status::OK
+    );
+    for vpstate in [0x200u32, 0x400, 0x800, 0x1_0000] {
+        let (rc, index, gpc2, gpc) = query(&mut p100, vpstate, 0xff);
+        assert_eq!(rc, 0, "{vpstate:#x}");
+        assert_eq!(query(&mut p100, 0, index), (0, index, gpc2, gpc));
+        let row = 0x4c + 0x108 * usize::from(index) + 6;
+        let mhz = u16::from_le_bytes([table[row], table[row + 1]]);
+        assert_eq!(gpc2, u32::from(mhz) * 1000, "{vpstate:#x} row {index}");
+    }
+    assert_eq!(query(&mut p100, 0x400, 0), (0, 2, 2_657_000, 1_328_000));
+    assert_eq!(query(&mut p100, 0, 4).0, status::NOT_SUPPORTED.0);
+    let mut gv100 = Gp100Subdevice::with_chip(0x1400_00a1, 0x1db5_10de);
+    for (vpstate, index) in [(0x200u32, 0u8), (0x1_0000, 1), (0x800, 2), (0x400, 3)] {
+        let (rc, shown, _, gpc) = query(&mut gv100, vpstate, 0xff);
+        assert_eq!((rc, shown), (0, index), "{vpstate:#x}");
+        assert_eq!(query(&mut gv100, 0, index).3, gpc);
+    }
+}
+
 #[test]
 fn gp100_clock_samples_are_na_gv100_keeps_invalid_state() {
     let mut p100 = Gp100Subdevice::new();

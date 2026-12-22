@@ -29,7 +29,11 @@ fn graphics_is_gpc2clk_at_half() {
     assert_eq!(BASE_GPC2_KHZ * 50 / 100, 1_189_500);
     assert_eq!(doubled(1_328_500), BOOST_GPC2_KHZ);
     assert_eq!(virtual_pstate_index(0x400), Some(2));
-    assert_eq!(virtual_pstate_index(0x800), None);
+    // The index shown for a virtual pstate and the row that index is asked for agree.
+    assert_eq!(virtual_pstate_index(0x800), Some(0));
+    assert_eq!(virtual_pstate_index(0x1_0000), Some(2));
+    assert_eq!(virtual_pstate_index(0x200), None);
+    assert_eq!([0, 1, 2, 3, 4].map(virtual_pstate_row), [0, 0, 3, 3, 4]);
 }
 
 /// Upstream's domains info (`nvml_ctrl::clk_domains_info_gp100`) carries the masks and the

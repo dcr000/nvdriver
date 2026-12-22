@@ -49,14 +49,27 @@ pub const fn public_domain(public: u32) -> Option<(u32, u32, u32)> {
     }
 }
 
-/// `0x2080a026` (virtual pstate info): the index NVIDIA answers for a virtual pstate. Only
-/// `0x400` (boost, index 2: vpstate 2 holds GPC2CLK 2657 in
-/// `nvml_ctrl::perf_vpstates_info_gp100`) was recorded; None for the others (the shared
-/// answer stays).
+/// `0x2080a026` (virtual pstate info): the index answered for a virtual pstate. NVIDIA's answer
+/// was recorded for `0x400` only (boost, index 2: vpstate 2 holds GPC2CLK 2657 in
+/// `nvml_ctrl::perf_vpstates_info_gp100`). The shared answers for `0x800` (base, 2) and
+/// `0x10000` (CUDA maximum, 1) name a vpstate of that table with the other clock, so these two
+/// give the first vpstate that holds the clock they answer. None: the shared answer stays.
 pub const fn virtual_pstate_index(vpstate: u32) -> Option<u8> {
     match vpstate {
-        0x400 => Some(2),
+        0x400 | 0x1_0000 => Some(2),
+        0x800 => Some(0),
         _ => None,
+    }
+}
+
+/// `0x2080a026` asked by index (virtual pstate 0): the row of the shared table whose clocks
+/// the vpstate with this index has in `nvml_ctrl::perf_vpstates_info_gp100` (0 and 1 base, 2 and
+/// 3 boost). An index past the GPC vpstates stays what it is.
+pub const fn virtual_pstate_row(index: u8) -> u8 {
+    match index {
+        0 | 1 => 0,
+        2 | 3 => 3,
+        _ => index,
     }
 }
 

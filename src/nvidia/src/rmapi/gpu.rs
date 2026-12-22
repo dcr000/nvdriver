@@ -14034,7 +14034,11 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                     return status::INVALID_ARGUMENT;
                 }
                 let vp = get(params, 0);
+                let recorded_p100 = is_gp100_recorded_board(gpu);
                 let idx: u8 = match vp {
+                    0 if recorded_p100 => {
+                        crate::gpu::gp100_clock_domains::virtual_pstate_row(params[4])
+                    }
                     0 => params[4],
                     0x0000_0200 => 0, // MID_POINT / NOMINAL
                     0x0001_0000 => 1, // CUDA_MAX (arch boost clock)
@@ -14051,10 +14055,10 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 if idx >= 4 {
                     return status::NOT_SUPPORTED;
                 }
-                // GP100 reports NVIDIA's own vpstate index (boost: 2), the clock it answers
-                // stays the one `idx` names.
+                // GP100 reports its own vpstate index (boost: 2), the clock it answers stays the
+                // one `idx` names; a query by that index gives the same clocks.
                 let shown = crate::gpu::gp100_clock_domains::virtual_pstate_index(vp)
-                    .filter(|_| is_gp100_recorded_board(gpu))
+                    .filter(|_| recorded_p100)
                     .unwrap_or(idx);
                 if vp != 0 {
                     params[4] = shown;
