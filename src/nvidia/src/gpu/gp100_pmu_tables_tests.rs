@@ -44,7 +44,16 @@ fn p100_oracle_report() {
             if let Ok(out) = std::env::var("NV_RS_P100_DUMP") {
                 let name = card.file_name().unwrap().to_string_lossy().into_owned();
                 std::fs::create_dir_all(std::format!("{out}/{name}")).unwrap();
-                std::fs::write(std::format!("{out}/{name}/{:06x}.bin", g.surface), &buf).unwrap();
+                let path = std::format!("{out}/{name}/{:06x}.bin", g.surface);
+                if ok {
+                    std::fs::write(path, &buf).unwrap();
+                } else {
+                    // Half a group is no group: nothing of it, and no file of an earlier run.
+                    match std::fs::remove_file(path) {
+                        Err(e) if e.kind() != std::io::ErrorKind::NotFound => panic!("{e}"),
+                        _ => {}
+                    }
+                }
             }
             let s = &surf[g.surface as usize..g.surface as usize + buf.len()];
             let d: Vec<usize> = (0..buf.len()).filter(|&k| buf[k] != s[k]).collect();
@@ -64,4 +73,49 @@ fn p100_oracle_report() {
         }
         std::println!("TOTAL differ {}", total);
     }
+}
+
+/// An image with BIT 'P' v2 and a vpstate table (P+0x38) of these levels, two clocks each.
+fn vpstate_image(levels: &[u8]) -> Vec<u8> {
+    const P: usize = 0x40;
+    const TABLE: usize = 0x100;
+    let mut rom = vec![0u8; 0x400];
+    rom[8..11].copy_from_slice(&[12, 6, 1]);
+    rom[12..18].copy_from_slice(&[0x50, 2, 0x74, 0, P as u8, 0]);
+    rom[P + 0x38..P + 0x3c].copy_from_slice(&(TABLE as u32).to_le_bytes());
+    let header = [0x20, 0x10, 1, levels.len() as u8, 4, 2, 0, 0, 0, 0, 0, 0];
+    rom[TABLE..TABLE + header.len()].copy_from_slice(&header);
+    for (row, &level) in levels.iter().enumerate() {
+        let at = TABLE + 0x10 + row * 9;
+        rom[at] = level;
+        rom[at + 1..at + 5].copy_from_slice(&(0x100 + row as u32).to_le_bytes());
+    }
+    rom
+}
+
+fn vpstate_group(levels: &[u8]) -> Option<Vec<u8>> {
+    let rom = vpstate_image(levels);
+    let vb = Vbios::new(&rom, 0, rom.len() as u32, 0).unwrap();
+    let index = GROUPS.iter().position(|g| g.class == 0x1b).unwrap();
+    let mut out = vec![0u8; GROUPS[index].region as usize];
+    emit(&vb, index, &mut |at, byte| out[at as usize] = byte)?;
+    Some(out)
+}
+
+#[test]
+fn vpstates_with_a_gap_are_refused() {
+    const HDR: usize = 0x40;
+    const STRIDE: usize = 0x110;
+    // Absent entries at the end, as on the P100: three present, mask 7, entries 0 to 2.
+    let out = vpstate_group(&[0, 5, 15, 0xff, 0xff]).unwrap();
+    assert_eq!((out[4], out[8]), (3, 0b111));
+    for entry in 0..5 {
+        let present = u8::from(entry < 3);
+        assert_eq!(out[HDR + entry * STRIDE], 3 * present);
+        assert_eq!(out[HDR + entry * STRIDE + 0x0c], entry as u8 * present);
+    }
+    assert!(vpstate_group(&[0xff, 0xff]).is_some_and(|out| (out[4], out[8]) == (0, 0)));
+    // An absent entry before a present one: the mask would name the wrong entries.
+    assert_eq!(vpstate_group(&[0, 0xff, 15]), None);
+    assert_eq!(vpstate_group(&[0xff, 0, 5]), None);
 }
