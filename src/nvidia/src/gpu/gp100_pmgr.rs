@@ -209,6 +209,8 @@ pub enum Pmgr {
     Off,
     /// The SETs: the stock index of the next one.
     Setting(u8),
+    /// The first SET is in the firmware's queue, not answered yet.
+    First,
     /// Every SET answered 0: PMGR_LOAD next.
     Set,
     /// PMGR_LOAD answered 0: readings, then the unload.
@@ -230,9 +232,20 @@ impl Pmgr {
     pub fn wants(self, stock: u8) -> bool {
         match self {
             Self::Setting(next) => stock == next,
+            Self::First => stock == FIRST_SET,
             Self::Set => stock == LOAD.stock,
             Self::Loaded => stock == STATUS.stock || stock == UNLOAD.stock,
             Self::Off | Self::Stopped => false,
+        }
+    }
+
+    /// After a PMGR request reached the firmware's queue, before its answer is looked at: a halt
+    /// or trip seen from here on counts as one after a request (`sent`), also when it is the
+    /// first one and its answer never comes.
+    pub fn posted(self) -> Self {
+        match self {
+            Self::Setting(FIRST_SET) => Self::First,
+            other => other,
         }
     }
 
@@ -245,6 +258,7 @@ impl Pmgr {
         match self {
             Self::Setting(LAST_SET) => Self::Set,
             Self::Setting(next) => Self::Setting(next + 1),
+            Self::First => Self::Setting(FIRST_SET + 1),
             Self::Set => Self::Loaded,
             Self::Loaded if stock == UNLOAD.stock => Self::Off,
             other => other,
@@ -260,7 +274,7 @@ impl Pmgr {
     pub fn sent(self) -> bool {
         match self {
             Self::Setting(next) => next > FIRST_SET,
-            Self::Set | Self::Loaded => true,
+            Self::First | Self::Set | Self::Loaded => true,
             Self::Off | Self::Stopped => false,
         }
     }
@@ -296,10 +310,13 @@ mod tests {
         let mut pmgr = Pmgr::start(true);
         assert!(!pmgr.wants(LOAD.stock) && !pmgr.wants(STATUS.stock));
         for stock in FIRST_SET..=LAST_SET {
-            for other in [FIRST_SET, 7, LAST_SET, LOAD.stock] {
-                assert_eq!(pmgr.wants(other), other == stock);
+            for state in [pmgr, pmgr.posted()] {
+                for other in [FIRST_SET, 7, LAST_SET, LOAD.stock] {
+                    assert_eq!(state.wants(other), other == stock);
+                }
             }
-            pmgr = pmgr.answered(stock, 0);
+            assert_eq!(pmgr.posted().answered(stock, 0), pmgr.answered(stock, 0));
+            pmgr = pmgr.posted().answered(stock, 0);
         }
         assert_eq!(pmgr, Pmgr::Set);
         assert!(pmgr.wants(LOAD.stock) && !pmgr.wants(STATUS.stock));
@@ -323,6 +340,7 @@ mod tests {
         for status in [1, 0x65, 0x1_0003] {
             let states = [
                 Pmgr::Setting(FIRST_SET),
+                Pmgr::First,
                 Pmgr::Setting(8),
                 Pmgr::Set,
                 Pmgr::Loaded,
@@ -330,6 +348,7 @@ mod tests {
             for state in states {
                 let stock = match state {
                     Pmgr::Setting(next) => next,
+                    Pmgr::First => FIRST_SET,
                     Pmgr::Set => LOAD.stock,
                     _ => STATUS.stock,
                 };
@@ -405,6 +424,14 @@ mod tests {
     fn a_halt_drops_pmgr_once_a_request_went_out() {
         assert!(!Pmgr::start(true).sent());
         assert!(!Pmgr::Off.sent() && !Pmgr::Stopped.sent());
+        // The first SET is out and its answer has not come: from its posting on, not from its
+        // answer on.
+        assert!(Pmgr::start(true).posted().sent());
+        // Posting changes nothing else, and nothing when PMGR is off or stopped.
+        let states = [Pmgr::Off, Pmgr::Setting(6), Pmgr::Set, Pmgr::Loaded];
+        for state in states.into_iter().chain([Pmgr::Stopped]) {
+            assert_eq!(state.posted(), state);
+        }
         assert!(Pmgr::Setting(FIRST_SET + 1).sent());
         assert!(Pmgr::Set.sent() && Pmgr::Loaded.sent());
     }

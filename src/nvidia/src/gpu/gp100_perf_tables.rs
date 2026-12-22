@@ -146,7 +146,9 @@ impl<'a> BaseClocks<'a> {
         if count == 0 || usize::from(count) > MAX_BASE_CLOCKS {
             return Err(Error::Header(table));
         }
-        let header = &data[..usize::from(header_size)];
+        let header = data
+            .get(..usize::from(header_size))
+            .ok_or(Error::Truncated(table))?;
         if header[6..]
             .iter()
             .any(|&index| index != SKIP && index >= count)
@@ -728,6 +730,27 @@ pub(super) mod tests {
             assert_eq!(base.index_bytes().len(), usize::from(header) - 6);
             let thermal = Thermal::from_rom(&rom).unwrap();
             assert_eq!((thermal.gpu_devices(), thermal.enabled_channels()), (1, 2));
+        }
+    }
+
+    /// The fixed head of the base-clock table is there, the header it announces is not.
+    #[test]
+    fn gp100_base_clock_header_cut_off_by_the_end_of_the_image() {
+        for size in [0x10u8, 0x12] {
+            let mut image = Image::new();
+            install(&mut image, size);
+            let head = [0x20, size, 1, 1, 4, 10];
+            let at = image.rom.len();
+            image.rom.extend_from_slice(&head);
+            image.perf_pointer(0x38, at);
+            for _ in head.len()..usize::from(size) {
+                let error = Error::Truncated(Table::BaseClocks);
+                assert_eq!(parse(&image).err(), Some(error));
+                image.rom.push(SKIP);
+            }
+            // The whole header, but no row.
+            let error = Error::Truncated(Table::BaseClocks);
+            assert_eq!(parse(&image).err(), Some(error));
         }
     }
 

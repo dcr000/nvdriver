@@ -20,7 +20,8 @@
 #
 # Usage:
 #   build_replay.py --bus 02 --surface DIR/surface-02.bin --emitted DIR/emitted/card1 \
-#       --bodies DIR/bodies --out DIR/ready [--allow-stubs] [--rom FILE]
+#       --bodies DIR/bodies --out DIR/ready [--allow-stubs] [--rom FILE] [--report-dir DIR]
+#   (the image goes to DIR/ready, its report to DIR/ready-report unless --report-dir says else)
 #   build_replay.py --check DIR/ready/gp100-replay-02.bin
 #   build_replay.py --selftest            # offline format check on synthetic data
 #
@@ -28,10 +29,13 @@
 #   NV_RS_P100_IMAGES=<DIR>/ready cargo test -p nv-rs-core p100_vbios_images_parse_and_build -- --nocapture
 
 import argparse
+import contextlib
 import hashlib
+import io
 import json
 import struct
 import sys
+import tempfile
 import zlib
 from pathlib import Path
 
@@ -219,6 +223,12 @@ def verify_image(blob):
     return not errors, errors, summary
 
 
+def default_report_dir(outdir):
+    """<out>-report next to --out, which holds images only (the test above parses it)."""
+    outdir = Path(outdir).resolve()
+    return outdir.parent / (outdir.name + "-report")
+
+
 def selftest():
     """Offline format self-test: synthetic surface + stubs, checks verify_image."""
     size_surface = 0x207A00
@@ -246,6 +256,19 @@ def selftest():
         return 1
     except LookupError:
         pass
+    # A whole run: only the image in --out, the report next to it (or in --report-dir)
+    with tempfile.TemporaryDirectory() as td, contextlib.redirect_stdout(io.StringIO()):
+        top = Path(td).resolve()
+        (top / "surface.bin").write_bytes(bytes(surf))
+        run = ["--bus", "02", "--surface", str(top / "surface.bin"), "--allow-stubs"]
+        codes = [main(run + ["--out", f"{top / 'ready'}/"]),
+                 main(run + ["--out", str(top / "two"), "--report-dir", str(top / "else")])]
+        found = sorted(str(p.relative_to(top)) for p in top.rglob("gp100-*"))
+    if codes != [0, 0] or found != [
+            "else/gp100-replay-02.report.json", "ready-report/gp100-replay-02.report.json",
+            "ready/gp100-replay-02.bin", "two/gp100-replay-02.bin"]:
+        print("SELFTEST FAIL: files of a run:", codes, found)
+        return 1
     print(f"SELFTEST OK: {summary['count']} records, {summary['total']} B, sha256={summary['sha256'][:16]}…, "
           f"stubs={report['stubs']}, record-0 used={summary['records'][0]['used']}")
     return 0
@@ -258,10 +281,9 @@ def main(argv=None):
     ap.add_argument("--emitted", help="emitted/cardN directory (<offset:06x>.bin files for #1..9)")
     ap.add_argument("--bodies", help="directory with <stock>.bin bodies (#11/#24/#40)")
     ap.add_argument("--rom", help="VBIOS ROM of this card (for the report/sha256 only)")
-    ap.add_argument("--out", help="output directory for gp100-replay-<bus>.bin and the report")
-    ap.add_argument("--report-dir", help="separate directory for report.json (for the NV_RS_P100_IMAGES test "
-                                         "only gp100-replay-*.bin must be in --out: the test reads all "
-                                         "read_dir entries)")
+    ap.add_argument("--out", help="output directory for gp100-replay-<bus>.bin")
+    ap.add_argument("--report-dir", help="directory for gp100-replay-<bus>.report.json (default: <out>-report; "
+                                         "not --out, which the NV_RS_P100_IMAGES test reads)")
     ap.add_argument("--allow-stubs", action="store_true", help="allow zero stubs for bodies (marked in the report)")
     ap.add_argument("--check", metavar="FILE", help="verify an existing GP1RPLY2 image")
     ap.add_argument("--selftest", action="store_true", help="offline self-test on synthetic data")
@@ -303,16 +325,16 @@ def main(argv=None):
         "allow_stubs": args.allow_stubs,
         "output": str(outfile),
     })
-    report_dir = Path(args.report_dir) if args.report_dir else outdir
+    report_dir = Path(args.report_dir) if args.report_dir else default_report_dir(outdir)
     report_dir.mkdir(parents=True, exist_ok=True)
-    (report_dir / f"gp100-replay-{args.bus}.report.json").write_text(
-        json.dumps(report, indent=1, ensure_ascii=False) + "\n", encoding="utf-8")
+    report_file = report_dir / f"gp100-replay-{args.bus}.report.json"
+    report_file.write_text(json.dumps(report, indent=1, ensure_ascii=False) + "\n", encoding="utf-8")
     for w in report["warnings"]:
         print("WARNING:", w)
     for e in report["entries"]:
         for w in e["warnings"]:
             print(f"  #{e['stock']}: {w}")
-    print(f"WROTE {outfile} ({len(image)} B, sha256={report['sha256']})")
+    print(f"WROTE {outfile} ({len(image)} B, sha256={report['sha256']}) and {report_file}")
     print(f"  records: {len(report['entries'])}; stubs={report['stubs']}; "
           f"all_zero_members={report['all_zero_members']}; emitted_mismatches={report['emitted_mismatches']}")
     if report["stubs"]:

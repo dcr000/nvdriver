@@ -1735,6 +1735,10 @@ mod p100_vbios_image_check {
             return;
         };
         for f in std::fs::read_dir(&dir).unwrap().flatten() {
+            let name = f.file_name().to_string_lossy().into_owned();
+            if !name.starts_with("gp100-replay-") || !name.ends_with(".bin") {
+                continue;
+            }
             let bytes = std::fs::read(f.path()).unwrap();
             let image = Image::parse(&bytes).expect("image parses");
             let mut out = [0u8; MAX_REQUEST];

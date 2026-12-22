@@ -1276,3 +1276,59 @@ fn gp100_graphics_policies_set_owner_pmu_and_lazy_only_when_asked() {
         assert_eq!(word(&wpr, 12), lazy);
     }
 }
+
+/// A PMU layout record (version 4) with the nine words `Loader` reads.
+fn pmu_layout(words: [u32; 9]) -> Vec<u8> {
+    let mut record = vec![0u8; 0x88];
+    record[8..12].copy_from_slice(&4u32.to_le_bytes());
+    for (offset, word) in [0x58, 0x5c, 0x64, 0x68, 0x70, 0x78, 0x7c, 0x80, 0x84]
+        .into_iter()
+        .zip(words)
+    {
+        record[offset..offset + 4].copy_from_slice(&word.to_le_bytes());
+    }
+    record
+}
+
+#[test]
+fn gp100_pmu_loader_keeps_the_bootloader_and_the_application_inside_the_image() {
+    const IMAGE: u32 = 0x1_2000;
+    let good = [
+        0x500, 0xb000, 0x500, 0x1_1b00, 0, 0, 0x1_0000, 0x1_0000, 0x1b00,
+    ];
+    let loader = gp100_pmu_loader(&pmu_layout(good), IMAGE).unwrap();
+    assert_eq!(
+        (loader.bootloader_size, loader.bootloader_imem_offset),
+        (0x500, 0xb000)
+    );
+    let refused = Err(Error::RecordSize(gp100::PMU_LOADER));
+    for (word, value) in [
+        // The bootloader: none, longer than the image, longer than the IMEM (also once its
+        // size is rounded up), and a size that does not round up.
+        (0, 0),
+        (0, IMAGE + 1),
+        (0, gp100::PMU_IMEM_BYTES + 0x100),
+        (0, gp100::PMU_IMEM_BYTES + 1),
+        (0, u32::MAX),
+        // Its IMEM offset past the IMEM.
+        (1, gp100::PMU_IMEM_BYTES),
+        // The application: none, past the image, code and data past the application.
+        (3, 0),
+        (3, 0x1_1b01),
+        (2, u32::MAX),
+        (6, 0x1_1b01),
+        (8, 0x1b01),
+    ] {
+        let mut words = good;
+        words[word] = value;
+        assert_eq!(
+            gp100_pmu_loader(&pmu_layout(words), IMAGE),
+            refused,
+            "word {word} = {value:#x}"
+        );
+    }
+    // An image shorter than the bootloader, whose application still fits.
+    let short = [0x2000, 0, 0, 0x1000, 0, 0, 0x800, 0x800, 0x800];
+    assert_eq!(gp100_pmu_loader(&pmu_layout(short), 0x1000), refused);
+    assert!(gp100_pmu_loader(&pmu_layout(short), 0x2000).is_ok());
+}

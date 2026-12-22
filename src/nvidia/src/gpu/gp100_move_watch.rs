@@ -10,9 +10,10 @@
 //!
 //! What stays as it was: the same sample every `ARRIVAL_GAP_MS`, the same `Arrival` rule, the
 //! same `ARRIVAL_MS` of watching before a move counts as not arrived, and every outcome and
-//! the way back of a limit move (`after_leg`, as `Rtos::follow_limit` did in one piece). Two
-//! things are new, both so that a node lock held by an ioctl cannot make a move look better or
-//! worse than it is:
+//! the way back of a limit move (`after_leg`, as `Rtos::follow_limit` did in one piece). A
+//! sample with no reading (0) starts the stable stretch again, as one off target does. Two
+//! more things are new, both so that a node lock held by an ioctl cannot make a move look
+//! better or worse than it is:
 //! - a gap between two samples longer than `GAP_MAX_MS` (the poll could not take the lock)
 //!   starts the stable stretch again: every counter update (about 1020 ms apart) inside the
 //!   stretch is still seen;
@@ -147,7 +148,11 @@ impl Watch {
             self.low = self.low.min(khz);
             self.high = self.high.max(khz);
         }
-        if khz != 0 && self.arrival.feed(clock, khz, elapsed) {
+        if khz == 0 {
+            // No reading: neither an arrival (`Arrival` takes a 0 as one at or below
+            // `FFR_LIMIT_KHZ`) nor part of a stable stretch, which starts again after it.
+            self.arrival = Arrival::new();
+        } else if self.arrival.feed(clock, khz, elapsed) {
             self.at = elapsed;
             return Step::Arrived;
         }

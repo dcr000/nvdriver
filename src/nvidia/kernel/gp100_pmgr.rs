@@ -165,6 +165,7 @@ impl Rtos {
             short: false,
             expect: 0,
             moves: request.stock != pg::STATUS.stock,
+            pmgr: true,
         };
         let scratch = usize::from(request.scratch);
         let status = self.query_on(aperture, transport, bytes, scratch, &mut summary, plain)?;

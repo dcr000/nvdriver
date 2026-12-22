@@ -9,6 +9,7 @@ Not run on the server (py_compile only).
 import argparse
 import ctypes
 import json
+import math
 import sys
 import time
 
@@ -51,10 +52,21 @@ LOOP:
 """
 
 
+def seconds(text):
+    """--seconds: the kernel gets nanoseconds as an unsigned 64-bit number."""
+    try:
+        value = float(text)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"not a number: {text!r}") from None
+    if not math.isfinite(value) or not 0 <= value * 1e9 < 2 ** 64:
+        raise argparse.ArgumentTypeError(f"must be finite, not negative and below 2^64 ns: {text}")
+    return value
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--devices", default="0,1")
-    ap.add_argument("--seconds", type=float, default=5.0)
+    ap.add_argument("--seconds", type=seconds, default=5.0)
     ap.add_argument("--blocks", type=int, default=56)
     ap.add_argument("--threads", type=int, default=256)
     args = ap.parse_args(argv)

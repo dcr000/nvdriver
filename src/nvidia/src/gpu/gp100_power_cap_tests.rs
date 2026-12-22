@@ -150,6 +150,58 @@ fn the_floor_holds_and_warns_once() {
 }
 
 #[test]
+fn every_stay_at_the_floor_warns_once() {
+    let mut governor = Governor::NEW;
+    let warning = [Decision::Floor {
+        rung: FLOOR,
+        mean_mw: 200_000,
+    }];
+    // The application clock limit at the floor rung.
+    let at_floor = Input {
+        free: FLOOR,
+        ..input(200_000, FLOOR)
+    };
+    assert_eq!(run(&mut governor, 60, at_floor), warning);
+    // Idle and a move under way in between: the same stay.
+    assert!(run(&mut governor, 60, input(40_000, 0)).is_empty());
+    let moving = Input {
+        settled: false,
+        ..at_floor
+    };
+    assert!(run(&mut governor, 3, moving).is_empty());
+    assert!(run(&mut governor, 60, at_floor).is_empty());
+    // The limit raised, the card up a rung under the cap, then back: a new stay.
+    let above = Input {
+        free: FLOOR + 1,
+        ..input(145_000, FLOOR + 1)
+    };
+    assert!(run(&mut governor, 10, above).is_empty());
+    assert_eq!(run(&mut governor, 60, at_floor), warning);
+}
+
+/// A move down that never lands: the ceiling goes on down from itself, not from the rung held.
+#[test]
+fn a_refused_move_down_does_not_stop_the_governor() {
+    let mut governor = Governor::NEW;
+    let stuck = input(160_000, TOP);
+    let steps: Vec<_> = run(&mut governor, 15, stuck);
+    let down = |from: usize| Decision::Down {
+        from,
+        to: from - 1,
+        mean_mw: 160_000,
+    };
+    assert_eq!(steps, [down(TOP), down(TOP - 1), down(TOP - 2)]);
+    // Down to the floor, never past it, and one warning there.
+    let rest = run(&mut governor, 600, stuck);
+    assert_eq!(rest.len(), TOP - 3 - FLOOR + 1);
+    assert!(matches!(
+        rest.last(),
+        Some(Decision::Floor { rung: FLOOR, .. })
+    ));
+    assert_eq!(governor.ceiling(), Some(FLOOR));
+}
+
+#[test]
 fn a_lost_reading_holds_never_raises_and_warns_once() {
     let mut governor = Governor::NEW;
     run(&mut governor, 5, input(160_000, TOP));

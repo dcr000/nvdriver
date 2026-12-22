@@ -351,6 +351,8 @@ struct Fake {
     rises: usize,
     other_low_from_rise: Option<usize>,
     scl_stuck_from_rise: Option<usize>,
+    /// The write (index into `writes`) that fails and does not reach the port.
+    fail_write: Option<usize>,
     txns: Vec<Txn>,
     cur: Option<Txn>,
     writes: Vec<(u32, u32)>,
@@ -381,6 +383,7 @@ impl Fake {
             rises: 0,
             other_low_from_rise: None,
             scl_stuck_from_rise: None,
+            fail_write: None,
             txns: Vec::new(),
             cur: None,
             writes: Vec::new(),
@@ -555,6 +558,9 @@ impl RegisterIo for Fake {
 
     fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
         self.writes.push((offset, value));
+        if self.fail_write == Some(self.writes.len() - 1) {
+            return Err(NvStatus::NOT_SUPPORTED);
+        }
         if self.drop_writes {
             return Ok(());
         }
@@ -633,6 +639,35 @@ fn the_override_value_found_is_put_back() {
         assert_eq!(f.writes.last(), Some(&(0xd054, found)));
         f.check_transactions();
     }
+}
+
+/// The STOP (four writes) and the write that puts the override back are part of the read: a
+/// value whose cleanup failed is an error, and the writes after the failed one still go out.
+#[test]
+fn a_failed_stop_or_restore_is_not_a_reading() {
+    let mut clean = fake();
+    rd(&mut clean, 0x40, 0x01).unwrap();
+    let total = clean.writes.len();
+    for fail in 0..total {
+        let mut f = fake();
+        f.fail_write = Some(fail);
+        assert_eq!(rd(&mut f, 0x40, 0x01), Err(BusError::Io), "write {fail}");
+        assert_eq!(f.writes.last(), Some(&(0xd054, 0)), "write {fail}");
+        if fail >= total - 5 {
+            assert_eq!(f.writes.len(), total, "write {fail}");
+        }
+        if fail < total - 1 {
+            assert!(!f.en, "write {fail}");
+        }
+    }
+    // The poll publishes nothing from it and counts it as failed.
+    let mut f = fake();
+    f.fail_write = Some(total - 1);
+    let mut poller = Poller::default();
+    let result = poll(&mut f, &p100_layout(), &mut |_| {});
+    assert_eq!(result, Err(BusError::Io));
+    assert_eq!(poller.book(result), None);
+    assert_eq!((poller.good, poller.failed), (0, 1));
 }
 
 #[test]

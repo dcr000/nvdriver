@@ -559,19 +559,14 @@ fn vpstate<S: FnMut(u32, u8)>(vb: &Vbios<'_>, o: &mut Out<'_, S>) -> Option<()> 
         return None;
     }
     o.u32(0, 0x02 | 0x03 << 8 | 0x1b << 16)?; // E255; byte 1 = 3 here [O]
-                                              // [O] entries whose type byte is 0xff are absent (GP100: 7 of 10 present, all first)
-    let mut valid = 0usize;
-    {
-        let mut r = t + hs;
-        let mut i = 0;
-        while i < n {
-            if vb.b(r)? != 0xff {
-                valid += 1;
-            }
-            r += es + ss * sn;
-            i += 1;
-        }
-    }
+
+    // [O] entries whose type byte is 0xff are absent (GP100: 7 of 10 present, all first). The
+    // mask below is the first `valid` bits and the entries are written at their own index, so
+    // a table with a gap is refused, as in `vfe`.
+    let valid = contiguous_count(n, |k| {
+        vb.b(t + hs + k * (es + ss * sn))
+            .map(|level| u8::from(level != 0xff))
+    })?;
     o.u32(4, valid as u32)?;
     o.mask_bits(8, valid)?;
     // [O] AMBIGUOUS named-vpstate array (16 x u8 at +0x28, 0xff = unset), see the tool.

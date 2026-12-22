@@ -188,9 +188,10 @@ pub const ENGINES: usize = 6;
 
 /// The last `SAMPLES` seconds of GR utilization (percent), oldest overwritten first. Kept small
 /// and without a timestamp per sample (the kernel object must not call memset or memcpy, and
-/// this lives inside every GPU's facts): samples are one second apart, so a slot's timestamp is
-/// the newest one less its age in seconds. utilization.memory (FB) stays 0: which idle counter
-/// counts FB busy is not known.
+/// this lives inside every GPU's facts): the slots are one second apart, so a slot's timestamp
+/// is the newest one less its age in seconds. A second without a read (an ioctl held the node
+/// lock) gets the slot it would have had (`push`), so a sample never changes its time.
+/// utilization.memory (FB) stays 0: which idle counter counts FB busy is not known.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Ring {
     gr: [u8; SAMPLES],
@@ -216,15 +217,30 @@ impl Ring {
         count: 0,
     };
 
-    /// One second's sample: `time_ns` (monotonic) and GR utilization in percent.
+    /// One read at `time_ns` (monotonic): GR utilization in percent since the read before.
+    ///
+    /// It fills every second since the newest sample, to the nearest whole one: usually one, up
+    /// to `MAX_GAP_NS` when reads were missed (`Reader` gives nothing after a longer pause, and
+    /// the caller empties the ring), and the percentage is the average over all of them. The
+    /// timestamps stay whole seconds from the first sample's, at most half a second from the
+    /// read's.
     pub fn push(&mut self, time_ns: u64, gr_pct: u32) {
-        let at = usize::from(self.next);
-        if let Some(slot) = self.gr.get_mut(at) {
-            *slot = gr_pct.min(100) as u8;
+        let seconds = if self.count == 0 {
+            self.newest_ns = time_ns;
+            1
+        } else {
+            let seconds = (time_ns.saturating_sub(self.newest_ns) + SAMPLE_NS / 2) / SAMPLE_NS;
+            self.newest_ns += seconds * SAMPLE_NS;
+            seconds
+        };
+        for _ in 0..seconds.min(SAMPLES as u64) {
+            let at = usize::from(self.next);
+            if let Some(slot) = self.gr.get_mut(at) {
+                *slot = core::hint::black_box(gr_pct.min(100) as u8);
+            }
+            self.next = ((at + 1) % SAMPLES) as u8;
+            self.count = (usize::from(self.count) + 1).min(SAMPLES) as u8;
         }
-        self.newest_ns = time_ns;
-        self.next = ((at + 1) % SAMPLES) as u8;
-        self.count = (usize::from(self.count) + 1).min(SAMPLES) as u8;
     }
 
     pub fn len(&self) -> usize {
@@ -276,8 +292,9 @@ fn put64(out: &mut [u8], at: usize, value: u64) {
 
 /// The `0x20802096` answer from `ring` into `params` (zeroed first): type, bufSize, count,
 /// tracker (the slot the next sample goes to), then the samples in their slots. Every sample's
-/// engines other than GR are 0, with procId `PID_INVALID`. False when `params` is not
-/// the control's size.
+/// engines other than GR are 0, and no process is named (procId and subProcessID
+/// `PID_INVALID`: which one was active is not known). False when `params` is not the control's
+/// size.
 pub fn gpumon_samples(ring: &Ring, params: &mut [u8]) -> bool {
     if params.len() != PARAMS_BYTES {
         return false;
@@ -303,6 +320,7 @@ pub fn gpumon_samples(ring: &Ring, params: &mut [u8]) -> bool {
             };
             put32(params, at, util);
             put32(params, at + 8, PID_INVALID);
+            put32(params, at + 12, PID_INVALID);
         }
     }
     true
