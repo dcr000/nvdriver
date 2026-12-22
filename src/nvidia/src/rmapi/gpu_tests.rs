@@ -3560,67 +3560,84 @@ fn gp100_ce_caps_v2_and_engine_partnerlist() {
     );
 }
 
-#[test]
-fn gr_1208_accepts_zcull_context_bind() {
-    // 0x20801208 GR_CTXSW_ZCULL_BIND: 24 bytes, hClient@0, hChannel@4, vMemPtr@8,
-    // zcullMode@0x10; eglcore sends mode 2 (SEPARATE_BUFFER) after 0x801707.
-    let mut p = [0u8; 24];
-    p[..4].copy_from_slice(&0xc1d0_023eu32.to_le_bytes());
-    p[4..8].copy_from_slice(&0xbeef_0100u32.to_le_bytes());
-    p[8..16].copy_from_slice(&0x0417_0000u64.to_le_bytes());
-    p[16..20].copy_from_slice(&2u32.to_le_bytes());
-    assert_eq!(
-        crate::rmapi::ctrl_ext6::dispatch(0x2080_1208, &mut p),
-        Some(status::OK)
-    );
-    for mode in [0u32, 1] {
-        p[16..20].copy_from_slice(&mode.to_le_bytes());
-        assert_eq!(
-            crate::rmapi::ctrl_ext6::dispatch(0x2080_1208, &mut p),
-            Some(status::OK)
-        );
-    }
-    p[16..20].copy_from_slice(&3u32.to_le_bytes());
-    assert_eq!(
-        crate::rmapi::ctrl_ext6::dispatch(0x2080_1208, &mut p),
-        Some(status::INVALID_ARGUMENT)
-    );
-    let mut short = [0u8; 20];
-    assert_eq!(
-        crate::rmapi::ctrl_ext6::dispatch(0x2080_1208, &mut short),
-        Some(status::INVALID_PARAM_STRUCT)
-    );
+/// The ZCULL context of eglcore: 0x801707 (12 bytes: engineId@0, out alignment@4, size@8), then
+/// 0x20801208 GR_CTXSW_ZCULL_BIND (24 bytes: hClient@0, hChannel@4, vMemPtr@8, zcullMode@0x10;
+/// eglcore sends mode 2, SEPARATE_BUFFER).
+fn zcull_requests() -> (std::vec::Vec<u8>, std::vec::Vec<u8>) {
+    let mut properties = std::vec![0u8; 12];
+    properties[..4].copy_from_slice(&8u32.to_le_bytes());
+    let mut bind = std::vec![0u8; 24];
+    bind[..4].copy_from_slice(&0xc1d0_023eu32.to_le_bytes());
+    bind[4..8].copy_from_slice(&0xbeef_0100u32.to_le_bytes());
+    bind[8..16].copy_from_slice(&0x0417_0000u64.to_le_bytes());
+    bind[16..20].copy_from_slice(&2u32.to_le_bytes());
+    (properties, bind)
 }
 
 #[test]
-fn dev_fifo_1707_reports_graphics_zcull_context_properties() {
-    // 0x801707: 12 bytes, in engineId@0, out alignment@4 and size@8.
-    let mut p = [0u8; 12];
-    p[..4].copy_from_slice(&8u32.to_le_bytes());
+fn gp100_answers_the_zcull_context_controls() {
+    use crate::rmapi::{ctrl_ext5, ctrl_ext6};
+    let (mut p, mut bind) = zcull_requests();
     assert_eq!(
-        crate::rmapi::ctrl_ext5::dispatch(0x0080_1707, &mut p),
-        Some(status::OK)
+        ctrl_ext5::gp100_engine_context_properties(&mut p),
+        status::OK
     );
-    assert_eq!(u32::from_le_bytes(p[4..8].try_into().unwrap()), 0x1000);
-    assert_eq!(u32::from_le_bytes(p[8..12].try_into().unwrap()), 0x4000);
+    assert_eq!((word(&p, 4), word(&p, 8)), (0x1000, 0x4000));
     // Other engines keep the old zero reply; the sentinel inputs keep their errors.
-    let mut p = [0u8; 12];
+    let mut p = std::vec![0u8; 12];
     p[..4].copy_from_slice(&4u32.to_le_bytes());
     assert_eq!(
-        crate::rmapi::ctrl_ext5::dispatch(0x0080_1707, &mut p),
-        Some(status::OK)
+        ctrl_ext5::gp100_engine_context_properties(&mut p),
+        status::OK
     );
     assert_eq!(&p[4..12], &[0u8; 8]);
-    let mut z = [0u8; 12];
+    for (engine, answer) in [
+        (0, status::INVALID_ADDRESS),
+        (0xffff_ffff, status::INVALID_ARGUMENT),
+    ] {
+        p[..4].copy_from_slice(&u32::to_le_bytes(engine));
+        assert_eq!(ctrl_ext5::gp100_engine_context_properties(&mut p), answer);
+    }
+    for (mode, answer) in [
+        (0u32, status::OK),
+        (1, status::OK),
+        (2, status::OK),
+        (3, status::INVALID_ARGUMENT),
+    ] {
+        bind[16..20].copy_from_slice(&mode.to_le_bytes());
+        assert_eq!(ctrl_ext6::gp100_zcull_bind(&mut bind), answer);
+    }
     assert_eq!(
-        crate::rmapi::ctrl_ext5::dispatch(0x0080_1707, &mut z),
-        Some(status::INVALID_ADDRESS)
+        ctrl_ext6::gp100_zcull_bind(&mut bind[..20]),
+        status::INVALID_PARAM_STRUCT
     );
-    let mut f = [0u8; 12];
-    f[..4].copy_from_slice(&0xffff_ffffu32.to_le_bytes());
+}
+
+/// The ZCULL answers were made for GP100. Every other chip keeps NOT_SUPPORTED: the size is
+/// not theirs, and nothing is bound.
+#[test]
+fn zcull_context_controls_are_not_supported_off_gp100() {
+    for (boot0, pci, answer) in [
+        (0x1300_00a1u32, 0x15f8_10deu32, status::OK),
+        (0x1370_00a1, 0x1cba_10de, status::NOT_SUPPORTED),
+        (0x1340_00a1, 0x1bb3_10de, status::NOT_SUPPORTED),
+        (0x1400_00a1, 0x1db5_10de, status::NOT_SUPPORTED),
+    ] {
+        let mut sub = Gp100Subdevice::with_chip(boot0, pci);
+        let (_, mut bind) = zcull_requests();
+        let rc = sub.control(0x2080_1208, &mut bind);
+        assert_eq!(rc, answer.0, "0x20801208 on {boot0:#x}");
+    }
+    let (mut properties, mut bind) = zcull_requests();
+    let answer = Some(status::NOT_SUPPORTED);
     assert_eq!(
-        crate::rmapi::ctrl_ext5::dispatch(0x0080_1707, &mut f),
-        Some(status::INVALID_ARGUMENT)
+        crate::rmapi::ctrl_ext5::dispatch(0x0080_1707, &mut properties),
+        answer
+    );
+    assert_eq!(&properties[4..12], &[0u8; 8]);
+    assert_eq!(
+        crate::rmapi::ctrl_ext6::dispatch(0x2080_1208, &mut bind),
+        answer
     );
 }
 

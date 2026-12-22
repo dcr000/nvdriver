@@ -15457,6 +15457,12 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
                     status::INVALID_PARAM_STRUCT
                 }
             }
+            // The ZCULL context eglcore allocates and binds: answered on GP100 only (its size is
+            // that chip's), NOT_SUPPORTED on every other chip.
+            ctrl_ext5::CMD_DEV_FIFO17_1707 if gpu.is_gp100() => {
+                ctrl_ext5::gp100_engine_context_properties(params)
+            }
+            ctrl_ext6::CMD_GR_1208 if gpu.is_gp100() => ctrl_ext6::gp100_zcull_bind(params),
             // 0x2080130e NV2080_CTRL_CMD_FB_FLUSH_GPU_CACHE: decode flags and execute real L2 flush.
             ctrl_ext7::CMD_SUBDEV_130E => {
                 match crate::mmu::l2_flush::decode_fb_flush_gpu_cache(params) {
