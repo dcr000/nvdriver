@@ -1205,6 +1205,52 @@ fn a_voltage_change_stops_the_pmu() {
 }
 
 #[test]
+fn a_voltage_change_while_the_card_is_in_use_stops_the_pmu() {
+    // Seen by the caller's loop, or only by the teardown.
+    for looped in [true, false] {
+        let mut card = Card::with_firmware(Fault::None);
+        with_firmware(&mut card, |card, session, unload, result| {
+            assert!(result.is_ok());
+            card.writes.clear();
+            assert_eq!(check_in_use(card, session), Ok(()));
+            assert_eq!(card.writes, []);
+            card.set(0xd638, 0x3000);
+            if looped {
+                assert_eq!(check_in_use(card, session), Err(Error::Voltage));
+                assert!(!card.pmu_live && session.distrusted());
+                assert_eq!(card.note_values(note::VOLTAGE_CHANGED).len(), 12);
+                // The region is held and the falcons run until the teardown. No second reset.
+                assert!(card.protected());
+                assert_eq!(writes_to(card, FECS..GPCCS + 0x1000), 0);
+                card.writes.clear();
+                assert_eq!(check_in_use(card, session), Ok(()));
+                assert_eq!(card.writes, []);
+            }
+            assert_eq!(stop(card, session, Some(unload)), Err(Error::Voltage));
+            assert!(!card.pmu_live && !card.protected());
+            assert!(session.distrusted() && !session.still_protected());
+            assert_eq!(card.note_values(note::STOP_FAILURES), [1 << 6]);
+            // Before the release and after it.
+            assert_eq!(card.note_values(note::VOLTAGE_CHANGED).len(), 24);
+            assert_eq!(card.get(0xd638), 0x3000);
+        });
+    }
+    // The start without the PMU's firmware has nothing to compare.
+    let mut card = Card::new();
+    with_images(
+        &mut card,
+        |_| Ok(()),
+        |card, session, _, result| {
+            assert!(result.is_ok());
+            card.writes.clear();
+            card.set(0xd638, 0x3000);
+            assert_eq!(check_in_use(card, session), Ok(()));
+            assert_eq!(card.writes, []);
+        },
+    );
+}
+
+#[test]
 fn the_firmware_and_its_layout_belong_together() {
     let mut card = Card::new();
     let (ucode, boot) = (early_release(), bootloader());

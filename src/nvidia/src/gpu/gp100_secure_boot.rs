@@ -1033,6 +1033,21 @@ pub fn start<H: Host>(
     result
 }
 
+/// Compares the voltage while the card is in use. A change stops the PMU for good. FECS and GPCCS need
+/// no PMU, so what runs may end by itself. Without a running PMU firmware this touches nothing.
+#[inline(never)]
+pub fn check_in_use<H: Host>(host: &mut H, session: &mut Session) -> Result<(), Error> {
+    if !session.pmu_runs {
+        return Ok(());
+    }
+    let result = pmu_start::check_voltage(host, &session.voltage);
+    if result.is_err() {
+        session.pmu_runs = false;
+        session.distrusted = true;
+    }
+    result
+}
+
 /// The first reset stops an ACR that did not halt, before the unload image takes its code page.
 fn unload_acr<H: Host>(host: &mut H, layout: Layout, unload: Unload<'_>) -> Result<(), Error> {
     let result = reset_pmu(host)
@@ -1127,8 +1142,12 @@ pub fn stop<H: Host>(
             result = result.and(outcome);
         }
     };
-    // The PMU's firmware goes first: nothing else may change under it.
+    // The PMU's firmware goes first: nothing else may change under it. After a fault the comparison
+    // has been made already.
     if session.pmu_runs {
+        if !session.distrusted {
+            keep(6, pmu_start::check_voltage(host, &session.voltage));
+        }
         keep(5, reset_pmu(host));
     }
     if session.reset_mask != 0 {

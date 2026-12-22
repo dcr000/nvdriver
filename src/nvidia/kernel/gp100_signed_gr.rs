@@ -13,7 +13,7 @@ use crate::{
     devinit_bringup::HeapBuf,
     firmware_pack::{request_cstr, FirmwareFile, LoadedPack},
     ga10x_gsp::Heap,
-    gpu::LockedGpuRegisters,
+    gpu::{GpuLease, LockedGpuRegisters},
     pmu_bringup::RegsGoldenIo,
 };
 use core::{
@@ -654,6 +654,25 @@ pub(super) fn start(
         state,
         records,
     })
+}
+
+/// Compares the voltage while the card is in use, with the registers locked for a dozen reads. A
+/// change stops the PMU's firmware and refuses every later open. What is open runs on, so that a
+/// program can end and the card can be released.
+/// # Safety
+/// Sleepable process context, and the caller holds no register guard.
+#[inline(never)]
+pub(super) unsafe fn check_in_use(lease: &GpuLease, gr: &mut SignedGr) {
+    // SAFETY: the caller's contract.
+    let Ok(mut guard) = (unsafe { lease.lock_register_io() }) else {
+        return;
+    };
+    let session = &mut gr.state.get().session;
+    if let Err(error) = secure_boot::check_in_use(&mut guard, session) {
+        let what = c"gp100_signed_gr: a voltage register CHANGED while the card was in use, the PMU was stopped; end every program and shut the machine down";
+        log(guard.pci_token(), what, error.errno());
+        stop_if_distrusted(guard.pci_token(), session);
+    }
 }
 
 /// Stops the falcons and releases the region. The caller has stopped every channel. No error

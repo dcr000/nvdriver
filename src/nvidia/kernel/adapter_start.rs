@@ -2967,6 +2967,10 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                         crate::rmapi_engine::notify_gr_reset_complete(pci);
                     }
                     2 => {
+                        // Every 200 ms.
+                        if let Some(signed_gr) = &mut signed_gr {
+                            crate::gp100_signed_gr::check_in_use(lease, signed_gr);
+                        }
                         let hw_power_mw = legacy_ina3221.and_then(|cfg| {
                             match poll_legacy_ina3221(lease, cfg, false) {
                                 LegacyIna3221Poll::Identified(mw) => mw,
