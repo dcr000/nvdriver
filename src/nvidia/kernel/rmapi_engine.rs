@@ -24,6 +24,7 @@ use nv_rs_core::gpu::legacy_hal::{
     chip::{ChipId, ChipProfile as LegacyChipProfile},
     fifo as legacy_fifo, mmu_v1, mmu_v2_pascal, MmioOp,
 };
+use nv_rs_core::gpu::pascal_cilp;
 use nv_rs_core::gpu::rc_recovery::{
     KernelMigManager, MigComputeInstance, MigGiProfile, MigGpuInstance,
 };
@@ -478,6 +479,9 @@ struct LiveIrqContext {
     stuck_mask: AtomicU32,
     total_serviced: AtomicU32,
     pascal_mmu_records: AtomicBool,
+    cilp_saves: AtomicBool,
+    /// Finished instruction-level saves that FECS reported.
+    cilp_saves_reported: AtomicU32,
 }
 
 impl LiveIrqContext {
@@ -491,6 +495,8 @@ impl LiveIrqContext {
             stuck_mask: AtomicU32::new(0),
             total_serviced: AtomicU32::new(0),
             pascal_mmu_records: AtomicBool::new(false),
+            cilp_saves: AtomicBool::new(false),
+            cilp_saves_reported: AtomicU32::new(0),
         }
     }
 
@@ -509,6 +515,7 @@ impl LiveIrqContext {
             .store(servicer.total_serviced, Ordering::Release);
         self.pascal_mmu_records
             .store(servicer.pascal_mmu_records, Ordering::Release);
+        self.cilp_saves.store(servicer.cilp_saves, Ordering::Release);
         self.pci.store(pci, Ordering::Release);
     }
 
@@ -518,6 +525,17 @@ impl LiveIrqContext {
             stuck_mask: self.stuck_mask.load(Ordering::Acquire),
             total_serviced: self.total_serviced.load(Ordering::Acquire),
             pascal_mmu_records: self.pascal_mmu_records.load(Ordering::Acquire),
+            cilp_saves: self.cilp_saves.load(Ordering::Acquire),
+        }
+    }
+
+    fn count_cilp_saves(&self, pci: *mut c_void, saves: u32) {
+        for _ in 0..saves {
+            let count = self.cilp_saves_reported.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
+            if count % 1024 == 1 {
+                // SAFETY: `pci` is the device whose interrupt was just serviced.
+                unsafe { nv_rs_bringup_note(pci, pascal_cilp::note::SAVE_DONE, count) };
+            }
         }
     }
 
@@ -578,6 +596,7 @@ impl LiveIrqContext {
             // SAFETY: The IRQ context pins this non-null PCI handle until the thread quiesces.
             unsafe { nv_rs_bringup_note(pci, NOTE_IRQ_SERVICED, outcome.pgraph_serviced) };
         }
+        self.count_cilp_saves(pci, outcome.cilp_saves);
         if outcome.pgraph_exception != 0 {
             // SAFETY: The IRQ context pins this non-null PCI handle until the thread quiesces.
             unsafe {
@@ -2314,7 +2333,8 @@ impl LiveEngine {
         }
         self.disarm_pgraph_irq();
         let mut servicer = StormGuardedServicer::new(PMC_BIT_PFIFO | PMC_BIT_PGRAPH)
-            .with_pascal_mmu_records(self.signed_gr);
+            .with_pascal_mmu_records(self.signed_gr)
+            .with_cilp_saves(self.signed_gr);
         let _ = StormGuardedServicer::mask_all(self);
         if let Some(batch) = follow_up {
             batch.set_gpu_id(self.gpu_id);
@@ -2448,7 +2468,8 @@ impl LiveEngine {
             return;
         }
         let mut servicer = StormGuardedServicer::new(PMC_BIT_PFIFO | PMC_BIT_PGRAPH)
-            .with_pascal_mmu_records(self.signed_gr);
+            .with_pascal_mmu_records(self.signed_gr)
+            .with_cilp_saves(self.signed_gr);
         let _ = StormGuardedServicer::mask_all(self);
         batch.set_gpu_id(self.gpu_id);
         let mut outcome = ServiceOutcome::default();
@@ -9698,6 +9719,13 @@ impl LiveEngine {
                     _ => {}
                 }
                 self.wr32(0x40_0100, 0x10);
+            }
+            if self.signed_gr {
+                if let Ok(Some(_)) = pascal_cilp::acknowledge_save(self, gr_intr) {
+                    if let Some(irq) = self.live_irq_ctx() {
+                        irq.count_cilp_saves(self.pci, 1);
+                    }
+                }
             }
             let mut ack_mask = gr_intr & !0x10;
             if (gr_intr & 0x0020_0000) != 0 {
@@ -25295,6 +25323,25 @@ mod tests {
         eng.pci = mock.pci();
         eng.arch_mode = EngineArchMode::Pascal(ChipId::Gp100);
         eng
+    }
+
+    #[test]
+    fn signed_gp100_clears_a_finished_cilp_save_when_it_polls() {
+        let mock = MockPraminGuard::install();
+        let mut eng = signed_gp100_engine(&mock);
+        // The second round, without the signed firmware, adds no clear.
+        for signed in [true, false] {
+            eng.signed_gr = signed;
+            mock.with(|m| {
+                m.read_seq.insert(0x40_0100, [0x8_0000, 0].into());
+                m.plain_regs.insert(0x40_9c18, 0x2);
+            });
+            eng.service_interrupts();
+            assert_eq!(mock_writes_to(0x40_9c20), [2]);
+            assert_eq!(mock_writes_to(0x40_0100).last(), Some(&0x8_0000));
+        }
+        eng.active = false;
+        eng.clear_and_free();
     }
 
     #[test]
