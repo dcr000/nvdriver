@@ -401,6 +401,7 @@ pub struct Session {
     voltage: [u32; 4],
     voltage_known: bool,
     protected: bool,
+    distrusted: bool,
 }
 
 impl Session {
@@ -409,6 +410,14 @@ impl Session {
     /// less does is not known.
     pub fn still_protected(&self) -> bool {
         self.protected
+    }
+
+    /// Whether the PMU's firmware must not be started again before somebody has looked at the card: a
+    /// voltage register changed, the firmware did not answer as expected, a step failed after it had
+    /// started, or it could not be stopped. The next start would take a changed voltage for the normal
+    /// one. No call takes this back.
+    pub fn distrusted(&self) -> bool {
+        self.distrusted
     }
 }
 
@@ -1015,7 +1024,9 @@ pub fn start<H: Host>(
     session.pmu_runs = false;
     session.voltage_known = false;
     let result = run(host, session, images, pmu, init_graphics);
-    if result.is_err() {
+    if let Err(error) = result {
+        let unexpected = matches!(error, Error::Voltage | Error::PmuFirmware);
+        session.distrusted |= session.pmu_runs || unexpected;
         let _ = stop(host, session, Some(images.unload));
     }
     result
@@ -1141,6 +1152,7 @@ pub fn stop<H: Host>(
     session.acr_ran = false;
     session.pmu_runs = false;
     session.voltage_known = false;
+    session.distrusted |= failures & (1 << 5 | 1 << 6) != 0;
     host.note(note::STOP_FAILURES, failures);
     if result.is_err() {
         readouts(host);

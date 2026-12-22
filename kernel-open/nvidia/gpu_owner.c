@@ -225,6 +225,18 @@ static bool gp100_signed_gr_linux_fw;
 module_param(gp100_signed_gr_linux_fw, bool, 0400);
 MODULE_PARM_DESC(gp100_signed_gr_linux_fw, "With gp100_signed_gr=1: use the older signed firmware of linux-firmware nvidia/gp100 instead (default: 0)");
 bool nv_rs_gp100_signed_gr_linux_fw(void) { return gp100_signed_gr_linux_fw; }
+static bool gp100_stopped;
+void nv_rs_gp100_stop_for_good(void) { WRITE_ONCE(gp100_stopped, true); }
+int nv_rs_gp100_check_stopped(struct nv_rs_pci *pci)
+{
+    struct device *dev = pci ? nv_rs_pci_device(pci) : NULL;
+
+    /* 0x15f0 to 0x15ff are GP100 boards. */
+    if (!READ_ONCE(gp100_stopped) || !dev || (to_pci_dev(dev)->device & 0xfff0) != 0x15f0)
+        return 0;
+    dev_err_ratelimited(dev, "gp100_signed_gr: open REFUSED, a voltage register changed or the PMU firmware misbehaved since the module was loaded; look at the card, then load the module again\n");
+    return -EIO;
+}
 static bool live_pci_irq = true;
 module_param(live_pci_irq, bool, 0444);
 MODULE_PARM_DESC(live_pci_irq, "Storm-guarded PCI IRQ arming in LiveEngine (default on; pass 0 to disable)");
@@ -1789,6 +1801,12 @@ int nv_rs_gpu_owner_runtime_start(struct nv_rs_gpu_owner *owner)
     pci = nv_rs_gpu_owner_pci_get(owner);
     if (!pci)
         return -ENODEV;
+    /* Also while a session runs: what is open stays open, nothing new gets in. */
+    err = nv_rs_gp100_check_stopped(pci);
+    if (err) {
+        nv_rs_pci_put(pci);
+        return err;
+    }
     err = nv_rs_pci_power_get(pci);
     if (err) {
         nv_rs_pci_put(pci);
@@ -2239,8 +2257,13 @@ static bool nv_rs_runtime_stop_pending(struct nv_rs_gpu_owner *owner)
 
 static int open_gpu_locked(struct nv_rs_gpu_owner *owner)
 {
+    int err;
+
     if (smp_load_acquire(&owner->open_removing))
         return -ENODEV;
+    err = nv_rs_gp100_check_stopped(owner->pci);
+    if (err)
+        return err;
 
     /* If the background runtime worker already owns a live, ready session,
      * reuse it instead of re-entering first-open under misc_mtx (#57).

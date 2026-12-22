@@ -1036,7 +1036,7 @@ fn the_pmu_firmware_gets_three_requests_and_runs_until_the_stop() {
         card.writes.clear();
         assert_eq!(stop(card, session, Some(unload)), Ok(()));
         card.assert_restored();
-        assert!(!card.pmu_live);
+        assert!(!card.pmu_live && !session.distrusted());
         // The PMU is reset before anything else changes, and gets no further request.
         let first = card.writes.iter().find(|write| write.0 == PMC_ENABLE);
         assert_eq!(first, Some(&(PMC_ENABLE, PMC_BITS & !PMC_ENABLE_PMU)));
@@ -1089,9 +1089,58 @@ fn an_unexpected_pmu_firmware_is_stopped_and_rolled_back() {
             let failed = card.note_values(note::FAILED_STAGE);
             assert_eq!(failed, [stage as u32], "{fault:?}");
             assert_eq!(card.note_values(note::STOP_FAILURES), [0], "{fault:?}");
+            // Only the damaged argument block comes before the firmware starts and is not its doing.
+            assert_eq!(session.distrusted(), fault != Fault::Arguments, "{fault:?}");
             card.writes.clear();
             assert_eq!(stop(card, session, Some(unload)), Ok(()));
             assert_eq!(card.writes, []);
+        });
+    }
+}
+
+#[test]
+fn a_card_is_distrusted_once_the_firmware_ran_and_something_failed() {
+    // FECS never answers, on both routes.
+    let mut card = Card::with_firmware(Fault::None);
+    card.fecs_answers = false;
+    with_firmware(&mut card, |card, session, _, result| {
+        assert_eq!(result, Err(Error::Timeout));
+        assert!(session.distrusted());
+        card.assert_restored();
+    });
+    let mut card = Card::new();
+    card.fecs_answers = false;
+    with_images(
+        &mut card,
+        |_| Ok(()),
+        |_, session, _, result| {
+            assert_eq!(result, Err(Error::Timeout));
+            assert!(!session.distrusted());
+        },
+    );
+    // The PMU cannot be stopped.
+    let mut card = Card::with_firmware(Fault::None);
+    with_firmware(&mut card, |card, session, unload, result| {
+        assert!(result.is_ok() && !session.distrusted());
+        card.pmu_stays_on = true;
+        assert_eq!(stop(card, session, Some(unload)), Err(Error::Fault));
+        let bits = 1 << 5 | 1 << 2 | 1 << 3;
+        assert_eq!(card.note_values(note::STOP_FAILURES), [bits]);
+        assert!(session.distrusted() && session.still_protected());
+    });
+}
+
+#[test]
+fn firmware_that_hides_the_pmu_is_stopped_all_the_same() {
+    for fault in [Fault::None, Fault::Voltage(500), Fault::Silent] {
+        let mut card = Card::with_firmware(fault);
+        card.pmu_hides = true;
+        with_firmware(&mut card, |card, session, unload, result| {
+            assert_eq!(result.is_ok(), fault == Fault::None);
+            assert_eq!(card.pmu_live, result.is_ok());
+            assert_eq!(stop(card, session, Some(unload)), Ok(()));
+            assert!(!card.pmu_live && !card.protected());
+            assert!(!session.still_protected());
         });
     }
 }
@@ -1110,7 +1159,7 @@ fn a_voltage_change_stops_the_pmu() {
             assert_eq!(result, Err(Error::Voltage), "{fault:?}");
             assert_eq!(card.requests().len(), requests, "{fault:?}");
             assert!(!card.pmu_live && !card.protected());
-            assert!(!session.still_protected());
+            assert!(!session.still_protected() && session.distrusted());
             let failed = card.note_values(note::FAILED_STAGE);
             assert_eq!(failed, [stage as u32], "{fault:?}");
             // The words as found then, and the reset that worked; again after the teardown, since

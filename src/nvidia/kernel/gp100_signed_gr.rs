@@ -39,6 +39,8 @@ use nv_rs_core::gpu::{
 unsafe extern "C" {
     fn nv_rs_gp100_signed_gr() -> bool;
     fn nv_rs_gp100_signed_gr_linux_fw() -> bool;
+    fn nv_rs_gp100_check_stopped(pci: *mut c_void) -> i32;
+    fn nv_rs_gp100_stop_for_good();
     fn nv_rs_bringup_note(pci: *mut c_void, code: u32, value: u32);
     fn nv_rs_legacy_fw_log(pci: *mut c_void, what: *const u8, err: i32);
     fn nv_rs_os_busy_us(microseconds: u32);
@@ -345,6 +347,16 @@ fn warn_if_protected(pci: *mut c_void, session: &Session) {
     }
 }
 
+/// Refuses every later open of a GP100 when the PMU's firmware must not run again.
+fn stop_if_distrusted(pci: *mut c_void, session: &Session) {
+    if session.distrusted() {
+        // SAFETY: no argument; it sets a flag that nothing clears.
+        unsafe { nv_rs_gp100_stop_for_good() };
+        let what = c"gp100_signed_gr: STOPPED, every later open of a P100 is refused until the module is loaded again; look at the card first";
+        log(pci, what, -5);
+    }
+}
+
 /// Requests every firmware file and decodes what is used of `gp100.fw`, which the caller has loaded
 /// as `pack`, so that a missing one fails the open before any register write.
 /// # Safety
@@ -542,6 +554,12 @@ pub(super) fn start(
     vram_bytes: u64,
 ) -> Result<SignedGr, i32> {
     let pci = guard.pci_token();
+    // Another card may have stopped it since this open began.
+    // SAFETY: the token of the adapter this guard holds.
+    match unsafe { nv_rs_gp100_check_stopped(pci) } {
+        0 => {}
+        error => return Err(error),
+    }
     let Firmware { mut state, records } = firmware;
     let failed = |(step, error): (Prepare, i32)| note_failure(pci, step as u32, error);
     let State {
@@ -625,6 +643,7 @@ pub(super) fn start(
             _ => c"gp100_signed_gr: FECS and GPCCS did not start, see bringup notes 4c47033x",
         };
         log(pci, what, error.errno());
+        stop_if_distrusted(pci, session);
         warn_if_protected(pci, session);
         error.errno()
     })?;
@@ -660,6 +679,7 @@ pub(super) fn retire(guard: &mut LockedGpuRegisters, gr: SignedGr) -> Result<(),
     secure_boot::stop(guard, session, unload).map_err(|error| {
         let what = c"gp100_signed_gr: the graphics engine was not released cleanly";
         log(guard.pci_token(), what, error.errno());
+        stop_if_distrusted(guard.pci_token(), session);
         warn_if_protected(guard.pci_token(), session);
         error.errno()
     })

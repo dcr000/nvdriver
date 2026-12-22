@@ -2107,6 +2107,17 @@ fn boot_maxwell_pascal_pre_gsp(
     runtime: bool,
 ) -> Result<(), i32> {
     use nv_rs_core::gpu::legacy_hal::chip::ChipId;
+    if profile.id == ChipId::Gp100 {
+        unsafe extern "C" {
+            fn nv_rs_gp100_check_stopped(pci: *mut core::ffi::c_void) -> i32;
+        }
+        // Before any register write, and without the start of the parameter's value 0.
+        // SAFETY: the lease's live token.
+        match unsafe { nv_rs_gp100_check_stopped(lease.pci_token()) } {
+            0 => {}
+            error => return Err(error),
+        }
+    }
     if !runtime || level == 0 || profile.id != ChipId::Gp100 {
         return boot_maxwell_pascal_pre_gsp_inner(lease, profile, level, runtime);
     }
