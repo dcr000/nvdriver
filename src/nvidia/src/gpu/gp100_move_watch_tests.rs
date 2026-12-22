@@ -651,3 +651,55 @@ fn a_watch_without_gaps_is_judged_as_before() {
     assert_eq!(step, Step::NotArrived);
     assert!(!watch.gapped());
 }
+
+/// A rung 0 that was recorded but never seen does not count as the end of the way down.
+#[test]
+fn only_an_arrival_makes_rung_0_a_clean_end() {
+    let error = LegEnd::Error { tripped: false };
+    let missed = LegEnd::Sent(Outcome::NotArrived);
+    let rails = LegEnd::Sent(Outcome::Rails);
+    // The legs of one hold in order, from a rung that was reached: (rung, clean from there).
+    let end = |from: usize, to: usize, ends: &[(Leg, LegEnd)]| {
+        let limit = LimitLeg {
+            leg: Leg::Limit,
+            from,
+            to,
+            ceiling: 49,
+            limit: None,
+            idle: true,
+        };
+        let (mut rung, mut known) = (from, true);
+        for &(leg, end) in ends {
+            rung = after_leg(LimitLeg { leg, ..limit }, end)
+                .rung
+                .unwrap_or(rung);
+            known = end.rung_known(known);
+        }
+        (rung, way_down_clean(rung, known))
+    };
+    let (drop, back) = (Leg::Limit, Leg::Back);
+    // The idle drop arrived, or was refused with the card at a higher rung: as before.
+    assert_eq!(end(46, 0, &[(drop, LegEnd::Arrived)]), (0, true));
+    assert_eq!(end(46, 0, &[(drop, LegEnd::NotSent)]), (46, true));
+    // The drop to rung 0 missed and the way back was not sent: the card is taken to be at rung
+    // 0, its clock may still be the higher one.
+    assert_eq!(
+        end(46, 0, &[(drop, missed), (back, LegEnd::NotSent)]),
+        (0, false)
+    );
+    assert_eq!(end(46, 0, &[(drop, rails)]), (0, false));
+    assert_eq!(
+        end(46, 0, &[(drop, missed), (back, LegEnd::Arrived)]),
+        (46, true)
+    );
+    // A move up from rung 0: the way back missed, or an error with part of the move set.
+    assert_eq!(end(0, 46, &[(drop, missed), (back, missed)]), (0, false));
+    assert_eq!(
+        end(0, 46, &[(drop, missed), (back, LegEnd::Arrived)]),
+        (0, true)
+    );
+    assert_eq!(end(0, 46, &[(drop, error)]), (0, false));
+    assert_eq!(end(0, 46, &[(drop, LegEnd::NotSent)]), (0, true));
+    // Above rung 0 the moves down decide.
+    assert!(way_down_clean(46, false));
+}

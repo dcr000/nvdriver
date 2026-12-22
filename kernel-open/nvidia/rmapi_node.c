@@ -4436,7 +4436,6 @@ static void nv_rs_rmapi_allocs_unmap_dev(struct device *dev)
             nv_rs_rmapi_dma_map_free_unmapped(dm);
         }
     }
-    mutex_unlock(&nv_rs_rmapi_alloc_lock);
 }
 
 /* Detach every record before PCI removes its DMA context. If bus mastering
@@ -5950,6 +5949,7 @@ u32 nv_rs_rmapi_os_alloc_rusd(u32 gpu_id, u64 count, u64 *token_out, u64 *dma_ou
     if (ok) {
         dm->dev = dev;
         dm->dir = nv_rs_rmapi_alloc_dma_dir(alloc);
+        dm->alloc = alloc;
         dm->alloc_token = tok;
         dm->gpu_id = gpu_id;
         dm->count = 1;

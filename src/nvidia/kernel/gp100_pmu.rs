@@ -1228,12 +1228,16 @@ pub(crate) struct Rtos {
     margin_uv: u32,
     /// Step 15: the rung the card is at (`NO_RUNG` before the ladder), held until `release`.
     rung: u32,
+    /// `rung` was reached (clock arrived, rails read back), not only asked for
+    /// (`LegEnd::rung_known`).
+    rung_known: bool,
     holding: bool,
     hold_ns: u64,
     /// The guard window's voltages the ladder was checked against.
     ladder_cap_uv: [u32; point::RAILS],
-    /// A walk down that did not reach rung 0: `finish` leaves both regulators where they are
-    /// (at or above the voltage of the clocks last asked for) instead of the boot voltages.
+    /// A walk down that did not reach rung 0, or not verifiably: `finish` leaves both regulators
+    /// where they are (at or above the voltage of the clocks last asked for) instead of the boot
+    /// voltages.
     stuck: bool,
     /// `gp100_pmu_pwm_cap` as given (0: not given), for the plan's window, which it can only
     /// tighten.
@@ -1451,6 +1455,7 @@ impl RtosStorage {
             (&raw mut (*rtos).hold_limit_s).write(hold_limit_s);
             (&raw mut (*rtos).margin_uv).write(margin_uv);
             (&raw mut (*rtos).rung).write(NO_RUNG);
+            (&raw mut (*rtos).rung_known).write(true);
             (&raw mut (*rtos).holding).write(false);
             (&raw mut (*rtos).hold_ns).write(0);
             (&raw mut (*rtos).ladder_cap_uv).write([0; point::RAILS]);
@@ -3422,6 +3427,9 @@ impl Rtos {
             }
         };
         self.rung = from.map_or(NO_RUNG, |rung| rung as u32);
+        // Only rung 0 needs it, and the climb is never sent back down to rung 0: at rung 0 with
+        // none reached, its own move missed.
+        self.rung_known = from == reached;
         note(pci, note::LADDER_SUMMARY, top as u32);
         note(pci, note::LADDER_SUMMARY, reached.map_or(NO_RUNG, |rung| rung as u32));
         note(pci, note::LADDER_SUMMARY, self.rung);
@@ -3874,7 +3882,8 @@ impl Rtos {
     /// Rung by rung from `rung` (the card at `at`) down to rung 0, clocks first. A move that
     /// was sent but did not arrive or read back its targets does not stop the walk; one that
     /// was refused or not sent, or a stopped transport, does. Returns (the rung the card is
-    /// at, true when that is rung 0 and every move went as expected).
+    /// at, true when that is rung 0 and every move went as expected; from a rung 0 that was
+    /// never seen to arrive, `rung_known`, nothing is sent and it is false).
     #[inline(never)]
     fn walk_down(
         &mut self,
@@ -3886,7 +3895,8 @@ impl Rtos {
         at: point::Point,
     ) -> Result<(usize, bool), i32> {
         let mut summary = Summary::default();
-        let (mut rung, mut at, mut clean) = (rung, at, true);
+        let (mut rung, mut at) = (rung, at);
+        let mut clean = move_watch::way_down_clean(rung, self.rung_known);
         while rung > 0 && !summary.stopped {
             let to = rung - 1;
             let moved = self.rung_move(
@@ -4104,7 +4114,8 @@ impl Rtos {
     /// Controllers on: both regulators as the host reads them, each against the held target
     /// (`gp100_ladder::below_held`). A regulator below its target on two reads in a row is
     /// outside the mode's window: `CTRL_LOW`, then the trip (PMU stopped, boot voltages back).
-    /// True when it tripped.
+    /// The two reads may find different regulators low; both reports name the one of the second
+    /// read (`gp100_ladder::still_below`). True when it tripped.
     #[inline(never)]
     fn ctrl_low(&mut self, guard: &mut LockedGpuRegisters) -> bool {
         let Some(held) = self.held_point() else {
@@ -4113,15 +4124,15 @@ impl Rtos {
         let want = held.rails.map(|rail| rail.target_uv);
         // Two reads: a GPIO-VID code read between two line writes is not a level.
         let first = host_rails(guard).ok().and_then(|uv| ladder::below_held(uv, want));
-        let Some(rail) = first else {
+        let Some(first) = first else {
             return false;
         };
         let Ok(now) = host_rails(guard) else {
             return false;
         };
-        if ladder::below_held(now, want).is_none() {
+        let Some(rail) = ladder::still_below(first, now, want) else {
             return false;
-        }
+        };
         for value in [rail as u32, now[rail], want[rail], elapsed_ms(self.hold_ns)] {
             note(self.pci, note::CTRL_LOW, value);
         }
@@ -4655,6 +4666,7 @@ impl Rtos {
         if let Some(rung) = rung {
             self.rung = rung as u32;
         }
+        self.rung_known = end.rung_known(self.rung_known);
         let (from, to) = (leg.from, leg.to);
         let blocked = gp100_app_clock::Blocked {
             rung: to,
@@ -5194,7 +5206,7 @@ impl Rtos {
             note(self.pci, note::HOLD_END, elapsed_ms(since));
             note(self.pci, note::HOLD_END, NO_RUNG);
             note(self.pci, note::HOLD_END, 0);
-            self.stuck = !tripped && held != 0;
+            self.stuck = !tripped && !(held == 0 && self.rung_known);
             return;
         }
         let transport = unsafe { &mut *self.transport };
@@ -5244,7 +5256,7 @@ impl Rtos {
                 note(self.pci, note::HOLD_END, elapsed_ms(since));
                 note(self.pci, note::HOLD_END, self.rung);
                 note(self.pci, note::HOLD_END, 0);
-                self.stuck = !tripped && self.rung != 0;
+                self.stuck = !tripped && !(self.rung == 0 && self.rung_known);
             }
         }
     }
@@ -5343,6 +5355,8 @@ impl Rtos {
             self.latched = bits;
             note(self.pci, note::GUARD_LATCH, bits);
             note(self.pci, note::GUARD_LATCH, 12);
+            // `latched` is set now, so `check` below no longer does this.
+            self.pmgr_halted(guard, bits, 12);
             if bits & gp100_guard::state::TRIPPED != 0 {
                 self.restore_rails(guard);
             }
@@ -5374,10 +5388,11 @@ impl Rtos {
             let now = &now[..self.window.watched().len()];
             self.window.verify(now) == 0 && self.window.pins(now) == 0
         });
-        // A step 15 walk down that ended above rung 0 (transport dead or a move refused): the
-        // GPC clock may still be above the boot clock, so the regulators stay at the voltage of
-        // the last rung asked for (stock's own, within the guard window) instead of going back
-        // to the boot voltages under it. A tripped guard already restored them.
+        // A step 15 walk down that ended above rung 0 (transport dead or a move refused), or at
+        // a rung 0 whose clock was never seen to arrive: the GPC clock may still be above the
+        // boot clock, so the regulators stay at the voltage of the last rung asked for (stock's
+        // own, within the guard window) instead of going back to the boot voltages under it. A
+        // tripped guard already restored them.
         let leave = self.stuck && self.latched == 0;
         note(self.pci, note::END_PWM, if leave && !equal { 2 } else { u32::from(equal) });
         if equal {

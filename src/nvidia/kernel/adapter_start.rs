@@ -2792,16 +2792,31 @@ fn serve_gp107_runtime(
             None
         };
         // `deactivate_runtime_checked` clears both under the node lock.
-        let stopped = park_legacy_runtime(pci, clock, hold, power.as_mut()).unwrap_or(true);
+        let parked = park_legacy_runtime(pci, clock, hold, power.as_mut());
+        let stopped = parked.unwrap_or(true);
         if let Some(power) = &power {
             power.finish();
         }
         if gp100 {
             crate::gp100_events::stop(pci);
         }
-        crate::rmapi_node::deactivate_runtime_checked(pci, !stopped)
-            .map_err(Gp107RuntimeError::Uncertain)
+        let retired = crate::rmapi_node::deactivate_runtime_checked(pci, !stopped);
+        served_runtime_result(parked, retired)
     }
+}
+
+/// How a signed Pascal runtime ended: a teardown that did not finish says so whatever came
+/// before it (the caller keeps the runtime's memory), then a runtime that was never served
+/// because its readiness was not published (`park_legacy_runtime`) is that error, after the
+/// full teardown.
+#[cfg(not(nv_rs_edu_guest))]
+fn served_runtime_result(
+    parked: Result<bool, i32>,
+    retired: Result<(), i32>,
+) -> Result<(), crate::gp107_firmware::Gp107RuntimeError> {
+    use crate::gp107_firmware::Gp107RuntimeError;
+    retired.map_err(Gp107RuntimeError::Uncertain)?;
+    parked.map(|_| ()).map_err(Gp107RuntimeError::Clean)
 }
 
 #[cfg(not(nv_rs_edu_guest))]
@@ -3210,6 +3225,21 @@ fn try_gp100_signed_runtime(
     note_gp107_firmware(pci, &firmware)?;
     {
         let mut guard = unsafe { lease.lock_register_io()? };
+        // `force_pcie_gen` / `force_pcie_gen_map`, as on the unsigned path (#168). Without them
+        // the link stays as it is here: the automatic training of that path is not run.
+        if let nv_rs_core::gpu::pcie_bif::LegacyPcieGenAction::OptInOverride(_) =
+            effective_pcie_gen_action(pci)
+        {
+            if let Some((before, target, after)) = apply_opt_in_pcie_gen_override(
+                pci,
+                &mut guard,
+                nv_rs_core::gpu::pcie_bif::PcieSpeed::Gen3,
+                |us| unsafe { nv_rs_os_busy_us(us) },
+            ) {
+                let speeds = ((before as u32) << 16) | ((target as u32) << 8) | (after as u32);
+                unsafe { nv_rs_bringup_note(pci, NOTE_LEGACY_PCIE_GEN, speeds) };
+            }
+        }
         tune_gp100_hbm(lease, pci, &mut guard)?;
         note_gp100_copy_engines(pci, &mut guard);
     }
@@ -3281,6 +3311,8 @@ fn gp100_plan_choice(lease: &GpuLease) -> Gp100PlanChoice {
     }
 }
 
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
 fn poll_legacy_ina3221(
     lease: &GpuLease,
     cfg: nv_rs_core::rmapi::nvml_ctrl::VbiosIna3221,
@@ -4528,6 +4560,20 @@ mod pm_verify_tests {
             assert!(torn_down);
             assert_eq!(result, expected);
         }
+    }
+
+    #[test]
+    fn a_runtime_that_never_published_readiness_ends_as_that_error() {
+        use super::served_runtime_result;
+        use crate::gp107_firmware::Gp107RuntimeError::{Clean, Uncertain};
+
+        assert!(matches!(served_runtime_result(Ok(true), Ok(())), Ok(())));
+        assert!(matches!(served_runtime_result(Ok(false), Ok(())), Ok(())));
+        // Suspend revoked the PCI lease before the first park, the teardown finished.
+        assert!(matches!(served_runtime_result(Err(-19), Ok(())), Err(Clean(-19))));
+        // An unfinished teardown is the one that counts.
+        assert!(matches!(served_runtime_result(Err(-19), Err(-5)), Err(Uncertain(-5))));
+        assert!(matches!(served_runtime_result(Ok(true), Err(-5)), Err(Uncertain(-5))));
     }
 
     #[test]

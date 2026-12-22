@@ -145,6 +145,7 @@ bool nv_rs_os_capable_admin(void) { return false; }
 bool nv_rs_os_capable_nice(void) { return false; }
 void nv_rs_os_sleep_us(u32) {}
 int nv_rs_firmware_request(void *, const uint8_t *, const uint8_t **, size_t *, void **) { return -ENOENT; }
+int nv_rs_firmware_request_nowarn(void *, const uint8_t *, const uint8_t **, size_t *, void **) { return -ENOENT; }
 void nv_rs_firmware_release(void *) {}
 u32 nv_rs_os_tgid(void) { return (u32)getpid(); }
 int nv_rs_rmapi_engine_events(u32, u32) { return 0; }
@@ -582,6 +583,8 @@ UNEXPECTED_KERNEL_CALL(u32, nv_rs_rmapi_os_alloc_pages, u64, u64, bool, u32, u64
 UNEXPECTED_KERNEL_CALL(u32, nv_rs_rmapi_os_alloc_rusd, u32, u64, u64 *, u64 *)
 UNEXPECTED_KERNEL_CALL(void, nv_rs_rmapi_os_flush_gpu_cache, void)
 UNEXPECTED_KERNEL_CALL(void, nv_rs_rmapi_os_free_pages, u64)
+UNEXPECTED_KERNEL_CALL(void, nv_rs_rmapi_os_retain_unevicted_pages, u64)
+UNEXPECTED_KERNEL_CALL(void, nv_rs_rmapi_close_note, u32, u32)
 UNEXPECTED_KERNEL_CALL(u64, nv_rs_rmapi_os_kernel_address, u64)
 UNEXPECTED_KERNEL_CALL(u32, nv_rs_rmapi_os_kernel_cmpxchg_u32, u32, u64, u64, u32, u32, u32 *)
 UNEXPECTED_KERNEL_CALL(u32, nv_rs_rmapi_os_kernel_cmpxchg_u64, u32, u64, u64, u64, u64, u64 *)

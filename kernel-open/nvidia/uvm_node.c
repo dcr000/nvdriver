@@ -37,8 +37,25 @@ struct nv_rs_external_map_diagnostic {
 #define NV_RS_UVM_MM_INITIALIZE 0x4b
 
 static unsigned int uvm_pt_vidmem;
-module_param(uvm_pt_vidmem, uint, 0400);
-MODULE_PARM_DESC(uvm_pt_vidmem, "Pascal only: 1 = every page-table page of a UVM client address space (root and all lower levels) in video memory, PDEs with the video aperture and VOL clear, instance-block PDB targeting video memory with VOL clear; 2 = the same with VOL set in the PDEs (as NVIDIA's public UVM source writes them); 0 = page tables in system memory as before; other values are taken as 0 (default: 0)");
+
+/* The page tree no longer asks for the value (nv_rs_uvm_pt_vidmem has no caller): say so. */
+static int nv_rs_uvm_pt_vidmem_set(const char *val, const struct kernel_param *kp)
+{
+    int status = param_set_uint(val, kp);
+
+    if (!status && uvm_pt_vidmem)
+        pr_warn("nvidia_rs: uvm_pt_vidmem=%u has no effect in this version: UVM page tables stay in system memory\n",
+                uvm_pt_vidmem);
+    return status;
+}
+
+static const struct kernel_param_ops nv_rs_uvm_pt_vidmem_ops = {
+    .set = nv_rs_uvm_pt_vidmem_set,
+    .get = param_get_uint,
+};
+module_param_cb(uvm_pt_vidmem, &nv_rs_uvm_pt_vidmem_ops, &uvm_pt_vidmem, 0400);
+__MODULE_PARM_TYPE(uvm_pt_vidmem, "uint");
+MODULE_PARM_DESC(uvm_pt_vidmem, "No effect in this version: page tables stay in system memory whatever is given, and the log says so. Meant for Pascal: 1 = every page-table page of a UVM client address space (root and all lower levels) in video memory, PDEs with the video aperture and VOL clear, instance-block PDB targeting video memory with VOL clear; 2 = the same with VOL set in the PDEs (as NVIDIA's public UVM source writes them); 0 = page tables in system memory as before; other values are taken as 0 (default: 0)");
 unsigned int nv_rs_uvm_pt_vidmem(void);
 unsigned int nv_rs_uvm_pt_vidmem(void) { return uvm_pt_vidmem; }
 
