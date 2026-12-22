@@ -2839,8 +2839,9 @@ pub(crate) unsafe fn bind_channel_context(
 
 /// Clears `bIsContextBound` and evicts the channel context on `UVM_UNREGISTER_CHANNEL`. `immediate` is UVM's
 /// `bImmediate` for STOP_CHANNEL (`nvUvmInterfaceStopChannel`), sent only for a channel in GSP-RM. `Unconfirmed`
-/// only for a GSP-RM channel whose STOP_CHANNEL and EVICT_CTX both went unanswered (`ga10x_objects::stop_channel`);
-/// the GV100 path below evicts synchronously and is `Stopped`, as before.
+/// for a GSP-RM channel whose STOP_CHANNEL and EVICT_CTX both went unanswered (`ga10x_objects::stop_channel`), and
+/// for a channel that did not leave a GP100 in time: UVM then keeps what it may still reach. The GV100 path below
+/// evicts synchronously and is `Stopped`, as before.
 #[cfg(not(nv_rs_edu_guest))]
 pub(crate) unsafe fn stop_channel_context(
     client: u32,
@@ -2863,7 +2864,10 @@ pub(crate) unsafe fn stop_channel_context(
             if let Some(eng) = (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).by_gpu_mut(info.gpu) {
                 if eng.active {
                     use nv_rs_core::rmapi::channel::Engine;
-                    let _ = eng.evict_ctx(info.gpu, info.group_id, info.id, info.instance);
+                    let evicted = eng.evict_ctx(info.gpu, info.group_id, info.id, info.instance);
+                    if eng.has_signed_gr() && evicted != nv_rs_core::rmapi::status::OK {
+                        return ChannelStop::Unconfirmed;
+                    }
                 }
             }
         }
