@@ -1841,10 +1841,13 @@ const NOTE_LEGACY_ACR_MB0: u32 = 0x4c47_0006;
 const NOTE_LEGACY_HBM_RESTORE_FAIL: u32 = 0x4c47_0007;
 const NOTE_LEGACY_HBM_LOCK_FAIL: u32 = 0x4c47_0008;
 const NOTE_LEGACY_INA3221: u32 = 0x4c47_0024;
-/// Interrupts of a GP100 that runs channels: 2 for MSI, 4 for INTx, or the negative
-/// errno of a failure (the runtime goes on without).
+/// Interrupts of a GP100 that runs channels: 2 for MSI, or what kept them off: another mode
+/// (1 MSI-X, 4 INTx) or the negative errno of a failure (the runtime goes on without).
 #[cfg(not(nv_rs_edu_guest))]
 const NOTE_GP100_IRQ: u32 = 0x4c47_0360;
+/// `NV_RS_IRQ_MSI` (`irq_adapter.h`).
+#[cfg(not(nv_rs_edu_guest))]
+const IRQ_MODE_MSI: u32 = 2;
 
 /// Takes a published cold IRQ handle back when it goes out of scope.
 #[cfg(not(nv_rs_edu_guest))]
@@ -1861,7 +1864,9 @@ impl Drop for ColdIrqPublish {
 /// channels. The tuple unpublishes the handle before it closes the registration.
 ///
 /// Without it the runtime still works, but libcuda gets no event from the engines and each of
-/// its waits ends at a 1 s poll, so a failure is noted and not returned.
+/// its waits ends at a 1 s poll, so a failure is noted and not returned. MSI only: on an INTx
+/// line shared with another device nothing here answers for a source that is enabled before the
+/// engine binds.
 #[cfg(not(nv_rs_edu_guest))]
 #[inline(never)]
 fn publish_gp100_irq(
@@ -1876,13 +1881,18 @@ fn publish_gp100_irq(
             .lock_register_io()
             .and_then(|mut guard| ColdRegistration::register(&mut guard))
     };
-    let note = match &registered {
-        Ok(irq) => irq.mode(),
-        Err(error) => *error as u32,
+    let (note, msi) = match registered {
+        Ok(irq) => (irq.mode(), Some(irq).filter(|irq| irq.mode() == IRQ_MODE_MSI)),
+        Err(error) => (error as u32, None),
     };
     // SAFETY: `pci` is the leased device; a note only stores the two words.
     unsafe { nv_rs_bringup_note(pci, NOTE_GP100_IRQ, note) };
-    let irq = registered.ok()?;
+    let Some(irq) = msi else {
+        let what = c"gp100_signed_gr: no MSI, CUDA waits poll once a second";
+        // SAFETY: `pci` is the leased device and `what` a NUL-terminated string.
+        unsafe { nv_rs_legacy_fw_log(pci, what.as_ptr().cast(), note as i32) };
+        return None;
+    };
     crate::rmapi_engine::set_cold_irq_handle(pci, irq.raw_ptr());
     Some((ColdIrqPublish(pci), irq))
 }
