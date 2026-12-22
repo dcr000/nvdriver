@@ -29,6 +29,12 @@ struct Card {
     clock: u64,
     load_mailbox: u32,
     unload_mailbox: u32,
+    /// The load protects the region and then never halts.
+    load_hangs: bool,
+    /// The PMU was started and not reset since.
+    pmu_live: bool,
+    /// A write to the ACR's code page came while `pmu_live`.
+    code_pulled_away: bool,
     /// Added to the limit the load sets.
     limit_error: u32,
     fecs_answers: bool,
@@ -65,6 +71,9 @@ impl Card {
             clock: 0,
             load_mailbox: 0,
             unload_mailbox: 0,
+            load_hangs: false,
+            pmu_live: false,
+            code_pulled_away: false,
             limit_error: 0,
             fecs_answers: true,
             stuck: None,
@@ -114,7 +123,9 @@ impl Card {
         assert_eq!(self.get(PMU + 0x104), 0xfd00);
         assert_eq!((self.data[8], self.data[9]), (1, CODE_VA as u32));
         let descriptor = self.translate(u64::from(self.data[16]));
-        let mailbox = if self.word(descriptor + 0x20c) == 2 {
+        self.pmu_live = true;
+        let load = self.word(descriptor + 0x20c) == 2;
+        let mailbox = if load {
             if self.load_mailbox == 0 {
                 let end = self.word(descriptor + 0x214);
                 self.regions[0] = self.word(descriptor + 0x210);
@@ -128,7 +139,9 @@ impl Card {
             self.unload_mailbox
         };
         self.regs.insert(PMU + MAILBOX0, mailbox);
-        self.regs.insert(PMU + CPUCTL, 0x10);
+        let halted = !(load && self.load_hangs);
+        self.regs
+            .insert(PMU + CPUCTL, if halted { 0x10 } else { 0 });
     }
 
     fn protected(&self) -> bool {
@@ -146,6 +159,7 @@ impl Card {
 
     fn assert_restored(&self) {
         assert!(!self.protected());
+        assert!(!self.code_pulled_away);
         assert_eq!(self.get(PMC_ENABLE), PMC);
         assert_eq!(self.get(PRAMIN_WINDOW), 0x0003_fff0);
         for (register, value) in MMU {
@@ -174,6 +188,10 @@ impl RegisterIo for Card {
     fn write32(&mut self, register: u32, value: u32) -> Result<(), NvStatus> {
         if (0x70_0000..0x80_0000).contains(&register) {
             let address = self.window(register);
+            let code = Layout::new(VRAM).unwrap().code();
+            if (code..code + CODE_BYTES as u64).contains(&address) {
+                self.code_pulled_away |= self.pmu_live;
+            }
             if self.stuck != Some(address) {
                 self.memory.insert(address, value);
             }
@@ -188,6 +206,7 @@ impl RegisterIo for Card {
             PMC_ENABLE if value & PMC_ENABLE_PMU == 0 => {
                 self.regs.insert(PMU + 0x20c, 0);
                 self.regs.insert(PMU + CPUCTL, 0);
+                self.pmu_live = false;
             }
             // The bind trigger, then its acknowledge.
             0x10_a480 => self.set(PMU + 0x20c, 5 << 12),
@@ -377,6 +396,11 @@ fn a_failed_step_is_named_and_rolled_back() {
         Stage::AcrLoad,
     );
     check(|card| card.load_mailbox = 7, Error::Acr(7), Stage::AcrLoad);
+    check(
+        |card| card.load_hangs = true,
+        Error::Timeout,
+        Stage::AcrLoad,
+    );
     check(
         |card| card.limit_error = 0x100,
         Error::Fault,

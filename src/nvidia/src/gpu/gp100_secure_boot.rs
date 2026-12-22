@@ -794,8 +794,10 @@ pub fn start<H: Host>(
     result
 }
 
+/// The first reset stops an ACR that did not halt, before the unload image takes its code page.
 fn unload_acr<H: Host>(host: &mut H, layout: Layout, unload: Unload<'_>) -> Result<(), Error> {
-    let result = store_image(host, layout.code(), unload.image)
+    let result = reset_pmu(host)
+        .and_then(|()| store_image(host, layout.code(), unload.image))
         .and_then(|()| reset_pmu(host))
         .and_then(|()| bind_pmu(host, layout.instance()))
         .and_then(|()| load_bootloader(host, unload.firmware))
