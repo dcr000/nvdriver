@@ -4006,6 +4006,13 @@ impl LiveEngine {
         } else {
             0x1000
         };
+        // Room for the record first: after the mapping below a failure could not simply go back.
+        if !self
+            .native_space_pdbs
+            .reserve_total(self.native_space_pdbs.len().saturating_add(1))
+        {
+            return None;
+        }
         let saved_cursor = self.vram_cursor;
         let root = self.alloc_vram(root_bytes, 0x1000)?;
         if self.pramin_zero_checked(root, root_bytes).is_err()
@@ -4021,14 +4028,33 @@ impl LiveEngine {
             && self.uses_mmu_v2()
             && self.map_global_ctx_in_pdb(root).is_err()
         {
-            self.vram_cursor = saved_cursor;
+            self.give_back_space_root(root, saved_cursor);
             return None;
         }
-        if self.native_space_pdbs.push((space_id, root)).is_none() {
-            self.vram_cursor = saved_cursor;
-            return None;
-        }
+        let _ = self.native_space_pdbs.push((space_id, root));
         Some(root)
+    }
+
+    /// Gives back a 4 KiB MMU v2 root no channel has used, after a mapping below it failed. The
+    /// tables the mapping made lie below the root and are in the pools (`reclaim_invalidated_pt`)
+    /// or quarantined, so the cursor may only go back when there are none: it would hand out the
+    /// pages of the pools a second time. Otherwise the root joins the 4 KiB pool, and with a
+    /// quarantined table below it (whose detach is still to be repeated through this root) it
+    /// stays allocated.
+    #[inline(never)]
+    fn give_back_space_root(&mut self, root: u64, saved_cursor: u64) {
+        if self.unresolved_pt_detaches.as_slice().iter().any(|entry| entry.pde3 == root) {
+            return;
+        }
+        if self.vram_cursor == root {
+            self.vram_cursor = saved_cursor;
+            return;
+        }
+        if self.free_pt_4k.reserve_total(self.free_pt_4k.len().saturating_add(1))
+            && self.owned_pt_4k.push(Pt4kAllocation { phys: root, generation: 0 }).is_some()
+        {
+            let _ = self.free_pt_4k.push(root);
+        }
     }
 
     fn is_default_pdb(&self, pde3: u64) -> bool {
@@ -17090,6 +17116,89 @@ mod tests {
         assert_ne!(pdb_a2, 0);
         assert_eq!(engine.native_space_pdbs.len(), 1);
         engine.clear_and_free();
+    }
+
+    /// A mapping below a new space root that fails after it made tables leaves them in the
+    /// pools, below the root: going back to the cursor from before the root would hand the same
+    /// pages out twice.
+    #[test]
+    fn a_failed_space_root_does_not_hand_out_pooled_tables_again() {
+        let engine = |mock: &MockPraminGuard| {
+            let mut engine = LiveEngine::new();
+            engine.active = true;
+            engine.pci = mock.pci();
+            engine.arch_mode = EngineArchMode::Pascal(ChipId::Gp100);
+            engine.vram_floor = 0x1000_0000;
+            engine.vram_cursor = 0x1200_0000;
+            engine
+        };
+        let map = |engine: &mut LiveEngine, root| {
+            engine.map_vram_in_pdb_full(root, 0, 0x40_0000, 0x1000, 0, false, false, false)
+        };
+        let mock = MockPraminGuard::install();
+        // Where the leaf table of a first mapping below a new root goes.
+        let mut probe = engine(&mock);
+        let root = probe.alloc_vram(0x1000, 0x1000).unwrap();
+        assert_eq!(map(&mut probe, root), status::OK);
+        let (slot, leaf) = probe.walk_v2_pte4k_with_slot_checked(root, 0).unwrap().unwrap();
+        probe.clear_and_free();
+        mock.with(|m| m.vram.clear());
+
+        // The PTE write fails (after the two writes that zeroed it): the tables are unwound.
+        let mut eng = engine(&mock);
+        let saved = eng.vram_cursor;
+        assert_eq!(eng.alloc_vram(0x1000, 0x1000), Some(root));
+        mock.with(|m| {
+            m.fail_write_phys = Some(leaf);
+            m.skip_fail_write_hits = 2;
+            m.fail_write_remaining = Some(1);
+        });
+        assert_ne!(map(&mut eng, root), status::OK);
+        mock.with(|m| m.fail_write_phys = None);
+        assert!(eng.unresolved_pt_detaches.is_empty());
+        assert!(eng.free_pt_4k.as_slice().contains(&leaf));
+        let cursor = eng.vram_cursor;
+        assert!(cursor < root);
+        eng.give_back_space_root(root, saved);
+        assert_eq!(eng.vram_cursor, cursor);
+        assert!(eng.free_pt_4k.as_slice().contains(&root));
+        // Every page once, from the arena and from the pools, the root among them.
+        let mut pages = std::vec::Vec::new();
+        for _ in 0..8 {
+            pages.push(eng.alloc_vram(0x1000, 0x1000).unwrap());
+        }
+        while !eng.free_pt_4k.is_empty() {
+            pages.push(eng.alloc_vram_pt_for_root(0x1000, false).unwrap());
+        }
+        while !eng.free_pt_8k.is_empty() {
+            let page = eng.alloc_vram_pt_for_root(0x2000, false).unwrap();
+            pages.extend([page, page + 0x1000]);
+        }
+        let count = pages.len();
+        pages.sort_unstable();
+        pages.dedup();
+        assert_eq!(pages.len(), count, "a page was handed out twice");
+        assert!(pages.contains(&root));
+        eng.clear_and_free();
+        mock.with(|m| m.vram.clear());
+
+        // Nothing made below the root: the cursor goes back.
+        let mut eng = engine(&mock);
+        assert_eq!(eng.alloc_vram(0x1000, 0x1000), Some(root));
+        eng.give_back_space_root(root, saved);
+        assert_eq!(eng.vram_cursor, saved);
+        assert!(eng.free_pt_4k.is_empty());
+
+        // A table whose detach could not be confirmed: the root stays out of both.
+        assert_eq!(eng.alloc_vram(0x1000, 0x1000), Some(root));
+        assert!(eng.unresolved_pt_detaches.reserve_total(1));
+        eng.record_unresolved_pt_detach_with_sparse(
+            root, 0, slot, leaf, 0x1000, false, true, true, false, false,
+        );
+        eng.give_back_space_root(root, saved);
+        assert_eq!(eng.vram_cursor, root);
+        assert!(eng.free_pt_4k.is_empty());
+        eng.clear_and_free();
     }
 
     #[test]
