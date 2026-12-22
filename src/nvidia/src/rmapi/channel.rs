@@ -966,8 +966,15 @@ pub trait Engine {
     /// Root page directory for one explicitly owned native VA space on a pre-GSP GPU
     /// (`LiveEngine::ensure_native_space_pdb`): stock keeps one directory per space, so two
     /// clients of one process cannot collide at the same VA in the shared default root.
-    /// `None` keeps the shared default root.
-    fn native_space_pdb(&mut self, _gpu: u32, _space_id: u64) -> Option<u64> {
+    /// `Ok(None)`: this engine has no per-space roots, the shared default root is used.
+    /// An error is a root that could not be made: the caller must not fall back to the shared
+    /// default root, where the space's mappings are not.
+    fn native_space_pdb(&mut self, _gpu: u32, _space_id: u64) -> Result<Option<u64>, NvStatus> {
+        Ok(None)
+    }
+
+    /// The root [`Engine::native_space_pdb`] has made for this space, if it has: a lookup only.
+    fn native_space_root(&self, _gpu: u32, _space_id: u64) -> Option<u64> {
         None
     }
 
@@ -2114,15 +2121,16 @@ pub struct Channel {
     /// Teardown could not yet confirm runlist removal because an earlier runlist submission was
     /// still pending; `unbind` and `instance_free` are deferred until recovery completes both.
     pub retire_pending: bool,
-    // GP107 hardware TSG still referenced by a channel pending retirement.
+    // Hardware TSG still referenced by a channel pending retirement.
     retire_group: Option<u32>,
     // Sticky: a stop of this channel, while the hardware could see it (bound or on a runlist),
     // skipped the teardown or did not get a confirmed group preempt. Its instance block is
     // then never reused.
     preempt_unconfirmed: bool,
-    // Sticky: a stop or an RC recovery of this channel, while the hardware could see it, could
-    // not confirm the runlist removal. The retirement path (`finalize_retired_on_runlist_with`)
-    // does not consult it: it runs only after a confirmed submission without the channel.
+    // A stop or an RC recovery of this channel, while the hardware could see it, could not
+    // confirm the runlist removal. Stays set until a later stop has a runlist without the channel
+    // confirmed. The retirement path (`finalize_retired_on_runlist_with`) does not consult it:
+    // it runs only after such a submission.
     removal_unconfirmed: bool,
     // `Engine::arena_epoch` right after `instance_alloc`: the arena activation the instance
     // block belongs to, passed back to `Engine::instance_release`.
@@ -2268,11 +2276,18 @@ pub struct UvmPin {
     pub address: u64,
 }
 
+/// The instance block of a channel UVM has pinned, reserved by [`Table::uvm_pin`] and filled in
+/// when the channel is freed first: what [`Engine::instance_release`] needs once the last pin
+/// is gone.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct DeferredInstance {
-    gpu: u32,
-    id: u32,
-    instance: Instance,
+pub struct DeferredInstance {
+    pub gpu: u32,
+    pub id: u32,
+    pub instance: Instance,
+    /// Whether the channel's teardown proved that the GPU can no longer reach the block.
+    pub reusable: bool,
+    /// The channel's `instance_epoch`.
+    pub epoch: u32,
     retired: bool,
 }
 
@@ -2411,6 +2426,8 @@ impl<A: RmAlloc> Table<A> {
                 gpu: ch.gpu,
                 id: ch.id,
                 instance: ch.instance,
+                reusable: false,
+                epoch: ch.instance_epoch,
                 retired: false,
             }) {
                 Some(slot) => Some(slot),
@@ -2436,7 +2453,7 @@ impl<A: RmAlloc> Table<A> {
     /// Drops the pin of UVM retain `retained` and returns any retired instance block
     /// whose final pin just ended so the caller can return it to the engine pool.
     /// Reclaims any unused reservation when release precedes channel retirement.
-    pub fn uvm_unpin(&mut self, retained: u64) -> Option<(u32, u32, Instance)> {
+    pub fn uvm_unpin(&mut self, retained: u64) -> Option<DeferredInstance> {
         let mut removed = None;
         for slot in self.uvm_pins.iter_mut() {
             if let Some(p) = *slot
@@ -2456,11 +2473,7 @@ impl<A: RmAlloc> Table<A> {
                 && d.instance.address == address
             {
                 *slot = None;
-                return if d.retired {
-                    Some((d.gpu, d.id, d.instance))
-                } else {
-                    None
-                };
+                return d.retired.then_some(d);
             }
         }
         None
@@ -2476,11 +2489,12 @@ impl<A: RmAlloc> Table<A> {
         }
     }
 
-    /// Drops the pin of UVM retain `retained` and recycles any retired instance block
-    /// through `engine` once the last pin on `(gpu, address)` ends.
+    /// Drops the pin of UVM retain `retained` and releases any retired instance block
+    /// through `engine` once the last pin on `(gpu, address)` ends, with the proof its
+    /// channel's teardown left.
     pub fn uvm_unpin_with_engine(&mut self, engine: &mut dyn Engine, retained: u64) {
-        if let Some((gpu, ch_id, inst)) = self.uvm_unpin(retained) {
-            engine.instance_free(gpu, ch_id, inst);
+        if let Some(d) = self.uvm_unpin(retained) {
+            engine.instance_release(d.gpu, d.id, d.instance, d.reusable, d.epoch);
         }
     }
 
@@ -3155,7 +3169,13 @@ impl<A: RmAlloc> Table<A> {
             dir
         } else if !space.space.externally_owned {
             let native_pdb = if space.space.native_default_root {
-                engine.native_space_pdb(request.gpu, space.space_id)
+                match engine.native_space_pdb(request.gpu, space.space_id) {
+                    Ok(pdb) => pdb,
+                    Err(status) => {
+                        cleanup_rm_group(self, engine);
+                        return status;
+                    }
+                }
             } else {
                 None
             };
@@ -3510,16 +3530,11 @@ impl<A: RmAlloc> Table<A> {
         if !roots.try_push((physical.directory.address, physical.directory.sysmem)) {
             return Err(status::NO_MEMORY);
         }
-        // `_nv019335rm` -> `_nv040832rm`.
-        let result = engine.instance_begin(gpu, instance, Phase::Directory);
-        if result != status::OK {
-            return Err(result);
-        }
         let shares = &self.shares;
         let group = physical.group;
-        let dummy = engine.dummy_page(gpu);
         // Resolve per-space native roots for other context shares before the closures below
-        // borrow `engine` for `apply`: `space_of` cannot call `engine.native_space_pdb`.
+        // borrow `engine` for `apply`: `space_of` cannot call `engine.native_space_pdb`. Before
+        // the instance block is mapped: a failure here has nothing to unmap.
         // Use the table allocator `A` explicitly: `DefaultAlloc` is `NoAlloc` outside tests
         // (`EmptyVec::try_push` always fails), so a bare `DynVec<(u32, PageDir)>` made every
         // channel in a native explicit space fail with NO_MEMORY (0x51, P0-3 regression).
@@ -3542,7 +3557,7 @@ impl<A: RmAlloc> Table<A> {
             }
             let directory = if share.space == physical.space.handle {
                 physical.directory
-            } else if let Some(pdb) = engine.native_space_pdb(gpu, info.space_id) {
+            } else if let Some(pdb) = engine.native_space_pdb(gpu, info.space_id)? {
                 PageDir {
                     address: pdb,
                     entries: 0,
@@ -3557,6 +3572,12 @@ impl<A: RmAlloc> Table<A> {
                 return Err(status::NO_MEMORY);
             }
         }
+        // `_nv019335rm` -> `_nv040832rm`.
+        let result = engine.instance_begin(gpu, instance, Phase::Directory);
+        if result != status::OK {
+            return Err(result);
+        }
+        let dummy = engine.dummy_page(gpu);
         let mut space_of = |veid: u32| {
             if physical.legacy {
                 return Ok((veid < LEGACY_SUBCONTEXTS).then_some(base));
@@ -5894,19 +5915,29 @@ impl<A: RmAlloc> Table<A> {
     ) {
         // Only scalars are taken out: a copy of the whole record made this frame larger
         // than the kernel build allows.
-        let Some((gpu, id, client, group_handle, runlist, on_runlist, bound, flag_3b0)) =
-            self.channels[index].as_ref().map(|channel| {
-                (
-                    channel.gpu,
-                    channel.id,
-                    channel.client,
-                    channel.group,
-                    channel.runlist,
-                    channel.on_runlist,
-                    channel.bound,
-                    channel.flag_3b0,
-                )
-            })
+        let Some((
+            gpu,
+            id,
+            client,
+            group_handle,
+            runlist,
+            on_runlist,
+            removal_pending,
+            bound,
+            flag_3b0,
+        )) = self.channels[index].as_ref().map(|channel| {
+            (
+                channel.gpu,
+                channel.id,
+                channel.client,
+                channel.group,
+                channel.runlist,
+                channel.on_runlist,
+                channel.runlist_removal_state != 0,
+                channel.bound,
+                channel.flag_3b0,
+            )
+        })
         else {
             return;
         };
@@ -5925,12 +5956,24 @@ impl<A: RmAlloc> Table<A> {
         let allow_shared_gr_reset = runlist != 0
             || !self.has_other_active_group_on_runlist(gpu, runlist, Some((client, group_handle)));
         let mut removal_confirmed = true;
-        let mut preempt_confirmed = !engine.uses_gp107_ramfc(gpu) || (!bound && !on_runlist);
+        let hw_visible = bound || on_runlist || removal_pending;
+        // An unconfirmed preempt leaves the channel bound and on its runlist until the recovery
+        // submits a list without it. The signed Pascal runtimes differ: GP107 removes it from
+        // the runlist and only keeps it bound, GP100 also unbinds it and keeps its pages out
+        // of reuse (`preempt_unconfirmed`).
+        let gp107 = engine.uses_gp107_ramfc(gpu);
+        let gp100_runtime = !gp107 && engine.uses_pascal_runtime_ramfc(gpu);
+        let mut preempt_confirmed = if gp107 {
+            !hw_visible
+        } else {
+            gp100_runtime || group_id.is_none()
+        };
         // For the instance release only (`Engine::instance_release`): whether this stop
-        // proved, on every architecture, the group preempt and the runlist removal.
-        let hw_visible = bound || on_runlist;
+        // proved, on every architecture, the group preempt and the runlist removal, and
+        // whether it had a runlist without the channel confirmed.
         let mut group_preempted = false;
         let mut removal_proven = false;
+        let mut runlist_replaced = false;
         if !flag_3b0 {
             if several {
                 self.for_each_member_in_order(client, group_handle, count, |member| {
@@ -5958,24 +6001,22 @@ impl<A: RmAlloc> Table<A> {
                 channel.enable_staged = false;
             }
             if let Some(group_id) = group_id {
-                group_preempted = engine.preempt_group(gpu, group_id, true, None) == status::OK;
-                if !group_preempted {
-                    // A timed-out group preempt can still be confirmed through RC recovery.
-                    // Fold the retry into the single proof with `|=` so a non-GP107 GPU — whose
-                    // `preempt_confirmed` is already true — is never blocked from its runlist
-                    // removal and unbind by a failed preempt.
-                    preempt_confirmed |= engine.rc_recover_preempt_timeout_for_context(
+                // A timed-out group preempt can still be confirmed through RC recovery.
+                group_preempted = engine.preempt_group(gpu, group_id, true, None) == status::OK
+                    || (engine.rc_recover_preempt_timeout_for_context(
                         gpu,
                         runlist,
                         allow_shared_gr_reset,
                         &|inst| self.group_owns_instance(gpu, client, group_handle, 0, inst),
-                    ) && engine.preempt_group(gpu, group_id, true, None)
-                        == status::OK;
-                }
+                    ) && engine.preempt_group(gpu, group_id, true, None) == status::OK);
                 preempt_confirmed |= group_preempted;
                 engine.bus_flush(gpu);
             }
-            if on_runlist {
+            if !preempt_confirmed && !gp107 {
+                removal_confirmed = false;
+            } else if on_runlist || removal_pending {
+                // A removal an earlier stop could not confirm is still open: the list the
+                // hardware has may name the channel until a replacement is confirmed.
                 if engine.runlist_wait(gpu, runlist) == status::OK {
                     if on_runlist {
                         if let Some(channel) = self.channels[index].as_mut() {
@@ -5986,6 +6027,7 @@ impl<A: RmAlloc> Table<A> {
                     let (rm_st, _, submit_attempted) =
                         self.submit_runlist_internal(engine, gpu, runlist);
                     if rm_st == status::OK {
+                        runlist_replaced = true;
                         for idx in 0..self.channels.len() {
                             if let Some(ch) = self.channels[idx].as_mut() {
                                 if ch.gpu == gpu && ch.runlist == runlist && !ch.on_runlist {
@@ -6031,10 +6073,11 @@ impl<A: RmAlloc> Table<A> {
         if hw_visible {
             if let Some(channel) = self.channels[index].as_mut() {
                 channel.preempt_unconfirmed |= !group_preempted;
-                channel.removal_unconfirmed |= !removal_proven;
+                channel.removal_unconfirmed =
+                    !runlist_replaced && (channel.removal_unconfirmed || !removal_proven);
             }
         }
-        if several && !flag_3b0 && preempt_confirmed {
+        if several && !flag_3b0 && (preempt_confirmed || !gp107) {
             self.for_each_member_in_order(client, group_handle, count, |member| {
                 engine.channel_status(gpu, member.id);
                 if member.enabled && member.id != id {
@@ -6161,6 +6204,8 @@ impl<A: RmAlloc> Table<A> {
                     && d.instance.address == channel.instance.address
                 {
                     d.retired = true;
+                    d.reusable = reusable;
+                    d.epoch = channel.instance_epoch;
                     marked = true;
                     break;
                 }
@@ -6226,19 +6271,10 @@ impl<A: RmAlloc> Table<A> {
         let group_handle = channel.group;
         if channel.bound {
             // Retain the instance until recovery confirms runlist removal
-            // and, on GP107, preemption of its original hardware group.
-            let retire_group = if engine.uses_gp107_ramfc(channel.gpu) {
-                self.group(client, group_handle).map(|group| group.id)
-            } else {
-                None
-            };
-            // Without a kept group (every engine but GP107) the group may go before this
-            // channel's removal is confirmed: its method buffers are then not proven free.
-            if retire_group.is_none() {
-                if let Some(group) = self.group_mut(client, group_handle) {
-                    group.buffers_unconfirmed = true;
-                }
-            }
+            // and, on GP107, preemption of its original hardware group. The group keeps its
+            // hardware id and its method buffers stay mapped as long (`group_free`): the
+            // hardware can reach both through the bound channel.
+            let retire_group = self.group(client, group_handle).map(|group| group.id);
             if let Some(ch) = self.channels[index].as_mut() {
                 ch.retire_pending = true;
                 ch.retire_group = retire_group;

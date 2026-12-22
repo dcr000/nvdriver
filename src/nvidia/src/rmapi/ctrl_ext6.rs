@@ -715,15 +715,16 @@ fn ecc_3405_ms(params: &mut [u8]) -> NvStatus {
     }
 }
 
-/// `0x20801208` `NV2080_CTRL_CMD_GR_CTXSW_ZCULL_BIND` (24 B): `hClient@0`,
+/// `0x20801208` `NV2080_CTRL_CMD_GR_CTXSW_ZCULL_BIND` (24 B) on GP100: `hClient@0`,
 /// `hChannel@4`, `vMemPtr@8` (u64), `zcullMode@0x10` (0 GLOBAL, 1 NO_CTXSW,
 /// 2 SEPARATE_BUFFER). eglcore allocates the 0x4000-byte ZCULL context right after
 /// 0x801707 and binds it here; on KO 0e41fb05 0x56 aborted the GR setup
 /// (`a7c43f` -> `a79d28`), so `glBufferData` still failed with 0x505 and
-/// `glDrawArrays` crashed. Accept the legal modes; no ctxsw save/restore state is
-/// kept yet.
+/// `glDrawArrays` crashed. The legal modes are accepted, but nothing is bound: the context
+/// image keeps its ZCULL mode, and the buffer is never written. The other chips answer
+/// NOT_SUPPORTED.
 #[inline(never)]
-fn gr_1208(params: &mut [u8]) -> NvStatus {
+pub fn gp100_zcull_bind(params: &mut [u8]) -> NvStatus {
     if params.len() < 24 {
         return status::INVALID_PARAM_STRUCT;
     }
@@ -746,7 +747,6 @@ pub fn dispatch(cmd: u32, params: &mut [u8]) -> Option<NvStatus> {
             check_0ok_1unsup_inv(params)
         }
         CMD_GR_120A => gr_120a_ms(params),
-        CMD_GR_1208 => gr_1208(params),
         CMD_GR_120E => gr_120e_ms(params),
         CMD_GR_1228 => gr_1228_ms(params),
         CMD_GR_1236 | CMD_RC_220E => zero_and_return(params, 4, status::OK),
@@ -773,22 +773,22 @@ pub fn dispatch(cmd: u32, params: &mut [u8]) -> Option<NvStatus> {
         | CMD_NVD_2409 | CMD_HSHUB82_8203 | CMD_PMGR_A622 | CMD_PMGR_E6_E623 | CMD_PMGR_E6_E633 => {
             status::INVALID_STATE
         }
-        CMD_FIFO_1112 | CMD_FIFO_1116 | CMD_GR_1205 | CMD_GR_1207 | CMD_GR_1209 | CMD_GR_1211
-        | CMD_GR_1215 | CMD_GR_121C | CMD_GR_121D | CMD_GR_121F | CMD_GR_1220 | CMD_GR_1221
-        | CMD_GR_1222 | CMD_GR_122C | CMD_GR_1231 | CMD_GR_1235 | CMD_GR_123B | CMD_FB_133C
-        | CMD_FB_1344 | CMD_FB_1347 | CMD_FB_1348 | CMD_FB_1358 | CMD_FB_1362 | CMD_MC17_170D
-        | CMD_BUS_1812 | CMD_BUS_1815 | CMD_BUS_1816 | CMD_BUS_1818 | CMD_BUS_1820
-        | CMD_BUS_1824 | CMD_BUS_1826 | CMD_BUS_1827 | CMD_BUS_1828 | CMD_BUS_182E
-        | CMD_BUS_182F | CMD_BUS_1830 | CMD_PERF20_200B | CMD_PERF20_2092 | CMD_PERF20_2096
-        | CMD_PMGR26_2621 | CMD_CE_2A01 | CMD_CE_2A03 | CMD_NVLINK_3028 | CMD_NVLINK_3029
-        | CMD_NVLINK_3042 | CMD_NVLINK_3043 | CMD_NVLINK_3046 | CMD_LPWR31_3124
-        | CMD_LPWR31_3125 | CMD_FLA_3501 | CMD_FLA_3503 | CMD_VGPU_4004 | CMD_VGPU_4005
-        | CMD_VGPU_4006 | CMD_VGPU_4007 | CMD_VGPU_4009 | CMD_VGPU_400C | CMD_VGPU_400E
-        | CMD_VGPU_400F | CMD_PERF_A043 | CMD_PERF_A0AB | CMD_PERF_A0BC | CMD_PERF_A0C5
-        | CMD_PERF_A0CD | CMD_PERF_A0E6 | CMD_PERF_A0E8 | CMD_PMGR_A643 | CMD_PMGR_A644
-        | CMD_PMGR_A645 | CMD_CTRL_2080A7_A7D7 | CMD_CTRL_2080B7_B703 | CMD_PERF_E0_E019
-        | CMD_PERF_E0_E08A | CMD_PERF_E0_E0E1 | CMD_PMGR_E6_E634 | CMD_PMGR_E6_E635
-        | CMD_PMGR_E6_E639 => status::NOT_SUPPORTED,
+        CMD_FIFO_1112 | CMD_FIFO_1116 | CMD_GR_1205 | CMD_GR_1207 | CMD_GR_1208 | CMD_GR_1209
+        | CMD_GR_1211 | CMD_GR_1215 | CMD_GR_121C | CMD_GR_121D | CMD_GR_121F | CMD_GR_1220
+        | CMD_GR_1221 | CMD_GR_1222 | CMD_GR_122C | CMD_GR_1231 | CMD_GR_1235 | CMD_GR_123B
+        | CMD_FB_133C | CMD_FB_1344 | CMD_FB_1347 | CMD_FB_1348 | CMD_FB_1358 | CMD_FB_1362
+        | CMD_MC17_170D | CMD_BUS_1812 | CMD_BUS_1815 | CMD_BUS_1816 | CMD_BUS_1818
+        | CMD_BUS_1820 | CMD_BUS_1824 | CMD_BUS_1826 | CMD_BUS_1827 | CMD_BUS_1828
+        | CMD_BUS_182E | CMD_BUS_182F | CMD_BUS_1830 | CMD_PERF20_200B | CMD_PERF20_2092
+        | CMD_PERF20_2096 | CMD_PMGR26_2621 | CMD_CE_2A01 | CMD_CE_2A03 | CMD_NVLINK_3028
+        | CMD_NVLINK_3029 | CMD_NVLINK_3042 | CMD_NVLINK_3043 | CMD_NVLINK_3046
+        | CMD_LPWR31_3124 | CMD_LPWR31_3125 | CMD_FLA_3501 | CMD_FLA_3503 | CMD_VGPU_4004
+        | CMD_VGPU_4005 | CMD_VGPU_4006 | CMD_VGPU_4007 | CMD_VGPU_4009 | CMD_VGPU_400C
+        | CMD_VGPU_400E | CMD_VGPU_400F | CMD_PERF_A043 | CMD_PERF_A0AB | CMD_PERF_A0BC
+        | CMD_PERF_A0C5 | CMD_PERF_A0CD | CMD_PERF_A0E6 | CMD_PERF_A0E8 | CMD_PMGR_A643
+        | CMD_PMGR_A644 | CMD_PMGR_A645 | CMD_CTRL_2080A7_A7D7 | CMD_CTRL_2080B7_B703
+        | CMD_PERF_E0_E019 | CMD_PERF_E0_E08A | CMD_PERF_E0_E0E1 | CMD_PMGR_E6_E634
+        | CMD_PMGR_E6_E635 | CMD_PMGR_E6_E639 => status::NOT_SUPPORTED,
         CMD_FIFO_1104 | CMD_FIFO_1122 | CMD_HSHUB3D_3D03 => status::OK,
         _ => return None,
     };

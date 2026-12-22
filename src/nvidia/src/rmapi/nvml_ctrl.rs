@@ -241,8 +241,13 @@ fn prom_bit_token(
             continue;
         }
         let size = u16::from_le_bytes([rd_u8(p + 2)?, rd_u8(p + 3)?]);
-        let data = u32::from(u16::from_le_bytes([rd_u8(p + 4)?, rd_u8(p + 5)?]));
-        return Some((data, size));
+        // An 8-byte entry has a 32-bit pointer, a shorter one 16 bits (`rom_bit::read_bit_token`).
+        let mut pointer = [rd_u8(p + 4)?, rd_u8(p + 5)?, 0, 0];
+        if token >= 8 {
+            pointer[2] = rd_u8(p + 6)?;
+            pointer[3] = rd_u8(p + 7)?;
+        }
+        return Some((u32::from_le_bytes(pointer), size));
     }
     None
 }
@@ -1786,10 +1791,10 @@ pub fn fb_ecc_get_errors_with_dram(
 /// - 0xc0e00103 (4 bytes): 0x1e; 0xc0e10108 (4 bytes): 3 (DRAM ECC | LTC ECC). Configuration
 ///   words, not counts.
 /// - 0xc0e00101 (1936 bytes, volatile GR): 16-byte header (5, 6, 2) and 30 x 64-byte blocks
-///   (1936 = 16 + 30*64), all counters zero on both cards.
+///   (1936 = 16 + 30*64), all counters zero on both cards. Not answered here, see below.
 /// - 0xc0e00102 (1936 bytes, aggregate GR): all zero (header 0, 0, 0).
 /// - 0xc0e10101 (1040 bytes, volatile FB): 16-byte header (2, 2, 16) and 16 x 64-byte
-///   partition blocks (1040 = 16 + 16*64), all counters zero.
+///   partition blocks (1040 = 16 + 16*64), all counters zero. Not answered here, see below.
 /// - 0xc0e10105 (2112 bytes, aggregate FB): on card 03:00.0 stock shows aggregate Device
 ///   Memory Single Bit 33 / Double Bit 102, which is exactly the InfoROM `ECC` v4.1 object of
 ///   that card (partition 10: fb1_sbe = 33, fb1_dbe = 102); card 02:00.0 holds a zeroed
@@ -1799,8 +1804,10 @@ pub fn fb_ecc_get_errors_with_dram(
 ///   decoded `ECC` v4.1 object when one was read intact (`inforom.ecc_v41_valid`), and keeps
 ///   the recorded zeros otherwise (no InfoROM, or an object rejected as erased/invalid).
 ///
-/// NVML parses these headers and shows 0 instead of N/A. Volatile blocks stay zero: stock
-/// showed zeros on both cards and GP100's live FBPA counter registers are not verified.
+/// NVML parses these headers and shows 0 instead of N/A. Nothing here reads GP100's live GR and
+/// FBPA error counters (their registers are not verified), so the two volatile blocks answer
+/// NOT_SUPPORTED and NVML shows N/A: a zero would claim "no errors" for a card that has some.
+/// The other ECC count controls of GP100 answer the same.
 #[inline(never)]
 pub fn gp100_ecc_object_control(
     inforom: Option<&crate::gpu::gp100_inforom::Gp100InfoRom>,
@@ -1811,9 +1818,8 @@ pub fn gp100_ecc_object_control(
     let (want_class, size, header): (u32, usize, &[u32]) = match cmd {
         0xc0e0_0103 => (0xc0e0, 4, &[0x1e]),
         0xc0e1_0108 => (0xc0e1, 4, &[3]),
-        0xc0e0_0101 => (0xc0e0, 1936, &[5, 6, 2]),
-        0xc0e0_0102 => (0xc0e0, 1936, &[0, 0, 0]),
-        0xc0e1_0101 => (0xc0e1, 1040, &[2, 2, 16]),
+        0xc0e0_0101 | 0xc0e0_0102 => (0xc0e0, 1936, &[0, 0, 0]),
+        0xc0e1_0101 => (0xc0e1, 1040, &[0, 0, 0]),
         0xc0e1_0105 => (0xc0e1, 2112, &[0, 0, 0]),
         _ => return status::NOT_SUPPORTED,
     };
@@ -1822,6 +1828,9 @@ pub fn gp100_ecc_object_control(
     }
     if params.len() != size {
         return status::INVALID_PARAM_STRUCT;
+    }
+    if matches!(cmd, 0xc0e0_0101 | 0xc0e1_0101) {
+        return status::NOT_SUPPORTED;
     }
     zero_slice(params);
     for (index, &word) in header.iter().enumerate() {
@@ -4976,6 +4985,19 @@ mod tests {
         video[at + 2..at + 6].copy_from_slice(&(1670 | (2657u32 << 14)).to_le_bytes());
         assert_eq!(
             read_prom_gp100_p0_max_khz(pstate_reader(&video), GP100_VIDEO_DOMAIN),
+            Some(1_328_500)
+        );
+        // 8-byte tokens carry a 32-bit pointer: the table pointer word sits past 64 KiB, and
+        // its low half (0x200) would lead to zeros.
+        let mut wide = prom.clone();
+        wide.resize(0x1_1000, 0);
+        wide[0x109] = 8;
+        wide[0x10c..0x114].copy_from_slice(&[b'i', 2, 0x10, 0, 0x00, 0x02, 0, 0]);
+        wide[0x114..0x11c].copy_from_slice(&[b'P', 2, 0x9c, 0, 0x00, 0x02, 1, 0]);
+        wide[0x300..0x304].fill(0);
+        wide[0x1_0200..0x1_0204].copy_from_slice(&0x400u32.to_le_bytes());
+        assert_eq!(
+            read_prom_gp100_gpc_max_khz(pstate_reader(&wide)),
             Some(1_328_500)
         );
         // No P0 record, a wrong header, a zero maximum, or PRI errors: unknown.

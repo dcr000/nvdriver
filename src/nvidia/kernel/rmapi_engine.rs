@@ -11817,8 +11817,15 @@ impl Engine for LiveEngine {
         self.ensure_rm_default_pdb()
     }
 
-    fn native_space_pdb(&mut self, _gpu: u32, space_id: u64) -> Option<u64> {
-        self.ensure_native_space_pdb(space_id)
+    fn native_space_pdb(&mut self, _gpu: u32, space_id: u64) -> Result<Option<u64>, NvStatus> {
+        if space_id == 0 || !self.active || self.pci.is_null() {
+            return Ok(None);
+        }
+        self.ensure_native_space_pdb(space_id).map(Some).ok_or(status::NO_MEMORY)
+    }
+
+    fn native_space_root(&self, _gpu: u32, space_id: u64) -> Option<u64> {
+        self.native_space_pdbs.iter().find(|&&(id, _)| id == space_id).map(|&(_, pdb)| pdb)
     }
 
     fn map_default_sysmem(
@@ -15778,9 +15785,13 @@ impl Engine for LiveEnginePool {
         self.by_gpu_mut(gpu).and_then(|e| e.default_page_dir(gpu))
     }
 
-    fn native_space_pdb(&mut self, gpu: u32, space_id: u64) -> Option<u64> {
+    fn native_space_pdb(&mut self, gpu: u32, space_id: u64) -> Result<Option<u64>, NvStatus> {
         self.by_gpu_mut(gpu)
-            .and_then(|e| e.ensure_native_space_pdb(space_id))
+            .map_or(Ok(None), |e| e.native_space_pdb(gpu, space_id))
+    }
+
+    fn native_space_root(&self, gpu: u32, space_id: u64) -> Option<u64> {
+        self.by_gpu(gpu).and_then(|e| e.native_space_root(gpu, space_id))
     }
 
     fn map_default_sysmem(
@@ -24269,6 +24280,60 @@ mod tests {
         );
     }
 
+    /// An address space on a full internal arena is refused at once: nothing is taken from the
+    /// arena and no address space stays registered. Without a live engine it has no tables.
+    #[cfg(all(not(nv_rs_edu_guest), feature = "host"))]
+    #[test]
+    fn uvm_address_space_create_on_a_full_arena_is_no_memory() {
+        use crate::uvm_interface_ffi::{nv_rs_uvm_iface_address_space_create, test_iface_registry};
+        use nv_rs_core::uvm::interface_abi::UvmGpuAddressSpaceInfo;
+        use nv_rs_core::uvm::interface_dispatch::{MAX_UVM_ADDRESS_SPACES, UvmGpuDescriptor};
+
+        const FLOOR: u64 = 0x1000_0000;
+        let mock = MockPraminGuard::install();
+        let fixture = UvmFfiFixture::new();
+        let device = unsafe {
+            let uuid = [42; 16];
+            let reg = test_iface_registry();
+            let mut gpu = UvmGpuDescriptor::tesla_v100_32gb(uuid);
+            gpu.gpu_id = UvmFfiFixture::GPU_ID;
+            reg.add_probed_gpu(gpu).unwrap();
+            let (session, _) = reg.session_create().unwrap();
+            reg.device_create(session, &uuid).unwrap()
+        };
+        let create = || unsafe {
+            let mut vas = u64::MAX;
+            let mut info: UvmGpuAddressSpaceInfo = core::mem::zeroed();
+            let st = nv_rs_uvm_iface_address_space_create(device, 0, 1 << 49, false, &mut vas, &mut info);
+            (NvStatus(st), vas)
+        };
+        let (st, without_engine) = create();
+        assert_eq!(st, status::OK);
+        assert_eq!(unsafe { test_iface_registry() }.vas_hw_info(without_engine).unwrap().2, 0);
+
+        for arch in [EngineArchMode::VoltaGv100, EngineArchMode::Pascal(ChipId::Gp100)] {
+            // One page short of the five of a page directory.
+            let full = FLOOR + 0x4000;
+            unsafe {
+                let engine = &mut (*fixture.pool).engines[0];
+                engine.active = true;
+                engine.gpu_id = UvmFfiFixture::GPU_ID;
+                engine.pci = mock.pci();
+                engine.arch_mode = arch;
+                engine.vram_floor = FLOOR;
+                engine.vram_cursor = full;
+            }
+            for _ in 0..=MAX_UVM_ADDRESS_SPACES {
+                assert_eq!(create(), (status::NO_MEMORY, u64::MAX));
+                assert_eq!(unsafe { &(*fixture.pool).engines[0] }.vram_cursor, full);
+            }
+            unsafe { (*fixture.pool).engines[0].vram_cursor = FLOOR + 0x5000 };
+            let (st, vas) = create();
+            assert_eq!(st, status::OK);
+            assert_ne!(unsafe { test_iface_registry() }.vas_hw_info(vas).unwrap().2, 0);
+        }
+    }
+
     #[cfg(all(not(nv_rs_edu_guest), feature = "host"))]
     #[test]
     fn uvm_root_reclaim_retries_checked_invalidation_on_active_engine() {
@@ -24356,7 +24421,7 @@ mod tests {
                 engine.vram_floor = 0x1000_0000;
                 engine.vram_cursor = 0x1200_0000;
                 engine.runlist_bufs[0] = [0x4_0000, 0x6_0000];
-                crate::rmapi_node::uvm_hw_create_vas(GPU).map(|(pde3, pde0, _)| (pde3, pde0)).unwrap()
+                crate::rmapi_node::uvm_hw_create_vas(GPU).unwrap().map(|(pde3, pde0, _)| (pde3, pde0)).unwrap()
             };
             let (vas, device, session) = fixture.create_vas_with_parents(pde3, pde0);
             let tsg_params = UvmGpuTsgAllocParams { engine_type: 1, engine_index: 0 };
@@ -24495,7 +24560,7 @@ mod tests {
             engine.arch_mode = EngineArchMode::VoltaGv100;
             engine.vram_floor = 0x1000_0000;
             engine.vram_cursor = 0x1200_0000;
-            crate::rmapi_node::uvm_hw_create_vas(GPU).unwrap()
+            crate::rmapi_node::uvm_hw_create_vas(GPU).unwrap().unwrap()
         };
         let (pde3, pde0, first_lifetime) = start();
         let vas = fixture.create_vas(pde3, pde0);

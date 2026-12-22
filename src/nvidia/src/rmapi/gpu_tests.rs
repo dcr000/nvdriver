@@ -1138,7 +1138,10 @@ fn device_default_va_caps_with_pte_retry() {
         u64::from_le_bytes(alias_block[40..48].try_into().unwrap()),
         0x10_0000
     );
-    assert!(u64::from_le_bytes(alias_block[8..16].try_into().unwrap()) >= 1u64 << 40);
+    assert_eq!(
+        u64::from_le_bytes(alias_block[8..16].try_into().unwrap()),
+        (1u64 << 40) - 0x10_0000
+    );
     // A named VASpace handle asked through 0x801806 still resolves and answers the same.
     let mut alias_request2 = [0u8; 32];
     alias_request2[0..4].copy_from_slice(&client.to_le_bytes());
@@ -3041,6 +3044,43 @@ fn p2000_mobile_reports_nvidia_copy_capabilities_and_engine_list() {
     assert_eq!(ids, [1, 9, 10, 11, 12, 0x13, 0x1b, 0x22, 0x26]);
 }
 
+/// The per-engine capability query answers for the same four copy engines as the table, and an
+/// invalidated topology ends all three P2000 answers.
+#[test]
+fn p2000_mobile_copy_engine_answers_agree_and_end_with_the_topology() {
+    let mut p2000 = Gp100Subdevice::with_chip(0x1370_00a1, 0x1cba_10de);
+    let caps_v2 = |sub: &mut Gp100Subdevice, engine: u32| {
+        let mut p = std::vec![0u8; 8];
+        p[..4].copy_from_slice(&engine.to_le_bytes());
+        (sub.control(0x2080_2a03, &mut p), word(&p, 4))
+    };
+    for loaded in [true, false] {
+        p2000.facts().ce = if loaded {
+            CeState::Loaded(CeMapping::from_present_mask(0x7, 0x7))
+        } else {
+            CeState::Unknown
+        };
+        let answers: Vec<_> = (9..14).map(|engine| caps_v2(&mut p2000, engine)).collect();
+        let none = (status::NOT_SUPPORTED.0, 0);
+        assert_eq!(
+            answers,
+            [(0, 0x03e3), (0, 0x03e3), (0, 0x03e0), (0, 0x03e0), none]
+        );
+    }
+    p2000.facts().ce = CeState::Invalidated;
+    assert_eq!(caps_v2(&mut p2000, 9).0, status::INVALID_STATE.0);
+    let mut all = std::vec![0u8; 136];
+    assert_eq!(
+        p2000.control(CMD_CE_ALL_CAPS, &mut all),
+        status::INVALID_STATE.0
+    );
+    let mut engines = std::vec![0u8; kernel_ce::ENGINES_BYTES];
+    assert_eq!(p2000.control(CMD_ENGINES, &mut engines), 0);
+    let count = word(&engines, 0) as usize;
+    // COPY0..COPY9 are 9..=0x12; 0x13 is NVDEC0.
+    assert!((0..count).all(|i| !(9..0x13).contains(&word(&engines, 4 + 4 * i))));
+}
+
 #[test]
 fn p100_pcie_gr_topology_uses_fuse_status() {
     let discover = |disabled_gpcs, disabled_tpcs: [u32; 6]| {
@@ -3520,67 +3560,84 @@ fn gp100_ce_caps_v2_and_engine_partnerlist() {
     );
 }
 
-#[test]
-fn gr_1208_accepts_zcull_context_bind() {
-    // 0x20801208 GR_CTXSW_ZCULL_BIND: 24 bytes, hClient@0, hChannel@4, vMemPtr@8,
-    // zcullMode@0x10; eglcore sends mode 2 (SEPARATE_BUFFER) after 0x801707.
-    let mut p = [0u8; 24];
-    p[..4].copy_from_slice(&0xc1d0_023eu32.to_le_bytes());
-    p[4..8].copy_from_slice(&0xbeef_0100u32.to_le_bytes());
-    p[8..16].copy_from_slice(&0x0417_0000u64.to_le_bytes());
-    p[16..20].copy_from_slice(&2u32.to_le_bytes());
-    assert_eq!(
-        crate::rmapi::ctrl_ext6::dispatch(0x2080_1208, &mut p),
-        Some(status::OK)
-    );
-    for mode in [0u32, 1] {
-        p[16..20].copy_from_slice(&mode.to_le_bytes());
-        assert_eq!(
-            crate::rmapi::ctrl_ext6::dispatch(0x2080_1208, &mut p),
-            Some(status::OK)
-        );
-    }
-    p[16..20].copy_from_slice(&3u32.to_le_bytes());
-    assert_eq!(
-        crate::rmapi::ctrl_ext6::dispatch(0x2080_1208, &mut p),
-        Some(status::INVALID_ARGUMENT)
-    );
-    let mut short = [0u8; 20];
-    assert_eq!(
-        crate::rmapi::ctrl_ext6::dispatch(0x2080_1208, &mut short),
-        Some(status::INVALID_PARAM_STRUCT)
-    );
+/// The ZCULL context of eglcore: 0x801707 (12 bytes: engineId@0, out alignment@4, size@8), then
+/// 0x20801208 GR_CTXSW_ZCULL_BIND (24 bytes: hClient@0, hChannel@4, vMemPtr@8, zcullMode@0x10;
+/// eglcore sends mode 2, SEPARATE_BUFFER).
+fn zcull_requests() -> (std::vec::Vec<u8>, std::vec::Vec<u8>) {
+    let mut properties = std::vec![0u8; 12];
+    properties[..4].copy_from_slice(&8u32.to_le_bytes());
+    let mut bind = std::vec![0u8; 24];
+    bind[..4].copy_from_slice(&0xc1d0_023eu32.to_le_bytes());
+    bind[4..8].copy_from_slice(&0xbeef_0100u32.to_le_bytes());
+    bind[8..16].copy_from_slice(&0x0417_0000u64.to_le_bytes());
+    bind[16..20].copy_from_slice(&2u32.to_le_bytes());
+    (properties, bind)
 }
 
 #[test]
-fn dev_fifo_1707_reports_graphics_zcull_context_properties() {
-    // 0x801707: 12 bytes, in engineId@0, out alignment@4 and size@8.
-    let mut p = [0u8; 12];
-    p[..4].copy_from_slice(&8u32.to_le_bytes());
+fn gp100_answers_the_zcull_context_controls() {
+    use crate::rmapi::{ctrl_ext5, ctrl_ext6};
+    let (mut p, mut bind) = zcull_requests();
     assert_eq!(
-        crate::rmapi::ctrl_ext5::dispatch(0x0080_1707, &mut p),
-        Some(status::OK)
+        ctrl_ext5::gp100_engine_context_properties(&mut p),
+        status::OK
     );
-    assert_eq!(u32::from_le_bytes(p[4..8].try_into().unwrap()), 0x1000);
-    assert_eq!(u32::from_le_bytes(p[8..12].try_into().unwrap()), 0x4000);
+    assert_eq!((word(&p, 4), word(&p, 8)), (0x1000, 0x4000));
     // Other engines keep the old zero reply; the sentinel inputs keep their errors.
-    let mut p = [0u8; 12];
+    let mut p = std::vec![0u8; 12];
     p[..4].copy_from_slice(&4u32.to_le_bytes());
     assert_eq!(
-        crate::rmapi::ctrl_ext5::dispatch(0x0080_1707, &mut p),
-        Some(status::OK)
+        ctrl_ext5::gp100_engine_context_properties(&mut p),
+        status::OK
     );
     assert_eq!(&p[4..12], &[0u8; 8]);
-    let mut z = [0u8; 12];
+    for (engine, answer) in [
+        (0, status::INVALID_ADDRESS),
+        (0xffff_ffff, status::INVALID_ARGUMENT),
+    ] {
+        p[..4].copy_from_slice(&u32::to_le_bytes(engine));
+        assert_eq!(ctrl_ext5::gp100_engine_context_properties(&mut p), answer);
+    }
+    for (mode, answer) in [
+        (0u32, status::OK),
+        (1, status::OK),
+        (2, status::OK),
+        (3, status::INVALID_ARGUMENT),
+    ] {
+        bind[16..20].copy_from_slice(&mode.to_le_bytes());
+        assert_eq!(ctrl_ext6::gp100_zcull_bind(&mut bind), answer);
+    }
     assert_eq!(
-        crate::rmapi::ctrl_ext5::dispatch(0x0080_1707, &mut z),
-        Some(status::INVALID_ADDRESS)
+        ctrl_ext6::gp100_zcull_bind(&mut bind[..20]),
+        status::INVALID_PARAM_STRUCT
     );
-    let mut f = [0u8; 12];
-    f[..4].copy_from_slice(&0xffff_ffffu32.to_le_bytes());
+}
+
+/// The ZCULL answers were made for GP100. Every other chip keeps NOT_SUPPORTED: the size is
+/// not theirs, and nothing is bound.
+#[test]
+fn zcull_context_controls_are_not_supported_off_gp100() {
+    for (boot0, pci, answer) in [
+        (0x1300_00a1u32, 0x15f8_10deu32, status::OK),
+        (0x1370_00a1, 0x1cba_10de, status::NOT_SUPPORTED),
+        (0x1340_00a1, 0x1bb3_10de, status::NOT_SUPPORTED),
+        (0x1400_00a1, 0x1db5_10de, status::NOT_SUPPORTED),
+    ] {
+        let mut sub = Gp100Subdevice::with_chip(boot0, pci);
+        let (_, mut bind) = zcull_requests();
+        let rc = sub.control(0x2080_1208, &mut bind);
+        assert_eq!(rc, answer.0, "0x20801208 on {boot0:#x}");
+    }
+    let (mut properties, mut bind) = zcull_requests();
+    let answer = Some(status::NOT_SUPPORTED);
     assert_eq!(
-        crate::rmapi::ctrl_ext5::dispatch(0x0080_1707, &mut f),
-        Some(status::INVALID_ARGUMENT)
+        crate::rmapi::ctrl_ext5::dispatch(0x0080_1707, &mut properties),
+        answer
+    );
+    assert_eq!(&properties[4..12], &[0u8; 8]);
+    assert_eq!(
+        crate::rmapi::ctrl_ext6::dispatch(0x2080_1208, &mut bind),
+        answer
     );
 }
 
@@ -13096,10 +13153,11 @@ fn persistence_modify_is_privileged_and_query_is_not() {
 
 /// The ECC objects 0xc0e0 / 0xc0e1 on the Tesla P100 PCIe 16 GB, against NVIDIA's
 /// 580.178.04 recordings of `nvidia-smi -q -d ECC` and the `ecc.errors.*` query on both
-/// cards: the two configuration words as NVIDIA answers them, and the four count blocks with
-/// the stock headers and zero counters (NVML shows 0, not N/A).
+/// cards: the two configuration words as NVIDIA answers them, and the two aggregate count blocks
+/// with the stock headers. The volatile blocks answer NOT_SUPPORTED: nothing reads the live
+/// counters, so there is no count to give.
 #[test]
-fn gp100_ecc_objects_answer_configuration_and_zero_count_blocks() {
+fn gp100_ecc_objects_answer_configuration_and_aggregate_blocks() {
     let mut p100 = Gp100Subdevice::new();
     let (rc, gr) = alloc(&mut p100.node, &p100.who, p100.subdevice, 0xc0e0, &[]);
     assert_eq!(rc, 0);
@@ -13111,30 +13169,19 @@ fn gp100_ecc_objects_answer_configuration_and_zero_count_blocks() {
     let mut cfg = std::vec![0u8; 4];
     assert_eq!(p100.control_on(fb, 0xc0e1_0108, &mut cfg), 0);
     assert_eq!(word(&cfg, 0), 3);
-    for (handle, cmd, size, header) in [
-        (gr, 0xc0e0_0101u32, 1936usize, [5u32, 6, 2]),
-        (gr, 0xc0e0_0102, 1936, [0, 0, 0]),
-        (fb, 0xc0e1_0101, 1040, [2, 2, 16]),
-        (fb, 0xc0e1_0105, 2112, [0, 0, 0]),
+    for (handle, cmd, size, answer) in [
+        (gr, 0xc0e0_0101u32, 1936usize, status::NOT_SUPPORTED),
+        (gr, 0xc0e0_0102, 1936, status::OK),
+        (fb, 0xc0e1_0101, 1040, status::NOT_SUPPORTED),
+        (fb, 0xc0e1_0105, 2112, status::OK),
     ] {
-        let mut block = std::vec![0xa5u8; size];
+        let mut block = std::vec![0u8; size];
         assert_eq!(
             p100.control_on(handle, cmd, &mut block),
-            status::OK.0,
+            answer.0,
             "{cmd:#x}"
         );
-        for (i, value) in header.iter().enumerate() {
-            assert_eq!(word(&block, 4 * i), *value, "{cmd:#x} header word {i}");
-        }
-        let header_bytes = if header.iter().any(|&w| w != 0) {
-            12
-        } else {
-            0
-        };
-        assert!(
-            block[header_bytes..].iter().all(|&b| b == 0),
-            "{cmd:#x}: counters must be zero"
-        );
+        assert!(block.iter().all(|&b| b == 0), "{cmd:#x}");
     }
     // A wrong block size is refused; a GR control sent to the FB object is not answered from
     // the other object.
@@ -13852,6 +13899,45 @@ fn gp100_virtual_pstate_answer_ignores_vbios_clocks_and_live_mclk() {
     virt[20..24].copy_from_slice(&0x1u32.to_le_bytes());
     assert_eq!(p100.control(CMD_PERF_GET_VIRTUAL_PSTATE_INFO, &mut virt), 0);
     assert_eq!((word(&virt, 28), word(&virt, 44)), (1_328_000, 715_000));
+}
+
+/// `0x2080a026` by index (virtual pstate 0): the index a named vpstate was answered with gives
+/// the same clocks again, and they are the ones of that row of the vpstates table
+/// (`0x2080a0a4`). Another chip keeps the shared index table.
+#[test]
+fn gp100_virtual_pstate_index_names_the_same_clocks() {
+    let query = |sub: &mut Gp100Subdevice, vpstate: u32, index: u8| {
+        let mut p = std::vec![0u8; 532];
+        p[0..4].copy_from_slice(&vpstate.to_le_bytes());
+        p[4] = index;
+        p[16..20].copy_from_slice(&2u32.to_le_bytes());
+        p[20..24].copy_from_slice(&0x1000u32.to_le_bytes());
+        p[36..40].copy_from_slice(&0x1u32.to_le_bytes());
+        let rc = sub.control(CMD_PERF_GET_VIRTUAL_PSTATE_INFO, &mut p);
+        (rc, p[4], word(&p, 28), word(&p, 44))
+    };
+    let mut p100 = Gp100Subdevice::new();
+    let mut table = std::vec![0u8; 67396];
+    assert_eq!(
+        crate::rmapi::nvml_ctrl::perf_vpstates_info_gp100(&mut table),
+        status::OK
+    );
+    for vpstate in [0x200u32, 0x400, 0x800, 0x1_0000] {
+        let (rc, index, gpc2, gpc) = query(&mut p100, vpstate, 0xff);
+        assert_eq!(rc, 0, "{vpstate:#x}");
+        assert_eq!(query(&mut p100, 0, index), (0, index, gpc2, gpc));
+        let row = 0x4c + 0x108 * usize::from(index) + 6;
+        let mhz = u16::from_le_bytes([table[row], table[row + 1]]);
+        assert_eq!(gpc2, u32::from(mhz) * 1000, "{vpstate:#x} row {index}");
+    }
+    assert_eq!(query(&mut p100, 0x400, 0), (0, 2, 2_657_000, 1_328_000));
+    assert_eq!(query(&mut p100, 0, 4).0, status::NOT_SUPPORTED.0);
+    let mut gv100 = Gp100Subdevice::with_chip(0x1400_00a1, 0x1db5_10de);
+    for (vpstate, index) in [(0x200u32, 0u8), (0x1_0000, 1), (0x800, 2), (0x400, 3)] {
+        let (rc, shown, _, gpc) = query(&mut gv100, vpstate, 0xff);
+        assert_eq!((rc, shown), (0, index), "{vpstate:#x}");
+        assert_eq!(query(&mut gv100, 0, index).3, gpc);
+    }
 }
 
 #[test]
@@ -17521,7 +17607,7 @@ mod pr10_tests {
         native_pdb_calls: Vec<(u32, u64)>,
         /// Allocated native per-space roots: `(space_id, pdb)`.
         native_pdbs: Vec<(u64, u64)>,
-        /// When set, `native_space_pdb` fails with `None` (allocation failure).
+        /// When set, `native_space_pdb` fails (allocation failure).
         fail_native_pdb: bool,
     }
 
@@ -17551,17 +17637,25 @@ mod pr10_tests {
         fn default_page_dir(&mut self, _: u32) -> Option<u64> {
             self.allow_channel_alloc.then_some(0x7_fdf6_4000)
         }
-        fn native_space_pdb(&mut self, gpu: u32, space_id: u64) -> Option<u64> {
+        fn native_space_pdb(
+            &mut self,
+            gpu: u32,
+            space_id: u64,
+        ) -> Result<Option<u64>, nv_rs_abi::NvStatus> {
             self.native_pdb_calls.push((gpu, space_id));
             if self.fail_native_pdb {
-                return None;
+                return Err(status::NO_MEMORY);
             }
-            if let Some(&(_, pdb)) = self.native_pdbs.iter().find(|&&(id, _)| id == space_id) {
-                return Some(pdb);
+            if let Some(pdb) = self.native_space_root(gpu, space_id) {
+                return Ok(Some(pdb));
             }
             let pdb = 0x7_fdf7_0000u64 + space_id * 0x1000;
             self.native_pdbs.push((space_id, pdb));
-            Some(pdb)
+            Ok(Some(pdb))
+        }
+        fn native_space_root(&self, _: u32, space_id: u64) -> Option<u64> {
+            let root = self.native_pdbs.iter().find(|&&(id, _)| id == space_id);
+            root.map(|&(_, pdb)| pdb)
         }
         fn ramfc_policy(&mut self, _: u32) -> RamfcPolicy {
             RamfcPolicy {
@@ -18223,6 +18317,40 @@ mod pr10_tests {
         map_top[8..12].copy_from_slice(&dma.to_le_bytes());
         map_top[12..16].copy_from_slice(&mem.to_le_bytes());
         map_top[0x18..0x20].copy_from_slice(&0x1_0000u64.to_le_bytes());
+        // A request the checks refuse (an offset past the memory) makes no root.
+        let mut refused = map_top;
+        refused[0x10..0x18].copy_from_slice(&0x10_0000u64.to_le_bytes());
+        assert_ne!(
+            run_escape(
+                &mut node,
+                &mut os,
+                &mut eng,
+                who,
+                0x57,
+                &mut refused,
+                &mut []
+            ),
+            0
+        );
+        assert!(eng.native_pdb_calls.is_empty());
+        // A root that cannot be made is the caller's error, never a map in the shared root.
+        eng.fail_native_pdb = true;
+        let mut failed = map_top;
+        assert_eq!(
+            run_escape(
+                &mut node,
+                &mut os,
+                &mut eng,
+                who,
+                0x57,
+                &mut failed,
+                &mut []
+            ),
+            status::NO_MEMORY.0
+        );
+        assert!(eng.vram_maps.is_empty());
+        eng.fail_native_pdb = false;
+        eng.native_pdb_calls.clear();
         assert_eq!(
             run_escape(
                 &mut node,
@@ -18392,6 +18520,72 @@ mod pr10_tests {
             (0, va_default),
             "device default space must keep the shared default root (pdb 0)"
         );
+        assert_eq!(eng.native_pdb_calls.len(), 2);
+
+        // A sparse reservation of a native space ends in that space's root, or, when the space
+        // never got one, nowhere. The mapping of the default space at the same VA stays.
+        let mut idle_p = vas_p;
+        assert_eq!(
+            alloc_with(
+                &mut node,
+                &mut os,
+                &mut eng,
+                who,
+                cl,
+                dev,
+                0x9013,
+                0x90f1,
+                &mut idle_p
+            ),
+            0
+        );
+        for (reservation, vas) in [(0x5001u32, 0x9011u32), (0x5002, 0x9013)] {
+            let mut p = [0u8; memory::PARAMS];
+            p[0..4].copy_from_slice(&1u32.to_le_bytes());
+            p[8..12].copy_from_slice(
+                &(memory::FLAG_VIRTUAL | memory::FLAG_FIXED | memory::FLAG_SPARSE).to_le_bytes(),
+            );
+            p[64..72].copy_from_slice(&0x1_0000u64.to_le_bytes());
+            p[80..88].copy_from_slice(&va_default.to_le_bytes());
+            p[108..112].copy_from_slice(&vas.to_le_bytes());
+            assert_eq!(
+                alloc_with(
+                    &mut node,
+                    &mut os,
+                    &mut eng,
+                    who,
+                    cl,
+                    dev,
+                    reservation,
+                    memory::CLASS_VIRTUAL,
+                    &mut p
+                ),
+                0
+            );
+            eng.unmap_sparse_log.clear();
+            let mut free_top = [0u8; 16];
+            free_top[0..4].copy_from_slice(&cl.to_le_bytes());
+            free_top[4..8].copy_from_slice(&dev.to_le_bytes());
+            free_top[8..12].copy_from_slice(&reservation.to_le_bytes());
+            assert_eq!(
+                run_escape(
+                    &mut node,
+                    &mut os,
+                    &mut eng,
+                    who,
+                    escape::RM_FREE,
+                    &mut free_top,
+                    &mut []
+                ),
+                0
+            );
+            let expected = if vas == 0x9011 {
+                vec![(gpu_id, pdb_a, va_default, 0x1_0000, false)]
+            } else {
+                vec![]
+            };
+            assert_eq!(eng.unmap_sparse_log, expected, "space {vas:#x}");
+        }
         assert_eq!(eng.native_pdb_calls.len(), 2);
     }
 
@@ -21087,12 +21281,14 @@ mod pr10_tests {
     /// default space at 0x208 whether it names that space with `hVASpace` 0 or with its
     /// index-3 alias (#1185). Stock resolves both to `pDevice->pVASpace` and
     /// `kgmmuInstBlkVaLimitGet` stores its `vasLimit | 0xfff`: 40 bits on a version 1
-    /// chip, whose `NV_RAMIN_ADR_LIMIT_HI` is bits 7:0 (gm107 `dev_ram.h`), 49 on GV100.
+    /// chip, whose `NV_RAMIN_ADR_LIMIT_HI` is bits 7:0 (gm107 `dev_ram.h`), 49 on GV100. A
+    /// device made with `VASPACE_SIZE` has the limit it asked for.
     #[test]
     fn channel_limit_is_the_device_default_for_both_selectors() {
-        for (boot0, device_id, limit) in [
-            (0x1170_00a2u32, 0x13bdu32, 0xff_ffff_ffffu64), // GM107, Tesla M10
-            (0x1400_00a1, 0x1db5, 0x1_ffff_ffff_ffff),      // GV100
+        for (boot0, device_id, va_size, limit) in [
+            (0x1170_00a2u32, 0x13bdu32, 0u64, 0xff_ffff_ffffu64), // GM107, Tesla M10
+            (0x1400_00a1, 0x1db5, 0, 0x1_ffff_ffff_ffff),         // GV100
+            (0x1400_00a1, 0x1db5, 1 << 40, 0xff_ffff_ffff),
         ] {
             let mut node = Box::new(Node::new());
             let mut gpu = v100(0);
@@ -21111,6 +21307,10 @@ mod pr10_tests {
             let cl = root(&mut node, &who);
             let mut dev_p = device_block(cl);
             dev_p[48] = 0; // default VA space
+            if va_size != 0 {
+                dev_p[16..20].copy_from_slice(&0x100cu32.to_le_bytes());
+                dev_p[24..32].copy_from_slice(&va_size.to_le_bytes());
+            }
             let (st, dev) = alloc(&mut node, &who, cl, CLASS_DEVICE, &dev_p);
             assert_eq!(st, 0);
             let mut alias_p = [0u8; crate::rmapi::vaspace::PARAMS_BYTES];
@@ -21172,6 +21372,60 @@ mod pr10_tests {
                 );
             }
             assert_eq!(eng.address_limits, [limit; 2], "boot0 {boot0:#x}");
+        }
+    }
+
+    /// The size of the device's default space as its index-3 alias reports it, for a device
+    /// that asked for 1 TiB and for one that shares its space: bounded on GP100, the whole
+    /// range as before on a GPU with GSP-RM.
+    #[test]
+    fn device_va_size_bounds_the_default_space_without_gsp_rm() {
+        for (gsp_rm, size) in [
+            (false, (1u64 << 40) - 0x10_0000),
+            (true, (1 << 49) - 0x10_0000),
+        ] {
+            let mut node = Box::new(Node::new());
+            let mut gpu = ga106(0, 0x1078);
+            if !gsp_rm {
+                gpu.facts = Some(GpuFacts::new(0x1300_00a1, 0x15f8_10de, 0x118f_10de, 0xa1));
+            }
+            node.gpus.add(gpu).unwrap();
+            node.gpu_open(0).unwrap();
+            let who = caller(79, false, 1);
+            let mut os = TestOs::default();
+            let mut eng = TestEngine::active();
+            let owner = root(&mut node, &who);
+            let sharer = root(&mut node, &who);
+            for (client, flags, va_size) in [(owner, 0x100cu32, 1u64 << 40), (sharer, 0, 0)] {
+                let mut dev_p = device_block(owner);
+                dev_p[16..20].copy_from_slice(&flags.to_le_bytes());
+                dev_p[24..32].copy_from_slice(&va_size.to_le_bytes());
+                dev_p[48] = 0;
+                let (st, dev) =
+                    alloc_for_client(&mut node, &who, client, client, CLASS_DEVICE, &dev_p);
+                assert_eq!(st, 0);
+                let mut alias = [0u8; crate::rmapi::vaspace::PARAMS_BYTES];
+                alias[0..4].copy_from_slice(&3u32.to_le_bytes());
+                assert_eq!(
+                    alloc_with(
+                        &mut node,
+                        &mut os,
+                        &mut eng,
+                        who,
+                        client,
+                        dev,
+                        0x9001,
+                        crate::rmapi::vaspace::CLASS_VASPACE,
+                        &mut alias,
+                    ),
+                    0
+                );
+                assert_eq!(
+                    u64::from_le_bytes(alias[8..16].try_into().unwrap()),
+                    size,
+                    "gsp_rm={gsp_rm} client {client:#x}"
+                );
+            }
         }
     }
 

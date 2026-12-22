@@ -69,6 +69,10 @@ pub(super) struct RecordingEngine {
     pub native_pdb: Option<u64>,
     pascal_pool: Option<u64>,
     gp107_ramfc: bool,
+    /// The signed GP100 runtime is up (`uses_pascal_runtime_ramfc` without `uses_gp107_ramfc`).
+    gp100_runtime: bool,
+    /// `rc_recover_preempt_timeout` succeeds and ends the failure set in `fail`.
+    preempt_recovers: bool,
     ce2_runlist: Option<u32>,
     unavailable_userd_block: Option<u32>,
     pinned_userd_block_owner: Option<(u32, u64)>,
@@ -91,16 +95,21 @@ pub(super) struct RecordingEngine {
 pub(super) struct ArenaModel {
     pub epoch: u32,
     pub list: crate::mmu::arena_pages::PageFreeList,
+    /// Address of the next page no allocation has had yet. A new activation keeps it, so a page
+    /// of an earlier one is recognised by its address.
+    next: u64,
 }
 
 impl ArenaModel {
     const FLOOR: u64 = 0x1000;
     const TOP: u64 = 0x8_0000_0000;
+    const FIRST: u64 = 0x7_f000_0000;
 
     pub fn boxed() -> Box<Self> {
         let mut arena = Box::new(Self {
             epoch: 0,
             list: crate::mmu::arena_pages::PageFreeList::new(),
+            next: Self::FIRST,
         });
         arena.reactivate();
         arena
@@ -109,6 +118,13 @@ impl ArenaModel {
     pub fn reactivate(&mut self) {
         self.epoch += 1;
         self.list.open(self.epoch, Self::FLOOR, Self::TOP);
+    }
+    /// A page of the free list, or one that was never handed out.
+    fn page(&mut self) -> u64 {
+        self.list.pop(self.epoch).unwrap_or_else(|| {
+            self.next -= 0x1000;
+            self.next
+        })
     }
     fn release(&mut self, page: u64, reusable: bool, epoch: u32) {
         if reusable {
@@ -147,6 +163,8 @@ impl Default for RecordingEngine {
             native_pdb: None,
             pascal_pool: None,
             gp107_ramfc: false,
+            gp100_runtime: false,
+            preempt_recovers: false,
             ce2_runlist: None,
             unavailable_userd_block: None,
             reused: Vec::new(),
@@ -193,6 +211,9 @@ impl Engine for RecordingEngine {
     fn uses_gp107_ramfc(&self, _: u32) -> bool {
         self.gp107_ramfc
     }
+    fn uses_pascal_runtime_ramfc(&self, _: u32) -> bool {
+        self.gp107_ramfc || self.gp100_runtime
+    }
     fn timestamp(&mut self, _: u32) -> [u32; 2] {
         [(self.time >> 32) as u32, self.time as u32]
     }
@@ -220,10 +241,19 @@ impl Engine for RecordingEngine {
     fn dummy_page(&mut self, _: u32) -> Option<u64> {
         self.dummy
     }
-    fn native_space_pdb(&mut self, gpu: u32, space_id: u64) -> Option<u64> {
+    fn native_space_pdb(&mut self, gpu: u32, space_id: u64) -> Result<Option<u64>, NvStatus> {
+        let again = self.log.iter().any(|l| l.starts_with("native-pdb "));
         self.log
             .push(format!("native-pdb gpu={gpu:x} space={space_id}"));
-        self.native_pdb
+        let name = if again {
+            "native-pdb-again"
+        } else {
+            "native-pdb"
+        };
+        match self.result(name) {
+            status::OK => Ok(self.native_pdb),
+            failed => Err(failed),
+        }
     }
     fn services_replayable_faults(&mut self, _: u32) -> bool {
         !self.no_replayable_faults
@@ -269,10 +299,7 @@ impl Engine for RecordingEngine {
         self.log
             .push(format!("method-buffers-alloc group={group:x}"));
         if let Some(arena) = self.arena.as_mut() {
-            let epoch = arena.epoch;
-            let b0 = arena.list.pop(epoch).unwrap_or(base);
-            let b1 = arena.list.pop(epoch).unwrap_or(base + 0x8000);
-            return Ok([b0, b1]);
+            return Ok([arena.page(), arena.page()]);
         }
         Ok([base, base + 0x8000])
     }
@@ -315,17 +342,13 @@ impl Engine for RecordingEngine {
         if result != status::OK {
             return Err(result);
         }
-        let fresh = 0x7_fdb9_6000 - 0x1000 * self.instances;
         let address = match self.arena.as_mut() {
-            Some(arena) => {
-                let epoch = arena.epoch;
-                arena.list.pop(epoch).unwrap_or(fresh)
+            Some(arena) => arena.page(),
+            None => {
+                self.instances += 1;
+                0x7_fdb9_7000 - 0x1000 * self.instances
             }
-            None => fresh,
         };
-        if address == fresh {
-            self.instances += 1;
-        }
         self.log
             .push(format!("instance-alloc ch={channel:x} = {address:x}"));
         Ok(Instance {
@@ -490,6 +513,12 @@ impl Engine for RecordingEngine {
             u8::from(wait)
         ));
         self.result("preempt")
+    }
+    fn rc_recover_preempt_timeout(&mut self, _: u32, _: u32, _: bool) -> bool {
+        if self.preempt_recovers {
+            self.fail = None;
+        }
+        self.preempt_recovers
     }
     fn gr_object_alloc(&mut self, _: u32, object: &GrObject) -> NvStatus {
         self.log.push(format!(
@@ -1751,6 +1780,51 @@ fn native_explicit_space_channel_uses_per_space_page_dir() {
         "native_space_pdb was not called: {:?}",
         world.engine.log
     );
+}
+
+/// A private root that cannot be made refuses the channel: it never runs on the shared default
+/// directory, where the mappings of its space are not. The channel's own space fails first,
+/// then the space of another context share of the group, which is resolved while the instance
+/// block is built: every phase begun on that block is ended.
+#[test]
+fn failed_native_space_root_refuses_the_channel() {
+    let mut world = World::new();
+    let mut space_p = [0u8; 56];
+    space_p[8..16].copy_from_slice(&0x0000_0100_0000_0000u64.to_le_bytes()); // vaSize
+    space_p[40..48].copy_from_slice(&0x0010_0000u64.to_le_bytes()); // vaBase
+    let spaces = [0x5c00_0090u32, 0x5c00_0091];
+    for space in spaces {
+        let made = world.alloc(DEVICE, space, vaspace::CLASS_VASPACE, &space_p);
+        assert_eq!(made.0, 0);
+    }
+    world.engine.dummy = Some(0x7_fdf6_4000);
+    world.engine.native_pdb = Some(0x7_fde1_2000);
+    let group = group_params(0, 0, 1);
+    assert_eq!(world.alloc(DEVICE, TSG, channel::CLASS_GROUP, &group).0, 0);
+    for (share, space) in [(SHARE, spaces[0]), (SHARE + 1, spaces[1])] {
+        let params = share_params(space, 1, 0);
+        assert_eq!(world.alloc(TSG, share, channel::CLASS_SHARE, &params).0, 0);
+    }
+    let params = ChannelParams::workload(0, NOTIFIER, SHARE);
+    for failing in ["native-pdb", "native-pdb-again"] {
+        world.engine.take();
+        world.engine.fail = Some((failing, status::NO_MEMORY));
+        assert_eq!(
+            world.channel(TSG, CH0, &params).0,
+            status::NO_MEMORY.0,
+            "{failing}"
+        );
+        let client = world.client;
+        assert!(world.node.classes.channels.channel(client, CH0).is_none());
+        let log = world.engine.take();
+        let count = |name: &str| log.iter().filter(|l| l.starts_with(name)).count();
+        assert_eq!(count("begin "), count("end "), "{failing}: {log:?}");
+        assert_eq!(count("instance-alloc"), count("instance-free"));
+        assert_eq!(count("bind "), 0);
+    }
+    world.engine.fail = None;
+    world.engine.take();
+    assert_eq!(world.channel(TSG, CH0, &params).0, 0);
 }
 
 /// An engine that services no replayable faults (legacy Pascal: no GP10x fault buffer) gets
@@ -5291,6 +5365,45 @@ fn gm107_video_classes_are_reported_but_allocation_is_unsupported() {
     }
 }
 
+/// GP100's class list names its own Pascal video classes (as NVIDIA's does), but no object of
+/// them can be made: the answer is NOT_SUPPORTED and the channel stays as it was. The Volta
+/// classes are not in its list.
+#[test]
+fn gp100_video_classes_are_reported_but_allocation_is_unsupported() {
+    let mut world = gp100_world();
+    let mut params = ChannelParams::workload(0, NOTIFIER, 0);
+    params.space = SPACE;
+    params.userd = 0;
+    params.userd_offset = 0;
+    assert_eq!(
+        world
+            .alloc(DEVICE, CH0, channel::CLASS_CHANNEL_PASCAL, &params.bytes())
+            .0,
+        0
+    );
+    let facts = world.node.gpus.facts(GPU).unwrap();
+    let stage = facts.class_stage().unwrap();
+    let arch = facts.arch();
+    let listed = |class: u32| {
+        super::providers::class_db::records_for_arch(arch, stage).any(|(id, _)| id == class)
+    };
+    assert!(listed(0xc1b0) && listed(0xc1b7));
+    assert!(!listed(channel::CLASS_NVDEC) && !listed(channel::CLASS_NVENC));
+    world.engine.take();
+    for (class, expected) in [
+        (0xc1b0, status::NOT_SUPPORTED),
+        (0xc1b7, status::NOT_SUPPORTED),
+        (channel::CLASS_NVDEC, status::INVALID_CLASS),
+        (channel::CLASS_NVENC, status::INVALID_CLASS),
+    ] {
+        let answer = world.alloc(CH0, CH0 + 0x50, class, &[0; 12]).0;
+        assert_eq!(answer, expected.0, "{class:#x}");
+        let table = &world.node.classes.channels;
+        assert!(table.object(world.client, CH0 + 0x50).is_none());
+        assert!(world.engine.take().is_empty());
+    }
+}
+
 #[test]
 fn pascal_group_refuses_the_sixty_fourth_channel_before_touching_the_engine() {
     let mut world = World::bare();
@@ -5545,7 +5658,7 @@ fn gp107_device_parent_channels_preempt_their_implicit_tsg_before_free() {
 /// teardown proved the preempt and the runlist removal (`Engine::instance_release`).
 #[test]
 fn teardown_releases_pages_reusable_only_after_a_proven_stop() {
-    // (GP107 RAMFC, preempt times out, expected reusable)
+    // (GP107 or signed GP100 runtime, preempt times out, expected reusable)
     for (gp107, timeout, reusable) in [
         (false, false, true),
         (false, true, false),
@@ -5558,6 +5671,7 @@ fn teardown_releases_pages_reusable_only_after_a_proven_stop() {
         facts.video = v100().facts.unwrap().video;
         world.node.gpus.set_facts(GPU, facts).unwrap();
         world.engine.gp107_ramfc = gp107;
+        world.engine.gp100_runtime = !gp107;
         let client = world.client;
         world.populate(client);
         let mut params = ChannelParams::workload(0, NOTIFIER, 0);
@@ -5668,9 +5782,11 @@ fn unscheduled_and_failed_channels_release_reusable() {
         .all(|(_, reusable)| *reusable));
 }
 
-/// A GP100 world (`uses_gp107_ramfc` false) with device, address space and notifier.
+/// A GP100 world with its signed runtime up (`uses_gp107_ramfc` false), a device, an address
+/// space and a notifier.
 fn gp100_world() -> World {
     let mut world = World::bare();
+    world.engine.gp100_runtime = true;
     let mut facts = GpuFacts::new(0x1300_00a1, 0x15f8_10de, 0x0000_10de, 0xa1);
     facts.video = v100().facts.unwrap().video;
     world.node.gpus.set_facts(GPU, facts).unwrap();
@@ -5830,7 +5946,16 @@ fn release_after_a_reactivation_never_feeds_the_new_arena() {
             .instance
             .address
     };
+    // The method buffers of the channel's implicit group.
+    let buffers = |world: &World, handle: u32| {
+        let table = &world.node.classes.channels;
+        let group = table.channel(client, handle).unwrap().group;
+        table.group(client, group).unwrap().method_buffers
+    };
     let old = alloc(&mut world, CH0);
+    let old_buffers = buffers(&world, CH0);
+    assert_ne!(old_buffers[0], old_buffers[1]);
+    assert!(!old_buffers.contains(&old));
     world.engine.arena.as_mut().unwrap().reactivate();
     assert_eq!(world.free(CH0), 0);
     // The teardown was proven: the table did offer the pages...
@@ -5842,9 +5967,13 @@ fn release_after_a_reactivation_never_feeds_the_new_arena() {
     assert!(arena.list.is_empty());
     assert_eq!(arena.list.counts().freed, 0);
     assert_eq!(arena.list.counts().dropped, 3);
-    // The next channel gets a fresh block, never the old one.
+    // The next channel gets a fresh block and fresh method buffers, never the old ones.
     let fresh = alloc(&mut world, CH0 + 1);
-    assert_ne!(fresh, old);
+    let fresh_buffers = buffers(&world, CH0 + 1);
+    let old_pages = [old, old_buffers[0], old_buffers[1]];
+    for page in [fresh, fresh_buffers[0], fresh_buffers[1]] {
+        assert!(!old_pages.contains(&page), "{page:x}");
+    }
     assert_eq!(world.engine.arena.as_ref().unwrap().list.counts().reused, 0);
     // Control: freed in its own activation, the block is listed and handed out next.
     world.engine.releases.clear();
@@ -5852,7 +5981,49 @@ fn release_after_a_reactivation_never_feeds_the_new_arena() {
     assert_eq!(world.engine.releases, [(fresh, true)]);
     assert_eq!(world.engine.arena.as_ref().unwrap().list.counts().freed, 3);
     assert_eq!(alloc(&mut world, CH0 + 2), fresh);
-    assert_ne!(alloc(&mut world, CH0 + 3), old);
+    let mut again = buffers(&world, CH0 + 2);
+    let mut listed = fresh_buffers;
+    again.sort_unstable();
+    listed.sort_unstable();
+    assert_eq!(again, listed);
+    // With the list empty again: pages nobody has had.
+    let last = alloc(&mut world, CH0 + 3);
+    let last_buffers = buffers(&world, CH0 + 3);
+    let had = [fresh, fresh_buffers[0], fresh_buffers[1]];
+    for page in [last, last_buffers[0], last_buffers[1]] {
+        assert!(
+            !old_pages.contains(&page) && !had.contains(&page),
+            "{page:x}"
+        );
+    }
+}
+
+/// A method buffer or an instance block the teardown leaked (its preempt was never confirmed)
+/// is not handed out again, although the group and channel ids are.
+#[test]
+fn leaked_arena_pages_are_not_handed_out_again() {
+    let mut world = gp100_world();
+    world.engine.arena = Some(ArenaModel::boxed());
+    let client = world.client;
+    let pages = |world: &World, handle: u32| {
+        let table = &world.node.classes.channels;
+        let ch = table.channel(client, handle).unwrap();
+        let group = table.group(client, ch.group).unwrap();
+        let [b0, b1] = group.method_buffers;
+        (group.id, [ch.instance.address, b0, b1])
+    };
+    scheduled_compute(&mut world, DEVICE, CH0, 0);
+    let (group, leaked) = pages(&world, CH0);
+    world.engine.fail = Some(("preempt", NvStatus(0x65)));
+    assert_eq!(world.free(CH0), 0);
+    world.engine.fail = None;
+    assert_eq!(world.engine.arena.as_ref().unwrap().list.counts().leaked, 3);
+    scheduled_compute(&mut world, DEVICE, CH1, 1);
+    let (again, fresh) = pages(&world, CH1);
+    assert_eq!(again, group);
+    for page in fresh {
+        assert!(!leaked.contains(&page), "{page:x}");
+    }
 }
 
 /// A group with two scheduled channels where only one stop proves its preempt: that
@@ -5876,10 +6047,10 @@ fn group_with_one_unproven_member_keeps_its_method_buffers() {
     assert_eq!(world.engine.buffer_releases, [(group, false)]);
 }
 
-/// GP100: the runlist submit without the channel fails during the stop. The stop leaves the
-/// channel bound; the physical channel's own stop then finds it off the software runlist,
-/// waits and unbinds without a confirmed removal. The sticky `removal_unconfirmed` keeps the
-/// block and the group's method buffers out of use, and a later reap releases nothing again.
+/// GP100: the runlist submit without the channel fails during the stop. The hardware may still
+/// have a list that names the channel, so neither this stop nor the physical channel's own stop
+/// unbinds it: the record, its block and the group's method buffers stay until a later
+/// submission is confirmed. Then the removal and the preempt are both proven.
 #[test]
 fn gp100_runlist_failure_in_the_stop_keeps_the_pages() {
     let mut world = gp100_world();
@@ -5887,26 +6058,129 @@ fn gp100_runlist_failure_in_the_stop_keeps_the_pages() {
     world.engine.fail = Some(("runlist-submit", NvStatus(0x65)));
     assert_eq!(world.free(CH0), 0);
     world.engine.fail = None;
-    assert_eq!(world.engine.releases, [(x, false)]);
-    assert_eq!(world.engine.buffer_releases, [(group, false)]);
+    assert!(world.engine.releases.is_empty());
+    assert!(world.engine.buffer_releases.is_empty());
+    assert!(!world.engine.log.iter().any(|l| l.starts_with("unbind ")));
     world
         .node
         .classes
         .channels
         .reap_retired_channels(&mut world.engine, GPU, runlist);
-    assert_eq!(world.engine.releases, [(x, false)]);
+    assert_eq!(world.engine.releases, [(x, true)]);
+    assert_eq!(world.engine.buffer_releases, [(group, true)]);
+}
+
+/// A group preempt that times out and is confirmed after the RC recovery proves the stop as a
+/// first one does: the block and the method buffers are reusable.
+#[test]
+fn preempt_confirmed_after_the_recovery_proves_the_stop() {
+    let mut world = gp100_world();
+    let (x, group, _) = scheduled_compute(&mut world, DEVICE, CH0, 0);
+    world.engine.preempt_recovers = true;
+    world.engine.fail = Some(("preempt", NvStatus(0x65)));
+    world.engine.take();
+    assert_eq!(world.free(CH0), 0);
+    let preempt = format!("preempt group={group:x} wait=1");
+    let log = &world.engine.log;
+    assert!(log.iter().filter(|l| l.starts_with(&preempt)).count() >= 2);
+    assert_eq!(world.engine.releases, [(x, true)]);
+    assert_eq!(world.engine.buffer_releases, [(group, true)]);
+}
+
+/// The first stop's runlist submit fails, the physical channel's own stop finds the channel off
+/// the software runlist with the removal still open: it submits again instead of only waiting,
+/// and the confirmed replacement also settles the first stop's open question.
+#[test]
+fn gp100_second_stop_retries_an_unconfirmed_removal() {
+    let mut world = gp100_world();
+    let (x, group, runlist) = scheduled_compute(&mut world, DEVICE, CH0, 0);
+    let client = world.client;
+    let physical = world
+        .node
+        .classes
+        .channels
+        .channel(client, CH0)
+        .unwrap()
+        .physical;
+    world.engine.fail = Some(("runlist-submit", NvStatus(0x65)));
+    world
+        .node
+        .classes
+        .channels
+        .internal_free(&mut world.engine, client, physical);
+    let ch = world.node.classes.channels.channel(client, CH0).unwrap();
+    assert!(ch.bound && !ch.on_runlist && ch.physical == physical);
+    world.engine.fail = None;
+    world.engine.take();
+    world
+        .node
+        .classes
+        .channels
+        .internal_free(&mut world.engine, client, physical);
+    let ch = world.node.classes.channels.channel(client, CH0).unwrap();
+    assert!(!ch.bound);
+    let submit = format!("runlist-submit rl={runlist:x}");
+    let at = |name: &str| world.engine.log.iter().position(|l| l.starts_with(name));
+    assert!(at(&submit).unwrap() < at("unbind ").unwrap());
+    assert_eq!(world.free(CH0), 0);
+    assert_eq!(world.engine.releases, [(x, true)]);
+    assert_eq!(world.engine.buffer_releases, [(group, true)]);
+}
+
+/// Without a signed Pascal runtime (GV100, Maxwell, the other Pascals) a stop whose group
+/// preempt is not confirmed leaves the channel bound and on the runlist, and gives its siblings
+/// their channel enable back. The recovery's confirmed submission without it ends that.
+#[test]
+fn unconfirmed_preempt_without_a_pascal_runtime_leaves_the_runlist_alone() {
+    let mut world = gp100_world();
+    world.engine.gp100_runtime = false;
+    world.compute_group(TSG, SHARE);
+    compute_channel(&mut world, TSG, CH0, 0);
+    compute_channel(&mut world, TSG, CH1, 1);
+    let (x0, group, runlist) = schedule_channel(&mut world, CH0);
+    let (x1, _, _) = schedule_channel(&mut world, CH1);
+    let client = world.client;
+    let sibling = world
+        .node
+        .classes
+        .channels
+        .channel_info(client, CH1)
+        .unwrap()
+        .id;
+    world.engine.take();
+    world.engine.fail = Some(("preempt", NvStatus(0x65)));
+    assert_eq!(world.free(CH0), 0);
+    world.engine.fail = None;
+    let log = world.engine.take();
+    assert!(!log.iter().any(|l| l.starts_with("runlist-submit")));
+    assert!(!log.iter().any(|l| l.starts_with("unbind ")));
+    assert!(log.contains(&format!("enable ch={sibling:x}")), "{log:?}");
+    assert!(world.engine.releases.is_empty());
+    // The group goes while the hardware can still reach it: its id and buffers stay.
+    assert_eq!(world.free(CH1), 0);
+    assert_eq!(world.free(TSG), 0);
+    world
+        .node
+        .classes
+        .channels
+        .reap_retired_channels(&mut world.engine, GPU, runlist);
+    let mut releases = world.engine.releases.clone();
+    releases.sort_unstable();
+    let mut expected = [(x0, false), (x1, true)];
+    expected.sort_unstable();
+    assert_eq!(releases, expected);
     assert_eq!(world.engine.buffer_releases, [(group, false)]);
 }
 
-/// RC recovery records what it could prove; the later free of the recovered channel (no
-/// longer bound) releases its block reusable only if the recovery's preempt and runlist
-/// submit both succeeded.
+/// RC recovery records what it could prove; the later free of the recovered channel releases
+/// its block reusable only if the preempt succeeded and a runlist without the channel was
+/// confirmed. A submit that failed in the recovery is made up for by the one of the free.
 #[test]
 fn rc_recovery_then_free_releases_by_the_recovery_proof() {
     for (failing, reusable) in [
         (None, true),
         (Some("preempt"), false),
-        (Some("runlist-submit"), false),
+        (Some("runlist-submit"), true),
     ] {
         let mut world = gp100_world();
         let (x, group, _) = scheduled_compute(&mut world, DEVICE, CH0, 0);
@@ -7615,7 +7889,8 @@ fn group_free_hands_its_method_buffers_back_for_reuse() {
 }
 
 // While a retired channel may still be on an in-flight runlist, its RAMFC still
-// names the group's method buffers; they must not be reused.
+// names the group's method buffers; they stay mapped and are not handed out until the
+// recovery has a runlist without the channel confirmed.
 #[test]
 fn group_free_keeps_method_buffers_while_a_retired_channel_may_reach_them() {
     let mut world = f17_world();
@@ -7637,11 +7912,32 @@ fn group_free_keeps_method_buffers_while_a_retired_channel_may_reach_them() {
         .flatten()
         .any(|c| c.retire_pending));
     assert_eq!(world.free(TSG), 0);
-    // The retired channel may still reach the buffers, so they are released but held out
-    // of reuse: the arena leaks them instead of listing them.
-    assert_eq!(world.engine.buffer_releases, [(group_id, false)]);
-    let arena = world.engine.arena.as_ref().unwrap();
-    assert!(arena.list.counts().leaked >= 2);
+    assert!(world.engine.buffer_releases.is_empty());
+    // The hardware group id is not given to a new group either.
+    assert!(!world
+        .engine
+        .log
+        .iter()
+        .any(|l| l.starts_with("method-buffers-free")));
+    let gpu = world
+        .node
+        .classes
+        .channels
+        .channels
+        .iter()
+        .flatten()
+        .next()
+        .unwrap()
+        .gpu;
+    world.engine.fail = None;
+    world
+        .node
+        .classes
+        .channels
+        .recover_retired_channels(&mut world.engine, gpu);
+    assert_eq!(world.engine.buffer_releases, [(group_id, true)]);
+    let counts = world.engine.arena.as_ref().unwrap().list.counts();
+    assert_eq!((counts.freed, counts.leaked), (3, 0));
 }
 
 // The engine takes a freed block back only if the arena handed it out and it is
@@ -7758,19 +8054,77 @@ fn f17_instance_frees(world: &World) -> usize {
 fn uvm_retained_channel_keeps_its_instance_block_on_free() {
     let mut world = f17_base();
     let client = world.client;
+    let address = world
+        .node
+        .classes
+        .channels
+        .channel(client, CH0)
+        .unwrap()
+        .instance
+        .address;
     assert_eq!(
         world.node.classes.channels.uvm_pin(7, client, CH0),
         status::OK
     );
     assert_eq!(world.free(CH0), 0);
     assert_eq!(f17_instance_frees(&world), 0);
-    // Release after free: the deferred instance block is now recycled back to the pool.
+    // Release after free: the deferred instance block goes back to the pool, with the proof
+    // the channel's teardown left (never scheduled: nothing can reach it).
     world
         .node
         .classes
         .channels
         .uvm_unpin_with_engine(&mut world.engine, 7);
     assert_eq!(f17_instance_frees(&world), 1);
+    assert_eq!(world.engine.releases, [(address, true)]);
+    let counts = world.engine.arena.as_ref().unwrap().list.counts();
+    assert_eq!((counts.freed, counts.leaked, counts.dropped), (1, 0, 0));
+}
+
+// The block of a retained channel whose stop was not proven stays out of reuse after the
+// release too, and one of an earlier activation of the arena is refused by its epoch.
+#[test]
+fn uvm_retained_channel_releases_its_block_with_the_teardown_proof() {
+    for (timeout, reactivate) in [(false, false), (true, false), (false, true)] {
+        let mut world = gp100_world();
+        world.engine.arena = Some(ArenaModel::boxed());
+        let (x, _, _) = scheduled_compute(&mut world, DEVICE, CH0, 0);
+        let client = world.client;
+        assert_eq!(
+            world.node.classes.channels.uvm_pin(7, client, CH0),
+            status::OK
+        );
+        if timeout {
+            world.engine.fail = Some(("preempt", NvStatus(0x65)));
+        }
+        assert_eq!(world.free(CH0), 0);
+        world.engine.fail = None;
+        assert!(world.engine.releases.is_empty());
+        if reactivate {
+            world.engine.arena.as_mut().unwrap().reactivate();
+        }
+        let before = world.engine.arena.as_ref().unwrap().list.counts();
+        world
+            .node
+            .classes
+            .channels
+            .uvm_unpin_with_engine(&mut world.engine, 7);
+        assert_eq!(world.engine.releases, [(x, !timeout)]);
+        let after = world.engine.arena.as_ref().unwrap().list.counts();
+        assert_eq!(
+            (
+                after.freed - before.freed,
+                after.leaked - before.leaked,
+                after.dropped - before.dropped
+            ),
+            match (timeout, reactivate) {
+                (false, false) => (1, 0, 0),
+                (true, _) => (0, 1, 0),
+                (false, true) => (0, 0, 1),
+            },
+            "timeout={timeout} reactivate={reactivate}"
+        );
+    }
 }
 
 #[test]
