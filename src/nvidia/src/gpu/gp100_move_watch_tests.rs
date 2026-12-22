@@ -20,7 +20,9 @@ fn one_piece(clock: u32, khz: impl Fn(u32) -> u32, pass_ms: u32) -> (bool, u32, 
     loop {
         samples += 1;
         let sample = khz(now);
-        if sample != 0 && arrival.feed(clock, sample, now) {
+        if sample == 0 {
+            arrival = Arrival::default();
+        } else if arrival.feed(clock, sample, now) {
             return (true, now, samples);
         }
         if now >= ARRIVAL_MS {
@@ -82,6 +84,29 @@ fn across_wakes_the_watch_is_the_one_piece_watch() {
     assert_eq!(across_wakes(CLOCK, late, 100).1, 1103 + ARRIVAL_STABLE_MS);
     // Not arrived: the first sample at or after `ARRIVAL_MS`.
     assert_eq!(across_wakes(CLOCK, never, 100), (false, 8003, 81));
+}
+
+#[test]
+fn a_sample_without_a_reading_starts_the_stable_stretch_again() {
+    let start = 1_000u64;
+    let mut watch = Watch::new(CLOCK, start);
+    // On target from 0 to 600 ms, no reading at 700 ms, on target again from 800 ms.
+    let arrived = (0..40u64).map(|pass| pass * 100).find(|&now| {
+        let khz = if now == 700 { 0 } else { CLOCK };
+        watch.feed(start + now, khz) == Step::Arrived
+    });
+    assert_eq!(arrived, Some(800 + u64::from(ARRIVAL_STABLE_MS)));
+    // Every tenth sample without a reading: never 1.3 s in one piece, so never arrived.
+    let mut watch = Watch::new(CLOCK, start);
+    let end = (0..)
+        .map(|pass| (pass, start + pass * 100))
+        .map(|(pass, now)| watch.feed(now, if pass % 10 == 9 { 0 } else { CLOCK }))
+        .find(|&step| step != Step::Wait);
+    assert_eq!(end, Some(Step::NotArrived));
+    // Open loop: a 0 is no arrival, the first reading at or under the clock is.
+    let mut watch = Watch::new(FFR_LIMIT_KHZ, start);
+    assert_eq!(watch.feed(start, 0), Step::Wait);
+    assert_eq!(watch.feed(start + 100, FFR_LIMIT_KHZ), Step::Arrived);
 }
 
 #[test]
