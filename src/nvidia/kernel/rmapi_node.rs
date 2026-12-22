@@ -4422,18 +4422,20 @@ pub(crate) unsafe fn flush_gpu_tlb_trylock(gpu_id: u32, pdb_phys: u64) -> bool {
 }
 
 #[cfg(not(nv_rs_edu_guest))]
-pub(crate) unsafe fn uvm_hw_create_vas(gpu_id: u32) -> Option<(u64, u64, u64)> {
+pub(crate) unsafe fn uvm_hw_create_vas(
+    gpu_id: u32,
+) -> Result<Option<(u64, u64, u64)>, nv_rs_abi::NvStatus> {
     unsafe {
         let _node_guard = RmapiNodeLockGuard::acquire();
-        let (lifetime, engine) = (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).uvm_engine(gpu_id)?;
-        let (pde3, pde0) = engine.uvm_create_vas()?;
-        Some((pde3, pde0, lifetime))
+        (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).uvm_create_vas(gpu_id)
     }
 }
 
 #[cfg(nv_rs_edu_guest)]
-pub(crate) unsafe fn uvm_hw_create_vas(_gpu_id: u32) -> Option<(u64, u64, u64)> {
-    None
+pub(crate) unsafe fn uvm_hw_create_vas(
+    _gpu_id: u32,
+) -> Result<Option<(u64, u64, u64)>, nv_rs_abi::NvStatus> {
+    Ok(None)
 }
 
 #[cfg(not(nv_rs_edu_guest))]
