@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 # DRAFT (not run on server 123; scaffold only for the stage 17 window).
 # Usage: root, python3 capture_surface.py --bdf 0000:02:00.0 --out DIR [--base 0x...]
+#        python3 capture_surface.py --selftest      # offline, on a made-up surface in a file
 #
 # What it does (READ-ONLY):
 #   1) opens /sys/bus/pci/devices/<BDF>/resource1 (BAR1 = VRAM aperture 16 GiB) O_RDONLY;
@@ -18,12 +19,15 @@
 # the script returns a non-zero code; the calling bash script tries to unbind the card and retries.
 
 import argparse
+import contextlib
 import hashlib
+import io
 import json
 import mmap
 import os
 import struct
 import sys
+import tempfile
 import time
 from pathlib import Path
 
@@ -34,7 +38,7 @@ HPQ_OFFSET, LPQ_OFFSET, MSGQ_OFFSET = 0x200, 0x8200, 0x10200
 COMMAND_ELEMENT, MESSAGE_ELEMENT, ELEMENTS = 0x800, 0x40, 16
 REQUEST_OFFSET = 0x14             # pmu_fbq::REQUEST_OFFSET
 QUEUE_DUMP_OFFSET = HPQ_OFFSET
-QUEUE_DUMP_BYTES = MSGQ_OFFSET - HPQ_OFFSET  # 0x10000: HPQ + LPQ
+QUEUE_DUMP_BYTES = MSGQ_OFFSET + ELEMENTS * MESSAGE_ELEMENT - HPQ_OFFSET  # 0x10400: HPQ + LPQ + MSGQ
 
 # IMAGE_ENTRIES member records (gp100_replay.rs:110-135): (stock, unit, class, offset, size)
 MEMBER_ENTRIES = [
@@ -212,7 +216,61 @@ def describe_queues(mm, base):
     return out
 
 
+def selftest():
+    """Offline: a made-up surface in a file instead of BAR1; no device is opened."""
+    base, size = 0x3000, 0x3000 + SURFACE_BYTES
+    fake = bytearray(size)
+    struct.pack_into("<Q", fake, base + SELF_PTR_OFFSET, base)
+    unsigned = bytes(fake)                       # the self-pointer alone
+    for off, cls in PERF_PMGR_CLASS.items():
+        fake[base + off: base + off + 4] = bytes([1, 0xFF, cls, 0])
+    last = MSGQ_OFFSET + (ELEMENTS - 1) * MESSAGE_ELEMENT
+    fake[base + last: base + last + 4] = b"\x11\x22\x33\x44"
+    request = LPQ_OFFSET + 3 * COMMAND_ELEMENT + REQUEST_OFFSET
+    fake[base + request: base + request + 3] = bytes([0, 0x0D, 0x0B])
+
+    def run(content, out, *more):
+        path = Path(td) / "bar1.bin"
+        path.write_bytes(content)
+
+        def from_file(_bdf):
+            fd = os.open(path, os.O_RDONLY)
+            return fd, mmap.mmap(fd, size, mmap.MAP_SHARED, mmap.PROT_READ), size
+        globals()["open_bar1"] = from_file
+        try:
+            with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                return main(["--bdf", "0000:02:00.0", "--out", str(Path(td) / out), "--quiet", *more])
+        except SystemExit as exc:
+            return exc.code
+
+    real = open_bar1
+    try:
+        with tempfile.TemporaryDirectory() as td:
+            for out, more in (("scan", ()), ("base", ("--base", hex(base)))):
+                assert run(bytes(fake), out, *more) == 0
+                folder = Path(td) / out
+                surface = (folder / "surface-02.bin").read_bytes()
+                assert surface == bytes(fake[base:])
+                # the dump and the description hold all three queues, to the last message
+                queues = (folder / "queue-elements-02.bin").read_bytes()
+                assert queues == surface[0x200:0x10600]
+                found = json.loads((folder / "queues-02.json").read_text())
+                assert [r["index"] for r in found["msgq"]] == [ELEMENTS - 1]
+                assert [(r["index"], r["request_unit"]) for r in found["lpq"]] == [(3, 0x0D)]
+            # a page that only holds its own address is no surface, found or given
+            for out, more in (("scan-no", ()), ("base-no", ("--base", hex(base)))):
+                assert run(unsigned, out, *more) == 3
+                assert not list((Path(td) / out).iterdir())
+            assert describe_queues(surface, 0)["msgq"][0]["head_hex"].startswith("11223344")
+    finally:
+        globals()["open_bar1"] = real
+    print("SELFTEST OK")
+    return 0
+
+
 def main(argv=None):
+    if (sys.argv[1:] if argv is None else argv) == ["--selftest"]:
+        return selftest()
     ap = argparse.ArgumentParser(description="Dump the P100 PMU super-surface from BAR1 (read-only)")
     ap.add_argument("--bdf", required=True, help="PCI BDF, e.g. 0000:02:00.0")
     ap.add_argument("--out", required=True, help="output directory for dumps")
@@ -259,6 +317,9 @@ def main(argv=None):
         if not args.quiet:
             print(f"{args.bdf}: selected surface base=0x{base:x}: self={ok_self} perf={perf_ok}/9 "
                   f"member={member_ok}/{len(MEMBER_ENTRIES)}; candidates total {len(candidates)}")
+        if not (ok_self and perf_ok >= 1):
+            die(f"{args.bdf}: best candidate 0x{base:x} has no surface signature (self={ok_self}, "
+                f"perf={perf_ok}/9, {len(candidates)} candidates); nothing written", 3)
         if perf_ok < 5:
             print(f"WARNING: {args.bdf}: only {perf_ok}/9 PERF/PMGR signatures — "
                   f"stock may not have finished init or the layout differs", file=sys.stderr)
@@ -284,7 +345,8 @@ def main(argv=None):
         if not args.no_queue_dump:
             qbin_path = outdir / f"queue-elements-{bus}.bin"
             qbin_path.write_bytes(data[QUEUE_DUMP_OFFSET: QUEUE_DUMP_OFFSET + QUEUE_DUMP_BYTES])
-            queue_info = describe_queues(mm, base)
+            # from the saved copy: the card goes on writing the queues in `mm`
+            queue_info = describe_queues(data, 0)
             (outdir / f"queues-{bus}.json").write_text(
                 json.dumps(queue_info, indent=1, ensure_ascii=False) + "\n", encoding="utf-8")
             if not args.quiet:
