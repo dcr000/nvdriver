@@ -4216,7 +4216,7 @@ pub(crate) unsafe fn activate_legacy_runtime(
             if facts.pci_device_id == 0x1bb3_10de && matches!(facts.arch(), [0x130, 4, _]) {
                 facts.gp104_topology = read_p4_ce_topology(pci);
             }
-            let mut rd = |off: u64| -> u32 {
+            let rd = |off: u64| -> u32 {
                 let mut v = 0u32;
                 let _ = nv_rs_pci_read32(pci, off, &mut v);
                 v
@@ -4449,21 +4449,6 @@ pub(crate) unsafe fn activate_legacy_runtime(
             // activation of this record read, so it falls back to "896".
             facts.vbios_chip_sku =
                 nv_rs_core::rmapi::nvml_ctrl::read_prom_chip_sku(&rd).unwrap_or([0; 4]);
-            if facts.is_gp100() && facts.pci_device_id >> 16 == 0x15f8 {
-                facts.gp100_inforom = None;
-                // SAFETY: activation runs under the RM API lock; a slot belongs to one GPU id
-                // and is only written here.
-                if let Some(slot) = gp100_inforom_slot(gpu_id) {
-                    let ir = &mut (*ptr::addr_of_mut!(GP100_INFOROM))[slot];
-                    // A failed PCI read gives a priv error word, which stops the reader,
-                    // instead of the zero `rd` would give.
-                    let mut inforom_rd = |off: u64| try_rd(off).unwrap_or(0xbad0_0000);
-                    if nv_rs_core::gpu::gp100_inforom::read_into(&mut inforom_rd, ir) {
-                        refresh_gp100_inforom_ecc(&mut inforom_rd, ir);
-                        facts.gp100_inforom = Some(&*ir);
-                    }
-                }
-            }
             if facts.is_gp100() {
                 facts.gp100_inforom = None;
                 // SAFETY: activation runs under the RM API lock; a slot belongs to one GPU id
@@ -4471,8 +4456,11 @@ pub(crate) unsafe fn activate_legacy_runtime(
                 match gp100_inforom_slot(gpu_id) {
                     Some(slot) => {
                         let ir = &mut (*ptr::addr_of_mut!(GP100_INFOROM))[slot];
-                        if nv_rs_core::gpu::gp100_inforom::read_into(&rd, ir) {
-                            refresh_gp100_inforom_ecc(&mut rd, ir);
+                        // A failed PCI read gives a priv error word, which stops the reader,
+                        // instead of the zero `rd` would give.
+                        let mut inforom_rd = |off: u64| try_rd(off).unwrap_or(0xbad0_0000);
+                        if nv_rs_core::gpu::gp100_inforom::read_into(&mut inforom_rd, ir) {
+                            refresh_gp100_inforom_ecc(&mut inforom_rd, ir);
                             facts.gp100_inforom = Some(&*ir);
                         }
                         let objects = u32::from(ir.version_count)
