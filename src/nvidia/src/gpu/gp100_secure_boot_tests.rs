@@ -1032,6 +1032,8 @@ fn the_pmu_firmware_gets_three_requests_and_runs_until_the_stop() {
         assert_eq!(card.note_values(note::BOOTSTRAP_REQUEST), [0, 0]);
         assert_eq!(card.note_values(note::PMU_BIND_REPAIRED), [0]);
         assert_eq!(card.note_values(note::PMU_ARGUMENTS_WRONG), [0]);
+        assert_eq!(card.note_values(note::PMU_MESSAGES), [0, 0]);
+        assert_eq!(card.note_values(note::PMU_INTERRUPTS).len(), 1);
         assert!(card.note_values(note::VOLTAGE_CHECKS)[0] > 300);
 
         let reads = card.requests().len();

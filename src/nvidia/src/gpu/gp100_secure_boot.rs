@@ -137,6 +137,10 @@ pub mod note {
     pub const GRAPHICS_SCTL: u32 = 0x4c47_0384;
     /// Type of an unexpected event message.
     pub const PMU_EVENT: u32 = 0x4c47_0385;
+    /// After the last request or the first failure: irregular messages, refused messages.
+    pub const PMU_MESSAGES: u32 = 0x4c47_0386;
+    /// PMU IRQSTAT at the same time.
+    pub const PMU_INTERRUPTS: u32 = 0x4c47_0387;
 }
 
 /// The steps of [`start`] as `note::STAGE` reports them. `Check` comes first; the gaps are steps of

@@ -290,7 +290,11 @@ pub(super) fn start<H: Host>(
     firmware.transport.use_pascal_heads();
     let mut queues = Queues::new(host, layout.surface(), before);
     let received = firmware.transport.receive_init(&mut queues);
-    queues.finish(note::PMU_FIRST_MESSAGE, received)?;
+    let taken = queues.finish(note::PMU_FIRST_MESSAGE, received);
+    if taken.is_err() {
+        note_queue(host, firmware.transport);
+    }
+    taken?;
     let value = firmware.transport.falcon_value();
     host.note(note::PMU_FALCON_VALUE, u32::from(value) << 16);
     check_voltage(host, before)?;
@@ -315,6 +319,7 @@ pub(super) fn request_graphics<H: Host>(
         }
         host.note(note::LOAD_STAGE, stage);
     }
+    note_queue(host, transport);
     transport.shut_down();
     result?;
     for register in [super::FECS + 0x240, super::GPCCS + 0x240] {
@@ -322,6 +327,15 @@ pub(super) fn request_graphics<H: Host>(
         host.note(note::GRAPHICS_SCTL, value);
     }
     Ok(())
+}
+
+/// What the queue has seen: messages with a number or checksum out of order, refused ones, and the
+/// PMU's pending interrupts.
+fn note_queue<H: Host>(host: &mut H, transport: &Transport) {
+    host.note(note::PMU_MESSAGES, transport.irregular_messages);
+    host.note(note::PMU_MESSAGES, transport.rejected_messages);
+    let pending = host.read32(IRQSTAT).unwrap_or(u32::MAX);
+    host.note(note::PMU_INTERRUPTS, pending);
 }
 
 #[inline(never)]

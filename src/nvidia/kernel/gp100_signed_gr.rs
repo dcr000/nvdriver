@@ -635,7 +635,7 @@ pub(super) fn start(
             }
             Error::Protected => c"gp100_signed_gr: not started, the card was left as it was",
             Error::Voltage => {
-                c"gp100_signed_gr: a voltage register CHANGED while the PMU firmware ran, the PMU was stopped; see bringup notes 4c470367 and 4c47037c"
+                c"gp100_signed_gr: a voltage register CHANGED while the PMU firmware ran, the PMU was stopped; shut the machine down; see bringup notes 4c470367 and 4c47037c"
             }
             Error::PmuFirmware => {
                 c"gp100_signed_gr: the PMU firmware did not answer as expected and was stopped, see bringup notes 4c47037x and 4c47038x"
@@ -696,7 +696,12 @@ pub(super) fn retire(guard: &mut LockedGpuRegisters, gr: SignedGr) -> Result<(),
         firmware,
     });
     secure_boot::stop(guard, session, unload).map_err(|error| {
-        let what = c"gp100_signed_gr: the graphics engine was not released cleanly";
+        let what = match error {
+            Error::Voltage => {
+                c"gp100_signed_gr: a voltage register CHANGED while the card was open; shut the machine down"
+            }
+            _ => c"gp100_signed_gr: the graphics engine was not released cleanly",
+        };
         log(guard.pci_token(), what, error.errno());
         stop_if_distrusted(guard.pci_token(), session);
         warn_if_protected(guard.pci_token(), session);
