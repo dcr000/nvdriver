@@ -241,8 +241,13 @@ fn prom_bit_token(
             continue;
         }
         let size = u16::from_le_bytes([rd_u8(p + 2)?, rd_u8(p + 3)?]);
-        let data = u32::from(u16::from_le_bytes([rd_u8(p + 4)?, rd_u8(p + 5)?]));
-        return Some((data, size));
+        // An 8-byte entry has a 32-bit pointer, a shorter one 16 bits (`rom_bit::read_bit_token`).
+        let mut pointer = [rd_u8(p + 4)?, rd_u8(p + 5)?, 0, 0];
+        if token >= 8 {
+            pointer[2] = rd_u8(p + 6)?;
+            pointer[3] = rd_u8(p + 7)?;
+        }
+        return Some((u32::from_le_bytes(pointer), size));
     }
     None
 }
@@ -4976,6 +4981,19 @@ mod tests {
         video[at + 2..at + 6].copy_from_slice(&(1670 | (2657u32 << 14)).to_le_bytes());
         assert_eq!(
             read_prom_gp100_p0_max_khz(pstate_reader(&video), GP100_VIDEO_DOMAIN),
+            Some(1_328_500)
+        );
+        // 8-byte tokens carry a 32-bit pointer: the table pointer word sits past 64 KiB, and
+        // its low half (0x200) would lead to zeros.
+        let mut wide = prom.clone();
+        wide.resize(0x1_1000, 0);
+        wide[0x109] = 8;
+        wide[0x10c..0x114].copy_from_slice(&[b'i', 2, 0x10, 0, 0x00, 0x02, 0, 0]);
+        wide[0x114..0x11c].copy_from_slice(&[b'P', 2, 0x9c, 0, 0x00, 0x02, 1, 0]);
+        wide[0x300..0x304].fill(0);
+        wide[0x1_0200..0x1_0204].copy_from_slice(&0x400u32.to_le_bytes());
+        assert_eq!(
+            read_prom_gp100_gpc_max_khz(pstate_reader(&wide)),
             Some(1_328_500)
         );
         // No P0 record, a wrong header, a zero maximum, or PRI errors: unknown.
