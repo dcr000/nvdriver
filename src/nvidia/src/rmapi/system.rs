@@ -362,6 +362,15 @@ impl GpuTable {
             .map(|gpu| gpu.card.reg_address)
             .filter(|&addr| addr != 0)
     }
+    /// PCI BAR1 size of a GPU, if present and non-zero.
+    pub fn bar1_size(&self, gpu_id: u32) -> Option<u64> {
+        self.gpus
+            .iter()
+            .flatten()
+            .find(|gpu| gpu.card.gpu_id == gpu_id)
+            .map(|gpu| gpu.card.fb_size)
+            .filter(|&size| size != 0)
+    }
     /// PCI BAR1 physical base address of a GPU, if present and non-zero.
     pub fn bar1_phys(&self, gpu_id: u32) -> Option<u64> {
         self.gpus
@@ -461,6 +470,25 @@ impl SystemView for GpuTable {
     }
     fn force_p2p(&self) -> u32 {
         self.force_p2p
+    }
+    fn pcie_p2p_unsupported(&self, gpu_a: u32, gpu_b: u32) -> bool {
+        // PMC_BOOT_0 architecture [28:24]: 0x11 = GM10x (GM107 0x117, GM108 0x118); GM20x is 0x12.
+        let gm10x = |id: u32| {
+            self.gpus
+                .iter()
+                .flatten()
+                .find(|g| g.card.gpu_id == id)
+                .and_then(|g| g.facts.as_ref())
+                .is_some_and(|f| (f.boot0 >> 24) & 0x1f == 0x11)
+        };
+        let (a, b) = (gm10x(gpu_a), gm10x(gpu_b));
+        // The opt-in owner-BAR1 path (`force_p2p` bit 0x1000) only joins two GM10x dies: a GM10x
+        // BAR1 in physical mode maps VRAM 1:1, another GPU's BAR1 does not, and the other GPU has no
+        // way to map a GM10x peer. A pair with one GM10x stays unsupported.
+        if a && b {
+            return self.force_p2p & crate::rmapi::client::FORCE_P2P_GM10X_BIT == 0;
+        }
+        a || b
     }
     fn nvlink_link_mask(&self, local_gpu: u32, remote_gpu: u32) -> u8 {
         let Some(gpu) = self
@@ -613,6 +641,41 @@ mod tests {
         assert_eq!(bytes[0], 1);
         assert_eq!(bytes[8], 0xb3);
         assert_eq!(bytes[72 + 8], 0x3d);
+    }
+    #[test]
+    fn gm10x_p2p_off_unless_opted_in() {
+        let mut table = GpuTable::new();
+        // Two GM107 dies (buses 3, 4) and a GP100 (bus 5).
+        for (index, (bus, boot0, dev)) in [
+            (0x03u8, 0x1170_00a2u32, 0x13bd_10deu32),
+            (0x04, 0x1170_00a2, 0x13bd_10de),
+            (0x05, 0x1300_00a1, 0x15f8_10de),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let gpu = Gpu {
+                card: card(bus, index as u32),
+                extra: 0,
+                excluded: false,
+                attached: None,
+                facts: Some(crate::rmapi::gpu::GpuFacts::new(
+                    boot0,
+                    dev,
+                    0x1160_10de,
+                    0xa2,
+                )),
+                opens: 0,
+            };
+            assert_eq!(table.add(gpu), Ok(index));
+        }
+        assert!(table.pcie_p2p_unsupported(0x0300, 0x0400));
+        assert!(table.pcie_p2p_unsupported(0x0300, 0x0500));
+        table.force_p2p |= crate::rmapi::client::FORCE_P2P_GM10X_BIT;
+        assert!(!table.pcie_p2p_unsupported(0x0300, 0x0400));
+        // The opt-in never joins a GM10x die and another GPU.
+        assert!(table.pcie_p2p_unsupported(0x0300, 0x0500));
+        assert!(table.pcie_p2p_unsupported(0x0500, 0x0400));
     }
     #[test]
     fn memory_block_size_is_latched() {

@@ -153,6 +153,8 @@ struct nv_rs_pci {
     unsigned int dma_bits;
     unsigned int dma_users;
     bool dma_widen_warned;
+    void *flush_cpu;
+    u64 flush_dma;
 #ifndef NV_RS_PCI_HOST_FIXTURE
     struct task_struct *pm_resuming_task;
     struct task_struct *pm_resuming_rt_task;
@@ -183,10 +185,136 @@ static void nv_rs_pci_track_retained_dma_locked(struct nv_rs_pci *p)
     mutex_unlock(&retained_lock);
 }
 
+#ifndef NV_RS_PCI_HOST_FIXTURE
+/* nv_rs_pci_peer_bar_dma: one entry per (local, owner, bar) mapping made with dma_map_resource. */
+#define NV_RS_PCI_PEER_MAPS 64
+static DEFINE_MUTEX(peer_map_lock);
+static struct nv_rs_pci_peer_map {
+    struct nv_rs_pci *local, *owner;
+    unsigned int bar;
+    dma_addr_t dma;
+    size_t size;
+} peer_maps[NV_RS_PCI_PEER_MAPS];
+
+/* Undoes every peer mapping `p` takes part in, as the local device or as the owner of the BAR. */
+static void nv_rs_pci_peer_unmap(struct nv_rs_pci *p)
+{
+    unsigned int i;
+    mutex_lock(&peer_map_lock);
+    for (i = 0; i < NV_RS_PCI_PEER_MAPS; i++) {
+        struct nv_rs_pci_peer_map *m = &peer_maps[i];
+        if (!m->local || (m->local != p && m->owner != p))
+            continue;
+        dma_unmap_resource(&m->local->pdev->dev, m->dma, m->size, DMA_BIDIRECTIONAL,
+                           DMA_ATTR_SKIP_CPU_SYNC);
+        memset(m, 0, sizeof(*m));
+    }
+    mutex_unlock(&peer_map_lock);
+}
+
+int nv_rs_pci_peer_bar_dma(struct nv_rs_pci *local, struct nv_rs_pci *owner, unsigned int bar,
+                           unsigned int limit_bits, u64 *dma_out)
+{
+    struct nv_rs_pci_peer_map *slot = NULL;
+    resource_size_t phys, size;
+    dma_addr_t dma;
+    unsigned int i;
+    int error = 0;
+
+    if (!local || !owner || local == owner || !dma_out || bar > 5 || limit_bits < 32 || limit_bits > 64)
+        return -EINVAL;
+    if (!(pci_resource_flags(owner->pdev, bar) & IORESOURCE_MEM))
+        return -EINVAL;
+    phys = pci_resource_start(owner->pdev, bar);
+    size = pci_resource_len(owner->pdev, bar);
+    if (!phys || !size)
+        return -EINVAL;
+    mutex_lock(&peer_map_lock);
+    for (i = 0; i < NV_RS_PCI_PEER_MAPS; i++) {
+        struct nv_rs_pci_peer_map *m = &peer_maps[i];
+        if (m->local == local && m->owner == owner && m->bar == bar) {
+            *dma_out = m->dma;
+            goto out;
+        }
+        if (!m->local && !slot)
+            slot = m;
+    }
+    if (nv_rs_pci_is_removed(local) || nv_rs_pci_is_removed(owner)) {
+        error = -ENODEV;
+        goto out;
+    }
+    if (!slot) {
+        error = -ENOSPC;
+        goto out;
+    }
+    dma = dma_map_resource(&local->pdev->dev, phys, size, DMA_BIDIRECTIONAL, DMA_ATTR_SKIP_CPU_SYNC);
+    if (dma_mapping_error(&local->pdev->dev, dma)) {
+        error = -EIO;
+        goto out;
+    }
+    if (limit_bits < 64 && (u64)dma + size - 1 > DMA_BIT_MASK(limit_bits)) {
+        dma_unmap_resource(&local->pdev->dev, dma, size, DMA_BIDIRECTIONAL, DMA_ATTR_SKIP_CPU_SYNC);
+        dev_warn_once(&local->pdev->dev,
+                      "P2P: BAR%u of %s (at %pa) is reached at %pad, above the %u bits this GPU can address; "
+                      "put this GPU's IOMMU group in a translated (DMA) domain to reach it through an IOVA\n",
+                      bar, pci_name(owner->pdev), &phys, &dma, limit_bits);
+        error = -ERANGE;
+        goto out;
+    }
+    slot->local = local;
+    slot->owner = owner;
+    slot->bar = bar;
+    slot->dma = dma;
+    slot->size = size;
+    *dma_out = dma;
+    dev_info(&local->pdev->dev, "P2P: BAR%u of %s (at %pa, %pa bytes) reached at %pad\n",
+             bar, pci_name(owner->pdev), &phys, &size, &dma);
+out:
+    mutex_unlock(&peer_map_lock);
+    return error;
+}
+int nv_rs_pci_flush_page(struct nv_rs_pci *p, u64 *dma_out)
+{
+    int error = 0;
+    if (!p || !dma_out)
+        return -EINVAL;
+    mutex_lock(&p->access);
+    if (nv_rs_pci_is_removed(p))
+        error = -ENODEV;
+    else if (!p->flush_cpu) {
+        dma_addr_t dma = 0;
+        void *cpu = dma_alloc_coherent(&p->pdev->dev, PAGE_SIZE, &dma, GFP_KERNEL);
+        if (!cpu)
+            error = -ENOMEM;
+        else {
+            p->flush_cpu = cpu;
+            p->flush_dma = dma;
+        }
+    }
+    if (!error)
+        *dma_out = p->flush_dma;
+    mutex_unlock(&p->access);
+    return error;
+}
+#else
+static void nv_rs_pci_peer_unmap(struct nv_rs_pci *p) { (void)p; }
+int nv_rs_pci_flush_page(struct nv_rs_pci *p, u64 *dma_out)
+{
+    (void)p; (void)dma_out;
+    return -EOPNOTSUPP;
+}
+int nv_rs_pci_peer_bar_dma(struct nv_rs_pci *local, struct nv_rs_pci *owner, unsigned int bar,
+                           unsigned int limit_bits, u64 *dma_out)
+{
+    (void)local; (void)owner; (void)bar; (void)limit_bits; (void)dma_out;
+    return -EOPNOTSUPP;
+}
+#endif
 static void nv_rs_pci_release(struct kref *ref)
 {
     struct nv_rs_pci *p = container_of(ref, struct nv_rs_pci, refs);
     bool pinned = p->devinit_dma_retained;
+    nv_rs_pci_peer_unmap(p);
     /* Retained DMA was drained or disconnected. A new driver may own MASTER. */
     if (!p->removed_dma_drained && !pci_dev_is_disconnected(p->pdev))
         pci_clear_master(p->pdev);
@@ -194,6 +322,10 @@ static void nv_rs_pci_release(struct kref *ref)
     if (p->bar1_wc) iounmap(p->bar1_wc);
     if (p->bar1) pci_iounmap(p->pdev, p->bar1);
     pci_iounmap(p->pdev, p->bar0);
+#ifndef NV_RS_PCI_HOST_FIXTURE
+    if (p->flush_cpu)
+        dma_free_coherent(&p->pdev->dev, PAGE_SIZE, p->flush_cpu, (dma_addr_t)p->flush_dma);
+#endif
     pci_disable_device(p->pdev);
     pci_release_region(p->pdev, 0);
     if (p->retained_dma) {
@@ -499,6 +631,7 @@ void nv_rs_pci_power_put(struct nv_rs_pci *p)
 void nv_rs_pci_mark_removed(struct nv_rs_pci *p)
 {
     if (!p) return;
+    nv_rs_pci_peer_unmap(p);
     mutex_lock(&p->access);
     WRITE_ONCE(p->removed, true);
     /* Record quiescence while this binding still owns the function. */
