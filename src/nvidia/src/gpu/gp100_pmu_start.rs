@@ -34,8 +34,26 @@ pub(super) const SURFACE_BYTES: u64 = GV100_SUPER_SURFACE_BYTES.next_multiple_of
 pub(super) const SURFACE_VA: u64 = 0x400_0000;
 /// Where the surface holds its own address in video memory.
 const SURFACE_ADDRESS: u64 = 0x1_0600;
-/// Period and duty of the two voltage regulator channels. Only ever read here.
-pub(super) const VOLTAGE: [u32; 4] = [0x2_0340, 0x2_0344, 0x2_0348, 0x2_034c];
+/// The fields of a GPIO line that set its pin: special function, mode, output, output enable and
+/// inverted output. Bit 14 is the level read back.
+const LINE_SETTING: u32 = 0xb0df;
+/// The settings of the board's two voltage regulators with the bits that are compared: period and
+/// duty of the two PWM channels, then the GPIO lines 0, 1, 2, 6, 7, 10 and 27, which carry the
+/// voltage code of the other regulator. Only ever read here.
+pub(super) const VOLTAGE: [(u32, u32); 11] = [
+    (0x2_0340, u32::MAX),
+    (0x2_0344, u32::MAX),
+    (0x2_0348, u32::MAX),
+    (0x2_034c, u32::MAX),
+    (0xd610, LINE_SETTING),
+    (0xd614, LINE_SETTING),
+    (0xd618, LINE_SETTING),
+    (0xd628, LINE_SETTING),
+    (0xd62c, LINE_SETTING),
+    (0xd638, LINE_SETTING),
+    (0xd67c, LINE_SETTING),
+];
+pub(super) type Voltage = [u32; VOLTAGE.len()];
 const FUSE_C04: u32 = 0x2_1c04;
 const BUS_FLUSH: u32 = 0x7_0000;
 /// The transfer indices the PMU's firmware expects: video memory, virtual, three of system memory.
@@ -79,23 +97,22 @@ pub fn boot_vector(image: &[u8]) -> Option<u32> {
     None
 }
 
-pub(super) fn voltage<H: Host>(host: &mut H) -> Result<[u32; 4], Error> {
-    let mut words = [0; 4];
-    for (word, register) in words.iter_mut().zip(VOLTAGE) {
-        *word = read(host, register)?;
+pub(super) fn voltage<H: Host>(host: &mut H, words: &mut Voltage) -> Result<(), Error> {
+    for (word, &(register, compared)) in words.iter_mut().zip(&VOLTAGE) {
+        *word = read(host, register)? & compared;
     }
-    Ok(words)
+    Ok(())
 }
 
 /// Stops the PMU when a voltage register no longer reads as in `before`, or does not read at all.
 /// The registers themselves are left alone.
-pub(super) fn check_voltage<H: Host>(host: &mut H, before: &[u32; 4]) -> Result<(), Error> {
-    let now = voltage(host);
-    if now.as_ref().is_ok_and(|now| now == before) {
+pub(super) fn check_voltage<H: Host>(host: &mut H, before: &Voltage) -> Result<(), Error> {
+    let mut now = [u32::MAX; VOLTAGE.len()];
+    if voltage(host, &mut now).is_ok() && now.iter().eq(before) {
         return Ok(());
     }
     let stopped = reset_pmu(host);
-    for word in now.unwrap_or([u32::MAX; 4]) {
+    for &word in &now {
         host.note(note::VOLTAGE_CHANGED, word);
     }
     let errno = stopped.map_or_else(Error::errno, |()| 0);
@@ -212,7 +229,7 @@ fn write_arguments<H: Host>(host: &mut H) -> Result<(), Error> {
 /// Two seconds with the firmware running, however soon its first message comes: long enough to see
 /// a voltage that moves only once the firmware has settled.
 #[inline(never)]
-fn watch<H: Host>(host: &mut H, surface: u64, before: &[u32; 4]) -> Result<(), Error> {
+fn watch<H: Host>(host: &mut H, surface: u64, before: &Voltage) -> Result<(), Error> {
     let start = host.monotonic_ns();
     let (mut arrived, mut checks) = (false, 0);
     loop {
@@ -254,8 +271,9 @@ pub(super) fn start<H: Host>(
     session: &mut Session,
     firmware: &mut PmuFirmware<'_>,
 ) -> Result<(), Error> {
-    let (layout, before) = (session.layout, session.voltage);
-    check_voltage(host, &before)?;
+    let layout = session.layout;
+    let before = &session.voltage;
+    check_voltage(host, before)?;
     check_handover(host, layout)?;
     write_arguments(host)?;
     host.note(note::PMU_BOOT_VECTOR, firmware.boot_vector);
@@ -263,7 +281,7 @@ pub(super) fn start<H: Host>(
     session.pmu_runs = true;
     start_falcon(host, PMU)?;
     host.note(note::LOAD_STAGE, 9);
-    watch(host, layout.surface(), &before)?;
+    watch(host, layout.surface(), before)?;
     if host.read32(IRQSTAT)? & BIT_MESSAGE != 0 {
         host.write32(PMU + 0x004, BIT_MESSAGE)?;
     }
@@ -273,7 +291,7 @@ pub(super) fn start<H: Host>(
     queues.finish(note::PMU_FIRST_MESSAGE, received)?;
     let value = firmware.transport.falcon_value();
     host.note(note::PMU_FALCON_VALUE, u32::from(value) << 16);
-    check_voltage(host, &before)?;
+    check_voltage(host, before)?;
     host.note(note::LOAD_STAGE, 10);
     Ok(())
 }
@@ -286,10 +304,10 @@ pub(super) fn request_graphics<H: Host>(
     session: &Session,
     transport: &mut Transport,
 ) -> Result<(), Error> {
-    let before = session.voltage;
+    let before = &session.voltage;
     let mut result = Ok(());
     for (stage, request) in (11..).zip(REQUESTS) {
-        result = send(host, session.layout.surface(), &before, transport, request);
+        result = send(host, session.layout.surface(), before, transport, request);
         if result.is_err() {
             break;
         }
@@ -308,7 +326,7 @@ pub(super) fn request_graphics<H: Host>(
 fn send<H: Host>(
     host: &mut H,
     surface: u64,
-    before: &[u32; 4],
+    before: &Voltage,
     transport: &mut Transport,
     request: Request,
 ) -> Result<(), Error> {
@@ -316,7 +334,7 @@ fn send<H: Host>(
         Request::Region => (note::REGION_REQUEST, region_request(1, 0)),
         Request::Bootstrap(falcon) => (note::BOOTSTRAP_REQUEST, bootstrap_request(falcon, true)),
     };
-    let mut queues = Queues::new(host, surface, *before);
+    let mut queues = Queues::new(host, surface, before);
     let answered = transport.execute(&mut queues, &mut bytes);
     queues.finish(code, answered)?;
     // A damaged or refused message was in the queue, whatever the request's own answer says.
@@ -330,13 +348,13 @@ fn send<H: Host>(
 struct Queues<'a, H> {
     host: &'a mut H,
     surface: u64,
-    voltage: [u32; 4],
+    voltage: &'a Voltage,
     /// The first error of `host`, which an `NvStatus` cannot name.
     error: Option<Error>,
 }
 
 impl<'a, H: Host> Queues<'a, H> {
-    fn new(host: &'a mut H, surface: u64, voltage: [u32; 4]) -> Self {
+    fn new(host: &'a mut H, surface: u64, voltage: &'a Voltage) -> Self {
         Self {
             host,
             surface,
@@ -436,7 +454,7 @@ impl<H: Host> pmu_fbq::Io for Queues<'_, H> {
 
     /// Every pass of a wait compares the voltage first.
     fn timeout_check(&mut self, started: &mut u64, _line: u32) -> Result<NvStatus, NvStatus> {
-        let checked = check_voltage(self.host, &self.voltage);
+        let checked = check_voltage(self.host, self.voltage);
         self.keep(checked)?;
         self.host.tick();
         let elapsed = self.host.monotonic_ns().wrapping_sub(*started);

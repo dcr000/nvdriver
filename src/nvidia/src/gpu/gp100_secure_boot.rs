@@ -106,7 +106,7 @@ pub mod note {
     pub const STOP_FAILURES: u32 = 0x4c47_0350;
 
     // The start of the PMU's firmware.
-    /// The four voltage words before the ACR runs.
+    /// The voltage words before the ACR runs: four of the PWM regulator, seven GPIO lines.
     pub const VOLTAGE_BEFORE: u32 = 0x4c47_0367;
     /// PMU SCTL and CPUCTL after the ACR.
     pub const PMU_SCTL: u32 = 0x4c47_036b;
@@ -126,7 +126,8 @@ pub mod note {
     pub const PMU_ANSWER_MS: u32 = 0x4c47_037a;
     /// Comparisons of the voltage words in the two seconds after the start.
     pub const VOLTAGE_CHECKS: u32 = 0x4c47_037b;
-    /// The four voltage words that differ from the first ones, then the errno of the PMU reset.
+    /// The voltage words when they differ from the first ones, all ones from the first that does not
+    /// read on, then the errno of the PMU reset.
     pub const VOLTAGE_CHANGED: u32 = 0x4c47_037c;
     /// Status of the first message and of each request; bit 16 for an error on the driver's side.
     pub const PMU_FIRST_MESSAGE: u32 = 0x4c47_0381;
@@ -398,7 +399,7 @@ pub struct Session {
     /// The PMU's firmware was started and not stopped since.
     pmu_runs: bool,
     /// `pmu_start::VOLTAGE` before the ACR ran, once `voltage_known`.
-    voltage: [u32; 4],
+    voltage: pmu_start::Voltage,
     voltage_known: bool,
     protected: bool,
     distrusted: bool,
@@ -967,9 +968,9 @@ fn run<H: Host>(
         return step(host, Stage::Falcons, start_graphics_falcons);
     };
     step(host, Stage::AcrLoad, |host| {
-        session.voltage = pmu_start::voltage(host)?;
+        pmu_start::voltage(host, &mut session.voltage)?;
         session.voltage_known = true;
-        for word in session.voltage {
+        for &word in &session.voltage {
             host.note(note::VOLTAGE_BEFORE, word);
         }
         load_acr(host, session, images.load_firmware)

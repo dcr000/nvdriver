@@ -221,7 +221,7 @@ impl RegisterIo for Card {
         if let (true, Some(rtos)) = (self.pmu_live, &self.rtos) {
             let after = self.clock - rtos.started_at;
             let due = matches!(rtos.fault, Fault::Voltage(ms) if after >= ms * 1_000_000);
-            if due && register == pmu_start::VOLTAGE[0] && self.get(MSGQ_HEAD) != 0 {
+            if due && register == pmu_start::VOLTAGE[0].0 && self.get(MSGQ_HEAD) != 0 {
                 self.change_voltage();
             }
         }
@@ -746,8 +746,10 @@ fn page_tables_map_the_code_window_and_nothing_else() {
     assert_eq!(layout.page_tables(short), Err(Error::Firmware));
 }
 
-/// The four voltage words of a Tesla P100 at rest.
-const VOLTAGE_AT_REST: [u32; 4] = [0xa0, 0x50, 0xa0, 0x3b];
+/// The voltage words of a Tesla P100 at rest: both regulators at 668.75 mV.
+const VOLTAGE_AT_REST: pmu_start::Voltage = [
+    0xa0, 0x50, 0xa0, 0x3b, 0x3000, 0x2000, 0x3000, 0x2000, 0x3000, 0x2000, 0x3000,
+];
 const BOOT_VECTOR: u32 = 0x100;
 
 /// What the PMU's firmware does wrong.
@@ -800,7 +802,7 @@ impl Card {
         });
         // 16 KiB of instruction and of data memory.
         card.set(PMU + 0x108, 0x40 | 0x40 << 9);
-        for (register, value) in pmu_start::VOLTAGE.into_iter().zip(VOLTAGE_AT_REST) {
+        for ((register, _), value) in pmu_start::VOLTAGE.into_iter().zip(VOLTAGE_AT_REST) {
             card.set(register, value);
         }
         card
@@ -818,7 +820,7 @@ impl Card {
     }
 
     fn change_voltage(&mut self) {
-        self.set(pmu_start::VOLTAGE[3], VOLTAGE_AT_REST[3] + 1);
+        self.set(pmu_start::VOLTAGE[3].0, VOLTAGE_AT_REST[3] + 1);
     }
 
     fn post(&mut self, message: &[u8]) {
@@ -1060,6 +1062,34 @@ fn the_voltage_registers_are_only_read() {
         assert_eq!(writes_to(&card, 0x2_0000..0x2_1000), 0, "{fault:?}");
         assert_eq!(writes_to(&card, 0x13_0000..0x13_8000), 0, "{fault:?}");
         assert_eq!(writes_to(&card, 0xe000..0xf000), 0, "{fault:?}");
+        // The GPIO lines and their update trigger.
+        assert_eq!(writes_to(&card, 0xd600..0xd700), 0, "{fault:?}");
+    }
+}
+
+#[test]
+fn both_voltage_regulators_are_compared() {
+    let mut card = Card::with_firmware(Fault::None);
+    let mut before = [0; pmu_start::VOLTAGE.len()];
+    assert_eq!(pmu_start::voltage(&mut card, &mut before), Ok(()));
+    assert_eq!(before, VOLTAGE_AT_REST);
+    // The level read back from a pin is no setting.
+    card.set(0xd610, 0x7000);
+    assert_eq!(pmu_start::check_voltage(&mut card, &before), Ok(()));
+    assert!(card.writes.is_empty() && card.notes.is_empty());
+    for (index, (register, _)) in pmu_start::VOLTAGE.into_iter().enumerate() {
+        let bit = if index < 4 { 1 } else { 1 << 12 };
+        for value in [VOLTAGE_AT_REST[index] ^ bit, 0xbadf_1100, u32::MAX] {
+            card.writes.clear();
+            card.set(register, value);
+            let checked = pmu_start::check_voltage(&mut card, &before);
+            assert_eq!(checked, Err(Error::Voltage), "{register:#x} {value:#x}");
+            // The PMU was reset, and that is all.
+            card.position((PMC_ENABLE, PMC & !PMC_ENABLE_PMU));
+            assert_eq!(card.get(register), value);
+        }
+        card.set(register, VOLTAGE_AT_REST[index]);
+        assert_eq!(pmu_start::check_voltage(&mut card, &before), Ok(()));
     }
 }
 
@@ -1164,9 +1194,11 @@ fn a_voltage_change_stops_the_pmu() {
             assert_eq!(failed, [stage as u32], "{fault:?}");
             // The words as found then, and the reset that worked; again after the teardown, since
             // the driver leaves the changed voltage alone.
-            let changed = [0xa0, 0x50, 0xa0, 0x3c, 0];
+            let mut changed = VOLTAGE_AT_REST.to_vec();
+            changed[3] += 1;
+            changed.push(0);
             let notes = card.note_values(note::VOLTAGE_CHANGED);
-            assert_eq!(notes, [changed, changed].concat(), "{fault:?}");
+            assert_eq!(notes, changed.repeat(2), "{fault:?}");
             assert_eq!(card.note_values(note::STOP_FAILURES), [1 << 6]);
         });
     }
