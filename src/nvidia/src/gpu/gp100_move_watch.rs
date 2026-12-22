@@ -270,6 +270,27 @@ pub enum LegEnd {
     },
 }
 
+impl LegEnd {
+    /// Whether the card is known to be at the rung recorded after this leg (`AfterLeg::rung`,
+    /// or the one before where that is None), `known` being the same before it. A move that was
+    /// sent and missed records the rung it asked for, and one that failed in an error keeps the
+    /// rung it left although part of it may have been set: neither is known. Nothing set: as
+    /// before.
+    pub const fn rung_known(self, known: bool) -> bool {
+        match self {
+            Self::Arrived | Self::HeldLow => true,
+            Self::NotSent => known,
+            Self::Sent(_) | Self::Error { .. } => false,
+        }
+    }
+}
+
+/// Whether a way down that starts at `rung` can still end clean (`Rtos::walk_down`): from rung
+/// 0 nothing is sent, so nothing would show that the card is there.
+pub const fn way_down_clean(rung: usize, known: bool) -> bool {
+    rung != 0 || known
+}
+
 /// What follows a leg (`after_leg`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Then {
