@@ -30,6 +30,44 @@ pub(crate) struct Requested {
     pub size: usize,
 }
 
+/// Owner of one [`Requested`] file. All-zero is an empty file.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) struct FirmwareFile {
+    handle: Option<NonNull<c_void>>,
+    data: Option<NonNull<u8>>,
+    size: usize,
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+impl FirmwareFile {
+    pub(crate) fn bytes(&self) -> &[u8] {
+        // SAFETY: the loader keeps the `size` bytes alive and unchanged until the release in `drop`.
+        self.data
+            .map_or(&[], |data| unsafe { core::slice::from_raw_parts(data.as_ptr(), self.size) })
+    }
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+impl From<Requested> for FirmwareFile {
+    fn from(file: Requested) -> Self {
+        Self {
+            handle: Some(file.handle),
+            data: Some(file.data),
+            size: file.size,
+        }
+    }
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+impl Drop for FirmwareFile {
+    fn drop(&mut self) {
+        if let Some(handle) = self.handle {
+            // SAFETY: the handle came from `request_cstr` and this is its only owner.
+            unsafe { nv_rs_firmware_release(handle.as_ptr()) };
+        }
+    }
+}
+
 /// A failed request holds nothing; any returned handle was released.
 pub(crate) use nv_rs_core::gpu::gsp_image::FirmwareRequestError as RequestError;
 

@@ -2532,6 +2532,27 @@ fn boot_maxwell_pascal_pre_gsp_inner(
         }
     }
 
+    // The signed start of a GP100's FECS and GPCCS (`gp100_signed_gr`). Its files are requested
+    // here for the same reason; a missing one fails the open. A board nobody has tested it on
+    // starts as without the parameter.
+    #[cfg(not(nv_rs_edu_guest))]
+    let mut signed_firmware = if runtime
+        && profile.id == ChipId::Gp100
+        && crate::gp100_signed_gr::enabled()
+        && crate::gp100_signed_gr::board_tested(pci, lease.device()?)
+    {
+        // SAFETY: the lease keeps `pci` alive and no spinlock is held here.
+        Some(unsafe { crate::gp100_signed_gr::request(pci) }?)
+    } else {
+        None
+    };
+    #[cfg(not(nv_rs_edu_guest))]
+    let mut signed_gr = None;
+    #[cfg(not(nv_rs_edu_guest))]
+    let legacy_acr = signed_firmware.is_none();
+    #[cfg(nv_rs_edu_guest)]
+    let legacy_acr = true;
+
     let mut guard = unsafe { lease.lock_register_io() }?;
 
     // 0. 3-tier VRAM sizing (Maxwell: per-FBPA CSTATUS sum of `_nv043986rm`/`_nv043987rm`,
@@ -2715,7 +2736,8 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                 unsafe { nv_rs_bringup_note(pci, NOTE_LEGACY_ACR, plan.falcon_base) };
                 let wpr_ops = pre_gsp_boot::encode_wpr_query_mmio();
                 let _ = exec_legacy_mmio_ops(&mut guard, &wpr_ops)?;
-                if let Ok(loaded) = &legacy_fw {
+                // The signed start runs its own ACR on the PMU.
+                if let (true, Ok(loaded)) = (legacy_acr, &legacy_fw) {
                     if let Ok(pack) = loaded.pack() {
                         if let Ok(mb0) = run_legacy_acr_hs_falcon(
                             &mut guard,
@@ -2752,6 +2774,19 @@ fn boot_maxwell_pascal_pre_gsp_inner(
         }
 
         // 4. FECS golden context size discovery (`FECS_METHOD_DISCOVER_IMAGE_SIZE = 0x10`).
+        #[cfg(not(nv_rs_edu_guest))]
+        if let Some(firmware) = signed_firmware.take() {
+            // The last step that can fail here: on an error `start` holds nothing.
+            let started = crate::gp100_signed_gr::start(&mut guard, firmware, vram_bytes)?;
+            let main_ctx_size = started.ctx_size;
+            signed_gr = Some(started);
+            // SAFETY: `pci` is the lease's live token.
+            unsafe {
+                nv_rs_bringup_note(pci, NOTE_LEGACY_FECS_SZ, main_ctx_size);
+                nv_rs_bringup_note(pci, NOTE_LEGACY_STAGE, 2);
+            }
+            return Ok(u64::from(main_ctx_size));
+        }
         let fecs_ops =
             pre_gsp_boot::fecs_method_push_mmio(pre_gsp_boot::FECS_METHOD_DISCOVER_IMAGE_SIZE, 0);
         let fecs_size = exec_legacy_mmio_ops(&mut guard, &fecs_ops)?;
@@ -2816,6 +2851,7 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                 userd_eligible,
             ) {
                 let _ = restore_legacy_memory_baselines(pci, lease, profile.id.is_pascal());
+                let _ = retire_signed_gr(lease, signed_gr);
                 return Err(act_err);
             }
             let mut legacy_ina3221 = crate::rmapi_node::legacy_ina3221_config(pci);
@@ -2883,6 +2919,9 @@ fn boot_maxwell_pascal_pre_gsp_inner(
             let restore_err =
                 restore_legacy_memory_baselines(pci, lease, profile.id.is_pascal());
             let retired = crate::rmapi_node::deactivate_runtime(pci);
+            // After the last channel is gone, and also when that failed: this puts GR and PFIFO in
+            // reset before it touches the PMU.
+            let retired = retired.and(retire_signed_gr(lease, signed_gr));
             return restore_err.or(park_err).map_or(retired, Err);
         }
     }
@@ -2896,6 +2935,21 @@ fn boot_maxwell_pascal_pre_gsp_inner(
     } else {
         Err(-95)
     }
+}
+
+/// Releases what `gp100_signed_gr::start` holds.
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+fn retire_signed_gr(
+    lease: &GpuLease,
+    signed_gr: Option<crate::gp100_signed_gr::SignedGr>,
+) -> Result<(), i32> {
+    let Some(signed_gr) = signed_gr else {
+        return Ok(());
+    };
+    // SAFETY: process context, and the caller dropped its register guard.
+    let mut guard = unsafe { lease.lock_register_io() }?;
+    crate::gp100_signed_gr::retire(&mut guard, signed_gr)
 }
 
 #[inline(never)]
