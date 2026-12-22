@@ -2281,7 +2281,7 @@ impl LiveEngine {
             && !self.pci.is_null()
             && !unsafe { nv_rs_live_pci_irq() }
             && self.irq_handle.is_null()
-            && matches!(self.arch_mode, EngineArchMode::VoltaGv100)
+            && self.has_engine_events()
         {
             let (raw, r#gen) = lookup_cold_irq_handle(self.pci);
             if !raw.is_null()
@@ -2324,11 +2324,9 @@ impl LiveEngine {
                     .cast::<c_void>();
                 let err = if self.bound_irq_handle == raw && self.bound_irq_gen == r#gen {
                     0
-                } else if matches!(self.arch_mode, EngineArchMode::VoltaGv100)
-                    && cfg!(not(nv_rs_edu_guest))
-                {
-                    // on a GV100 the GA10x event code's callbacks wrap these and add RM events from the engines'
-                    // non-stall interrupts (ga10x_events.rs)
+                } else if self.has_engine_events() && cfg!(not(nv_rs_edu_guest)) {
+                    // on a GV100 or GP100 the GA10x event code's callbacks wrap these and add RM
+                    // events from the engines' non-stall interrupts (ga10x_events.rs)
                     #[cfg(not(nv_rs_edu_guest))]
                     {
                         unsafe {
@@ -8830,6 +8828,9 @@ impl LiveEngine {
             self.gr_ctx_vram = ctx_vram;
         }
         self.active = true;
+        if self.signed_gr && !lookup_cold_irq_handle(self.pci).0.is_null() {
+            self.arm_pgraph_irq();
+        }
         Ok(())
     }
 
@@ -8860,6 +8861,13 @@ impl LiveEngine {
         }
         self.gr_ctx_count = sizes.len();
         saved
+    }
+
+    /// Whether the engines' non-stall interrupts become RM events (`ga10x_events.rs`). The
+    /// registers involved are the same on both chips: `NV_PMC_INTR` 0x100/0x104 with the enables
+    /// at 0x140..0x184, GR 0x400120, LCE 0x104410 + 0x80 * n and the MSI re-arm at 0x88704.
+    fn has_engine_events(&self) -> bool {
+        matches!(self.arch_mode, EngineArchMode::VoltaGv100) || self.signed_gr
     }
 
     /// Whether channels run on a GP100 whose FECS and GPCCS this driver started.
@@ -25028,8 +25036,9 @@ mod tests {
         // The RC reset path of GV100 must not take the scratch context of a GP100.
         assert_eq!(GOLDEN_SCRATCH_INST.load(Ordering::Acquire), scratch);
         mock.with(|m| {
-            // GR stays enabled: a reset would stop FECS and GPCCS.
-            assert!(m.reg_writes.iter().all(|&(offset, _)| offset != 0x200));
+            // GR stays enabled (a reset would stop FECS and GPCCS), and without a registered
+            // IRQ no interrupt is enabled.
+            assert!(m.reg_writes.iter().all(|&(offset, _)| !matches!(offset, 0x200 | 0x160 | 0x164)));
         });
         let sizes: std::vec::Vec<u64> = eng.gr_ctx_sizes[..eng.gr_ctx_count]
             .iter()

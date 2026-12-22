@@ -1841,6 +1841,51 @@ const NOTE_LEGACY_ACR_MB0: u32 = 0x4c47_0006;
 const NOTE_LEGACY_HBM_RESTORE_FAIL: u32 = 0x4c47_0007;
 const NOTE_LEGACY_HBM_LOCK_FAIL: u32 = 0x4c47_0008;
 const NOTE_LEGACY_INA3221: u32 = 0x4c47_0024;
+/// Interrupts of a GP100 that runs channels: 2 for MSI, 4 for INTx, or the negative
+/// errno of a failure (the runtime goes on without).
+#[cfg(not(nv_rs_edu_guest))]
+const NOTE_GP100_IRQ: u32 = 0x4c47_0360;
+
+/// Takes a published cold IRQ handle back when it goes out of scope.
+#[cfg(not(nv_rs_edu_guest))]
+struct ColdIrqPublish(*mut core::ffi::c_void);
+
+#[cfg(not(nv_rs_edu_guest))]
+impl Drop for ColdIrqPublish {
+    fn drop(&mut self) {
+        crate::rmapi_engine::set_cold_irq_handle(self.0, core::ptr::null_mut());
+    }
+}
+
+/// Registers and publishes the IRQ that `LiveEngine::activate_legacy` arms on a GP100 that runs
+/// channels. The tuple unpublishes the handle before it closes the registration.
+///
+/// Without it the runtime still works, but libcuda gets no event from the engines and each of
+/// its waits ends at a 1 s poll, so a failure is noted and not returned.
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+fn publish_gp100_irq(
+    pci: *mut core::ffi::c_void,
+    lease: &GpuLease,
+) -> Option<(ColdIrqPublish, ColdRegistration)> {
+    // SAFETY: the open thread holds no other register guard here. The lease keeps the GP100 in D0
+    // with its device-open gate, its PMC interrupt registers are those of a GV100, and nothing
+    // enables a source before the engine binds.
+    let registered = unsafe {
+        lease
+            .lock_register_io()
+            .and_then(|mut guard| ColdRegistration::register(&mut guard))
+    };
+    let note = match &registered {
+        Ok(irq) => irq.mode(),
+        Err(error) => *error as u32,
+    };
+    // SAFETY: `pci` is the leased device; a note only stores the two words.
+    unsafe { nv_rs_bringup_note(pci, NOTE_GP100_IRQ, note) };
+    let irq = registered.ok()?;
+    crate::rmapi_engine::set_cold_irq_handle(pci, irq.raw_ptr());
+    Some((ColdIrqPublish(pci), irq))
+}
 
 const LEGACY_ACR_MAX_IMAGE: usize = 24_576;
 
@@ -2837,6 +2882,9 @@ fn boot_maxwell_pascal_pre_gsp_inner(
             fn nv_rs_runtime_gr_reset_complete(pci: *mut core::ffi::c_void, rc: i32);
             fn nv_rs_runtime_hshub_complete(pci: *mut core::ffi::c_void, rc: i32);
         }
+        let _irq = signed_gr
+            .as_ref()
+            .and_then(|_| publish_gp100_irq(pci, lease));
         unsafe {
             // `nv_rs_runtime_park_wait` drops the RM API lock while parked and takes it
             // again at stop, so the caller must own it across activate, park and
@@ -3356,14 +3404,6 @@ pub unsafe extern "C" fn nv_rs_gpu_first_open(key: *const gpu_registry::Key) -> 
                     }
                     (pci_token, irq)
                 };
-                #[cfg(not(nv_rs_edu_guest))]
-                struct ColdIrqPublish(*mut core::ffi::c_void);
-                #[cfg(not(nv_rs_edu_guest))]
-                impl Drop for ColdIrqPublish {
-                    fn drop(&mut self) {
-                        crate::rmapi_engine::set_cold_irq_handle(self.0, core::ptr::null_mut());
-                    }
-                }
                 #[cfg(not(nv_rs_edu_guest))]
                 crate::rmapi_engine::set_cold_irq_handle(pci_token, _irq.raw_ptr());
                 #[cfg(not(nv_rs_edu_guest))]
