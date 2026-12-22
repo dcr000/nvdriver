@@ -438,11 +438,14 @@ fn flag_two_requests_take_the_short_reply() {
     assert_eq!(transport.short_reply[5], 1);
     assert_eq!(model.registers[&MSGQ_TAIL], 2);
     // Without the flag the short entry point refuses; a plain request afterwards is unchanged.
+    // What it says about publication is this request's, not the last one's.
     let mut plain = region_request(1, 0);
+    assert!(transport.last_execute_published());
     assert_eq!(
         transport.execute_short_reply(&mut model, Queue::Low, &mut plain, 0),
         Err(NvStatus::INVALID_ARGUMENT)
     );
+    assert!(!transport.last_execute_published());
     model.passes = 0;
     model.registers.insert(MSGQ_HEAD, 2);
     model.replies = vec![(1, 2, 2, 0, 0, 0, 4)];
