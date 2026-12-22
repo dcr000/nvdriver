@@ -89,7 +89,8 @@ pub mod note {
     /// Region asked for, then region 1 as read back: start and end, start and limit, >> 16.
     pub const WPR_REQUESTED: u32 = 0x4c47_0313;
     pub const WPR_READ: u32 = 0x4c47_0315;
-    /// Result of each try of the unload: 0 or an errno. There is a second one only after a failure.
+    /// Result of each try of the unload, or of the PMU reset alone when only that is repeated: 0 or
+    /// an errno. There is a second one only after a failure.
     pub const UNLOAD_RESULT: u32 = 0x4c47_0317;
     pub const FALCONS_STARTED: u32 = 0x4c47_0318;
     /// 0x320..=0x32d, see [`readouts`](super::readouts).
@@ -1061,15 +1062,15 @@ pub fn check_in_use<H: Host>(host: &mut H, session: &mut Session) -> Result<(), 
     result
 }
 
-/// The first reset stops an ACR that did not halt, before the unload image takes its code page.
+/// The first reset stops an ACR that did not halt, before the unload image takes its code page. The
+/// caller resets the PMU after it.
 fn unload_acr<H: Host>(host: &mut H, layout: Layout, unload: Unload<'_>) -> Result<(), Error> {
-    let result = reset_pmu(host)
+    reset_pmu(host)
         .and_then(|()| store_image(host, layout.code(), unload.image))
         .and_then(|()| reset_pmu(host))
         .and_then(|()| bind_pmu(host, layout.instance()))
         .and_then(|()| load_bootloader(host, unload.firmware))
-        .and_then(|()| run_acr(host, unload.firmware.boot_address));
-    reset_pmu(host).and(result)
+        .and_then(|()| run_acr(host, unload.firmware.boot_address))
 }
 
 fn reset_graphics<H: Host>(host: &mut H, bits: u32) -> Result<(), Error> {
@@ -1107,31 +1108,40 @@ fn restore_enables<H: Host>(host: &mut H, value: u32) -> Result<(), Error> {
 
 /// Takes the PMU back, and with it the region if the ACR ran. Returns how that went and whether the
 /// regions are free. A failed try is repeated once, except when the board refuses the image: that
-/// answer does not change.
+/// answer does not change. When nothing but the last PMU reset failed, only that is repeated.
 #[inline(never)]
 fn release<H: Host>(
     host: &mut H,
     session: &Session,
     unload: Option<Unload<'_>>,
 ) -> (Result<(), Error>, Result<(), Error>) {
-    let mut attempt = || {
-        let unloaded = if session.acr_ran {
-            let unloaded = match unload {
-                Some(unload) => unload_acr(host, session.layout, unload),
-                None => reset_pmu(host).and(Err(Error::Firmware)),
-            };
-            let errno = unloaded.map_or_else(Error::errno, |()| 0);
+    let report = |host: &mut H, result: Result<(), Error>| {
+        if session.acr_ran {
+            let errno = result.map_or_else(Error::errno, |()| 0);
             host.note(note::UNLOAD_RESULT, errno as u32);
-            unloaded
-        } else {
-            reset_pmu(host)
-        };
-        (unloaded, check_released(host, session.regions))
+        }
+        result
     };
-    match attempt() {
-        done @ ((Ok(()), Ok(())) | (Err(Error::Refused), _)) => done,
-        _ => attempt(),
+    let attempt = |host: &mut H| {
+        let unloaded = match unload {
+            _ if !session.acr_ran => Ok(()),
+            Some(unload) => unload_acr(host, session.layout, unload),
+            None => Err(Error::Firmware),
+        };
+        let reset = reset_pmu(host);
+        let result = report(host, reset.and(unloaded));
+        (unloaded, result, check_released(host, session.regions))
+    };
+    let (unloaded, result, released) = attempt(host);
+    if result == Err(Error::Refused) || result.and(released).is_ok() {
+        return (result, released);
     }
+    if unloaded.and(released).is_ok() {
+        let reset = reset_pmu(host);
+        return (report(host, reset), released);
+    }
+    let (_, result, released) = attempt(host);
+    (result, released)
 }
 
 /// Stops the falcons, releases the region and restores the registers. The caller has stopped every

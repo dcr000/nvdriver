@@ -48,6 +48,9 @@ struct Card {
     load_hangs: bool,
     /// The PMU was started and not reset since.
     pmu_live: bool,
+    unload_ran: bool,
+    /// How many PMU resets after the unload leave its memory scrubbing.
+    slow_resets: u32,
     /// A register that does not answer.
     dead: Option<u32>,
     /// A write to the ACR's code page came while `pmu_live`.
@@ -98,6 +101,8 @@ impl Card {
             unload_does_nothing: false,
             load_hangs: false,
             pmu_live: false,
+            unload_ran: false,
+            slow_resets: 0,
             dead: None,
             code_pulled_away: false,
             limit_error: 0,
@@ -164,6 +169,7 @@ impl Card {
             }
             self.load_mailbox
         } else {
+            self.unload_ran = true;
             let mailbox = match self.unload_mailboxes.is_empty() {
                 true => 0,
                 false => self.unload_mailboxes.remove(0),
@@ -278,6 +284,9 @@ impl RegisterIo for Card {
                 self.regs.insert(PMU + CPUCTL, 0);
                 self.regs.insert(PMU + 0x240, 0);
                 self.regs.insert(IRQSTAT, 0);
+                let slow = self.unload_ran && self.slow_resets > 0;
+                self.slow_resets -= u32::from(slow);
+                self.regs.insert(PMU + DMACTL, u32::from(slow) << 1);
                 self.pmu_live = false;
             }
             // The bind trigger, then its acknowledge.
@@ -640,6 +649,33 @@ fn a_failed_unload_is_tried_once_more() {
         Err(Error::Refused),
         &[FAILED],
     );
+}
+
+#[test]
+fn only_the_pmu_reset_is_repeated_when_the_unload_worked() {
+    const FAILED: u32 = -110i32 as u32;
+    for (slow_resets, result, tries) in [
+        (1, Ok(()), [FAILED, 0]),
+        (2, Err(Error::Timeout), [FAILED, FAILED]),
+    ] {
+        let mut card = Card::new();
+        card.slow_resets = slow_resets;
+        with_images(
+            &mut card,
+            |_| Ok(()),
+            |card, session, unload, started| {
+                assert!(started.is_ok());
+                assert_eq!(stop(card, session, Some(unload)), result);
+                // One load and one unload.
+                assert_eq!(card.note_values(note::ACR_MAILBOX), [0, 0]);
+                assert_eq!(card.note_values(note::UNLOAD_RESULT), tries);
+                assert!(!card.protected() && !session.still_protected());
+                let failed = u32::from(result.is_err()) << 2;
+                assert_eq!(card.note_values(note::STOP_FAILURES), [failed]);
+                assert_eq!(card.get(PMC_ENABLE), PMC);
+            },
+        );
+    }
 }
 
 #[test]
