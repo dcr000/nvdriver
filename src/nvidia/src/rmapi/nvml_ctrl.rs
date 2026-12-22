@@ -1791,10 +1791,10 @@ pub fn fb_ecc_get_errors_with_dram(
 /// - 0xc0e00103 (4 bytes): 0x1e; 0xc0e10108 (4 bytes): 3 (DRAM ECC | LTC ECC). Configuration
 ///   words, not counts.
 /// - 0xc0e00101 (1936 bytes, volatile GR): 16-byte header (5, 6, 2) and 30 x 64-byte blocks
-///   (1936 = 16 + 30*64), all counters zero on both cards.
+///   (1936 = 16 + 30*64), all counters zero on both cards. Not answered here, see below.
 /// - 0xc0e00102 (1936 bytes, aggregate GR): all zero (header 0, 0, 0).
 /// - 0xc0e10101 (1040 bytes, volatile FB): 16-byte header (2, 2, 16) and 16 x 64-byte
-///   partition blocks (1040 = 16 + 16*64), all counters zero.
+///   partition blocks (1040 = 16 + 16*64), all counters zero. Not answered here, see below.
 /// - 0xc0e10105 (2112 bytes, aggregate FB): on card 03:00.0 stock shows aggregate Device
 ///   Memory Single Bit 33 / Double Bit 102, which is exactly the InfoROM `ECC` v4.1 object of
 ///   that card (partition 10: fb1_sbe = 33, fb1_dbe = 102); card 02:00.0 holds a zeroed
@@ -1804,8 +1804,10 @@ pub fn fb_ecc_get_errors_with_dram(
 ///   decoded `ECC` v4.1 object when one was read intact (`inforom.ecc_v41_valid`), and keeps
 ///   the recorded zeros otherwise (no InfoROM, or an object rejected as erased/invalid).
 ///
-/// NVML parses these headers and shows 0 instead of N/A. Volatile blocks stay zero: stock
-/// showed zeros on both cards and GP100's live FBPA counter registers are not verified.
+/// NVML parses these headers and shows 0 instead of N/A. Nothing here reads GP100's live GR and
+/// FBPA error counters (their registers are not verified), so the two volatile blocks answer
+/// NOT_SUPPORTED and NVML shows N/A: a zero would claim "no errors" for a card that has some.
+/// The other ECC count controls of GP100 answer the same.
 #[inline(never)]
 pub fn gp100_ecc_object_control(
     inforom: Option<&crate::gpu::gp100_inforom::Gp100InfoRom>,
@@ -1816,9 +1818,8 @@ pub fn gp100_ecc_object_control(
     let (want_class, size, header): (u32, usize, &[u32]) = match cmd {
         0xc0e0_0103 => (0xc0e0, 4, &[0x1e]),
         0xc0e1_0108 => (0xc0e1, 4, &[3]),
-        0xc0e0_0101 => (0xc0e0, 1936, &[5, 6, 2]),
-        0xc0e0_0102 => (0xc0e0, 1936, &[0, 0, 0]),
-        0xc0e1_0101 => (0xc0e1, 1040, &[2, 2, 16]),
+        0xc0e0_0101 | 0xc0e0_0102 => (0xc0e0, 1936, &[0, 0, 0]),
+        0xc0e1_0101 => (0xc0e1, 1040, &[0, 0, 0]),
         0xc0e1_0105 => (0xc0e1, 2112, &[0, 0, 0]),
         _ => return status::NOT_SUPPORTED,
     };
@@ -1827,6 +1828,9 @@ pub fn gp100_ecc_object_control(
     }
     if params.len() != size {
         return status::INVALID_PARAM_STRUCT;
+    }
+    if matches!(cmd, 0xc0e0_0101 | 0xc0e1_0101) {
+        return status::NOT_SUPPORTED;
     }
     zero_slice(params);
     for (index, &word) in header.iter().enumerate() {

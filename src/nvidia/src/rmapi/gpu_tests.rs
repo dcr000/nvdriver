@@ -13153,10 +13153,11 @@ fn persistence_modify_is_privileged_and_query_is_not() {
 
 /// The ECC objects 0xc0e0 / 0xc0e1 on the Tesla P100 PCIe 16 GB, against NVIDIA's
 /// 580.178.04 recordings of `nvidia-smi -q -d ECC` and the `ecc.errors.*` query on both
-/// cards: the two configuration words as NVIDIA answers them, and the four count blocks with
-/// the stock headers and zero counters (NVML shows 0, not N/A).
+/// cards: the two configuration words as NVIDIA answers them, and the two aggregate count blocks
+/// with the stock headers. The volatile blocks answer NOT_SUPPORTED: nothing reads the live
+/// counters, so there is no count to give.
 #[test]
-fn gp100_ecc_objects_answer_configuration_and_zero_count_blocks() {
+fn gp100_ecc_objects_answer_configuration_and_aggregate_blocks() {
     let mut p100 = Gp100Subdevice::new();
     let (rc, gr) = alloc(&mut p100.node, &p100.who, p100.subdevice, 0xc0e0, &[]);
     assert_eq!(rc, 0);
@@ -13168,30 +13169,19 @@ fn gp100_ecc_objects_answer_configuration_and_zero_count_blocks() {
     let mut cfg = std::vec![0u8; 4];
     assert_eq!(p100.control_on(fb, 0xc0e1_0108, &mut cfg), 0);
     assert_eq!(word(&cfg, 0), 3);
-    for (handle, cmd, size, header) in [
-        (gr, 0xc0e0_0101u32, 1936usize, [5u32, 6, 2]),
-        (gr, 0xc0e0_0102, 1936, [0, 0, 0]),
-        (fb, 0xc0e1_0101, 1040, [2, 2, 16]),
-        (fb, 0xc0e1_0105, 2112, [0, 0, 0]),
+    for (handle, cmd, size, answer) in [
+        (gr, 0xc0e0_0101u32, 1936usize, status::NOT_SUPPORTED),
+        (gr, 0xc0e0_0102, 1936, status::OK),
+        (fb, 0xc0e1_0101, 1040, status::NOT_SUPPORTED),
+        (fb, 0xc0e1_0105, 2112, status::OK),
     ] {
-        let mut block = std::vec![0xa5u8; size];
+        let mut block = std::vec![0u8; size];
         assert_eq!(
             p100.control_on(handle, cmd, &mut block),
-            status::OK.0,
+            answer.0,
             "{cmd:#x}"
         );
-        for (i, value) in header.iter().enumerate() {
-            assert_eq!(word(&block, 4 * i), *value, "{cmd:#x} header word {i}");
-        }
-        let header_bytes = if header.iter().any(|&w| w != 0) {
-            12
-        } else {
-            0
-        };
-        assert!(
-            block[header_bytes..].iter().all(|&b| b == 0),
-            "{cmd:#x}: counters must be zero"
-        );
+        assert!(block.iter().all(|&b| b == 0), "{cmd:#x}");
     }
     // A wrong block size is refused; a GR control sent to the FB object is not answered from
     // the other object.
