@@ -8,6 +8,7 @@
 //! that comes anyway is cleared as in `gp10b_gr_intr_handle_fecs_error`.
 
 use crate::gpu::bar0_poll::is_pri_fault_word;
+use crate::gpu::cilp_preempt::ComputePreemptMode;
 use crate::gpu::registers::RegisterIo;
 use nv_rs_abi::NvStatus;
 
@@ -22,6 +23,16 @@ pub const FECS_HOST_INT_SAVE_DONE: u32 = 1 << 1;
 pub mod note {
     /// How many finished saves FECS reported, at the first and every 1024th.
     pub const SAVE_DONE: u32 = 0x4349_0014;
+}
+
+/// The mode that `NV2080_CTRL_GR_SET_CTXSW_PREEMPTION_MODE` names in `cilpPreemptMode`.
+pub const fn requested_mode(word: u32) -> Option<ComputePreemptMode> {
+    match word {
+        0 => Some(ComputePreemptMode::Wfi),
+        1 => Some(ComputePreemptMode::Cta),
+        2 => Some(ComputePreemptMode::Cilp),
+        _ => None,
+    }
 }
 
 /// Clears "save done" at FECS. `None` when `gr_intr`, the value of `PGRAPH_INTR`, does not come
@@ -82,5 +93,13 @@ mod tests {
             };
             assert_eq!(fecs.writes, cleared);
         }
+    }
+
+    #[test]
+    fn the_requested_mode_is_the_word_of_the_image() {
+        for word in 0..3 {
+            assert_eq!(requested_mode(word).map(|mode| mode as u32), Some(word));
+        }
+        assert_eq!(requested_mode(3), None);
     }
 }
