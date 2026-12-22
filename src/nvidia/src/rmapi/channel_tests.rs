@@ -91,16 +91,21 @@ pub(super) struct RecordingEngine {
 pub(super) struct ArenaModel {
     pub epoch: u32,
     pub list: crate::mmu::arena_pages::PageFreeList,
+    /// Address of the next page no allocation has had yet. A new activation keeps it, so a page
+    /// of an earlier one is recognised by its address.
+    next: u64,
 }
 
 impl ArenaModel {
     const FLOOR: u64 = 0x1000;
     const TOP: u64 = 0x8_0000_0000;
+    const FIRST: u64 = 0x7_f000_0000;
 
     pub fn boxed() -> Box<Self> {
         let mut arena = Box::new(Self {
             epoch: 0,
             list: crate::mmu::arena_pages::PageFreeList::new(),
+            next: Self::FIRST,
         });
         arena.reactivate();
         arena
@@ -109,6 +114,13 @@ impl ArenaModel {
     pub fn reactivate(&mut self) {
         self.epoch += 1;
         self.list.open(self.epoch, Self::FLOOR, Self::TOP);
+    }
+    /// A page of the free list, or one that was never handed out.
+    fn page(&mut self) -> u64 {
+        self.list.pop(self.epoch).unwrap_or_else(|| {
+            self.next -= 0x1000;
+            self.next
+        })
     }
     fn release(&mut self, page: u64, reusable: bool, epoch: u32) {
         if reusable {
@@ -278,10 +290,7 @@ impl Engine for RecordingEngine {
         self.log
             .push(format!("method-buffers-alloc group={group:x}"));
         if let Some(arena) = self.arena.as_mut() {
-            let epoch = arena.epoch;
-            let b0 = arena.list.pop(epoch).unwrap_or(base);
-            let b1 = arena.list.pop(epoch).unwrap_or(base + 0x8000);
-            return Ok([b0, b1]);
+            return Ok([arena.page(), arena.page()]);
         }
         Ok([base, base + 0x8000])
     }
@@ -324,17 +333,13 @@ impl Engine for RecordingEngine {
         if result != status::OK {
             return Err(result);
         }
-        let fresh = 0x7_fdb9_6000 - 0x1000 * self.instances;
         let address = match self.arena.as_mut() {
-            Some(arena) => {
-                let epoch = arena.epoch;
-                arena.list.pop(epoch).unwrap_or(fresh)
+            Some(arena) => arena.page(),
+            None => {
+                self.instances += 1;
+                0x7_fdb9_7000 - 0x1000 * self.instances
             }
-            None => fresh,
         };
-        if address == fresh {
-            self.instances += 1;
-        }
         self.log
             .push(format!("instance-alloc ch={channel:x} = {address:x}"));
         Ok(Instance {
@@ -5884,7 +5889,16 @@ fn release_after_a_reactivation_never_feeds_the_new_arena() {
             .instance
             .address
     };
+    // The method buffers of the channel's implicit group.
+    let buffers = |world: &World, handle: u32| {
+        let table = &world.node.classes.channels;
+        let group = table.channel(client, handle).unwrap().group;
+        table.group(client, group).unwrap().method_buffers
+    };
     let old = alloc(&mut world, CH0);
+    let old_buffers = buffers(&world, CH0);
+    assert_ne!(old_buffers[0], old_buffers[1]);
+    assert!(!old_buffers.contains(&old));
     world.engine.arena.as_mut().unwrap().reactivate();
     assert_eq!(world.free(CH0), 0);
     // The teardown was proven: the table did offer the pages...
@@ -5896,9 +5910,13 @@ fn release_after_a_reactivation_never_feeds_the_new_arena() {
     assert!(arena.list.is_empty());
     assert_eq!(arena.list.counts().freed, 0);
     assert_eq!(arena.list.counts().dropped, 3);
-    // The next channel gets a fresh block, never the old one.
+    // The next channel gets a fresh block and fresh method buffers, never the old ones.
     let fresh = alloc(&mut world, CH0 + 1);
-    assert_ne!(fresh, old);
+    let fresh_buffers = buffers(&world, CH0 + 1);
+    let old_pages = [old, old_buffers[0], old_buffers[1]];
+    for page in [fresh, fresh_buffers[0], fresh_buffers[1]] {
+        assert!(!old_pages.contains(&page), "{page:x}");
+    }
     assert_eq!(world.engine.arena.as_ref().unwrap().list.counts().reused, 0);
     // Control: freed in its own activation, the block is listed and handed out next.
     world.engine.releases.clear();
@@ -5906,7 +5924,49 @@ fn release_after_a_reactivation_never_feeds_the_new_arena() {
     assert_eq!(world.engine.releases, [(fresh, true)]);
     assert_eq!(world.engine.arena.as_ref().unwrap().list.counts().freed, 3);
     assert_eq!(alloc(&mut world, CH0 + 2), fresh);
-    assert_ne!(alloc(&mut world, CH0 + 3), old);
+    let mut again = buffers(&world, CH0 + 2);
+    let mut listed = fresh_buffers;
+    again.sort_unstable();
+    listed.sort_unstable();
+    assert_eq!(again, listed);
+    // With the list empty again: pages nobody has had.
+    let last = alloc(&mut world, CH0 + 3);
+    let last_buffers = buffers(&world, CH0 + 3);
+    let had = [fresh, fresh_buffers[0], fresh_buffers[1]];
+    for page in [last, last_buffers[0], last_buffers[1]] {
+        assert!(
+            !old_pages.contains(&page) && !had.contains(&page),
+            "{page:x}"
+        );
+    }
+}
+
+/// A method buffer or an instance block the teardown leaked (its preempt was never confirmed)
+/// is not handed out again, although the group and channel ids are.
+#[test]
+fn leaked_arena_pages_are_not_handed_out_again() {
+    let mut world = gp100_world();
+    world.engine.arena = Some(ArenaModel::boxed());
+    let client = world.client;
+    let pages = |world: &World, handle: u32| {
+        let table = &world.node.classes.channels;
+        let ch = table.channel(client, handle).unwrap();
+        let group = table.group(client, ch.group).unwrap();
+        let [b0, b1] = group.method_buffers;
+        (group.id, [ch.instance.address, b0, b1])
+    };
+    scheduled_compute(&mut world, DEVICE, CH0, 0);
+    let (group, leaked) = pages(&world, CH0);
+    world.engine.fail = Some(("preempt", NvStatus(0x65)));
+    assert_eq!(world.free(CH0), 0);
+    world.engine.fail = None;
+    assert_eq!(world.engine.arena.as_ref().unwrap().list.counts().leaked, 3);
+    scheduled_compute(&mut world, DEVICE, CH1, 1);
+    let (again, fresh) = pages(&world, CH1);
+    assert_eq!(again, group);
+    for page in fresh {
+        assert!(!leaked.contains(&page), "{page:x}");
+    }
 }
 
 /// A group with two scheduled channels where only one stop proves its preempt: that
