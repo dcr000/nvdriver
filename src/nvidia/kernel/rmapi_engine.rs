@@ -7628,21 +7628,31 @@ impl LiveEngine {
         restored
     }
 
-    /// `Engine::preempt_group` of a GP100 that runs channels.
+    /// `Engine::preempt_group` of a GP100 that runs channels. The register holds one preempt, so
+    /// an earlier one that is still pending gets the same time first; if it stays pending, nothing
+    /// is written.
     fn preempt_group_checked(&self, group: u32, wait: bool, timeout_us: Option<u32>) -> NvStatus {
+        let settled = || {
+            preempt_wait_loop(
+                timeout_us,
+                || self.read_pri_register(TSG_PREEMPT_REG as u32).unwrap_or(u32::MAX),
+                // SAFETY: a bounded busy wait with no other effect.
+                || unsafe { nv_rs_os_busy_us(1) },
+            )
+        };
+        let earlier = settled();
+        if earlier != status::OK {
+            return earlier;
+        }
         let command = 0x0100_0000 | (group & 0xfff);
         if self.write_pascal_register(TSG_PREEMPT_REG, command).is_err() {
             return status::INVALID_STATE;
         }
-        if !wait {
-            return status::OK;
+        if wait {
+            settled()
+        } else {
+            status::OK
         }
-        preempt_wait_loop(
-            timeout_us,
-            || self.read_pri_register(TSG_PREEMPT_REG as u32).unwrap_or(u32::MAX),
-            // SAFETY: a bounded busy wait with no other effect.
-            || unsafe { nv_rs_os_busy_us(1) },
-        )
     }
 
     /// `Engine::disable` of a GP100 that runs channels: a failed register access is an error.
@@ -10994,6 +11004,11 @@ impl Engine for LiveEngine {
                 self.flush_bus();
                 return status::OK;
             }
+        }
+        if self.signed_gr {
+            let result = self.preempt_group_checked(group, wait, timeout_us);
+            self.flush_bus();
+            return result;
         }
         self.wr32(TSG_PREEMPT_REG, 0x0100_0000 | (group & 0xfff));
         if wait {
@@ -25292,7 +25307,7 @@ mod tests {
         };
         assert_eq!(evict(true, 0, 1), (status::OK, 4, 1));
         // The preempt stays pending: the context may still be resident.
-        assert_eq!(evict(true, 1 << 20, 1), (NvStatus(0x65), 0x1234_5004, 1));
+        assert_eq!(evict(true, 1 << 20, 1), (NvStatus(0x65), 0x1234_5004, 0));
         // The channel could not be disabled.
         assert_eq!(evict(true, 0, u32::MAX), (status::INVALID_STATE, 0x1234_5004, 0));
         // Without the signed firmware nothing changes.
@@ -25308,6 +25323,35 @@ mod tests {
         LIVE_PCI_IRQ.with(|on| on.set(false));
         assert!(mock_writes_to(u64::from(PMC_INTR_EN_SET_0)).is_empty());
         eng.clear_and_free();
+    }
+
+    #[test]
+    fn signed_gp100_never_writes_over_a_pending_preempt() {
+        use nv_rs_core::rmapi::channel::Engine;
+        const PENDING: u32 = 1 << 20;
+        let preempt = |signed: bool, reads: &[u32], then: u32, wait: bool| {
+            let mock = MockPraminGuard::install();
+            mock.with(|m| {
+                m.read_seq.insert(TSG_PREEMPT_REG, reads.iter().copied().collect());
+                m.tsg_preempt_read = Ok(then);
+            });
+            let mut eng = signed_gp100_engine(&mock);
+            eng.signed_gr = signed;
+            let result = eng.preempt_group(0x100, 3, wait, Some(10));
+            eng.clear_and_free();
+            (result, mock_writes_to(TSG_PREEMPT_REG))
+        };
+        let command = 0x0100_0003;
+        // The earlier one ends in time, then this one is written and waited for.
+        let reads = [PENDING, PENDING, 0, PENDING];
+        assert_eq!(preempt(true, &reads, 0, true), (status::OK, vec![command]));
+        assert_eq!(preempt(true, &[PENDING, 0], PENDING, false), (status::OK, vec![command]));
+        // It does not end, or the register does not read.
+        assert_eq!(preempt(true, &[], PENDING, true), (NvStatus(0x65), vec![]));
+        assert_eq!(preempt(true, &[], PENDING, false), (NvStatus(0x65), vec![]));
+        assert_eq!(preempt(true, &[], 0xbadf_1100, true), (NvStatus(0x65), vec![]));
+        // Without the signed firmware the preempt is written as before.
+        assert_eq!(preempt(false, &[], PENDING, true), (NvStatus(0x65), vec![command]));
     }
 
     /// What `nv_rs_rmapi_service_interrupts_for_gpu` does with a quiesced IRQ of a GP100.
