@@ -1060,14 +1060,20 @@ pub fn gp100_scratch_bytes(pack: &Pack<'_>) -> Result<usize, Error> {
 }
 
 /// The GP100 PMU layout record as `Loader::parse` reads it, with the bounds the image must meet:
-/// a bootloader, an application inside the image, code and data inside the application, and a
-/// bootloader IMEM offset below the PMU's IMEM.
+/// a bootloader inside the image that fits the PMU's IMEM in the 256-byte blocks its header
+/// states, an application inside the image, code and data inside the application, and a
+/// bootloader IMEM offset below the PMU's IMEM. The end of the bootloader (offset and size) is
+/// not checked: the offset is the address its blocks are tagged with, and where the ACR puts
+/// them is not known.
 pub fn gp100_pmu_loader(record: &[u8], image_bytes: u32) -> Result<Loader, Error> {
     let loader = Loader::parse(record)?;
     let app_end = loader.app_start.checked_add(loader.app_size);
     let code_end = loader.code_offset.checked_add(loader.code_size);
     let data_end = loader.data_offset.checked_add(loader.data_size);
+    let bootloader_blocks = loader.bootloader_size.checked_next_multiple_of(256);
     let fits = loader.bootloader_size != 0
+        && loader.bootloader_size <= image_bytes
+        && bootloader_blocks.is_some_and(|bytes| bytes <= gp100::PMU_IMEM_BYTES)
         && loader.app_size != 0
         && app_end.is_some_and(|end| end <= image_bytes)
         && code_end.is_some_and(|end| end <= loader.app_size)
