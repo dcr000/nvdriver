@@ -3044,6 +3044,43 @@ fn p2000_mobile_reports_nvidia_copy_capabilities_and_engine_list() {
     assert_eq!(ids, [1, 9, 10, 11, 12, 0x13, 0x1b, 0x22, 0x26]);
 }
 
+/// The per-engine capability query answers for the same four copy engines as the table, and an
+/// invalidated topology ends all three P2000 answers.
+#[test]
+fn p2000_mobile_copy_engine_answers_agree_and_end_with_the_topology() {
+    let mut p2000 = Gp100Subdevice::with_chip(0x1370_00a1, 0x1cba_10de);
+    let caps_v2 = |sub: &mut Gp100Subdevice, engine: u32| {
+        let mut p = std::vec![0u8; 8];
+        p[..4].copy_from_slice(&engine.to_le_bytes());
+        (sub.control(0x2080_2a03, &mut p), word(&p, 4))
+    };
+    for loaded in [true, false] {
+        p2000.facts().ce = if loaded {
+            CeState::Loaded(CeMapping::from_present_mask(0x7, 0x7))
+        } else {
+            CeState::Unknown
+        };
+        let answers: Vec<_> = (9..14).map(|engine| caps_v2(&mut p2000, engine)).collect();
+        let none = (status::NOT_SUPPORTED.0, 0);
+        assert_eq!(
+            answers,
+            [(0, 0x03e3), (0, 0x03e3), (0, 0x03e0), (0, 0x03e0), none]
+        );
+    }
+    p2000.facts().ce = CeState::Invalidated;
+    assert_eq!(caps_v2(&mut p2000, 9).0, status::INVALID_STATE.0);
+    let mut all = std::vec![0u8; 136];
+    assert_eq!(
+        p2000.control(CMD_CE_ALL_CAPS, &mut all),
+        status::INVALID_STATE.0
+    );
+    let mut engines = std::vec![0u8; kernel_ce::ENGINES_BYTES];
+    assert_eq!(p2000.control(CMD_ENGINES, &mut engines), 0);
+    let count = word(&engines, 0) as usize;
+    // COPY0..COPY9 are 9..=0x12; 0x13 is NVDEC0.
+    assert!((0..count).all(|i| !(9..0x13).contains(&word(&engines, 4 + 4 * i))));
+}
+
 #[test]
 fn p100_pcie_gr_topology_uses_fuse_status() {
     let discover = |disabled_gpcs, disabled_tpcs: [u32; 6]| {

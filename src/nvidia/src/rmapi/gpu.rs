@@ -3425,6 +3425,13 @@ impl GpuFacts {
     fn is_quadro_p2000_mobile(&self) -> bool {
         self.pci_device_id == 0x1cba_10de && matches!(self.arch(), [0x130, 7, _])
     }
+    /// The copy-engine view NVIDIA's driver gives on the Quadro P2000 Mobile applies: its
+    /// constructed-engine sweep is done and the topology was not invalidated since.
+    fn quadro_p2000_mobile_ce(&self) -> bool {
+        self.swept
+            && self.is_quadro_p2000_mobile()
+            && matches!(self.ce, CeState::Loaded(_) | CeState::Unknown)
+    }
     /// Whether the board's product name is a Tesla-branded SKU. `0x20800102` index `0x11`
     /// (`TESLA_GRID_VWS_CAPABILITY`) is non-zero only on those boards, which is what lets
     /// unmodified `libnvidia-ml` report `Product Brand: Tesla` on V100/P100 and `GeForce`
@@ -5435,8 +5442,17 @@ pub fn ce_all_caps_for_arch(
     mapping: &CeMapping,
     params: &mut [u8],
 ) -> NvStatus {
-    clear(params);
     let (present, words) = ce_caps_for_arch(arch, active_nvlink_mask, mapping);
+    put_ce_all_caps(present, &words, params)
+}
+
+/// `ce_caps_for_arch` of the Quadro P2000 Mobile as NVIDIA's driver reports it: two shared
+/// graphics CEs and two bidirectional async CEs.
+const QUADRO_P2000_MOBILE_CE_CAPS: (u8, [u16; 8]) =
+    (0x0f, [0x03e3, 0x03e3, 0x03e0, 0x03e0, 0, 0, 0, 0]);
+
+fn put_ce_all_caps(present: u8, words: &[u16; 8], params: &mut [u8]) -> NvStatus {
+    clear(params);
     for (lce, &cap) in words.iter().enumerate() {
         if (present >> lce) & 1 != 0 && 2 * lce + 1 < params.len() {
             params[2 * lce] = (cap & 0xff) as u8;
@@ -5592,6 +5608,11 @@ pub fn ce_caps_v2_for_arch(
     mapping: &CeMapping,
     params: &mut [u8],
 ) -> NvStatus {
+    let (present, words) = ce_caps_for_arch(arch, active_nvlink_mask, mapping);
+    put_ce_caps_v2(present, &words, params)
+}
+
+fn put_ce_caps_v2(present: u8, words: &[u16; 8], params: &mut [u8]) -> NvStatus {
     if params.len() < 8 {
         return status::INVALID_PARAM_STRUCT;
     }
@@ -5600,7 +5621,6 @@ pub fn ce_caps_v2_for_arch(
         return status::INVALID_ARGUMENT;
     }
     let lce = (eng - 9) as usize;
-    let (present, words) = ce_caps_for_arch(arch, active_nvlink_mask, mapping);
     if lce >= 8 || present & (1u8 << lce) == 0 {
         return status::NOT_SUPPORTED;
     }
@@ -14187,17 +14207,9 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 );
                 status::OK
             }
-            CMD_CE_ALL_CAPS
-                if gpu.swept
-                    && gpu.is_quadro_p2000_mobile()
-                    && !matches!(gpu.ce, CeState::NotLoaded) =>
-            {
-                clear(params);
-                // NVIDIA reports two shared graphics CEs and two bidirectional async CEs.
-                put(params, 0, 0x03e3_03e3);
-                put(params, 4, 0x03e0_03e0);
-                put(params, 0x80, 0x0f);
-                status::OK
+            CMD_CE_ALL_CAPS if gpu.quadro_p2000_mobile_ce() => {
+                let (present, words) = QUADRO_P2000_MOBILE_CE_CAPS;
+                put_ce_all_caps(present, &words, params)
             }
             CMD_CE_ALL_CAPS if let Some(topology) = gpu.gp104_topology => {
                 let Some(reply) = params.get_mut(..136) else {
@@ -14254,6 +14266,10 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 CeState::NotLoaded => status::NOT_SUPPORTED,
                 CeState::Invalidated => status::INVALID_STATE,
             },
+            ctrl_ext6::CMD_CE_2A03 if gpu.quadro_p2000_mobile_ce() => {
+                let (present, words) = QUADRO_P2000_MOBILE_CE_CAPS;
+                put_ce_caps_v2(present, &words, params)
+            }
             ctrl_ext6::CMD_CE_2A03 => match gpu.ce {
                 CeState::Loaded(mapping) => {
                     ce_caps_v2_for_arch(gpu.arch(), gpu.active_nvlink_mask, &mapping, params)
@@ -14743,7 +14759,9 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             CMD_HOST_CAPS => host_caps(&system, &gpu.props, params),
             CMD_ENGINES => {
                 let stage = gpu.engine_stage();
-                let p2000_mobile = gpu.swept && gpu.is_quadro_p2000_mobile();
+                let p2000_mobile = gpu.swept
+                    && gpu.is_quadro_p2000_mobile()
+                    && !matches!(gpu.ce, CeState::Invalidated);
                 // GP100 keeps the engine list it reported from the GV100 records; only GP104
                 // has its own engine table here (`class_db::stage_records`).
                 let arch = if gpu.is_gp100() {
