@@ -2433,6 +2433,7 @@ impl Rtos {
             short: false,
             expect: 0,
             moves: true,
+            pmgr: false,
         };
         self.query_on(aperture, transport, request, scratch, summary, plain)
     }
@@ -2517,6 +2518,10 @@ impl Rtos {
             transport.execute_with_scratch(&mut io, posting.queue, request, scratch)
         };
         let tripped = io.tripped;
+        if posting.pmgr && transport.last_execute_published() {
+            // Before the checks below: a trip or halt they find came after this request.
+            self.pmgr = self.pmgr.posted();
+        }
         if let Some((breach, now)) = tripped {
             return Err(self.trip(aperture.guard, 14, breach, &now));
         }
@@ -2750,6 +2755,7 @@ impl Rtos {
                 short: request.flags & 3 == 2,
                 expect: pmu_reply::firmware_status(request.expect).0,
                 moves: true,
+                pmgr: false,
             };
             let status = self.query_on(
                 aperture,
@@ -5475,6 +5481,8 @@ struct Posting {
     /// The request can move a clock or a rail (every request unless it is known to be a pure
     /// status read): the guard's pace goes back to 1 ms first (`Rtos::pace_fast`).
     moves: bool,
+    /// A PMGR request (`gp100_pmgr`): once it is in the queue, `Pmgr::posted`.
+    pmgr: bool,
 }
 
 /// HPQ head/tail, LPQ head/tail, MSGQ head/tail (Nouveau gm200/gp102 PMU `cmdq {0x4a0, 0x4b0,
