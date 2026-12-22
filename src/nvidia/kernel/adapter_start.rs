@@ -2597,7 +2597,7 @@ fn boot_maxwell_pascal_pre_gsp_inner(
         && crate::gp100_signed_gr::board_tested(pci, lease.device()?)
     {
         // SAFETY: the lease keeps `pci` alive and no spinlock is held here.
-        Some(unsafe { crate::gp100_signed_gr::request(pci) }?)
+        Some(unsafe { crate::gp100_signed_gr::request(pci, legacy_fw.as_ref().ok()) }?)
     } else {
         None
     };
@@ -2832,7 +2832,8 @@ fn boot_maxwell_pascal_pre_gsp_inner(
         #[cfg(not(nv_rs_edu_guest))]
         if let Some(firmware) = signed_firmware.take() {
             // The last step that can fail here: on an error `start` holds nothing.
-            let started = crate::gp100_signed_gr::start(&mut guard, firmware, vram_bytes)?;
+            let pack = legacy_fw.as_ref().ok();
+            let started = crate::gp100_signed_gr::start(&mut guard, firmware, pack, vram_bytes)?;
             let main_ctx_size = started.ctx_size;
             signed_gr = Some(started);
             // SAFETY: `pci` is the lease's live token.

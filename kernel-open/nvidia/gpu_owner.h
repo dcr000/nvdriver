@@ -42,6 +42,7 @@ unsigned int nv_rs_gpu_owner_waiters(struct nv_rs_gpu_owner *);
 bool nv_rs_runtime_engines(void);
 bool nv_rs_pascal_cold_post_unverified(void);
 bool nv_rs_gp100_signed_gr(void);
+bool nv_rs_gp100_signed_gr_linux_fw(void);
 /* Policy only; callers still require the exact target/profile/hash admission. */
 bool nv_rs_preserve_tu106_bar1(void);
 /* Owned immutable CPU bytes, 1..64 MiB, process context only. Output is
