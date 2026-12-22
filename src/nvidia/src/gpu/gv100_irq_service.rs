@@ -700,6 +700,10 @@ pub const PFIFO_INTR_0_PBDMA_INTR: u32 = 0x2000_0000;
 /// `NV_PFIFO_INTR_0_RUNLIST_EVENT` (bit 30, level-triggered from `NV_PFIFO_INTR_RUNLIST`).
 pub const PFIFO_INTR_0_MMU_FAULT: u32 = 0x1000_0000;
 pub const PFIFO_INTR_MMU_FAULT_ID: u32 = 0x0000_259c;
+/// Pascal's MMU fault record of unit `n` (`+ n * 0x10`): the instance block (bits 27:0, 4 KiB
+/// units), the address (low, high) and the fault information word.
+pub const PFIFO_INTR_MMU_FAULT_RECORD: u32 = 0x0000_2800;
+const PFIFO_INTR_MMU_FAULT_STRIDE: u32 = 0x10;
 pub const PFIFO_INTR_0_RUNLIST_EVENT: u32 = 0x4000_0000;
 const PPBDMA_METHOD0_BASE: u32 = 0x0004_00c0;
 const PPBDMA_METHOD_SLOTS: u32 = 4;
@@ -982,12 +986,61 @@ fn read_pbdma_faulting_ctx(io: &mut impl RegisterIo, p: u32) -> Result<u32, NvSt
     }
 }
 
+/// Forwards the MMU fault record of every unit set in `units` (`PFIFO_INTR_MMU_FAULT_ID`) as
+/// Xid 31, the address as `exception:gpc_detail` and the information word as `warp_esr` (the
+/// runtime's polled route queues them the same way), and clears each unit once its record is
+/// with the sink. False when the sink had no room: that unit and the rest stay pending. A unit
+/// whose instance word does not read stays pending too, for the storm breaker; one that names
+/// no instance block has no channel to recover and is only cleared.
+fn forward_pascal_mmu_faults(
+    io: &mut impl RegisterIo,
+    units: u32,
+    sink: &mut impl FatalFaultSink,
+) -> Result<bool, NvStatus> {
+    let pri_error = |word: u32| word == u32::MAX || matches!(word >> 16, 0xbad0..=0xbadf);
+    if pri_error(units) {
+        return Ok(true);
+    }
+    for unit in 0..32 {
+        if units & (1 << unit) == 0 {
+            continue;
+        }
+        let record = PFIFO_INTR_MMU_FAULT_RECORD + unit * PFIFO_INTR_MMU_FAULT_STRIDE;
+        let inst = io.read32(record)?;
+        if pri_error(inst) {
+            continue;
+        }
+        if inst & 0x0fff_ffff != 0 {
+            let va_lo = io.read32(record + 4)?;
+            let va_hi = io.read32(record + 8)?;
+            let info = io.read32(record + 0xc)?;
+            if !sink.can_accept() {
+                return Ok(false);
+            }
+            let summary = PgraphExceptionSummary {
+                exception: va_hi,
+                gpc_detail: va_lo,
+                warp_esr: info,
+                current_ctx: 0x8000_0000 | inst & 0x0fff_ffff,
+                ..PgraphExceptionSummary::default()
+            };
+            sink.record(summary, crate::gpu::rc_recovery::xid::FIFO_MMU_FAULT);
+        }
+        io.write32(PFIFO_INTR_MMU_FAULT_ID, 1 << unit)?;
+    }
+    Ok(true)
+}
+
 /// Stateful storm-guarded GV100 stall interrupt servicer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct StormGuardedServicer {
     pub active_mask: u32,
     pub stuck_mask: u32,
     pub total_serviced: u32,
+    /// MMU faults are Pascal's: one bit per unit in `PFIFO_INTR_MMU_FAULT_ID`, a record per
+    /// unit at `PFIFO_INTR_MMU_FAULT_RECORD`, each forwarded to the sink before its bit is
+    /// cleared. Off (Volta has fault buffers instead): the bits are cleared.
+    pub pascal_mmu_records: bool,
 }
 
 impl StormGuardedServicer {
@@ -996,6 +1049,14 @@ impl StormGuardedServicer {
             active_mask: initial_mask,
             stuck_mask: 0,
             total_serviced: 0,
+            pascal_mmu_records: false,
+        }
+    }
+
+    pub const fn with_pascal_mmu_records(self, on: bool) -> Self {
+        Self {
+            pascal_mmu_records: on,
+            ..self
         }
     }
 
@@ -1275,9 +1336,13 @@ impl StormGuardedServicer {
             }
             // Match stock `_nv028230rm` (`0x54a8a0`) + `_nv028072rm` (`0x554310`):
             // read detail status registers before W1C on `PFIFO_INTR_0`.
+            let mut defer_mmu = false;
             if (fifo & PFIFO_INTR_0_MMU_FAULT) != 0 {
                 let fault_id = io.read32(PFIFO_INTR_MMU_FAULT_ID)?;
-                if fault_id != 0 && fault_id != u32::MAX {
+                if self.pascal_mmu_records {
+                    defer_mmu = !forward_pascal_mmu_faults(io, fault_id, sink)?;
+                    deferred_for_batch |= defer_mmu;
+                } else if fault_id != 0 && fault_id != u32::MAX {
                     io.write32(PFIFO_INTR_MMU_FAULT_ID, fault_id)?;
                 }
             }
@@ -1333,7 +1398,7 @@ impl StormGuardedServicer {
                 io.write32(PFIFO_INTR_0, other_fifo)?;
             }
             outcome.pfifo_serviced |= fifo;
-            if defer_sched_bit || defer_pbdma {
+            if defer_sched_bit || defer_pbdma || defer_mmu {
                 break;
             }
         }
@@ -3626,5 +3691,143 @@ mod tests {
             summary2.fatal_xid_code(),
             Some(crate::gpu::rc_recovery::xid::DOUBLE_BIT_ECC)
         );
+    }
+
+    /// Pascal's fault units and records: `PFIFO_INTR_0` bit 28 is set while a unit is.
+    struct PascalFaults {
+        units: u32,
+        records: [[u32; 4]; 32],
+        cleared: std::vec::Vec<u32>,
+    }
+
+    impl RegisterIo for PascalFaults {
+        fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+            Ok(match offset {
+                PMC_INTR_0 if self.units != 0 => PMC_BIT_PFIFO,
+                PFIFO_INTR_0 if self.units != 0 => PFIFO_INTR_0_MMU_FAULT,
+                PFIFO_INTR_MMU_FAULT_ID => self.units,
+                0x2800..=0x29ff => {
+                    self.records[(offset as usize - 0x2800) / 16][offset as usize / 4 % 4]
+                }
+                _ => 0,
+            })
+        }
+
+        fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+            if offset == PFIFO_INTR_MMU_FAULT_ID {
+                self.units &= !value;
+                self.cleared.push(value);
+            }
+            Ok(())
+        }
+    }
+
+    struct Faults {
+        room: usize,
+        seen: std::vec::Vec<(u32, u64, u32, u32, u32)>,
+    }
+
+    impl FatalFaultSink for Faults {
+        fn can_accept(&mut self) -> bool {
+            self.seen.len() < self.room
+        }
+        fn record(&mut self, summary: PgraphExceptionSummary, xid: u32) {
+            let inst = summary.faulting_inst_ptr().unwrap_or(0);
+            let (hi, lo) = (summary.exception, summary.gpc_detail);
+            self.seen.push((xid, inst, hi, lo, summary.warp_esr));
+        }
+    }
+
+    fn pascal_faults() -> PascalFaults {
+        let mut records = [[0; 4]; 32];
+        records[1] = [0x0012_3456, 0xbad0_0000, 0x1, 0x8000_0102];
+        records[17] = [0x4000_0abc, 0x0000_2000, 0x0, 0x0000_1f03];
+        PascalFaults {
+            units: 1 << 1 | 1 << 17,
+            records,
+            cleared: std::vec::Vec::new(),
+        }
+    }
+
+    #[test]
+    fn pascal_mmu_faults_reach_the_sink_before_they_are_cleared() {
+        let mut gpu = pascal_faults();
+        let mut sink = Faults {
+            room: 8,
+            seen: std::vec::Vec::new(),
+        };
+        let mut svc = StormGuardedServicer::new(PMC_BIT_PFIFO).with_pascal_mmu_records(true);
+        let mut out = ServiceOutcome::default();
+        svc.thread_service_into_with_sink(&mut gpu, &mut out, &mut sink)
+            .unwrap();
+        assert_eq!(
+            sink.seen,
+            [
+                (31, 0x1_2345_6000, 0x1, 0xbad0_0000, 0x8000_0102),
+                (31, 0xabc_000, 0x0, 0x0000_2000, 0x0000_1f03),
+            ]
+        );
+        assert_eq!((gpu.units, gpu.cleared), (0, std::vec![1 << 1, 1 << 17]));
+        assert_eq!((svc.active_mask, svc.stuck_mask), (PMC_BIT_PFIFO, 0));
+    }
+
+    #[test]
+    fn a_pascal_mmu_fault_waits_for_room_in_the_sink() {
+        let mut gpu = pascal_faults();
+        let mut sink = Faults {
+            room: 1,
+            seen: std::vec::Vec::new(),
+        };
+        let mut svc = StormGuardedServicer::new(PMC_BIT_PFIFO).with_pascal_mmu_records(true);
+        let mut out = ServiceOutcome::default();
+        svc.thread_service_into_with_sink(&mut gpu, &mut out, &mut sink)
+            .unwrap();
+        // The second one stays pending, and the interrupt stays armed for it.
+        assert_eq!((sink.seen.len(), gpu.units), (1, 1 << 17));
+        assert_eq!((svc.active_mask, svc.stuck_mask), (PMC_BIT_PFIFO, 0));
+        sink.room = 2;
+        svc.thread_service_into_with_sink(&mut gpu, &mut out, &mut sink)
+            .unwrap();
+        assert_eq!((sink.seen.len(), gpu.units), (2, 0));
+        assert_eq!(sink.seen[1].1, 0xabc_000);
+    }
+
+    #[test]
+    fn a_pascal_mmu_fault_without_a_channel_or_a_record() {
+        // No instance block: nothing to recover, cleared.
+        let mut gpu = pascal_faults();
+        gpu.units = 1 << 2;
+        let mut sink = Faults {
+            room: 8,
+            seen: std::vec::Vec::new(),
+        };
+        let mut svc = StormGuardedServicer::new(PMC_BIT_PFIFO).with_pascal_mmu_records(true);
+        let mut out = ServiceOutcome::default();
+        svc.thread_service_into_with_sink(&mut gpu, &mut out, &mut sink)
+            .unwrap();
+        assert_eq!((sink.seen.len(), gpu.units, svc.stuck_mask), (0, 0, 0));
+        // The record does not read: not cleared as if it had been handled; the storm breaker
+        // takes PFIFO out of the armed set, as for any source that stays asserted.
+        gpu.units = 1 << 1;
+        gpu.records[1][0] = 0xbadf_1100;
+        svc.thread_service_into_with_sink(&mut gpu, &mut out, &mut sink)
+            .unwrap();
+        assert_eq!((sink.seen.len(), gpu.units), (0, 1 << 1));
+        assert_eq!((svc.active_mask, svc.stuck_mask), (0, PMC_BIT_PFIFO));
+    }
+
+    #[test]
+    fn other_chips_only_clear_the_mmu_fault_units() {
+        let mut gpu = pascal_faults();
+        let mut sink = Faults {
+            room: 8,
+            seen: std::vec::Vec::new(),
+        };
+        let mut svc = StormGuardedServicer::new(PMC_BIT_PFIFO);
+        let mut out = ServiceOutcome::default();
+        svc.thread_service_into_with_sink(&mut gpu, &mut out, &mut sink)
+            .unwrap();
+        assert!(sink.seen.is_empty());
+        assert_eq!(gpu.cleared, [1 << 1 | 1 << 17]);
     }
 }
