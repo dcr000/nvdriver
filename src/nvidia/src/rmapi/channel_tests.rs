@@ -67,6 +67,7 @@ pub(super) struct RecordingEngine {
     pub no_replayable_faults: bool,
     /// Result of `native_space_pdb` for a native explicit VA space (None: not supported).
     pub native_pdb: Option<u64>,
+    pub context_va_last: u64,
     pascal_pool: Option<u64>,
     gp107_ramfc: bool,
     /// The signed GP100 runtime is up (`uses_pascal_runtime_ramfc` without `uses_gp107_ramfc`).
@@ -161,6 +162,7 @@ impl Default for RecordingEngine {
             dummy: None,
             no_replayable_faults: false,
             native_pdb: None,
+            context_va_last: 0,
             pascal_pool: None,
             gp107_ramfc: false,
             gp100_runtime: false,
@@ -254,6 +256,9 @@ impl Engine for RecordingEngine {
             status::OK => Ok(self.native_pdb),
             failed => Err(failed),
         }
+    }
+    fn context_va_last(&self, _: u32) -> u64 {
+        self.context_va_last
     }
     fn services_replayable_faults(&mut self, _: u32) -> bool {
         !self.no_replayable_faults
@@ -1855,6 +1860,37 @@ fn channel_without_serviced_replayable_faults_has_no_fault_replay_bits() {
         world.engine.word(block, 0x2a0 + 16 * 0x3f),
         Some(0xfdf6_4c00)
     );
+}
+
+/// The engine maps its context images into the space of the channel: the limit in the instance
+/// block covers them when the space the client asked for ends below; what the client is told
+/// about its space stays.
+#[test]
+fn channel_address_limit_covers_the_engines_context_images() {
+    let last = 0x3_80ff_ffff_ffffu64;
+    let mut world = World::new();
+    world.engine.context_va_last = last;
+    world.compute_group(TSG, SHARE);
+    let asked = world.node.classes.space(world.client, SPACE).unwrap().limit;
+    assert!(asked < last);
+    assert_eq!(
+        world
+            .channel(TSG, CH0, &ChannelParams::workload(0, NOTIFIER, SHARE))
+            .0,
+        0
+    );
+    let block = world
+        .node
+        .classes
+        .channels
+        .channel(world.client, CH0)
+        .unwrap()
+        .instance
+        .address;
+    assert_eq!(world.engine.word(block, 0x208), Some(last as u32));
+    assert_eq!(world.engine.word(block, 0x20c), Some((last >> 32) as u32));
+    let space = world.node.classes.space(world.client, SPACE).unwrap();
+    assert_eq!(space.limit, asked);
 }
 
 #[test]

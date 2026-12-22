@@ -1585,6 +1585,15 @@ const GOLDEN_PAGEPOOL_SIZE: u64 = global_buffer_size(gr_global_buffers::pagepool
 )) as u64;
 const GOLDEN_CTX_VA: u64 = 0x1_0040_0000;
 const GOLDEN_ATTRIB_CB_VA: u64 = 0x1_0100_0000;
+/// Where a channel's own space holds the context images this engine maps itself: the graphics main context of hardware
+/// group n at `MAIN_CTX_VA_BASE + n * MAIN_CTX_VA_STRIDE`, the engine context page of channel n at
+/// `ENGINE_CTX_VA_BASE + n * 0x1000`.
+const MAIN_CTX_VA_BASE: u64 = 0x7f_0000_0000;
+const MAIN_CTX_VA_STRIDE: u64 = 0x20_0000;
+const ENGINE_CTX_VA_BASE: u64 = 0x7f_fff0_0000;
+/// The end of both ranges for 4096 groups and channels (`Engine::context_va_last`).
+const CONTEXT_VA_LAST: u64 = MAIN_CTX_VA_BASE + 4096 * MAIN_CTX_VA_STRIDE - 1;
+const _: () = assert!(ENGINE_CTX_VA_BASE + 4096 * 0x1000 - 1 <= CONTEXT_VA_LAST && CONTEXT_VA_LAST < 1 << 40);
 const GOLDEN_ATTRIB_CB_SIZE: u32 = global_buffer_size(gr_global_buffers::attribute_cb(
     &gr_global_buffers::GV100_FAMILY,
     GV100_TPCS_BEFORE_INIT,
@@ -11828,6 +11837,10 @@ impl Engine for LiveEngine {
         self.native_space_pdbs.iter().find(|&&(id, _)| id == space_id).map(|&(_, pdb)| pdb)
     }
 
+    fn context_va_last(&self, _gpu: u32) -> u64 {
+        CONTEXT_VA_LAST
+    }
+
     fn map_default_sysmem(
         &mut self,
         _gpu: u32,
@@ -12834,7 +12847,7 @@ impl Engine for LiveEngine {
         let pdb_hi = self.pramin_read32(instance.address + 0x204);
         let pde3 = u64::from(pdb_lo & !0xfff) | (u64::from(pdb_hi & 0xff) << 32);
         let (wfi_lo, wfi_hi) = if pde3 != 0 && (pdb_lo & 0x3) == 0 {
-            let va = 0x7f_fff0_0000u64 + u64::from(channel & 0xfff) * 0x1000;
+            let va = ENGINE_CTX_VA_BASE + u64::from(channel & 0xfff) * 0x1000;
             let mut created_links = AutoKernelVec::<CreatedPtLink>::new();
             if let Ok(pte4k) = self.walk_or_alloc_v2_pte4k_checked(pde3, va, &mut created_links.0) {
                 let pte_idx = (va >> 12) & 0x1ff;
@@ -12904,8 +12917,6 @@ impl Engine for LiveEngine {
         if pde3 == 0 {
             return status::INVALID_STATE;
         }
-        const MAIN_CTX_VA_BASE: u64 = 0x7f_0000_0000;
-        const MAIN_CTX_VA_STRIDE: u64 = 0x20_0000;
         let Some(va) = MAIN_CTX_VA_BASE
             .checked_add(u64::from(object.group) * MAIN_CTX_VA_STRIDE)
         else {
@@ -15808,6 +15819,10 @@ impl Engine for LiveEnginePool {
 
     fn native_space_root(&self, gpu: u32, space_id: u64) -> Option<u64> {
         self.by_gpu(gpu).and_then(|e| e.native_space_root(gpu, space_id))
+    }
+
+    fn context_va_last(&self, gpu: u32) -> u64 {
+        self.by_gpu(gpu).map_or(0, |e| e.context_va_last(gpu))
     }
 
     fn map_default_sysmem(

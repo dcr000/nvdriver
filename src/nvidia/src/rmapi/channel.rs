@@ -978,6 +978,13 @@ pub trait Engine {
         None
     }
 
+    /// The last virtual address of the context images this engine maps by itself into the space
+    /// of a channel it builds; 0: it maps none. The address limit in the instance block covers
+    /// them also when the client asked for a smaller space.
+    fn context_va_last(&self, _gpu: u32) -> u64 {
+        0
+    }
+
     /// Maps a `0x3e` system-memory allocation (`os_token`, `page_count` 4 KiB pages) at GPU
     /// virtual address `va` in the GPU's RM-managed default VA space and flushes the MMU TLB.
     /// `read_only`: the PTEs get READ_ONLY (MMU v2 bit 6).
@@ -3633,9 +3640,9 @@ impl<A: RmAlloc> Table<A> {
                 space.fault_capable && replay,
             )))
         };
-        let mut result = image::directory_words(base, physical.space.space.limit, &mut |op| {
-            apply(engine, gpu, instance, op)
-        });
+        let limit = physical.space.space.limit.max(engine.context_va_last(gpu));
+        let mut result =
+            image::directory_words(base, limit, &mut |op| apply(engine, gpu, instance, op));
         if result == status::OK {
             result =
                 image::subcontext_words(&mut space_of, &mut |op| apply(engine, gpu, instance, op));
