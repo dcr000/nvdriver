@@ -8899,7 +8899,6 @@ mod tests {
 
         tree.destroy(&mut pools);
         pools.pools.clear_and_free();
-        (&mut *ptr::addr_of_mut!(PT_VRAM_POOL)).clear_and_free();
     }
 
     fn expected_sysmem_pte(phys: u64, v3: bool) -> u64 {
