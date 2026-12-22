@@ -173,6 +173,14 @@ fn log(pci: *mut c_void, what: &CStr, error: i32) {
     unsafe { nv_rs_legacy_fw_log(pci, what.as_ptr().cast(), error) };
 }
 
+/// The region outlives the driver when its unload fails.
+fn warn_if_protected(pci: *mut c_void, session: &Session) {
+    if session.still_protected() {
+        let what = c"gp100_signed_gr: a video memory region is STILL PROTECTED; cut the machine's power before NVIDIA's driver is loaded";
+        log(pci, what, Error::Protected.errno());
+    }
+}
+
 /// Requests every firmware file, so that a missing one fails the open before any register write.
 /// # Safety
 /// `pci` is the live adapter token of the calling owner, which is in sleepable process context
@@ -304,12 +312,11 @@ pub(super) fn start(
             Error::Refused => {
                 c"gp100_signed_gr: this board refuses the signed ACR firmware (PMU mailbox 0x10)"
             }
-            Error::Protected => {
-                c"gp100_signed_gr: a video memory region is still protected, reset the card first"
-            }
+            Error::Protected => c"gp100_signed_gr: not started, the card was left as it was",
             _ => c"gp100_signed_gr: FECS and GPCCS did not start, see bringup notes 4c47033x",
         };
         log(pci, what, error.errno());
+        warn_if_protected(pci, session);
         error.errno()
     })?;
     let ctx_size = sizes.main;
@@ -339,6 +346,7 @@ pub(super) fn retire(guard: &mut LockedGpuRegisters, gr: SignedGr) -> Result<(),
     secure_boot::stop(guard, session, unload).map_err(|error| {
         let what = c"gp100_signed_gr: the graphics engine was not released cleanly";
         log(guard.pci_token(), what, error.errno());
+        warn_if_protected(guard.pci_token(), session);
         error.errno()
     })
 }

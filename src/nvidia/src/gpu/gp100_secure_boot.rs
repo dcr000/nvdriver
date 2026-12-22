@@ -73,7 +73,7 @@ pub mod note {
     /// Region asked for, then region 1 as read back: start and end, start and limit, >> 16.
     pub const WPR_REQUESTED: u32 = 0x4c47_0313;
     pub const WPR_READ: u32 = 0x4c47_0315;
-    /// Unload result: 0 or an errno.
+    /// Result of each try of the unload: 0 or an errno. There is a second one only after a failure.
     pub const UNLOAD_RESULT: u32 = 0x4c47_0317;
     pub const FALCONS_STARTED: u32 = 0x4c47_0318;
     /// 0x320..=0x32d, see [`readouts`](super::readouts).
@@ -268,6 +268,16 @@ pub struct Session {
     mmu_changed: bool,
     pmu_used: bool,
     acr_ran: bool,
+    protected: bool,
+}
+
+impl Session {
+    /// Whether a region was protected, or could not be shown to be free, when [`start`] or [`stop`]
+    /// last looked. NVIDIA's driver cannot start the card then. A power cut frees the region; whether
+    /// less does is not known.
+    pub fn still_protected(&self) -> bool {
+        self.protected
+    }
 }
 
 /// Bytes of FECS's context images.
@@ -775,7 +785,8 @@ pub fn start<H: Host>(
 ) -> Result<ContextSizes, Error> {
     let (found, pmc_enable) = step(host, Stage::Check, |host| {
         let found = regions(host)?;
-        if found.into_iter().any(protects) {
+        session.protected = found.into_iter().any(protects);
+        if session.protected {
             return Err(Error::Protected);
         }
         Ok((found, read(host, PMC_ENABLE)?))
@@ -813,8 +824,9 @@ fn reset_graphics<H: Host>(host: &mut H, bits: u32) -> Result<(), Error> {
     Ok(())
 }
 
+/// `Error::Protected` also when the bounds cannot be read.
 fn check_released<H: Host>(host: &mut H, before: [(u64, u64); 2]) -> Result<(), Error> {
-    let after = regions(host)?;
+    let after = regions(host).map_err(|_| Error::Protected)?;
     for (code, (was, now)) in (note::WPR_BEFORE_AFTER..)
         .step_by(4)
         .zip(before.into_iter().zip(after))
@@ -835,6 +847,32 @@ fn restore_enables<H: Host>(host: &mut H, value: u32) -> Result<(), Error> {
         return Err(Error::Fault);
     }
     Ok(())
+}
+
+/// Takes the PMU back, and with it the region if the ACR ran. Returns how that went and whether the
+/// regions are free. A failed try is repeated once, except when the board refuses the image: that
+/// answer does not change.
+#[inline(never)]
+fn release<H: Host>(
+    host: &mut H,
+    session: &Session,
+    unload: Unload<'_>,
+) -> (Result<(), Error>, Result<(), Error>) {
+    let mut attempt = || {
+        let unloaded = if session.acr_ran {
+            let unloaded = unload_acr(host, session.layout, unload);
+            let errno = unloaded.map_or_else(Error::errno, |()| 0);
+            host.note(note::UNLOAD_RESULT, errno as u32);
+            unloaded
+        } else {
+            reset_pmu(host)
+        };
+        (unloaded, check_released(host, session.regions))
+    };
+    match attempt() {
+        done @ ((Ok(()), Ok(())) | (Err(Error::Refused), _)) => done,
+        _ => attempt(),
+    }
 }
 
 /// Stops the falcons, releases the region and restores the registers. The caller has stopped every
@@ -860,15 +898,10 @@ pub fn stop<H: Host>(host: &mut H, session: &mut Session, unload: Unload<'_>) ->
     if session.mmu_changed {
         keep(1, write_mmu_buffers(host, session.mmu));
     }
-    if session.acr_ran {
-        let unloaded = unload_acr(host, session.layout, unload);
-        let errno = unloaded.map_or_else(Error::errno, |()| 0);
-        host.note(note::UNLOAD_RESULT, errno as u32);
-        keep(2, unloaded);
-    } else {
-        keep(2, reset_pmu(host));
-    }
-    keep(3, check_released(host, session.regions));
+    let (unloaded, released) = release(host, session, unload);
+    keep(2, unloaded);
+    keep(3, released);
+    session.protected = released.is_err();
     if session.reset_mask != 0 {
         keep(4, restore_enables(host, session.pmc_enable));
     }

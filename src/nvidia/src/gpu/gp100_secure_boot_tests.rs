@@ -28,7 +28,10 @@ struct Card {
     data: [u32; 32],
     clock: u64,
     load_mailbox: u32,
-    unload_mailbox: u32,
+    /// What the unload answers, one entry for each run and 0 after them.
+    unload_mailboxes: Vec<u32>,
+    /// The unload answers 0 and releases nothing.
+    unload_does_nothing: bool,
     /// The load protects the region and then never halts.
     load_hangs: bool,
     /// The PMU was started and not reset since.
@@ -70,7 +73,8 @@ impl Card {
             data: [0; 32],
             clock: 0,
             load_mailbox: 0,
-            unload_mailbox: 0,
+            unload_mailboxes: Vec::new(),
+            unload_does_nothing: false,
             load_hangs: false,
             pmu_live: false,
             code_pulled_away: false,
@@ -133,10 +137,14 @@ impl Card {
             }
             self.load_mailbox
         } else {
-            if self.unload_mailbox == 0 {
+            let mailbox = match self.unload_mailboxes.is_empty() {
+                true => 0,
+                false => self.unload_mailboxes.remove(0),
+            };
+            if mailbox == 0 && !self.unload_does_nothing {
                 self.regions = [0x0fff_ff00, 0, 0, 0];
             }
-            self.unload_mailbox
+            mailbox
         };
         self.regs.insert(PMU + MAILBOX0, mailbox);
         let halted = !(load && self.load_hangs);
@@ -433,6 +441,7 @@ fn a_protected_card_is_left_alone() {
             |_| unreachable!(),
             |card, session, unload, result| {
                 assert_eq!(result, Err(Error::Protected));
+                assert!(session.still_protected());
                 assert_eq!(stop(card, session, unload), Ok(()));
                 assert!(card.writes.iter().all(|write| write.0 == WPR_INFO));
                 assert!(card.memory.is_empty());
@@ -442,24 +451,74 @@ fn a_protected_card_is_left_alone() {
 }
 
 #[test]
-fn a_failed_unload_is_reported_after_everything_else_is_restored() {
-    let mut card = Card::new();
-    card.unload_mailbox = 9;
-    with_images(
-        &mut card,
-        |_| Ok(()),
-        |card, session, unload, result| {
-            assert!(result.is_ok());
-            assert_eq!(stop(card, session, unload), Err(Error::Acr(9)));
-            assert!(card.protected());
-            assert_eq!(card.get(PMC_ENABLE), PMC);
-            for (register, value) in MMU {
-                assert_eq!(card.get(register), value);
-            }
-            assert_eq!(card.note_values(note::UNLOAD_RESULT), [-5i32 as u32]);
-            assert_eq!(card.note_values(note::STOP_FAILURES), [1 << 2 | 1 << 3]);
-        },
+fn a_failed_unload_is_tried_once_more() {
+    const FAILED: u32 = -5i32 as u32;
+    let check = |change: &dyn Fn(&mut Card), result: Result<(), Error>, tries: &[u32]| {
+        let mut card = Card::new();
+        change(&mut card);
+        with_images(
+            &mut card,
+            |_| Ok(()),
+            |card, session, unload, started| {
+                assert!(started.is_ok());
+                assert!(!session.still_protected());
+                assert_eq!(stop(card, session, unload), result);
+                assert_eq!(card.note_values(note::UNLOAD_RESULT), tries);
+                assert_eq!(card.protected(), result.is_err());
+                assert_eq!(session.still_protected(), result.is_err());
+                assert!(!card.code_pulled_away);
+                // Everything else is put back in any case.
+                assert_eq!(card.get(PMC_ENABLE), PMC);
+                for (register, value) in MMU {
+                    assert_eq!(card.get(register), value);
+                }
+                let bits = match (result, tries) {
+                    (Ok(()), _) => 0,
+                    (_, [.., 0]) => 1 << 3,
+                    _ => 1 << 2 | 1 << 3,
+                };
+                assert_eq!(card.note_values(note::STOP_FAILURES), [bits]);
+            },
+        );
+    };
+    check(
+        &|card| card.unload_mailboxes = vec![9],
+        Ok(()),
+        &[FAILED, 0],
     );
+    check(
+        &|card| card.unload_mailboxes = vec![9, 7],
+        Err(Error::Acr(7)),
+        &[FAILED, FAILED],
+    );
+    check(
+        &|card| card.unload_does_nothing = true,
+        Err(Error::Protected),
+        &[0, 0],
+    );
+    check(
+        &|card| card.unload_mailboxes = vec![0x10],
+        Err(Error::Refused),
+        &[FAILED],
+    );
+}
+
+#[test]
+fn a_failed_start_says_when_the_region_stays_protected() {
+    for (mailboxes, protected) in [(vec![9], false), (vec![9, 9], true)] {
+        let mut card = Card::new();
+        card.fecs_answers = false;
+        card.unload_mailboxes = mailboxes;
+        with_images(
+            &mut card,
+            |_| Ok(()),
+            |card, session, _, result| {
+                assert_eq!(result, Err(Error::Timeout));
+                assert_eq!(card.protected(), protected);
+                assert_eq!(session.still_protected(), protected);
+            },
+        );
+    }
 }
 
 #[test]
