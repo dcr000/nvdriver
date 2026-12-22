@@ -5365,6 +5365,45 @@ fn gm107_video_classes_are_reported_but_allocation_is_unsupported() {
     }
 }
 
+/// GP100's class list names its own Pascal video classes (as NVIDIA's does), but no object of
+/// them can be made: the answer is NOT_SUPPORTED and the channel stays as it was. The Volta
+/// classes are not in its list.
+#[test]
+fn gp100_video_classes_are_reported_but_allocation_is_unsupported() {
+    let mut world = gp100_world();
+    let mut params = ChannelParams::workload(0, NOTIFIER, 0);
+    params.space = SPACE;
+    params.userd = 0;
+    params.userd_offset = 0;
+    assert_eq!(
+        world
+            .alloc(DEVICE, CH0, channel::CLASS_CHANNEL_PASCAL, &params.bytes())
+            .0,
+        0
+    );
+    let facts = world.node.gpus.facts(GPU).unwrap();
+    let stage = facts.class_stage().unwrap();
+    let arch = facts.arch();
+    let listed = |class: u32| {
+        super::providers::class_db::records_for_arch(arch, stage).any(|(id, _)| id == class)
+    };
+    assert!(listed(0xc1b0) && listed(0xc1b7));
+    assert!(!listed(channel::CLASS_NVDEC) && !listed(channel::CLASS_NVENC));
+    world.engine.take();
+    for (class, expected) in [
+        (0xc1b0, status::NOT_SUPPORTED),
+        (0xc1b7, status::NOT_SUPPORTED),
+        (channel::CLASS_NVDEC, status::INVALID_CLASS),
+        (channel::CLASS_NVENC, status::INVALID_CLASS),
+    ] {
+        let answer = world.alloc(CH0, CH0 + 0x50, class, &[0; 12]).0;
+        assert_eq!(answer, expected.0, "{class:#x}");
+        let table = &world.node.classes.channels;
+        assert!(table.object(world.client, CH0 + 0x50).is_none());
+        assert!(world.engine.take().is_empty());
+    }
+}
+
 #[test]
 fn pascal_group_refuses_the_sixty_fourth_channel_before_touching_the_engine() {
     let mut world = World::bare();
