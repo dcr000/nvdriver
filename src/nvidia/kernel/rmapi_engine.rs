@@ -9764,6 +9764,13 @@ impl Engine for LiveEngine {
         // - Runlist 5: NVENC2 (0x1d)
         // - Runlists 6..=12: CE2..CE8 (0x0b..=0x11)
         match engine {
+            // GP100 starts no video falcon (only the GV100 path loads NVDEC and NVENC firmware),
+            // so a channel bound to one of these runlists would never run. Refuse the bind.
+            0x13 | 0x1b..=0x1d
+                if matches!(self.arch_mode, EngineArchMode::Pascal(ChipId::Gp100)) =>
+            {
+                None
+            }
             // Maxwell: CE2 (engine 11) is GRCE and shares runlist 0 with GR0.
             11 if matches!(self.arch_mode, EngineArchMode::Maxwell(_)) => Some(0),
             9..=17
@@ -15148,6 +15155,37 @@ mod tests {
         eng.gpu_id = 0x100;
         eng.arch_mode = EngineArchMode::Pascal(ChipId::Gp100);
         eng
+    }
+
+    /// GP100 loads no NVDEC or NVENC firmware: a bind to one of them is refused, not mapped to the
+    /// GV100 runlist numbers. GR0 and SEC2 keep their runlists, and so do other chips.
+    #[test]
+    fn gp100_refuses_video_engine_runlists() {
+        let mut eng = LiveEngine::new();
+        const VIDEO: [(u32, u32); 4] = [(0x13, 1), (0x1b, 2), (0x1c, 4), (0x1d, 5)];
+        const OTHER: [(u32, u32); 2] = [(0x01, 0), (0x26, 3)];
+
+        eng.arch_mode = EngineArchMode::Pascal(ChipId::Gp100);
+        for (engine, _) in VIDEO {
+            assert_eq!(eng.engine_runlist(0, engine), None, "engine {engine:#x}");
+        }
+        for (engine, runlist) in OTHER {
+            assert_eq!(eng.engine_runlist(0, engine), Some(runlist), "engine {engine:#x}");
+        }
+
+        for mode in [
+            EngineArchMode::VoltaGv100,
+            EngineArchMode::Maxwell(ChipId::Gm200),
+            EngineArchMode::Pascal(ChipId::Gp102),
+            EngineArchMode::Pascal(ChipId::Gp104),
+            EngineArchMode::Pascal(ChipId::Gp106),
+            EngineArchMode::Pascal(ChipId::Gp107),
+        ] {
+            eng.arch_mode = mode;
+            for (engine, runlist) in VIDEO.into_iter().chain(OTHER) {
+                assert_eq!(eng.engine_runlist(0, engine), Some(runlist), "{mode:?} {engine:#x}");
+            }
+        }
     }
 
     fn mock_writes_to(reg: u64) -> Vec<u32> {
