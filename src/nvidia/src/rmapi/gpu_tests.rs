@@ -27276,3 +27276,31 @@ fn fb_info_v2_gsp_gpu_without_topology_does_not_guess_gv100_hbm2() {
         0x1000
     );
 }
+
+/// GP100 has no core voltage reading on the legacy path: hwmon must not publish GV100's 0.83 V
+/// boot voltage as if it were measured. The other chips keep their starting value.
+#[test]
+fn gp100_offers_no_core_voltage_before_a_reading() {
+    use crate::gpu::hwmon_telemetry::{HwmonSample, VALID_VOLT};
+
+    let sample = |boot0: u32, device: u32| {
+        let facts = GpuFacts::new(boot0, device, 0x10de, 0xa1);
+        HwmonSample::default().with_volt_uv(facts.live_volt_uv)
+    };
+    for device in [0x15f7_10de, 0x15f8_10de, 0x15f9_10de] {
+        let gp100 = sample(0x1300_00a1, device);
+        assert_eq!((gp100.valid_mask & VALID_VOLT, gp100.volt_mv), (0, 0));
+    }
+    for (boot0, device) in [
+        (0x1400_00a1, 0x1db1_10de),
+        (0x1320_00a1, 0x1b38_10de),
+        (0x1340_00a1, 0x1bb3_10de),
+        (0x1240_00a1, 0x13c0_10de),
+    ] {
+        let other = sample(boot0, device);
+        assert_eq!(
+            (other.valid_mask & VALID_VOLT, other.volt_mv),
+            (VALID_VOLT, 830)
+        );
+    }
+}

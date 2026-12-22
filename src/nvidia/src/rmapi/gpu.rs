@@ -2799,6 +2799,7 @@ pub struct GpuFacts {
     pub vbios_ina3221: Option<crate::rmapi::nvml_ctrl::VbiosIna3221>,
     pub live_gpu_util_pct: u32,
     pub live_mem_util_pct: u32,
+    /// Core voltage in uV for hwmon; 0 = no reading.
     pub live_volt_uv: u32,
     /// VBIOS Voltage Device Table 5.0 PWM regulator parameters (`BIT 'P'` slot `0x0c`),
     /// used on pre-GSP GPUs to compute live core voltage from `NV_THERM_VID0_PWM`/`VID1_PWM`.
@@ -3131,7 +3132,13 @@ impl GpuFacts {
             vbios_ina3221: None,
             live_gpu_util_pct: 0,
             live_mem_util_pct: 0,
-            live_volt_uv: 830_000, // 0.83 V VBIOS boot voltage
+            // 0.83 V is GV100's VBIOS boot voltage. GP100 has no voltage reading on this path, so
+            // it starts at 0 = unknown and hwmon offers no `in0_input` (`with_volt_uv`).
+            live_volt_uv: if (arch, imp) == (0x130, 0) {
+                0
+            } else {
+                830_000
+            },
             vbios_volt_pwm: None,
             vbios_volt3x_built: None,
             vbios_fan_cooler_built: None,
