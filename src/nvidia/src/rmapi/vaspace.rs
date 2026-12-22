@@ -45,10 +45,11 @@
 //! starts the space at `VA_START_MIN`, so 0x801806 with `hVASpace == 0` answers the chip's
 //! format geometry (49-bit, PDE 21, 64K big page on Pascal/GV100) instead of NOT_SUPPORTED.
 //! This is the shape libEGL_nvidia's 3D context asks for (NV01_DEVICE_0 flags 0x100c,
-//! `vaSpaceSize` 1 TiB, then 0x801806). [`device_space`] validates the requested bound;
-//! the exact bound is not stored on the device entry yet, so the implicit space keeps the
-//! full format limit. Device flags that change the big page size (0x200/0x400) or share
-//! management (0x100) remain NOT_SUPPORTED.
+//! `vaSpaceSize` 1 TiB, then 0x801806). [`device_space`] validates the requested bound and
+//! the device entry keeps it: the index-3 alias, the virtual heap and the channels of the
+//! implicit space use that limit (not on a GPU with GSP-RM, where the space stays the whole
+//! range). Device flags that change the big page size (0x200/0x400) or
+//! share management (0x100) remain NOT_SUPPORTED.
 //!
 //! The big page size of a space that names none ([`default_big_page`]) is 128 KiB on
 //! GM10x: stock's 0x801806 replies on four Tesla M10 dies and a Quadro K1200 (all GM107,

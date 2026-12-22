@@ -1138,7 +1138,10 @@ fn device_default_va_caps_with_pte_retry() {
         u64::from_le_bytes(alias_block[40..48].try_into().unwrap()),
         0x10_0000
     );
-    assert!(u64::from_le_bytes(alias_block[8..16].try_into().unwrap()) >= 1u64 << 40);
+    assert_eq!(
+        u64::from_le_bytes(alias_block[8..16].try_into().unwrap()),
+        (1u64 << 40) - 0x10_0000
+    );
     // A named VASpace handle asked through 0x801806 still resolves and answers the same.
     let mut alias_request2 = [0u8; 32];
     alias_request2[0..4].copy_from_slice(&client.to_le_bytes());
@@ -21195,12 +21198,14 @@ mod pr10_tests {
     /// default space at 0x208 whether it names that space with `hVASpace` 0 or with its
     /// index-3 alias (#1185). Stock resolves both to `pDevice->pVASpace` and
     /// `kgmmuInstBlkVaLimitGet` stores its `vasLimit | 0xfff`: 40 bits on a version 1
-    /// chip, whose `NV_RAMIN_ADR_LIMIT_HI` is bits 7:0 (gm107 `dev_ram.h`), 49 on GV100.
+    /// chip, whose `NV_RAMIN_ADR_LIMIT_HI` is bits 7:0 (gm107 `dev_ram.h`), 49 on GV100. A
+    /// device made with `VASPACE_SIZE` has the limit it asked for.
     #[test]
     fn channel_limit_is_the_device_default_for_both_selectors() {
-        for (boot0, device_id, limit) in [
-            (0x1170_00a2u32, 0x13bdu32, 0xff_ffff_ffffu64), // GM107, Tesla M10
-            (0x1400_00a1, 0x1db5, 0x1_ffff_ffff_ffff),      // GV100
+        for (boot0, device_id, va_size, limit) in [
+            (0x1170_00a2u32, 0x13bdu32, 0u64, 0xff_ffff_ffffu64), // GM107, Tesla M10
+            (0x1400_00a1, 0x1db5, 0, 0x1_ffff_ffff_ffff),         // GV100
+            (0x1400_00a1, 0x1db5, 1 << 40, 0xff_ffff_ffff),
         ] {
             let mut node = Box::new(Node::new());
             let mut gpu = v100(0);
@@ -21219,6 +21224,10 @@ mod pr10_tests {
             let cl = root(&mut node, &who);
             let mut dev_p = device_block(cl);
             dev_p[48] = 0; // default VA space
+            if va_size != 0 {
+                dev_p[16..20].copy_from_slice(&0x100cu32.to_le_bytes());
+                dev_p[24..32].copy_from_slice(&va_size.to_le_bytes());
+            }
             let (st, dev) = alloc(&mut node, &who, cl, CLASS_DEVICE, &dev_p);
             assert_eq!(st, 0);
             let mut alias_p = [0u8; crate::rmapi::vaspace::PARAMS_BYTES];
@@ -21280,6 +21289,60 @@ mod pr10_tests {
                 );
             }
             assert_eq!(eng.address_limits, [limit; 2], "boot0 {boot0:#x}");
+        }
+    }
+
+    /// The size of the device's default space as its index-3 alias reports it, for a device
+    /// that asked for 1 TiB and for one that shares its space: bounded on GP100, the whole
+    /// range as before on a GPU with GSP-RM.
+    #[test]
+    fn device_va_size_bounds_the_default_space_without_gsp_rm() {
+        for (gsp_rm, size) in [
+            (false, (1u64 << 40) - 0x10_0000),
+            (true, (1 << 49) - 0x10_0000),
+        ] {
+            let mut node = Box::new(Node::new());
+            let mut gpu = ga106(0, 0x1078);
+            if !gsp_rm {
+                gpu.facts = Some(GpuFacts::new(0x1300_00a1, 0x15f8_10de, 0x118f_10de, 0xa1));
+            }
+            node.gpus.add(gpu).unwrap();
+            node.gpu_open(0).unwrap();
+            let who = caller(79, false, 1);
+            let mut os = TestOs::default();
+            let mut eng = TestEngine::active();
+            let owner = root(&mut node, &who);
+            let sharer = root(&mut node, &who);
+            for (client, flags, va_size) in [(owner, 0x100cu32, 1u64 << 40), (sharer, 0, 0)] {
+                let mut dev_p = device_block(owner);
+                dev_p[16..20].copy_from_slice(&flags.to_le_bytes());
+                dev_p[24..32].copy_from_slice(&va_size.to_le_bytes());
+                dev_p[48] = 0;
+                let (st, dev) =
+                    alloc_for_client(&mut node, &who, client, client, CLASS_DEVICE, &dev_p);
+                assert_eq!(st, 0);
+                let mut alias = [0u8; crate::rmapi::vaspace::PARAMS_BYTES];
+                alias[0..4].copy_from_slice(&3u32.to_le_bytes());
+                assert_eq!(
+                    alloc_with(
+                        &mut node,
+                        &mut os,
+                        &mut eng,
+                        who,
+                        client,
+                        dev,
+                        0x9001,
+                        crate::rmapi::vaspace::CLASS_VASPACE,
+                        &mut alias,
+                    ),
+                    0
+                );
+                assert_eq!(
+                    u64::from_le_bytes(alias[8..16].try_into().unwrap()),
+                    size,
+                    "gsp_rm={gsp_rm} client {client:#x}"
+                );
+            }
         }
     }
 

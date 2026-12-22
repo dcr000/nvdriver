@@ -5829,12 +5829,14 @@ pub struct Entry {
     pub va_mode: u32,
     /// A device made without VA flags and sizes: its default address space is the plain one.
     pub va_plain: bool,
-    /// The selected default VA space has a known geometry of the chip default
-    /// (`VaSpace::DEVICE_DEFAULT`-like: 49-bit on Pascal/GV100, 64K big pages). A device
-    /// created with `VASPACE_SIZE` is accepted here too; retrying page-table allocations
-    /// in system memory or requesting ptable-PMA placement changes placement only.
+    /// The selected default VA space has a known geometry: the chip default
+    /// (`VaSpace::DEVICE_DEFAULT`-like: 49-bit on Pascal/GV100, 64K big pages), or that with the
+    /// limit `VASPACE_SIZE` asked for (`dma_limit`). Retrying page-table allocations in system
+    /// memory or requesting ptable-PMA placement changes placement only.
     pub default_va_geometry: bool,
     /// `0x2` (`NV01_CONTEXT_DMA`) byte offset and limit within the backing memory object.
+    /// On a device `dma_limit` is the limit of its default VA space when `VASPACE_SIZE` asked
+    /// for one, 0 for the chip's own (`device_default_space`).
     pub dma_offset: u64,
     pub dma_limit: u64,
     /// Device default VA space root page directory (for split-VAS GSP-RM `hVASpace == 0`).
@@ -9513,9 +9515,15 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
 
 /// The space a device of VA mode 0 or 1 is constructed with, on its chip's format: what
 /// stock's `pDevice->pVASpace` is, for the client's view and for the instance block alike.
+/// A device made with `VASPACE_SIZE` keeps the limit it asked for.
 fn device_default_space(gpus: &GpuTable, device: &Entry) -> VaSpace {
-    gpus.facts(device.gpu_id)
-        .map_or(VaSpace::DEVICE_DEFAULT, GpuFacts::default_space)
+    let mut space = gpus
+        .facts(device.gpu_id)
+        .map_or(VaSpace::DEVICE_DEFAULT, GpuFacts::default_space);
+    if device.dma_limit != 0 {
+        space.limit = space.limit.min(device.dma_limit);
+    }
+    space
 }
 
 /// The other objects of a client as the channel classes look them up.
@@ -9734,29 +9742,36 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
         // (RETRY_PTE_ALLOC_IN_SYS, VASPACE_PTABLE_PMA_MANAGED) do not change its geometry.
         // Before this, such a device was answered NOT_SUPPORTED by 0x801806, which aborted
         // libEGL_nvidia's 3D context creation (NV01_DEVICE_0 flags 0x100c, 1 TiB) with
-        // EGL_BAD_ALLOC. Validate the bound now; the exact limit is not kept on the entry
-        // yet (the space is the chip default 49-bit geometry). SHARED_MANAGEMENT/BIG_PAGE
-        // flags stay unsupported.
-        let custom_va_space = if share == object.client
+        // EGL_BAD_ALLOC. The entry keeps the limit (`device_default_space`), except on a GPU
+        // with GSP-RM, whose default space stays the whole range as before (not tested there).
+        // SHARED_MANAGEMENT/BIG_PAGE flags stay unsupported.
+        let (custom_geometry, custom_limit) = if share == object.client
             && flags & DEVICE_FLAG_VASPACE_SIZE != 0
             && flags & !DEVICE_FLAG_PLACEMENT == 0
         {
-            let (format, big_page) = self.gpus.facts(gpu_id).map_or(
+            let (format, big_page, gsp_rm) = self.gpus.facts(gpu_id).map_or(
                 (
                     MmuFormat::Ver2,
                     vaspace::default_big_page(MmuFormat::Ver2, true),
+                    false,
                 ),
-                |facts| (facts.mmu_format(), facts.default_big_page()),
+                |facts| {
+                    (
+                        facts.mmu_format(),
+                        facts.default_big_page(),
+                        facts.uses_gsp_rm(),
+                    )
+                },
             );
-            if let Err(st) = vaspace::device_space(format, big_page, va_size) {
-                return st;
+            match vaspace::device_space(format, big_page, va_size) {
+                Ok(_) if gsp_rm => (true, 0),
+                Ok(space) => (true, space.limit),
+                Err(st) => return st,
             }
-            true
         } else {
-            false
+            (false, 0)
         };
-        let custom_geometry = custom_va_space;
-        let (default_space_id, default_pdb, default_va_geometry) =
+        let (default_space_id, default_pdb, default_va_geometry, default_limit) =
             if share != 0 && share != object.client {
                 self.classes
                     .shared_device_with_default_space(share, gpu_id)
@@ -9765,14 +9780,20 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
                             owner.default_space_id,
                             owner.default_pdb,
                             default_geometry && owner.default_va_geometry,
+                            owner.dma_limit,
                         )
                     })
-                    .unwrap_or_else(|| (self.classes.alloc_space_id(), None, va_plain))
+                    .unwrap_or_else(|| (self.classes.alloc_space_id(), None, va_plain, 0))
             } else {
                 // hClientShare == 0 names the GPU's global space, not this device's own space.
                 let known_geometry =
                     va_plain || (share == object.client && (default_geometry || custom_geometry));
-                (self.classes.alloc_space_id(), None, known_geometry)
+                (
+                    self.classes.alloc_space_id(),
+                    None,
+                    known_geometry,
+                    custom_limit,
+                )
             };
         self.classes.insert(Entry {
             client: object.client,
@@ -9788,7 +9809,7 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
             va_plain,
             default_va_geometry,
             dma_offset: 0,
-            dma_limit: 0,
+            dma_limit: default_limit,
             default_pdb,
             default_space_id,
             ctxdma_flags: 0,
