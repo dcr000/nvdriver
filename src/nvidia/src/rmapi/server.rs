@@ -420,6 +420,10 @@ pub struct Server<const C: usize, const R: usize, A: RmAlloc = DefaultAlloc> {
     /// The early-free selection [`Self::high_priority_free_roots`] hands out (handles), held with the same room as
     /// `order`: it lists a subset of one pending-free list, so it never needs more.
     free_roots: DynVec<u32, A>,
+    /// Nested frees that [`Self::destroy_listed`] put off until its list is done (slot numbers), held with the same
+    /// room as `order`: every entry stands for a resource that free has already destroyed, so recording one never
+    /// allocates. A stack: a free that runs from it adds its own entries above and takes them off again.
+    deferred: DynVec<usize, A>,
 }
 
 impl<const C: usize, const R: usize, A: RmAlloc> Default for Server<C, R, A> {
@@ -916,6 +920,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
             next_instance_id: 1,
             order: DynVec::new(),
             free_roots: DynVec::new(),
+            deferred: DynVec::new(),
         }
     }
     pub fn client_count(&self) -> usize {
@@ -2030,11 +2035,14 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         self.resources.alloc_slot_in_place()
     }
 
-    /// Room for `total` entries in the pending-free list and in the early-free selection, which lists a subset of
-    /// one pending-free list. Both or the allocation is refused, so neither a free nor the GSP-RM pre-free step before
-    /// it can find a list shorter than the table.
+    /// Room for `total` entries in the pending-free list, in the early-free selection, which lists a subset of
+    /// one pending-free list, and in the deferred nested frees, of which there are never more than resources already
+    /// destroyed. All three or the allocation is refused, so neither a free nor the GSP-RM pre-free step before it
+    /// can find a list shorter than the table.
     fn reserve_free_lists(&mut self, total: usize) -> bool {
-        self.order.reserve_total(total) && self.free_roots.reserve_total(total)
+        self.order.reserve_total(total)
+            && self.free_roots.reserve_total(total)
+            && self.deferred.reserve_total(total)
     }
 
     fn list_len(&self) -> usize {
@@ -2175,13 +2183,16 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
     /// allocated it falls back to [`Self::build_free_order_scan`], which builds the same list
     /// without one.
     ///
-    /// A target without children that cannot have dependants is the whole list: the scan
-    /// lists it without a pass over the slab, where the index would first copy and sort the
-    /// whole client, so such a target takes the scan.
+    /// A target without children and without dependants is the whole list, so it is listed
+    /// as it is: telling so costs at most one pass over the slab, where the index would first
+    /// copy and sort the whole client and the scan would search for dependants once more.
     fn build_free_order<O: Objects>(&mut self, client: u32, target: Option<usize>, objects: &O) {
-        if self.is_lone_leaf(target, objects) {
-            self.build_free_order_scan(client, target, objects);
-            return;
+        if let Some(slot) = target {
+            if self.is_lone_leaf(target, objects) {
+                self.order.clear();
+                self.move_to_front(slot);
+                return;
+            }
         }
         // The index goes before the scan runs: the scan may need that memory for the list.
         let indexed = {
@@ -2193,12 +2204,24 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         }
     }
 
-    /// Whether `target` is a resource without children that cannot have dependants.
+    /// Whether `target` is a resource without children and without dependants. A class
+    /// that may have dependants (every VA space) costs one pass over the slab to tell,
+    /// which stops at the first dependant.
     fn is_lone_leaf<O: Objects>(&self, target: Option<usize>, objects: &O) -> bool {
         let Some(resource) = target.and_then(|slot| self.resources[slot]) else {
             return false;
         };
-        resource.child_count == 0 && !objects.may_have_dependants(&resource.object())
+        if resource.child_count != 0 {
+            return false;
+        }
+        let object = resource.object();
+        // The same candidates as `next_dependant`.
+        !objects.may_have_dependants(&object)
+            || !self.resources.iter().flatten().any(|candidate| {
+                candidate.client == object.client
+                    && !candidate.invalidated
+                    && objects.depends_on(&candidate.object(), &object)
+            })
     }
 
     /// [`Self::build_free_order`] over `walk`; `false` (with `self.order` unspecified) when
@@ -2422,9 +2445,10 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         // Every nested free that lies outside the list is deferred, in list order: one list
         // can hold several channels with an RM-allocated group each (channels invalidated
         // together as dependants of one error notifier, context share or VA space). The
-        // deferred slots are kept at the front of the list itself, so recording one needs no
-        // memory: there are never more of them than entries already destroyed.
-        let mut deferred = 0;
+        // deferred slots go on `self.deferred`, which has room for them (`reserve_free_lists`):
+        // there are never more of them than entries already destroyed. The pending-free list
+        // keeps its own room, so the frees that follow build their lists without allocating.
+        let base = self.deferred.len();
         let len = self.order.len();
         for position in 0..len {
             let slot = self.order[position];
@@ -2464,31 +2488,28 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
                     } else if target.is_some() {
                         // Outside the target's list (e.g. a device-parented channel's
                         // RM-allocated 0xa06c group): free after this list completes.
-                        self.order[deferred] = nested_slot;
-                        deferred += 1;
+                        // Room is held (`reserve_free_lists`); as with the list itself,
+                        // a push that still fails leaves the resource to the client's free.
+                        let _ = self.deferred.try_push(nested_slot);
                     }
                 }
             }
         }
-        self.free_deferred(deferred, objects);
+        self.free_deferred(base, objects);
     }
 
-    /// Frees the `count` resources that [`Self::destroy_listed`] deferred to the front of the
-    /// list, in order. Every free builds a list of its own: all but the last run with the
-    /// deferred slots moved out of `self.order`, the last on the list's own storage.
-    fn free_deferred<O: Objects>(&mut self, count: usize, objects: &mut O) {
-        let Some(last) = count.checked_sub(1) else {
-            return;
-        };
-        if last > 0 {
-            let deferred = core::mem::take(&mut self.order);
-            for &slot in &deferred.as_slice()[..last] {
-                self.free_slot(slot, objects);
-            }
-            self.order = deferred;
+    /// Frees the resources that [`Self::destroy_listed`] deferred onto `self.deferred` from
+    /// `base` up, in order, and takes them off. Every free builds a list of its own in
+    /// `self.order`; what it defers itself lies above these entries and is gone when it returns.
+    fn free_deferred<O: Objects>(&mut self, base: usize, objects: &mut O) {
+        let end = self.deferred.len();
+        for index in base..end {
+            let slot = self.deferred[index];
+            self.free_slot(slot, objects);
         }
-        let slot = self.order[last];
-        self.free_slot(slot, objects);
+        while self.deferred.len() > base {
+            let _ = self.deferred.pop();
+        }
     }
 
     /// Frees the resource in `slot` and its subtree; nothing when an earlier free took it.
