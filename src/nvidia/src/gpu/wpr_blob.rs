@@ -1097,9 +1097,8 @@ pub fn gp100_scratch_bytes(pack: &Pack<'_>) -> Result<usize, Error> {
 }
 
 /// The PMU layout, refused unless the boot loader and the application lie in the image, code and
-/// data lie in the application, and the boot loader fits the IMEM in the 256-byte blocks its
-/// header states. Offset plus size is not checked against the IMEM: the offset is also the tag
-/// of the first block, and where the ACR puts the blocks is not known.
+/// data lie in the application, and the boot loader ends within the IMEM when it is placed at its
+/// offset in the 256-byte blocks its header states.
 fn gp100_pmu_loader(layout: &[u8], image_bytes: u32, imem_bytes: u32) -> Result<Loader, Error> {
     let loader = Loader::parse(layout)?;
     let within = |offset: u32, size: u32, limit: u32| {
@@ -1110,8 +1109,7 @@ fn gp100_pmu_loader(layout: &[u8], image_bytes: u32, imem_bytes: u32) -> Result<
         && loader
             .bootloader_size
             .checked_next_multiple_of(256)
-            .is_some_and(|bytes| bytes <= imem_bytes)
-        && loader.bootloader_imem_offset < imem_bytes
+            .is_some_and(|bytes| within(loader.bootloader_imem_offset, bytes, imem_bytes))
         && loader.app_size != 0
         && within(loader.app_start, loader.app_size, image_bytes)
         && within(loader.code_offset, loader.code_size, loader.app_size)

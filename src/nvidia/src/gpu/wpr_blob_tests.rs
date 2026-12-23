@@ -1438,8 +1438,10 @@ fn gp100_pmu_layout_must_fit_the_image_and_the_falcon() {
         (0, 0),
         (0, IMAGE + 1),
         (0, u32::MAX),
-        // Its IMEM offset past the IMEM.
+        // Its IMEM offset past the IMEM, or so high that its last block ends past it.
         (1, imem),
+        (1, imem - 0x1ff),
+        (1, u32::MAX),
         // Application: past the image at either end, none, an overflowing range.
         (2, 0x201),
         (2, u32::MAX),
@@ -1456,9 +1458,13 @@ fn gp100_pmu_layout_must_fit_the_image_and_the_falcon() {
         words[index] = value;
         assert_eq!(parse(words, IMAGE), refused, "word {index} = {value:#x}");
     }
+    // A boot loader whose last block ends with the IMEM.
+    let mut words = GP100_PMU_WORDS;
+    words[1] = imem - 0x200;
+    assert!(parse(words, IMAGE).is_ok());
     // A boot loader that fits its image but not the IMEM once its size is rounded up.
     let mut words = GP100_PMU_WORDS;
-    words[0] = imem;
+    (words[0], words[1]) = (imem, 0);
     assert!(parse(words, 0x1_0000).is_ok());
     words[0] = imem + 1;
     assert_eq!(parse(words, 0x1_0000), refused);
