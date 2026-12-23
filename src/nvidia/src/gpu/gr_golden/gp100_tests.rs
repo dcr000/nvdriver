@@ -349,6 +349,7 @@ fn bad_inputs_are_refused_before_any_register_access() {
         bytes(&[0x42_0000, 0, 1]),
         bytes(&[0x40_415e, 0, 1]),
         bytes(&[0x40_415c, 1, 1]),
+        bytes(&[0x40_415c, 0, 1, FIFO_ACCESS, 0, 0]),
     ] {
         check(&Lists { ctx, ..lists() }, &P100_A, &CONTEXT_BUFFERS);
     }

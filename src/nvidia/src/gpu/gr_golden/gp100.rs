@@ -85,7 +85,8 @@ fn records_ok<const N: usize>(list: &[u8], accept: impl Fn(&[u8]) -> bool) -> bo
 ///
 /// The lists come from a file, so each address must lie where its register sequence can only
 /// reach PGRAPH: `0x40_0000..0x42_0000` for `sw_ctx_load`, a 17-bit bundle address, and a method
-/// of a class GP100 has (2D `0x902d`, `PASCAL_A`, `PASCAL_COMPUTE_A`).
+/// of a class GP100 has (2D `0x902d`, `PASCAL_A`, `PASCAL_COMPUTE_A`). `sw_ctx_load` may not write
+/// the FIFO access word, which the bundles after it need enabled.
 pub fn validate(
     regions: &GoldenRegions<'_>,
     pascal: &PascalTopology,
@@ -94,7 +95,10 @@ pub fn validate(
     validate_regions_gp10x(regions, pascal)?;
     let ctx_ok = records_ok::<12>(regions.sw_ctx_load, |record| {
         let address = idx::u32(record, 0);
-        (0x40_0000..0x42_0000).contains(&address) && address & 3 == 0 && idx::u32(record, 4) == 0
+        (0x40_0000..0x42_0000).contains(&address)
+            && address & 3 == 0
+            && address != FIFO_ACCESS
+            && idx::u32(record, 4) == 0
     });
     let bundles_ok = records_ok::<8>(regions.sw_bundle_init, |record| {
         idx::u32(record, 0) < 0x2_0000
