@@ -263,7 +263,7 @@ fn init_exceptions<I: Io>(io: &mut I, topology: &Topology) -> Result<(), NvStatu
 }
 
 /// Whether `sw_nonctx` is a non-empty list of 8-byte `(register, value)` records that name PGRAPH
-/// registers only.
+/// registers only, and not the FIFO access word: `init` keeps that one off during the replay.
 pub fn sw_nonctx_ok(list: &[u8]) -> bool {
     let (records, rest) = list.as_chunks::<8>();
     !records.is_empty()
@@ -271,11 +271,15 @@ pub fn sw_nonctx_ok(list: &[u8]) -> bool {
         && rest.is_empty()
         && records.iter().all(|record| {
             let register = idx::u32(record, 0);
-            (0x40_0000..0x42_0000).contains(&register) && register & 3 == 0
+            (0x40_0000..0x42_0000).contains(&register)
+                && register & 3 == 0
+                && register != FIFO_ACCESS
         })
 }
 
-fn init_with_fifo_off<I: Io>(io: &mut I, sw_nonctx: &[u8]) -> Result<Topology, NvStatus> {
+/// The steps of [`init`]. FIFO access is off up to the raster setup and goes on before the
+/// exception enables, the order Nouveau's `gf100_gr_init` has.
+fn init_steps<I: Io>(io: &mut I, sw_nonctx: &[u8]) -> Result<Topology, NvStatus> {
     init_gpc_mmu(io)?;
     for record in sw_nonctx.as_chunks::<8>().0 {
         io.write32(idx::u32(record, 0), idx::u32(record, 4));
@@ -288,15 +292,16 @@ fn init_with_fifo_off<I: Io>(io: &mut I, sw_nonctx: &[u8]) -> Result<Topology, N
     Ok(topology)
 }
 
-/// Brings a freshly reset PGRAPH to the state FECS and GPCCS start from. On an error the PGRAPH
-/// FIFO access word is as it was found; the caller resets GR again before anything else uses it.
+/// Brings a freshly reset PGRAPH to the state FECS and GPCCS start from, with PGRAPH FIFO access
+/// enabled at the end. On an error the FIFO access word is as it was found; the caller resets GR
+/// again before anything else uses it. The caller keeps channels off GR for the whole setup.
 pub fn init<I: Io>(io: &mut I, sw_nonctx: &[u8]) -> Result<Topology, NvStatus> {
     if !sw_nonctx_ok(sw_nonctx) {
         return Err(NvStatus::INVALID_ARGUMENT);
     }
     let fifo_access = read(io, FIFO_ACCESS)?;
     io.write32(FIFO_ACCESS, fifo_access & !FIFO_ACCESS_ENABLE);
-    let result = init_with_fifo_off(io, sw_nonctx);
+    let result = init_steps(io, sw_nonctx);
     if result.is_err() {
         io.write32(FIFO_ACCESS, fifo_access);
     }

@@ -159,6 +159,7 @@ fn sw_nonctx_reaches_pgraph_only() {
         &[0x42_0000, 0],
         &[0x40_80a2, 0],
         &[0x40_80a0, 1, 0x13_7000, 1],
+        &[0x40_80a0, 1, FIFO_ACCESS, 0x0001_0001],
     ] {
         let mut gr = Gr::new(&P100_A);
         let result = init(&mut gr, &sw_nonctx(words));
