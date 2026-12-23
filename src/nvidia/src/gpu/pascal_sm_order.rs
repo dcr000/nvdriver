@@ -97,7 +97,8 @@ impl SmOrder {
     /// callers do not return a large struct by value.
     ///
     /// `gpc_stride` is the chip's architectural `gpc_nr` (Nouveau `gf100_gr_func.gpc_nr`: 2 on GP107, 6 on
-    /// GP100/GP102/GP104/GP106). Returns `false` if any slot or table index is out of range.
+    /// GP100/GP102/GP104/GP106). Returns `false` if any slot or table index is out of range, or if
+    /// a GPC is not below the stride: its ids would land in the bytes of another GPC.
     #[inline(never)]
     pub fn fill_distributor_tables(
         &self,
@@ -125,7 +126,7 @@ impl SmOrder {
             };
             let gpc = usize::from(slot.gpc);
             let pes_tpc = u32::from(slot.pes_tpc);
-            if gpc >= MAX_GPCS || pes_tpc >= MAX_TPCS_PER_GPC {
+            if gpc >= MAX_GPCS || gpc >= gpc_stride as usize || pes_tpc >= MAX_TPCS_PER_GPC {
                 return false;
             }
             let Some(table) = (gpc_stride as usize)
@@ -743,7 +744,45 @@ mod tests {
         let tables_102 = full_gp102.distributor_tables(6).unwrap();
         assert_eq!(tables_102.sm_count, 30);
         assert_eq!(tables_102.dist_words().len(), MAX_DIST_WORDS);
+        // Stock 580.178.04 on a Tesla P40, which has all 30 SMs (greg-a-atkinson's capture, #2323).
+        assert_eq!(
+            tables_102.dist,
+            [
+                0x3020_1000,
+                0x1101_5040,
+                0x5141_3121,
+                0x3222_1202,
+                0x1303_5242,
+                0x5343_3323,
+                0x3424_1404,
+                0x0000_5444,
+            ]
+        );
+        assert_eq!(
+            tables_102.gpc_ids,
+            [
+                0x120c_0600,
+                0x130d_0701,
+                0x140e_0802,
+                0x150f_0903,
+                0x1610_0a04,
+                0x1711_0b05,
+                0x18,
+                0x19,
+                0x1a,
+                0x1b,
+                0x1c,
+                0x1d,
+                0,
+                0,
+                0,
+                0,
+            ]
+        );
         let reg_102 = full_gp102.reg_sm_ids(&order_102).unwrap();
+        for (gpc, row) in (0u8..).zip(&reg_102[..6]) {
+            assert_eq!(row[..5], [0, 0x12, 6, 0x18, 0x0c].map(|id| gpc + id));
+        }
         let mut seen = [false; MAX_TPCS];
         for row in &reg_102[..6] {
             for &sm in &row[..5] {
@@ -854,5 +893,9 @@ mod tests {
         assert_eq!(GTX_1080_TI.distributor_tables(u32::MAX), None);
         // gpc_stride = 12 puts GPC 5, pes_tpc 4 at slot 5 + 12 = 17 >= 16.
         assert_eq!(GTX_1080_TI.distributor_tables(12), None);
+        // A stride below the GPC count would put two SM ids into one byte.
+        for gpc_stride in 1..6 {
+            assert_eq!(GTX_1080_TI.distributor_tables(gpc_stride), None);
+        }
     }
 }
