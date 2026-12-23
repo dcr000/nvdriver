@@ -249,6 +249,24 @@ fn sm_ids_and_distributor_tables_are_those_of_stock() {
                 assert_eq!(gr.last(base + 0xc10 + tpc * 4), Some(id));
             }
         }
+        // The other TPCs carry the ids of `pascal_sm_order`, and every SM is named once.
+        let lists = lists();
+        let (regions, pascal) = card(masks, &lists);
+        let pes = pes_masks(&regions, &pascal).unwrap();
+        let all = pes.reg_sm_ids(&pes.sm_order().unwrap()).unwrap();
+        let mut named = 0u32;
+        for (gpc, ppcs) in masks.iter().enumerate() {
+            let base = 0x50_0000 + gpc as u32 * 0x8000;
+            for tpc in 0..(ppcs[0] | ppcs[1]).count_ones() {
+                let id = u32::from(all[gpc][tpc as usize]);
+                assert_eq!(gr.last(base + 0x4698 + tpc * 0x800), Some(id));
+                assert_eq!(gr.last(base + 0x4088 + tpc * 0x800), Some(id));
+                assert_eq!(gr.last(base + 0xc10 + tpc * 4), Some(id));
+                assert_eq!(named >> id & 1, 0, "SM {id} twice");
+                named |= 1 << id;
+            }
+        }
+        assert_eq!(named, (1 << 28) - 1);
         assert_eq!(gr.last(0x40_64d0), Some(skip[0]));
         assert_eq!(gr.last(0x40_64d4), Some(skip[1]));
         assert_eq!(gr.last(0x40_41c4), Some(tpc_mask));
@@ -361,6 +379,21 @@ fn bad_inputs_are_refused_before_any_register_access() {
     };
     assert!(validate(&veid, &pascal, &CONTEXT_BUFFERS).is_err());
     assert!(validate(&regions, &pascal, &CONTEXT_BUFFERS).is_ok());
+    // A mask in a PPC that is not active.
     pascal.ppc_tpc_masks[5][2] = 0x10;
+    assert!(validate(&regions, &pascal, &CONTEXT_BUFFERS).is_err());
+
+    // One TPC of GPC 5 moved to an active PPC 2: the shared check takes it, but a GP100 has no
+    // such PPC.
+    let (regions, mut pascal) = card(&P100_A, &good);
+    let from = usize::from(pascal.ppc_tpc_counts[5][1] > pascal.ppc_tpc_counts[5][0]);
+    let moved = 1 << pascal.ppc_tpc_masks[5][from].trailing_zeros();
+    pascal.ppc_tpc_masks[5][from] &= !moved;
+    pascal.ppc_tpc_counts[5][from] -= 1;
+    pascal.ppc_tpc_masks[5][2] = moved;
+    pascal.ppc_tpc_counts[5][2] = 1;
+    pascal.ppc_masks[5] = 7;
+    pascal.min_tpc_per_ppc = 1;
+    assert!(super::super::validate_pascal_topology(&regions, &pascal).is_ok());
     assert!(validate(&regions, &pascal, &CONTEXT_BUFFERS).is_err());
 }
