@@ -104,6 +104,8 @@ pub const GP100_BOOT0: u32 = 0x1300_00a1;
 /// `.cfg.addr = 0x088000`): device `0x15f8`, vendor `0x10de`.
 pub const PCI_ID: u32 = 0x0008_8000;
 pub const P100_PCI_ID: u32 = 0x15f8_10de;
+/// The 12 GB PCIe board (`10de:15f7`) shares the GP100 die and the power-on state of the 16 GB board.
+pub const P100_12GB_PCI_ID: u32 = 0x15f7_10de;
 /// PCI config 0x50 (ROM shadow, bit 0) through the same mirror (`nvkm_pci_rom_shadow`).
 pub const ROM_SHADOW: u32 = 0x0008_8050;
 pub const POST: u32 = 0x0002_240c;
@@ -308,7 +310,8 @@ fn classify<I: Io>(io: &mut I, attempted: Option<bool>) -> Result<(Class, u32), 
     io.note(note::CPUCTL_BEFORE, seen[2]);
     io.note(note::MAILBOX0_BEFORE, seen[3]);
     for (&value, &(register, expected)) in seen.iter().zip(POWER_ON.iter()) {
-        if value != expected {
+        let board_12gb = register == PCI_ID && value == P100_12GB_PCI_ID;
+        if value != expected && !board_12gb {
             return Err(refused(why(reason::NOT_POWER_ON, register)));
         }
     }
@@ -390,6 +393,24 @@ struct Sample {
     fbpa_error: u32,
 }
 
+/// Whether the FBP (`0x21d38`) and FBPA (`0x21c14`) disable words fit the board. The 16 GB board
+/// (`15f8`) has nothing disabled. The 12 GB board (`15f7`) has two FBPs fused off, and with each
+/// of them its two FBPAs; which two FBPs differs between cards (seen: FBP 6, 7 with FBPA 12..15,
+/// and FBP 0, 1 with FBPA 0..3). The units that are off are never read.
+fn disable_words_ok(pci_id: u32, fbp_disable: u32, fbpa_disable: u32) -> bool {
+    if pci_id != P100_12GB_PCI_ID {
+        return fbp_disable == 0 && fbpa_disable == 0;
+    }
+    let per_fbp = (1u32 << GP100_FBPAS_PER_FBP) - 1;
+    let mut expected = 0;
+    for fbp in 0..GP100_FBPS {
+        if (fbp_disable >> fbp) & 1 != 0 {
+            expected |= per_fbp << (fbp * GP100_FBPAS_PER_FBP);
+        }
+    }
+    fbp_disable >> GP100_FBPS == 0 && fbp_disable.count_ones() == 2 && fbpa_disable == expected
+}
+
 #[inline(never)]
 fn sample<I: Io>(io: &mut I) -> Result<Sample, u32> {
     let mut out = Sample {
@@ -398,6 +419,7 @@ fn sample<I: Io>(io: &mut I) -> Result<Sample, u32> {
         fbpa: [0; FBPA_WORDS],
         fbpa_error: 0,
     };
+    let pci_id = read(io, PCI_ID)?;
     let head = [
         FBP_COUNT,
         FBP_DISABLE,
@@ -412,13 +434,14 @@ fn sample<I: Io>(io: &mut I) -> Result<Sample, u32> {
         out.fbpa_error = 1;
         return Ok(out);
     }
-    // PR 453 `validate_pair`: 8 FBPs, 2 LTCs per FBP, 2 FBPAs per FBP, nothing disabled.
-    // Only then are the per-partition registers read, so absent partitions are never read.
+    // PR 453 `validate_pair`: 8 FBPs, 2 LTCs per FBP, 2 FBPAs per FBP, and the disable words of
+    // the board (nothing disabled on the 16 GB card, FBP 6, 7 and FBPA 12..15 on the 12 GB card).
+    // Only then are the per-partition registers read: the FBPAs of a fused-off FBP are never
+    // read; the LTC masks of all eight FBPs are.
     if out.fbpa[0] & 0x1f != GP100_FBPS
         || out.fbpa[2] & 0x1f != GP100_LTCS
         || out.fbpa[3] & 0x1f != GP100_FBPAS_PER_FBP
-        || out.fbpa[1] != 0
-        || out.fbpa[4] != 0
+        || !disable_words_ok(pci_id, out.fbpa[1], out.fbpa[4])
     {
         out.fbpa_error = 3;
         return Ok(out);
@@ -430,13 +453,17 @@ fn sample<I: Io>(io: &mut I) -> Result<Sample, u32> {
             out.fbpa_error = 1;
             return Ok(out);
         }
-        // `capture_gp100_fbpa_snapshot`: every LTC of the FBP disabled is invalid.
-        if (!value) & ((1 << GP100_LTCS) - 1) == 0 {
+        // `capture_gp100_fbpa_snapshot`: every LTC of the FBP disabled is invalid (a fused-off
+        // FBP has none enabled by definition).
+        if (out.fbpa[1] >> fbp) & 1 == 0 && (!value) & ((1 << GP100_LTCS) - 1) == 0 {
             out.fbpa_error = 2;
             return Ok(out);
         }
     }
     for fbpa in 0..GP100_FBPAS {
+        if (out.fbpa[4] >> fbpa) & 1 != 0 {
+            continue; // fused off: not read, its amount stays 0
+        }
         let value = read(io, FBPA_AMOUNT + 0x4000 * fbpa as u32)?;
         out.fbpa[13 + fbpa] = value;
         if sentinel(value) {

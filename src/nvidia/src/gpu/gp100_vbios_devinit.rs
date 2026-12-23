@@ -141,7 +141,7 @@ impl<'a> Map<'a> {
             slice(rom, at, len)?;
             let kind = rom[pcir + 0x14];
             if count == 0 {
-                if kind != 0 || device != 0x15f8 {
+                if kind != 0 || (device != 0x15f8 && device != 0x15f7) {
                     return Err(Error::UnsupportedImages);
                 }
                 legacy = len;
