@@ -1430,7 +1430,7 @@ fn gp100_pmu_layout_must_fit_the_image_and_the_falcon() {
     const IMAGE: u32 = 0x800;
     let imem = imem_bytes(GP100_HWCFG);
     assert_eq!(imem, 0xc000);
-    let parse = |words, image| gp100_pmu_loader(&gp100_pmu_layout(words), image, imem);
+    let parse = |words, image| gp100_pmu_loader(&gp100_pmu_layout(words), image, GP100_HWCFG);
     assert!(parse(GP100_PMU_WORDS, IMAGE).is_ok());
     let refused = Err(Error::Layout(GP100_RECORDS.pmu.layout));
     for (index, value) in [
@@ -1467,6 +1467,15 @@ fn gp100_pmu_layout_must_fit_the_image_and_the_falcon() {
     (words[0], words[1]) = (imem, 0);
     assert!(parse(words, 0x1_0000).is_ok());
     words[0] = imem + 1;
+    assert_eq!(parse(words, 0x1_0000), refused);
+    // Data that ends at the argument block, and data that reaches into it. The application and the
+    // image have room for both.
+    let room = dmem_bytes(GP100_HWCFG) - gv100::PMU_ARGUMENT_BYTES;
+    assert_eq!(room, 0xa000 - 0x30);
+    let mut words = GP100_PMU_WORDS;
+    (words[3], words[8]) = (0xf000, room);
+    assert!(parse(words, 0x1_0000).is_ok());
+    words[8] = room + 1;
     assert_eq!(parse(words, 0x1_0000), refused);
 
     // The composer applies the check, and wants room for the argument block in DMEM.

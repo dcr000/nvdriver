@@ -1097,9 +1097,10 @@ pub fn gp100_scratch_bytes(pack: &Pack<'_>) -> Result<usize, Error> {
 }
 
 /// The PMU layout, refused unless the boot loader and the application lie in the image, code and
-/// data lie in the application, and the boot loader ends within the IMEM when it is placed at its
-/// offset in the 256-byte blocks its header states.
-fn gp100_pmu_loader(layout: &[u8], image_bytes: u32, imem_bytes: u32) -> Result<Loader, Error> {
+/// data lie in the application, the boot loader ends within the IMEM when it is placed at its
+/// offset in the 256-byte blocks its header states, and the data fits below the argument block at
+/// the end of the DMEM. `hwcfg` is the PMU's `0x108`.
+fn gp100_pmu_loader(layout: &[u8], image_bytes: u32, hwcfg: u32) -> Result<Loader, Error> {
     let loader = Loader::parse(layout)?;
     let within = |offset: u32, size: u32, limit: u32| {
         offset.checked_add(size).is_some_and(|end| end <= limit)
@@ -1109,11 +1110,16 @@ fn gp100_pmu_loader(layout: &[u8], image_bytes: u32, imem_bytes: u32) -> Result<
         && loader
             .bootloader_size
             .checked_next_multiple_of(256)
-            .is_some_and(|bytes| within(loader.bootloader_imem_offset, bytes, imem_bytes))
+            .is_some_and(|bytes| within(loader.bootloader_imem_offset, bytes, imem_bytes(hwcfg)))
         && loader.app_size != 0
         && within(loader.app_start, loader.app_size, image_bytes)
         && within(loader.code_offset, loader.code_size, loader.app_size)
-        && within(loader.data_offset, loader.data_size, loader.app_size);
+        && within(loader.data_offset, loader.data_size, loader.app_size)
+        && within(
+            loader.data_size,
+            gv100::PMU_ARGUMENT_BYTES,
+            dmem_bytes(hwcfg),
+        );
     if !fits {
         return Err(Error::Layout(GP100_RECORDS.pmu.layout));
     }
@@ -1140,7 +1146,7 @@ pub fn compose_gp100_into(
     let pmu_loader = gp100_pmu_loader(
         small(pack, GP100_RECORDS.pmu.layout, scratch, workspace)?,
         record(pack, GP100_RECORDS.pmu.image)?.header.decoded_size,
-        imem_bytes(inputs.pmu_hwcfg),
+        inputs.pmu_hwcfg,
     )?;
     let mut fecs = None;
     let mut gpccs = None;
