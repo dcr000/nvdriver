@@ -1165,6 +1165,36 @@ fn a_card_is_distrusted_once_the_firmware_ran_and_something_failed() {
 }
 
 #[test]
+fn a_failure_after_a_good_start_distrusts_only_a_card_whose_firmware_ran() {
+    let mut card = Card::with_firmware(Fault::None);
+    with_firmware(&mut card, |card, session, unload, result| {
+        assert!(result.is_ok() && !session.distrusted());
+        assert_eq!(stop_after_failure(card, session, Some(unload)), Ok(()));
+        assert!(session.distrusted() && !session.still_protected());
+        card.assert_restored();
+    });
+    // The voltage is still compared on the way out.
+    let mut card = Card::with_firmware(Fault::None);
+    with_firmware(&mut card, |card, session, unload, result| {
+        assert!(result.is_ok());
+        card.change_voltage();
+        let stopped = stop_after_failure(card, session, Some(unload));
+        assert_eq!(stopped, Err(Error::Voltage));
+        assert!(session.distrusted());
+    });
+    let mut card = Card::new();
+    with_images(
+        &mut card,
+        |_| Ok(()),
+        |card, session, unload, result| {
+            assert!(result.is_ok());
+            assert_eq!(stop_after_failure(card, session, Some(unload)), Ok(()));
+            assert!(!session.distrusted());
+        },
+    );
+}
+
+#[test]
 fn firmware_that_hides_the_pmu_is_stopped_all_the_same() {
     for fault in [Fault::None, Fault::Voltage(500), Fault::Silent] {
         let mut card = Card::with_firmware(fault);

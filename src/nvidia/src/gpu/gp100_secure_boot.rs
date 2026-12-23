@@ -419,7 +419,7 @@ impl Session {
 
     /// Whether the PMU's firmware must not be started again before somebody has looked at the card: a
     /// voltage register changed, the firmware did not answer as expected, a step failed after it had
-    /// started, or it could not be stopped. The next start would take a changed voltage for the normal
+    /// started ([`stop_after_failure`] for the steps of the caller), or it could not be stopped. The next start would take a changed voltage for the normal
     /// one. No call takes this back.
     pub fn distrusted(&self) -> bool {
         self.distrusted
@@ -1188,6 +1188,20 @@ pub fn stop<H: Host>(
     if result.is_err() {
         readouts(host);
     }
+    result
+}
+
+/// [`stop`] after a good start, when something that needs the falcons failed before the card was in
+/// use, such as the golden context. If the PMU's firmware ran, it does not run again before somebody
+/// has looked at the card. The mark comes last, because `stop` compares the voltage without it.
+pub fn stop_after_failure<H: Host>(
+    host: &mut H,
+    session: &mut Session,
+    unload: Option<Unload<'_>>,
+) -> Result<(), Error> {
+    let firmware_ran = session.pmu_runs;
+    let result = stop(host, session, unload);
+    session.distrusted |= firmware_ran;
     result
 }
 

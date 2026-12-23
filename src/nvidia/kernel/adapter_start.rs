@@ -2922,7 +2922,7 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                 signed_gr.as_ref(),
             ) {
                 let _ = restore_legacy_memory_baselines(pci, lease, profile.id.is_pascal());
-                let _ = retire_signed_gr(lease, signed_gr);
+                let _ = retire_signed_gr(lease, signed_gr, false);
                 return Err(act_err);
             }
             let mut legacy_ina3221 = crate::rmapi_node::legacy_ina3221_config(pci);
@@ -2996,7 +2996,7 @@ fn boot_maxwell_pascal_pre_gsp_inner(
             let retired = crate::rmapi_node::deactivate_runtime(pci);
             // After the last channel is gone, and also when that failed: this puts GR and PFIFO in
             // reset before it touches the PMU.
-            let retired = retired.and(retire_signed_gr(lease, signed_gr));
+            let retired = retired.and(retire_signed_gr(lease, signed_gr, true));
             return restore_err.or(park_err).map_or(retired, Err);
         }
     }
@@ -3012,19 +3012,20 @@ fn boot_maxwell_pascal_pre_gsp_inner(
     }
 }
 
-/// Releases what `gp100_signed_gr::start` holds.
+/// Releases what `gp100_signed_gr::start` holds. `activated` is whether the runtime came up.
 #[cfg(not(nv_rs_edu_guest))]
 #[inline(never)]
 fn retire_signed_gr(
     lease: &GpuLease,
     signed_gr: Option<crate::gp100_signed_gr::SignedGr>,
+    activated: bool,
 ) -> Result<(), i32> {
     let Some(signed_gr) = signed_gr else {
         return Ok(());
     };
     // SAFETY: process context, and the caller dropped its register guard.
     let mut guard = unsafe { lease.lock_register_io() }?;
-    crate::gp100_signed_gr::retire(&mut guard, signed_gr)
+    crate::gp100_signed_gr::retire(&mut guard, signed_gr, activated)
 }
 
 #[inline(never)]

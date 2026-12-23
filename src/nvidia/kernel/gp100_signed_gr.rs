@@ -677,9 +677,14 @@ pub(super) unsafe fn check_in_use(lease: &GpuLease, gr: &mut SignedGr) {
 }
 
 /// Stops the falcons and releases the region. The caller has stopped every channel. No error
-/// returns before the falcons are stopped.
+/// returns before the falcons are stopped. `activated` is whether the runtime came up after the start;
+/// if it did not, the PMU's firmware is not started again.
 #[inline(never)]
-pub(super) fn retire(guard: &mut LockedGpuRegisters, gr: SignedGr) -> Result<(), i32> {
+pub(super) fn retire(
+    guard: &mut LockedGpuRegisters,
+    gr: SignedGr,
+    activated: bool,
+) -> Result<(), i32> {
     let SignedGr {
         unload_image,
         mut state,
@@ -696,7 +701,12 @@ pub(super) fn retire(guard: &mut LockedGpuRegisters, gr: SignedGr) -> Result<(),
         image: unload_image.as_slice(),
         firmware,
     });
-    secure_boot::stop(guard, session, unload).map_err(|error| {
+    let result = if activated {
+        secure_boot::stop(guard, session, unload)
+    } else {
+        secure_boot::stop_after_failure(guard, session, unload)
+    };
+    if let Err(error) = result {
         let what = match error {
             Error::Voltage => {
                 c"gp100_signed_gr: a voltage register CHANGED while the card was open; shut the machine down"
@@ -704,8 +714,8 @@ pub(super) fn retire(guard: &mut LockedGpuRegisters, gr: SignedGr) -> Result<(),
             _ => c"gp100_signed_gr: the graphics engine was not released cleanly",
         };
         log(guard.pci_token(), what, error.errno());
-        stop_if_distrusted(guard.pci_token(), session);
         warn_if_protected(guard.pci_token(), session);
-        error.errno()
-    })
+    }
+    stop_if_distrusted(guard.pci_token(), session);
+    result.map_err(Error::errno)
 }
