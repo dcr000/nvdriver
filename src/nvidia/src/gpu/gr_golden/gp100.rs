@@ -267,7 +267,7 @@ impl<I: Io> Io for Patient<'_, I> {
         self.0.write32(offset, value);
     }
     fn delay_us(&mut self, microseconds: u32) {
-        self.0.delay_us(microseconds * DELAY_SCALE);
+        self.0.delay_us(microseconds.saturating_mul(DELAY_SCALE));
     }
 }
 
