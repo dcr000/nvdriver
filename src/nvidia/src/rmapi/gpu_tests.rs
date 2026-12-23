@@ -4281,27 +4281,38 @@ fn perf_get_info_a034_keeps_the_padding_bytes() {
 }
 
 /// `0x20802605` (`_nv058697rm`): `NOT_SUPPORTED`, with the parameters untouched, once stock built
-/// its VOLT 3.x groups (OBJVOLT `+0x152`); otherwise the 20-byte legacy block, still zero here.
+/// its VOLT 3.x groups (OBJVOLT `+0x152`); otherwise the 20-byte legacy block, zero when unread.
 #[test]
 fn volt_get_rail_info_2605_follows_the_volt3x_groups() {
     use super::ctrl_ext::volt_get_rail_info_2605;
 
+    let block: [u8; 20] = core::array::from_fn(|i| i as u8 + 1);
     let mut params = [0xaau8; 20];
     assert_eq!(
-        volt_get_rail_info_2605(&mut params, Some(true)),
+        volt_get_rail_info_2605(&mut params, Some(false), Some(&block)),
+        status::OK
+    );
+    assert_eq!(params, block);
+
+    let mut params = [0xaau8; 20];
+    assert_eq!(
+        volt_get_rail_info_2605(&mut params, Some(true), Some(&block)),
         status::NOT_SUPPORTED
     );
     assert_eq!(params, [0xaau8; 20]);
     for built in [Some(false), None] {
         let mut params = [0xaau8; 20];
-        assert_eq!(volt_get_rail_info_2605(&mut params, built), status::OK);
+        assert_eq!(
+            volt_get_rail_info_2605(&mut params, built, None),
+            status::OK
+        );
         assert_eq!(params, [0u8; 20]);
     }
     // The size check comes first, whatever the VOLT 3.x state.
     for built in [Some(true), Some(false), None] {
         let mut short = [0xaau8; 19];
         assert_eq!(
-            volt_get_rail_info_2605(&mut short, built),
+            volt_get_rail_info_2605(&mut short, built, Some(&block)),
             status::INVALID_PARAM_STRUCT
         );
         assert_eq!(short, [0xaau8; 19]);
@@ -8147,6 +8158,76 @@ fn r620_resized_controls_execute_cleanly_on_gv100() {
     crate::rmapi::abi::set_thread_override(None);
     assert_eq!(st_gmc, 0);
     assert!(p_01a3_gmc.iter().all(|&b| b == 0));
+}
+
+#[test]
+fn r610_resized_controls_are_refused_on_the_native_gv100_path() {
+    let mut node = Box::new(Node::new());
+    node.gpus.add(v100(0)).unwrap();
+    node.gpu_open(0).unwrap();
+    let who = caller(0, true, 1);
+    let client = root(&mut node, &who);
+    let block = device_block(client);
+    let (st, device) = alloc(&mut node, &who, client, CLASS_DEVICE, &block);
+    assert_eq!(st, 0);
+    let (st, subdev) = alloc(&mut node, &who, device, CLASS_SUBDEVICE, &[0; 4]);
+    assert_eq!(st, 0);
+
+    let run_ctrl = |node: &mut Node, obj: u32, cmd: u32, params: &mut Vec<u8>| -> u32 {
+        let mut req = [0u8; 32];
+        req[0..4].copy_from_slice(&client.to_le_bytes());
+        req[4..8].copy_from_slice(&obj.to_le_bytes());
+        req[8..12].copy_from_slice(&cmd.to_le_bytes());
+        req[16..24].copy_from_slice(&0x2000u64.to_le_bytes());
+        req[24..28].copy_from_slice(&(params.len() as u32).to_le_bytes());
+        let call = Call {
+            caller: who,
+            escape: escape::RM_CONTROL,
+            control_node: true,
+        };
+        let (rc, top) = escape_call(node, &call, &req, params);
+        assert_eq!(rc, 0);
+        word(&top, 28)
+    };
+
+    // Every R610-only size stays admitted by the plan (so the GSP route can translate it),
+    // but a native 580 body must not answer it with the 580 layout.
+    for (cmd, size) in [
+        (0x2080_0102u32, 580usize),
+        (0x2080_9019, 12_336),
+        (0x2080_a0a7, 17_676),
+        (0x2080_a0a8, 32_908),
+        (0x2080_a06e, 12),
+        (0x2080_a613, 79_936),
+        (0x2080_a618, 20_000),
+        (0x2080_a61a, 13_840),
+    ] {
+        assert!(crate::rmapi::server::resized_control_matches(
+            cmd,
+            size as u32
+        ));
+        let mut params = std::vec![0xffu8; size];
+        assert_eq!(
+            run_ctrl(&mut node, subdev, cmd, &mut params),
+            status::NOT_SUPPORTED.0,
+            "R610 size {size} of {cmd:#x} must be refused on the native path"
+        );
+    }
+
+    // The 580 table sizes still reach their native bodies and succeed (not refused as
+    // R610-only, not rejected by the plan).
+    let mut info580 = std::vec![0u8; 564];
+    info580[0..4].copy_from_slice(&1u32.to_le_bytes());
+    info580[4..8].copy_from_slice(&0x11u32.to_le_bytes());
+    assert_eq!(
+        run_ctrl(&mut node, subdev, 0x2080_0102, &mut info580),
+        status::OK.0
+    );
+    let mut a06e580 = std::vec![0u8; 1];
+    assert_eq!(
+        run_ctrl(&mut node, subdev, 0x2080_a06e, &mut a06e580),
+        status::OK.0
+    );
 }
 
 #[test]
@@ -27205,4 +27286,32 @@ fn fb_info_v2_gsp_gpu_without_topology_does_not_guess_gv100_hbm2() {
         u32::from_le_bytes(legacy[8..12].try_into().unwrap()),
         0x1000
     );
+}
+
+/// GP100 has no core voltage reading on the legacy path: hwmon must not publish GV100's 0.83 V
+/// boot voltage as if it were measured. The other chips keep their starting value.
+#[test]
+fn gp100_offers_no_core_voltage_before_a_reading() {
+    use crate::gpu::hwmon_telemetry::{HwmonSample, VALID_VOLT};
+
+    let sample = |boot0: u32, device: u32| {
+        let facts = GpuFacts::new(boot0, device, 0x10de, 0xa1);
+        HwmonSample::default().with_volt_uv(facts.live_volt_uv)
+    };
+    for device in [0x15f7_10de, 0x15f8_10de, 0x15f9_10de] {
+        let gp100 = sample(0x1300_00a1, device);
+        assert_eq!((gp100.valid_mask & VALID_VOLT, gp100.volt_mv), (0, 0));
+    }
+    for (boot0, device) in [
+        (0x1400_00a1, 0x1db1_10de),
+        (0x1320_00a1, 0x1b38_10de),
+        (0x1340_00a1, 0x1bb3_10de),
+        (0x1240_00a1, 0x13c0_10de),
+    ] {
+        let other = sample(boot0, device);
+        assert_eq!(
+            (other.valid_mask & VALID_VOLT, other.volt_mv),
+            (VALID_VOLT, 830)
+        );
+    }
 }
