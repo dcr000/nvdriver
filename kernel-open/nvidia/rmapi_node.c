@@ -9981,6 +9981,18 @@ void nv_rs_pascal_end_bar1_identity(int gpu, unsigned int generation, bool succe
     spin_unlock_irqrestore(&nv_rs_rmapi_gpu_dev_lock, flags);
 }
 
+/* Releases an active Pascal BAR1 identity token as unsuccessful and resets the
+ * caller's tracking locals so a retry or unwind never leaks or double-ends it. */
+static void nv_rs_pascal_reset_bar1_identity(int *gpu, unsigned int *gen, int *tok)
+{
+    if (*tok > 0) {
+        nv_rs_pascal_end_bar1_identity(*gpu, *gen, false);
+        *tok = 0;
+        *gpu = -1;
+        *gen = 0;
+    }
+}
+
 /* Transfers an active Pascal BAR1 identity token onto a pending dma-buf fd so
  * exposure commits only when nv_rs_dmabuf_publish_fd() actually delivers the fd;
  * aborts (or immediate append updates to an already-visible fd) end immediately. */
@@ -11635,6 +11647,7 @@ retry:
             if (err == -EAGAIN && !woken) {
                 woken = true;
                 pdev = NULL;
+                nv_rs_pascal_reset_bar1_identity(&bar1_id_gpu, &bar1_id_gen, &bar1_id_tok);
                 err = nv_rs_rmapi_export_wake_unlock(res.gpu_minor, &e, &wake);
                 if (!err)
                     goto retry;
@@ -11834,6 +11847,7 @@ retry:
                     nv_rs_dmabuf_unpin_pins_locked(pins, num_pins);
                     num_pins = 0;
                     pdev = NULL;
+                    nv_rs_pascal_reset_bar1_identity(&bar1_id_gpu, &bar1_id_gen, &bar1_id_tok);
                     err = nv_rs_rmapi_export_wake_unlock(gpu_minor, &ext, &wake);
                     if (!err)
                         goto retry;
