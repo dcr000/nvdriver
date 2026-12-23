@@ -94,6 +94,7 @@ pub fn ladder(domain: u16, bus: u8, device: u8, function: u8) -> Option<&'static
     match (domain, bus, device, function) {
         (0, 0x0a, 0, 0) => Some(&LADDER_0A),
         (0, 0x09, 0, 0) => Some(&LADDER_09),
+        (0, 0x01, 0, 0) => Some(&LADDER_01),
         _ => None,
     }
 }
@@ -318,11 +319,12 @@ pub const PLAN_TOP_KHZ: u32 = 2_531_000;
 pub const PLAN_MARGIN_STEPS: u32 = 2;
 
 /// The voltage nothing may exceed on a card, µV, whatever the parameters: NVIDIA's own regulator
-/// maximum on that card in the recordings (0a 800 mV, 09 850 mV). None for any other card.
+/// maximum on that card in the recordings (0a and 01 800 mV, 09 850 mV). None for any other card.
 pub fn outer_limit_uv(domain: u16, bus: u8, device: u8, function: u8) -> Option<u32> {
     match (domain, bus, device, function) {
         (0, 0x0a, 0, 0) => Some(800_000),
         (0, 0x09, 0, 0) => Some(850_000),
+        (0, 0x01, 0, 0) => Some(800_000),
         _ => None,
     }
 }
@@ -383,6 +385,8 @@ pub fn evaluated_range(
     match (domain, bus, device, function) {
         (0, 0x0a, 0, 0) => Some([[675_972, 678_628], [681_505, 684_161]]),
         (0, 0x09, 0, 0) => Some([[706_922, 710_605], [711_654, 715_337]]),
+        // Card 01 is from one start (low = high) until more starts exist.
+        (0, 0x01, 0, 0) => Some([[689_658, 689_658], [694_838, 694_838]]),
         _ => None,
     }
 }
@@ -858,9 +862,9 @@ pub enum HoldEnd {
     NoHold = 5,
 }
 
-/// CRC32 of every value of `LADDER_0A` then `LADDER_09` (clocks, stock, target, recorded; u32
-/// little endian), pinned by the tests.
-pub const LADDERS_CRC: u32 = 0x66c6_013a;
+/// CRC32 of every value of `LADDER_0A`, `LADDER_09` then `LADDER_01` (clocks, stock, target,
+/// recorded; u32 little endian), pinned by the tests.
+pub const LADDERS_CRC: u32 = 0xce02_f875;
 
 /// Card 0a (PCI 0000:0a:00.0).
 #[rustfmt::skip]
@@ -971,6 +975,24 @@ pub const LADDER_09: [Rung; 47] = [
     rung([2_556_000, 2_505_000, 2_455_000, 2_278_000], [800_000, 800_000], [800_000, 800_000], 4),
     rung([2_581_000, 2_556_000, 2_505_000, 2_328_000], [812_500, 812_500], [812_500, 812_500], 1),
     rung([2_657_000, 2_607_000, 2_556_000, 2_379_000], [831_250, 831_250], [831_250, 831_250], 6),
+];
+
+/// Card 01 (PCI 0000:01:00.0), this host's Tesla P100 PCIe 16 GB: the points
+/// stock 580.196.07 sent on it during a load (CLK/VOLT requests captured from
+/// its PMU surface: 693.75/700 mV at the first point, 743.75 mV at 1189 MHz,
+/// 800 mV at 1316/1328 MHz; 800 mV is also this card's stock maximum).
+/// Only the three plan stops are listed: rung 0, stage 1 (1265.5 MHz) and
+/// stage 2 (1328.5 MHz). Rung 0 is this card's recorded first point. Rung 1's
+/// four-domain clock word is the common `PLAN_TOP_KHZ` word from the two
+/// recorded cards, not recorded on this card at that clock; its 800 mV is this
+/// card's recorded top voltage, so `recorded` is 0. Rung 2's four-domain clock
+/// word is the common `STOCK_MAX_KHZ` word; its GPC 1328.5 MHz point was
+/// recorded on this card at 800 mV, `recorded` is 1.
+#[rustfmt::skip]
+pub const LADDER_01: [Rung; 3] = [
+    rung([810_000, 1_544_000, 1_544_000, 1_670_000], [693_750, 700_000], [693_750, 700_000], 1),
+    rung([2_531_000, 2_505_000, 2_455_000, 2_252_000], [800_000, 800_000], [800_000, 800_000], 0),
+    rung([2_657_000, 2_607_000, 2_556_000, 2_379_000], [800_000, 800_000], [800_000, 800_000], 1),
 ];
 
 /// Controllers-on test mode (`gp100_pmu_ctrl`): the highest voltage on either regulator of
@@ -1310,6 +1332,7 @@ mod tests {
 
     const BOOT_0A: [u32; RAILS] = [687_500, 693_750];
     const BOOT_09: [u32; RAILS] = [718_750, 725_000];
+    const BOOT_01: [u32; RAILS] = [700_000, 706_250];
 
     const CARD_0A: (u16, u8, u8, u8) = (0, 0x0a, 0, 0);
     const CARD_09: (u16, u8, u8, u8) = (0, 0x09, 0, 0);
@@ -1550,15 +1573,23 @@ mod tests {
         window_caps(code, duty, 160)
     }
 
-    fn cards() -> [(&'static [Rung], [u32; RAILS]); 2] {
-        [(&LADDER_0A, BOOT_0A), (&LADDER_09, BOOT_09)]
+    fn cards() -> [(&'static [Rung], [u32; RAILS]); 3] {
+        [
+            (&LADDER_0A, BOOT_0A),
+            (&LADDER_09, BOOT_09),
+            (&LADDER_01, BOOT_01),
+        ]
     }
 
     #[test]
     fn ladders_are_stock_points_in_ascending_order() {
-        assert_eq!((LADDER_0A.len(), LADDER_09.len()), (50, 47));
+        assert_eq!(
+            (LADDER_0A.len(), LADDER_09.len(), LADDER_01.len()),
+            (50, 47, 3)
+        );
         assert_eq!(ladder(0, 0x0a, 0, 0).map(<[Rung]>::len), Some(50));
         assert_eq!(ladder(0, 0x09, 0, 0).map(<[Rung]>::len), Some(47));
+        assert_eq!(ladder(0, 0x01, 0, 0).map(<[Rung]>::len), Some(3));
         assert_eq!(ladder(0, 0x0b, 0, 0), None);
         assert_eq!(ladder(1, 0x0a, 0, 0), None);
         assert_eq!(ladder(0, 0x0a, 0, 1), None);
@@ -1572,7 +1603,10 @@ mod tests {
                 }
             }
             for rung in ladder {
-                assert!(rung.recorded >= 1);
+                let synthetic_01_stage1 = rung.recorded == 0
+                    && core::ptr::eq(ladder, &LADDER_01)
+                    && rung.clocks[0] == PLAN_TOP_KHZ;
+                assert!(rung.recorded >= 1 || synthetic_01_stage1);
                 for (clock, max) in rung.clocks.iter().zip(STOCK_MAX_KHZ) {
                     assert!(*clock > 0 && *clock <= max);
                 }
@@ -1833,20 +1867,33 @@ mod tests {
 
     #[test]
     fn plans_per_card() {
-        let (a, b) = (card_plan(0x0a), card_plan(0x09));
-        assert_eq!((a.top, a.high, b.top, b.high), (46, Some(49), 43, Some(46)));
-        assert_eq!((a.aim(), b.aim()), (49, 46));
+        let (a, b, c) = (card_plan(0x0a), card_plan(0x09), card_plan(0x01));
+        assert_eq!(
+            (a.top, a.high, b.top, b.high, c.top, c.high),
+            (46, Some(49), 43, Some(46), 1, Some(2))
+        );
+        assert_eq!((a.aim(), b.aim(), c.aim()), (49, 46, 2));
         assert_eq!(a.rungs[a.top].clocks[0], PLAN_TOP_KHZ);
         assert_eq!(b.rungs[b.top].clocks[0], PLAN_TOP_KHZ);
         assert_eq!(a.rungs[49].clocks, STOCK_MAX_KHZ);
         assert_eq!(b.rungs[46].clocks, STOCK_MAX_KHZ);
-        assert_eq!((a.margin_uv, b.margin_uv), (12_500, 12_500));
-        assert_eq!((a.outer_uv, b.outer_uv), (800_000, 850_000));
+        assert_eq!(c.rungs[2].clocks, STOCK_MAX_KHZ);
+        assert_eq!(
+            (a.margin_uv, b.margin_uv, c.margin_uv),
+            (12_500, 12_500, 12_500)
+        );
+        assert_eq!(
+            (a.outer_uv, b.outer_uv, c.outer_uv),
+            (800_000, 850_000, 800_000)
+        );
         assert_eq!(plan(0, 0x0b, 0, 0, PlanTop::Stock), None);
         assert_eq!(outer_limit_uv(0, 0x0a, 0, 1), None);
         // Stage 1 as in stage 3.7: 762.5 mV on 0a, 806.25 mV on 09.
         assert_eq!(targets(a.point(a.top).unwrap()), [762_500; RAILS]);
         assert_eq!(targets(b.point(b.top).unwrap()), [806_250; RAILS]);
+        // Card 01: both stages sit at its 800 mV outer limit (800 + 12.5 clamps).
+        assert_eq!(targets(c.point(c.top).unwrap()), [800_000; RAILS]);
+        assert_eq!(targets(c.point(2).unwrap()), [800_000; RAILS]);
         assert_eq!(
             a.point(a.top).unwrap().clocks,
             [2_531_000, 2_505_000, 2_455_000, 2_252_000]
@@ -1903,7 +1950,11 @@ mod tests {
 
     #[test]
     fn every_plan_moves_up_and_back() {
-        for (plan, boot_uv) in [(card_plan(0x0a), BOOT_0A), (card_plan(0x09), BOOT_09)] {
+        for (plan, boot_uv) in [
+            (card_plan(0x0a), BOOT_0A),
+            (card_plan(0x09), BOOT_09),
+            (card_plan(0x01), BOOT_01),
+        ] {
             let cap = plan_caps(&plan, boot_uv);
             let high = plan.high.unwrap();
             for start in [boot_uv, boot_uv.map(|uv| uv - STEP_UV)] {
@@ -1922,11 +1973,13 @@ mod tests {
             assert_eq!(Some(two), plan.point(high));
             assert_eq!(order, Order::VoltageFirst);
             assert_eq!(order.domains(), Direction::Up);
-            // The step from stage 1 to stage 2 is 37.5 mV on both cards.
+            // The step from stage 1 to stage 2 is 37.5 mV on the two recorded
+            // cards; card 01 is clamped at its 800 mV outer limit in both stages.
+            let clamped = plan.rungs[plan.top].target_uv == plan.rungs[high].target_uv;
             for rail in 0..RAILS {
                 assert_eq!(
                     two.rails[rail].target_uv - one.rails[rail].target_uv,
-                    6 * STEP_UV
+                    if clamped { 0 } else { 6 * STEP_UV }
                 );
             }
             // The fallback and both ways down: the clocks first.
@@ -1954,7 +2007,14 @@ mod tests {
                 Err(Reason::AboveCap)
             );
             let one_only = Plan { high: None, ..plan };
-            assert_eq!(one_only.check(&start, short), Ok(()));
+            if clamped {
+                assert_eq!(
+                    one_only.check(&start, short).map_err(|r| r.reason),
+                    Err(Reason::AboveCap)
+                );
+            } else {
+                assert_eq!(one_only.check(&start, short), Ok(()));
+            }
         }
     }
 
