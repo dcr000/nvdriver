@@ -22,12 +22,16 @@ FUNCTIONS = [
     "pmu_encode_rpc_status",
     "pmu_finish_rpc_status",
     "pmu_acquire_fixed_surface",
+    "pmu_acquire_voltage_authority",
+    "read_vid0_pwm_pair",
+    "pmu_read_vid_pwm",
     "pmu_exec_boardobjgrp_rpc",
     "pmu_exec_unit_grp_rpc",
     "pmu_exec_volt_grp_rpc",
     "runtime_pmu_therm_load",
     "runtime_pmu_volt_rail_status",
     "runtime_pmu_volt_get_live_uv",
+    "pmu_exec_live_volt_set",
     "runtime_pmu_volt_step_live",
     "runtime_pmu_volt_ask",
     "runtime_pmu_volt_load",
@@ -45,6 +49,9 @@ def extract_production(bringup_path: Path) -> str:
         end = source.index("\n}", start) + 2
         body = source[start:end]
         body = body.replace("crate::clock::", "clock::")
+        if name == "pmu_read_vid_pwm":
+            # The host fixture owns its registers. The kernel PmuIo borrows them.
+            body = body.replace("read_vid0_pwm_pair(io.registers)", "read_vid0_pwm_pair(&mut io.registers)")
         body = body.replace(
             "field!(io, transport).has_failed()",
             "io.state.transport.borrow().has_failed()",

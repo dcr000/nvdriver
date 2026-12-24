@@ -29,6 +29,7 @@
 //! or depth attributes.
 use super::mem_mapper::ObjectIdentities;
 use crate::gpu::gv100_ce_scrub::scrub_seq_reached;
+use crate::rmapi::channel::Engine;
 use crate::rmapi::slab::{DefaultAlloc, DynVec, HandleIndex, RmAlloc, Slab};
 use crate::rmapi::status;
 use nv_rs_abi::NvStatus;
@@ -359,7 +360,8 @@ fn resources_for_arch(
     // On pre-Turing (GV100), a depth surface (type 1) needs a valid depth bit-width
     // (`NVOS32_ATTR_DEPTH` in 1..=6, rejecting UNKNOWN=0 and invalid encoding 7; Z24S8 is 4).
     // On Turing+ (`memmgrChooseKindZ_TU102`), depth (1) and stencil (16) select a Turing Z/S PTE
-    // kind from `NVOS32_ATTR_{DEPTH,Z_TYPE,ZS_PACKING}`.
+    // kind from `NVOS32_ATTR_{DEPTH,Z_TYPE,ZS_PACKING}`. No depth is refused there, UNKNOWN included:
+    // `memmgrVerifyDepthSurfaceAttrs_88bc07` is always true (580.178.04 g_mem_mgr_nvoc.h:2584).
     if params.kind > 17 || (!turing_plus && params.kind == 1 && !matches!(params.attr & 0x7, 1..=6))
     {
         return Err(status::INVALID_ARGUMENT);
@@ -408,21 +410,28 @@ fn resources_for_arch(
     if (space == Space::System || backing_is_system) && compr_req == 1 {
         return Err(status::NOT_SUPPORTED);
     }
+    // `memmgrChooseKind_TU102` has no kind for FONT (4), INSTANCE (7) and ZCULL (9): it leaves
+    // NV_MMU_PTE_KIND_INVALID, logs that and succeeds. Not compressible, so COMPR becomes NONE.
+    let no_kind = turing_plus && matches!(params.kind, 4 | 7 | 9);
     // Turing+ (`memmgrAllocHal_GM107` + `memmgrChooseKind_TU102` + `kmemsysAllocComprResources_KERNEL`):
     // 1:1 physical-address CBC compression is backed by GSP-RM for non-4 KiB FB/Virtual surfaces.
-    let effective_compr =
-        if turing_plus && !backing_is_system && space != Space::System && compr_req != 0 {
-            if page == PAGE_4K {
-                if compr_req == 1 {
-                    return Err(status::NOT_SUPPORTED);
-                }
-                0
-            } else {
-                compr_req
+    let effective_compr = if turing_plus
+        && !no_kind
+        && !backing_is_system
+        && space != Space::System
+        && compr_req != 0
+    {
+        if page == PAGE_4K {
+            if compr_req == 1 {
+                return Err(status::NOT_SUPPORTED);
             }
-        } else {
             0
-        };
+        } else {
+            compr_req
+        }
+    } else {
+        0
+    };
     // Pre-Turing (`580.196.07` `_nv043849rm` -> `_nv043847rm` -> `_nv043846rm`):
     // BLOCK_LINEAR (`(attr >> 16) & 3 == 2`) DEPTH (1) / STENCIL (16) selects a Fermi–Volta
     // Z/S PTE kind (`S8` 0x2a, `Z16` 0x01, `S8Z24` 0x11, `Z24S8` 0x46, `ZF32` 0x7b,
@@ -431,11 +440,10 @@ fn resources_for_arch(
     // Turing+ (`memmgrChooseKind_TU102` / `memmgrChooseKindZ_TU102` / `memmgrChooseKindCompressZ_TU102`)
     // selects uncompressed or compressible Z/S kinds for DEPTH (1) / STENCIL (16) and
     // GENERIC_MEMORY (0x06) / GENERIC_MEMORY_COMPRESSIBLE (0x08) / DISABLE_PLC (0x09) otherwise.
-    params.format = if turing_plus && matches!(params.kind, 1 | 16) {
+    params.format = if no_kind {
+        0x07 // NV_MMU_PTE_KIND_INVALID
+    } else if turing_plus && matches!(params.kind, 1 | 16) {
         let depth = params.attr & 7;
-        if params.kind == 1 && depth == 0 {
-            return Err(status::INVALID_ARGUMENT);
-        }
         let zformat = (params.attr >> 18) & 1;
         let zspacking = (params.attr >> 19) & 7;
         if effective_compr != 0 {
@@ -473,7 +481,7 @@ fn resources_for_arch(
         }
     } else if !turing_plus && matches!(params.kind, 1 | 16) && ((params.attr >> 16) & 3) == 2 {
         choose_legacy_z_kind(params.attr).ok_or(status::INVALID_ARGUMENT)?
-    } else if turing_plus && space != Space::System && !backing_is_system {
+    } else if turing_plus {
         match effective_compr {
             0 => 0x06, // NV_MMU_PTE_KIND_GENERIC_MEMORY
             3 => 0x09, // NV_MMU_PTE_KIND_GENERIC_MEMORY_COMPRESSIBLE_DISABLE_PLC
@@ -487,11 +495,6 @@ fn resources_for_arch(
     if effective_compr != 0 && space == Space::Framebuffer {
         // kmemsysAllocComprResources_KERNEL: granted compression returns COMPR_REQUIRED (1).
         params.attr = (params.attr & !(3 << 12)) | (1 << 12);
-    } else if effective_compr == 1 && space == Space::Virtual {
-        // Virtual allocations reserve VA space without physical backing or CBC comptags;
-        // actual compression at map time is conditional on the mapped backing
-        // (`virtual_mem.c:1264-1299`), so report COMPR_ANY (2) instead of COMPR_REQUIRED (1).
-        params.attr = (params.attr & !(3 << 12)) | (2 << 12);
     } else if effective_compr == 0 {
         params.attr &= !(3 << 12);
     }
@@ -1690,65 +1693,6 @@ pub struct System {
     pub smmu_refused: bool,
 }
 
-/// The attribute words a memory-class constructor derives from the request flags
-/// (`_nv015907rm` calls `_nv000741rm` with the `NV_MEMORY_ALLOCATION_PARAMS` of the
-/// request): LOCATION from the class (`NV01_MEMORY_SYSTEM` is system, everything else is
-/// framebuffer), physicality from LOCATION_HINT (flags 4:7; 0 means contiguous; REA
-/// of `_nv000741rm` in the stock 580.196.07 object reads `shr 4; and 0xf`), and
-/// coherency from CACHE_TYPE (flags 12:15). `attr` (+0x18) and `attr2` (+0x1c) are
-/// replaced, and the request flags (+0x08) are rewritten as the constructor does.
-///
-/// User clients reach this through `NV_ESC_RM_ALLOC_MEMORY`, whose handler already builds
-/// the attribute words; a memory class allocated through `NV_ESC_RM_ALLOC` carries the
-/// block untouched, so the constructor rule has to run before the class sees it.
-pub fn derive_attrs(block: &mut [u8], class: u32, flags: u32) -> Result<(), NvStatus> {
-    let location = if class == CLASS_SYSTEM { 1u32 << 25 } else { 0 };
-    let physicality = if (flags >> 4) & 0xf == 0 {
-        2u32 << 27
-    } else {
-        1u32 << 27
-    };
-    let coherency = match (flags >> 12) & 0xf {
-        0 => 0u32,
-        1 => 1u32 << 29,
-        2 => 2u32 << 29,
-        3 => 3u32 << 29,
-        4 => 4u32 << 29,
-        5 => 5u32 << 29,
-        _ => return Err(status::INVALID_FLAGS),
-    };
-    put(block, 24, location | physicality | coherency);
-    let mut attr2 = if (flags & 0x4_0000) == 0 { 8u32 } else { 4u32 };
-    if (flags & 0x10_0000) != 0 {
-        attr2 |= 0x1_0000;
-    }
-    if (flags & 0x20_0000) != 0 {
-        attr2 |= 0x40_0000;
-    }
-    if (flags & 0x40_0000) != 0 {
-        attr2 |= 0x80_0000;
-    }
-    if (flags & 0x800_0000) != 0 {
-        attr2 |= 0x8000_0000;
-    }
-    match (flags >> 25) & 3 {
-        1 => attr2 |= 0x200_0000,
-        2 => attr2 |= 0x400_0000,
-        _ => {}
-    }
-    put(block, 28, attr2);
-    put(
-        block,
-        8,
-        if (flags & 0x8_0000) != 0 {
-            0x200_0000
-        } else {
-            0
-        },
-    );
-    Ok(())
-}
-
 /// `sysmemConstruct` up to the page allocation. On success the block holds the reply.
 pub fn system(block: &mut [u8]) -> Result<System, NvStatus> {
     system_for_arch(block, false)
@@ -2591,6 +2535,11 @@ pub trait OsMemory {
     /// Resolves (and lazily DMA-maps for `gpu`) the 4 KiB-aligned GPU-visible address of
     /// `page_index` inside a system-memory allocation (`nv_rs_rmapi_os_page_dma`).
     fn page_dma(&mut self, _gpu: u32, _pages: OsToken, _page_index: u64) -> Result<u64, NvStatus> {
+        Err(status::NOT_SUPPORTED)
+    }
+    /// Number of 4 KiB pages of a system-memory allocation, at most `max`; stores their `struct page *` at the
+    /// kernel address `out` unless it is 0.
+    fn page_structs(&mut self, _pages: OsToken, _out: u64, _max: u32) -> Result<u32, NvStatus> {
         Err(status::NOT_SUPPORTED)
     }
     /// Signals an OS/RM notification handle associated with a deferred semaphore waiter.
@@ -3570,14 +3519,14 @@ impl<A: RmAlloc> Table<A> {
 
     /// nvidia_rs: drops a pin [`Table::pin_object`] gave and releases the memory when no
     /// object or pin holds it any more (as the free of its last handle would have).
-    pub fn unpin_object(&mut self, pin: u32, os: &mut dyn OsMemory) {
+    pub fn unpin_object(&mut self, pin: u32, os: &mut dyn OsMemory, engine: &mut dyn Engine) {
         if pin & 0xf000_0000 != PIN_HANDLES {
             return;
         }
         if let Some(object) = self.remove(0, pin) {
             if !self.has_backing_ref(object.gpu, object.backing) {
                 self.release_video_scatter(object.backing);
-                release(&object, os);
+                release(&object, os, engine);
             }
         }
     }
@@ -7301,7 +7250,9 @@ impl<A: RmAlloc> Table<A> {
 }
 
 /// Releases what an object holds, in the order the original calls the operating system.
-pub fn release(object: &Object, os: &mut dyn OsMemory) {
+/// `engine` is the caller's engine for the object's GPU: the L2 eviction of GPU-cacheable
+/// system memory runs through it, never through a second borrow of the live-engine pool.
+pub fn release(object: &Object, os: &mut dyn OsMemory, engine: &mut dyn Engine) {
     match object.backing {
         Backing::Video { .. }
         | Backing::Virtual { .. }
@@ -7320,6 +7271,9 @@ pub fn release(object: &Object, os: &mut dyn OsMemory) {
                 os.kernel_unmap(object.gpu, pages);
             }
             if gpu_cacheable {
+                // The hardware side evicts the GPU's L2 lines; a provider reports its own
+                // failure, and the pages are freed anyway (stock `memdescFree`).
+                let _ = engine.evict_sysmem_from_l2(object.gpu);
                 os.flush_gpu_cache(object.gpu);
             }
             if shared {
@@ -7677,6 +7631,7 @@ pub fn mem_mapper_owner_may_take(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::rmapi::channel::NoEngine;
     extern crate std;
 
     #[test]
@@ -9038,14 +8993,13 @@ mod tests {
             Err(status::INVALID_ARGUMENT)
         );
 
-        // Turing+ Virtual allocation with COMPR_REQUIRED (1) downgrades the returned attr
-        // field to COMPR_ANY (2) because compression is conditional on the mapped backing,
-        // while keeping the compressible virtual PTE kind (0x08).
+        // A Turing+ virtual allocation keeps COMPR_REQUIRED (1) as sent: memmgrAllocHal_GM107
+        // skips the compression resources, and with them the attr update, for FLAG_VIRTUAL.
         let mut virt_req = make_video_block(PAGE_64K, 1, FLAG_VIRTUAL, 0);
         let mut virt_params = Params::read(&virt_req);
         virt_params.attr = (2 << 23) | (1 << 12); // PAGE_64K + COMPR_REQUIRED (1)
         let _ = resources_for_arch(&mut virt_params, Space::Virtual, true, false).unwrap();
-        assert_eq!((virt_params.attr >> 12) & 3, 2);
+        assert_eq!((virt_params.attr >> 12) & 3, 1);
         assert_eq!(virt_params.format, 0x08);
         virt_params.write(&mut virt_req);
     }
@@ -9900,17 +9854,17 @@ mod tests {
         // The user frees its handle: the pins keep the pages.
         let freed = table.remove(1, 2).unwrap();
         assert!(table.has_backing_ref(freed.gpu, freed.backing));
-        table.unpin_object(first, &mut os);
+        table.unpin_object(first, &mut os, &mut NoEngine);
         assert!(table.has_backing_ref(freed.gpu, freed.backing));
         assert_eq!(os.0, 0);
-        table.unpin_object(second, &mut os);
+        table.unpin_object(second, &mut os, &mut NoEngine);
         assert!(!table.has_backing_ref(freed.gpu, freed.backing));
         assert_eq!(os.0, 1);
         // A pin is dropped once; a handle outside the pin range is not a pin.
-        table.unpin_object(second, &mut os);
+        table.unpin_object(second, &mut os, &mut NoEngine);
         assert_eq!(os.0, 1);
         table.insert(system).unwrap();
-        table.unpin_object(2, &mut os);
+        table.unpin_object(2, &mut os, &mut NoEngine);
         assert!(table.find(1, 2).is_some());
         // A missing object or a kind that holds no pages gives no pin.
         assert_eq!(table.pin_object(1, 9), Err(status::OBJECT_NOT_FOUND));
@@ -9961,7 +9915,7 @@ mod tests {
         let object = user_pages_object(0, 2);
         table.insert(object).unwrap();
         let mut os = CountFree(0);
-        table.unpin_object(object.handle, &mut os);
+        table.unpin_object(object.handle, &mut os, &mut NoEngine);
         assert_eq!(table.find(0, object.handle), Some(object));
         assert_eq!(os.0, 0);
     }
@@ -10035,8 +9989,55 @@ mod tests {
         let pin = table.pin_object(1, 2).unwrap();
         let _ = table.remove(1, 2).unwrap();
         assert_eq!(table.video_allocated_bytes(5), Ok(granted.size));
-        table.unpin_object(pin, &mut NoOs);
+        table.unpin_object(pin, &mut NoOs, &mut NoEngine);
         assert_eq!(table.video_allocated_bytes(5), Ok(0));
+    }
+
+    /// `memmgrChooseKindZ_TU102` / `memmgrChooseKindCompressZ_TU102` (580.178.04
+    /// mem_mgr_tu102.c:46-181) look at the depth only to tell S8 from Z24S8.
+    #[test]
+    fn turing_depth_surface_accepts_every_depth() {
+        let resolve = |attr: u32, space, turing_plus| {
+            let mut params = Params::read(&[0u8; PARAMS]);
+            params.size = 0x0040_0000;
+            params.kind = 1; // NVOS32_TYPE_DEPTH
+            params.attr = attr;
+            resources_for_arch(&mut params, space, turing_plus, space == Space::System)
+                .map(|_| (params.format, params.attr & 0x007f_ffff))
+        };
+        // (ZS_PACKING and Z_TYPE bits, plain kind, compressible kind)
+        let layouts = [
+            (0u32, 0x05u32, 0x0eu32),        // Z24S8
+            (1 << 19, 0x03, 0x0c),           // S8Z24
+            (3 << 19, 0x05, 0x0e),           // Z24X8
+            (4 << 19, 0x03, 0x0c),           // X8Z24
+            (7 << 19, 0x01, 0x0b),           // Z16
+            (2 << 19 | 1 << 18, 0x06, 0x09), // Z32
+            (5 << 19 | 1 << 18, 0x04, 0x0d), // Z32_X24S8
+        ];
+        for (layout, plain, compressible) in layouts {
+            for depth in 0..=7 {
+                let (plain, compressible) = match (layout, depth) {
+                    (0, 1) => (0x02, 0x0a), // S8
+                    _ => (plain, compressible),
+                };
+                let attr = layout | depth;
+                for space in [Space::Framebuffer, Space::Virtual, Space::System] {
+                    assert_eq!(resolve(attr, space, true), Ok((plain, attr)), "{attr:#x}");
+                }
+                // COMPR_ANY comes back as COMPR_REQUIRED
+                assert_eq!(
+                    resolve(attr | 2 << 12, Space::Framebuffer, true),
+                    Ok((compressible, attr | 1 << 12)),
+                    "{attr:#x}"
+                );
+            }
+        }
+        // Before Turing the plain request stays refused, as recorded on GV100.
+        assert_eq!(
+            resolve(0, Space::Framebuffer, false),
+            Err(status::INVALID_ARGUMENT)
+        );
     }
 
     #[test]

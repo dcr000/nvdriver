@@ -371,6 +371,9 @@ pub const fn r620_resized_control(cmd: u32) -> Option<u32> {
         0x2080_3083 => Some(40),
         0x2080_852e => Some(1_432),
         0x2080_852f => Some(844),
+        // 620.85.02 sizes (stock `nvidia-smi -q` on an RTX 3090): THERMAL_DEVICE_GET_INFO, 0x2080_a0f1
+        0x2080_8536 => Some(24_532),
+        0x2080_a0f1 => Some(9_216),
         0x2080_a612 => Some(54_352),
         0x2080_a618 => Some(20_512),
         0x2081_0108 => Some(1_376),
@@ -762,6 +765,7 @@ pub fn control_info_in(abi: abi::Abi, cmd: u32) -> Option<&'static ControlMethod
 /// `kbusGetDeviceCaps` in 580 and 615 alike: the host bridge and the chipset's IO coherence,
 /// which GSP-RM does not see (615 GSP-RM set EXPLICIT_CACHE_FLUSH_REQD, trial 615-9);
 /// `providers::kernel_bus` answers it, as the v1 form.
+/// 0x003e0102/0x003e0103 GET_SURFACE_(NUM_)PHYS_PAGES read the CPU-RM's own page list (flags 0x101).
 /// 0x0080180d DMA_GET_CAPS (`_nv022162rm`, flags 0x10109, no ROUTE_TO_PHYSICAL) reads the CPU-RM's own
 /// OBJDMA flags, set per chip by the HAL init `_nv005860rm` (ChipHal idx masks, same numbering as `GB10x` 0x3d/0x3e):
 /// every Turing, Ampere, Ada, Hopper and Blackwell chip of 580.178.04 (idx 37..47, 52..56, 60..63, 65..66, 69..75)
@@ -775,7 +779,9 @@ pub fn gsp_host_side_control(cmd: u32) -> bool {
 }
 
 /// The members of [`gsp_host_side_control`], in one place so every route and test iterates the same list.
-pub const GSP_HOST_SIDE_CONTROLS: [u32; 6] = [
+pub const GSP_HOST_SIDE_CONTROLS: [u32; 8] = [
+    0x003e_0102,
+    0x003e_0103,
     0x0080_1401,
     0x0080_1402,
     0x0080_180d,
@@ -2645,7 +2651,8 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         if !abi::native_body_applies(active, request.cmd, request.params_size) {
             return status::NOT_SUPPORTED;
         }
-        // R610-only parameter sizes (and the 595 fan and power policy ones) are translated onto the 580 layout by the GSP route
+        // R610-only parameter sizes (the 595 fan and power policy ones, and the 620 thermal
+        // device and 0x2080_a0f1 ones) are translated onto the 580 layout by the GSP route
         // (`r620_translate::target_580_size`). A request that reaches a native (pre-GSP) body has
         // no translation: the 580 handler would answer OK in the 580 layout, which a 610 reader
         // cannot parse (for example `0x2080_a613` power status at `+0x1558`). Refuse it here
@@ -2653,7 +2660,11 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         if active == abi::Abi::R580
             && (r610_resized_control(request.cmd) == Some(request.params_size)
                 || matches!(request.cmd, 0x2080_852e | 0x2080_a618 | 0x2080_a61a)
-                    && r595_resized_control(request.cmd) == Some(request.params_size))
+                    && r595_resized_control(request.cmd) == Some(request.params_size)
+                // The 620 THERMAL_DEVICE_GET_INFO and 0x2080_a0f1 layouts are translated
+                // only on the GSP route, like the R610 ones.
+                || matches!(request.cmd, 0x2080_8536 | 0x2080_a0f1)
+                    && r620_resized_control(request.cmd) == Some(request.params_size))
             && !control_info(request.cmd).is_some_and(|m| m.param_size == request.params_size)
         {
             return status::NOT_SUPPORTED;

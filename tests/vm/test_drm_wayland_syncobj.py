@@ -446,6 +446,7 @@ int main(void) {
                 extract_function(source, "static enum nv_rs_prime_sem_read nv_rs_prime_fence_read_disowned("),
                 extract_function(source, "static enum nv_rs_prime_sem_read nv_rs_prime_fence_read_sem("),
                 extract_function(source, "static void nv_rs_prime_poll_work("),
+                extract_function(source, "static void nv_rs_semsurf_fence_init("),
                 extract_function(source, "static struct dma_fence *nv_rs_create_prime_fence("),
                 extract_function(source, "static struct dma_fence *nv_rs_create_semsurf_fence("),
                 extract_function(source, "static void nv_rs_semsurf_put_wcb("),
@@ -632,7 +633,6 @@ struct nv_rs_gem_object {
     struct nv_rs_kms_semsurf *semsurf;
     u64 fence_ctx_id;
     u64 fence_sem_index;
-    atomic64_t fence_seqno;
     spinlock_t fence_signal_lock;
     struct list_head fence_signal_list;
     struct mutex fence_signal_mutex;
@@ -1325,6 +1325,7 @@ int main(void) {
                 extract_function(source, "static void nv_rs_semsurf_waiter_fired("),
                 extract_function(source, "static void nv_rs_semsurf_timeout_work("),
                 extract_function(source, "static bool nv_rs_cancel_active_fences("),
+                extract_function(source, "static void nv_rs_semsurf_fence_init("),
                 extract_function(source, "static struct dma_fence *nv_rs_create_semsurf_fence("),
                 extract_function(source, "static void nv_rs_semsurf_put_wcb("),
                 extract_function(source, "static void nv_rs_semsurf_drop_wcb_if_queued("),
@@ -1517,7 +1518,6 @@ struct nv_rs_gem_object {
     struct nv_rs_kms_semsurf *semsurf;
     u64 fence_ctx_id;
     u64 fence_sem_index;
-    atomic64_t fence_seqno;
     spinlock_t fence_signal_lock;
     struct list_head fence_signal_list;
     struct mutex fence_signal_mutex;
@@ -2349,7 +2349,7 @@ struct nv_rs_kms_memory {
     struct mutex bar1_lock; struct mutex bar1_revoke_lock;
     struct list_head bar1_revokers;
     u32 rm_mem_handle; u32 rm_ctxdma_handle;
-    struct page **pages; void *kmap_addr; u64 sysmem_pin_token; u32 refcount;
+    struct page **pages; u32 cpu_cache; void *kmap_addr; u64 sysmem_pin_token; u32 refcount;
 };
 struct nv_rs_kms_mem_entry {
     struct list_head link;
@@ -2414,11 +2414,14 @@ static int nv_rs_modeset_bar1_map(u32 gpu_id, u64 off, u64 size, u64 *out_phys, 
     return -1;
 }
 static void nv_rs_modeset_bar1_unmap(u32 gpu_id, u64 cookie) { (void)gpu_id; (void)cookie; }
-static int nv_rs_modeset_acquire_rm_sysmem_pages(u32 h_client, u32 h_mem,
+static int nv_rs_modeset_acquire_rm_sysmem_pages_v2(u32 h_client, u32 h_mem,
                                                  struct page ***out_pages, u32 *out_cnt,
-                                                 u64 *out_size, u64 *out_token) {
-    (void)h_client; (void)h_mem; (void)out_pages; (void)out_cnt; (void)out_size; (void)out_token;
-    return fail_sysmem_rc;
+                                                 u64 *out_size, u32 *out_cache, u64 *out_token) {
+    (void)h_client; (void)h_mem;
+    if (fail_sysmem_rc != 0) return fail_sysmem_rc;
+    *out_pages = calloc(16, sizeof(struct page *));
+    *out_cnt = 16; *out_size = 65536ULL; *out_cache = 2; *out_token = 7;
+    return 0;
 }
 static void nv_rs_rmapi_os_release_kms_pages(u64 token) { (void)token; }
 static u32 nv_rs_modeset_gsp_alloc_ctxdma(u32 gpu_id, u32 h_client, u32 h_device,
@@ -2553,6 +2556,15 @@ int run_tests(void) {
     query_rm_mem_rc = -ENODEV;
     fail_sysmem_rc = -ENOMEM;
     if (kms_import_memory_fd(&dev, 997, 65536ULL, 0) != NULL) return 27;
+
+    /* write-combined sysmem keeps its pages and its cache type */
+    fail_sysmem_rc = 0;
+    {
+        struct nv_rs_kms_memory *wc = kms_import_memory_fd(&dev, 996, 65536ULL, 0);
+        if (!wc) return 29;
+        if (!wc->pages || wc->cpu_cache != 2 || wc->is_vidmem) return 30;
+        kms_free_memory(&dev, wc);
+    }
     query_rm_mem_rc = 0;
     fail_sysmem_rc = -EINVAL;
     if (live_ida_slots != 320 || live_mem_handles != 320) return 28;
