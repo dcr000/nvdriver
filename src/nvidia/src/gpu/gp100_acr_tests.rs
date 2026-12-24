@@ -86,6 +86,10 @@ fn malformed_files_are_refused() {
         (0x34, u32::MAX), // signature index
         (0x44, 0),        // no non-secure code
         (0x4c, 0x401),    // data past the image
+        (0x48, 0x2f0),    // data off the 256-byte boundary
+        (0x44, 0x101),    // non-secure code into the secure code
+        (0x40, 0x180),    // non-secure code into the data
+        (0x58, 0x101),    // secure code into the data
         (0x50, 2),        // two apps
         (0x54, 0xffff_ff00),
         (0x54, 0x501), // secure code that ends past the image once its start is rounded up
@@ -140,10 +144,12 @@ fn boot_descriptor_points_at_the_bound_address() {
     expected[17] = 1;
     expected[18] = 0x400;
     assert_eq!(words, expected);
-    assert_eq!(
-        acr.boot_descriptor(0x1_0080, &mut words),
-        Err(Error::Placement)
-    );
+    // Off the 256-byte boundary, and an image that wraps past the last address.
+    for address in [0x1_0080, 0xffff_ffff_ffff_fd00] {
+        let result = acr.boot_descriptor(address, &mut words);
+        assert_eq!(result, Err(Error::Placement), "{address:#x}");
+    }
+    assert_eq!(words, expected);
 }
 
 /// The records of a 580 load image: code at 0x000, data at 0x200, secure code at 0x700, and the

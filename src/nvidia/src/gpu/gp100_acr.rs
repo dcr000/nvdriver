@@ -77,6 +77,10 @@ fn segment(header: &[u8], field: usize, image: &[u8]) -> Result<Range<u32>, Erro
     Ok(start..start + length)
 }
 
+fn overlap(a: &Range<u32>, b: &Range<u32>) -> bool {
+    a.start < b.end && b.start < a.end
+}
+
 /// The ACR's load image as `gp100.fw` holds it: the decoded records, whose layout record is a
 /// `struct nvfw_hs_load_header`.
 pub struct LoadRecords<'a> {
@@ -185,7 +189,12 @@ impl<'a> AcrFirmware<'a> {
         if word(load, 16)? != 1 {
             return Err(Error::Firmware);
         }
+        let non_secure_code = segment(load, 0, image)?;
+        // `data_dma_base` counts in 256-byte units.
         let dmem = segment(load, 8, image)?;
+        if !dmem.start.is_multiple_of(256) {
+            return Err(Error::Firmware);
+        }
         let signature_end = signature_offset.checked_add(SIGNATURE_BYTES as u32);
         if signature_offset < dmem.start || signature_end.is_none_or(|end| end > dmem.end) {
             return Err(Error::Firmware);
@@ -194,14 +203,22 @@ impl<'a> AcrFirmware<'a> {
         let secure_code = segment(load, 20, image)?;
         let secure_start = secure_code.start.checked_next_multiple_of(256);
         let secure_start = secure_start.ok_or(Error::Firmware)?;
-        slice(image, secure_start, secure_code.end - secure_code.start)?;
+        let secure_bytes = secure_code.end - secure_code.start;
+        slice(image, secure_start, secure_bytes)?;
+        let secure = secure_start..secure_start + secure_bytes;
+        if overlap(&non_secure_code, &dmem)
+            || overlap(&non_secure_code, &secure)
+            || overlap(&dmem, &secure)
+        {
+            return Err(Error::Firmware);
+        }
         Ok(Self {
             bootloader,
             boot_address: boot_address.ok_or(Error::Firmware)?,
             boot_arguments: 0,
-            non_secure_code: segment(load, 0, image)?,
+            non_secure_code,
             secure_start,
-            secure_bytes: secure_code.end - secure_code.start,
+            secure_bytes,
             dmem,
             image,
             signature_offset: signature_offset as usize,
@@ -279,9 +296,11 @@ impl<'a> AcrFirmware<'a> {
         address: u64,
         descriptor: &mut [u32; BOOT_DESCRIPTOR_WORDS],
     ) -> Result<(), Error> {
-        let data = address.checked_add(u64::from(self.dmem.start));
-        let data = data.filter(|_| address.is_multiple_of(256));
-        let data = data.ok_or(Error::Placement)?;
+        let end = address.checked_add(self.image.len() as u64);
+        if end.is_none() || !address.is_multiple_of(256) {
+            return Err(Error::Placement);
+        }
+        let data = address + u64::from(self.dmem.start);
         // `struct flcn_bl_dmem_desc_v1`: two unused 16-byte fields, ctx_dma, code_dma_base,
         // non_sec_code_off and _size, sec_code_off and _size, code_entry_point, data_dma_base,
         // data_size.
