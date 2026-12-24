@@ -2134,15 +2134,8 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_channel_allocate(
             }
             return st.0;
         }
-        let binding = crate::rmapi_node::uvm_hw_bind_ce_channel_on_runlist(
-            gpu_id,
-            lifetime,
-            u32::from(hw_chid),
-            runlist,
-            pde3,
-            gpfifo_va,
-            p.num_gp_fifo_entries,
-            userd_phys,
+        let binding = crate::rmapi_node::uvm_hw_bind_ce_channel(
+            gpu_id, lifetime, u32::from(hw_chid), pde3, gpfifo_va, p.num_gp_fifo_entries, userd_phys,
         );
         let inst_phys = match binding {
             Ok(inst_phys) => inst_phys,

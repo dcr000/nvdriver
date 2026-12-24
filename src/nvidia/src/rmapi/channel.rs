@@ -311,9 +311,10 @@ pub trait Engine {
     fn ramfc_policy(&mut self, gpu: u32) -> RamfcPolicy;
 
     /// True on pre-Volta architectures (Maxwell `0xb06f` / Pascal `0xc06f`) whose
-    /// instance blocks use `gk104_chan_ramfc_write` (`+0xf4 = 0`, `+0x9c = 0x100`,
-    /// `+0xac = 0x1f`, `+0xb8 = 0xf800_0000`, `+0xfc = 0x1000_0010`) and have no
-    /// Volta subcontext table (`+0x298..0x69f`) or fault method buffer (`+0x220/+0x224`).
+    /// instance blocks use the stock 580.178.04 pre-Volta RAMFC layout (`+0x30 = acquire_word`,
+    /// `+0x9c = 0x100`, `+0xf4 = 0x100` when `flag_3f9`/privileged else `0` without Volta's
+    /// `0x1000` bit, and `+0xac`/`+0xb8`/`+0xfc` left zero) and have no Volta subcontext
+    /// table (`+0x298..0x69f`) or fault method buffer (`+0x220/+0x224`).
     fn uses_pre_volta_ramfc(&self, _gpu: u32) -> bool {
         false
     }
@@ -446,13 +447,6 @@ pub trait Engine {
     /// = `word` (`fifo::ccsr_binding`: `0x80000000 | target << 28 | instance >> 12`).
     /// Level 6.
     fn bind(&mut self, gpu: u32, channel: u32, word: u32) -> NvStatus;
-
-    /// Runlist-aware channel bind: on Maxwell/Pascal (`gk104_chan_bind`), writes
-    /// `NV_PCCSR_CHANNEL_RUNLIST` (`0x800004 + 8 * channel` bits `[19:16]`) before
-    /// binding `0x800000 + 8 * channel`. Defaults to [`Self::bind`] for GV100+ and mocks.
-    fn bind_on_runlist(&mut self, gpu: u32, channel: u32, _runlist: u32, word: u32) -> NvStatus {
-        self.bind(gpu, channel, word)
-    }
 
     /// `_nv027689rm` -> KernelFifo+0x2d0 `_nv040207rm`: R `0x800004 + 8 * channel`,
     /// W the value `| 0x400` (`fifo::ccsr_enable_command(raw, true)`), then the status
@@ -3367,7 +3361,7 @@ impl<A: RmAlloc> Table<A> {
         else {
             return status::INVALID_STATE;
         };
-        let result = engine.bind_on_runlist(channel.gpu, channel.id, channel.runlist, word);
+        let result = engine.bind(channel.gpu, channel.id, word);
         if result != status::OK {
             return result;
         }
@@ -3466,7 +3460,7 @@ impl<A: RmAlloc> Table<A> {
         if result != status::OK {
             return Err(result);
         }
-        // `_nv028300rm` (GV100+) or `gk104_chan_ramfc_write` (Maxwell/Pascal).
+        // `_nv028300rm` (GV100+) or pre-Volta Maxwell/Pascal RAMFC setup.
         let policy = engine.ramfc_policy(gpu);
         let parameters = RamfcParameters {
             gpfifo_va: physical.gpfifo,
@@ -4405,7 +4399,7 @@ impl<A: RmAlloc> Table<A> {
                     bind_err = Some(status::INVALID_STATE);
                     break;
                 };
-                let result = engine.bind_on_runlist(channel.gpu, channel.id, channel.runlist, word);
+                let result = engine.bind(channel.gpu, channel.id, word);
                 if result != status::OK {
                     bind_err = Some(result);
                     break;
@@ -8093,7 +8087,7 @@ mod unit_tests {
     }
 
     #[test]
-    fn pre_volta_ramfc_slots_match_gk104_and_omit_pbentry_trap() {
+    fn pre_volta_ramfc_slots_match_stock_580_and_omit_pbentry_trap() {
         let params = RamfcParameters {
             gpfifo_va: 0x1_2345_6000,
             gpfifo_entries: 1024,
@@ -8110,21 +8104,32 @@ mod unit_tests {
         };
         let slots = image::ramfc_pre_volta_slots(&params).unwrap();
         assert!(slots.contains(&(0x10, 0xface)));
-        assert!(slots.contains(&(0x30, 0xffff_f902)));
+        assert!(slots.contains(&(0x30, 0x7fff_f902)));
         assert!(slots.contains(&(0x48, 0x2345_6000)));
         assert!(slots.contains(&(0x4c, 0x000a_0001)));
         assert!(slots.contains(&(0x84, 0x2040_0000)));
         assert!(slots.contains(&(0x94, 0x3000_0001)));
         assert!(slots.contains(&(0x9c, 0x100)));
-        assert!(slots.contains(&(0xac, 0x1f)));
         assert!(slots.contains(&(0xe4, 0x20)));
         assert!(slots.contains(&(0xe8, 7)));
-        assert!(slots.contains(&(0xb8, 0xf800_0000)));
+        assert!(slots.contains(&(0xf4, 0x100)));
         assert!(slots.contains(&(0xf8, 0x1000_3080)));
-        assert!(slots.contains(&(0xfc, 0x1000_0010)));
-        // Must NOT write 0xf4 (PBENTRY trap on Pascal), 0x218 (VEID), or 0x220/0x224 (method buffer).
+        // Must NOT set Volta's 0x1000 PBENTRY trap bit in 0xf4, non-stock 0xac/0xb8/0xfc,
+        // or Volta-only 0x218 (VEID) / 0x220-0x224 (method buffer).
         assert!(!slots
             .iter()
-            .any(|&(off, _)| matches!(off, 0xf4 | 0x218 | 0x220 | 0x224)));
+            .any(|&(off, _)| matches!(off, 0xac | 0xb8 | 0xfc | 0x218 | 0x220 | 0x224)));
+
+        // Unprivileged channel with acquire timeout enabled: 0xe4=0, 0xf4=0, 0x30=acquire_word.
+        let unpriv = RamfcParameters {
+            acquire_timeout_enabled: true,
+            privileged: false,
+            flag_3f9: false,
+            ..params
+        };
+        let unpriv_slots = image::ramfc_pre_volta_slots(&unpriv).unwrap();
+        assert!(unpriv_slots.contains(&(0x30, 0xf735_a902)));
+        assert!(unpriv_slots.contains(&(0xe4, 0)));
+        assert!(unpriv_slots.contains(&(0xf4, 0)));
     }
 }

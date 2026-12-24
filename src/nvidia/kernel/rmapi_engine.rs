@@ -5280,24 +5280,11 @@ impl LiveEngine {
         self.map_vram_in_pdb(pde3, va_base, vram_phys, size, pte_kind)
     }
 
-    /// Programs `NV_PCCSR_CHANNEL_RUNLIST` (`0x800004 + 8 * channel` bits `[19:16]`)
-    /// on Maxwell/Pascal (`gk104_chan_bind`) before binding `0x800000 + 8 * channel`.
-    fn set_legacy_ccsr_runlist_checked(&self, channel: u32, runlist: u32) -> Result<(), NvStatus> {
-        if !self.arch_mode.is_legacy_8b_runlist() {
-            return Ok(());
-        }
-        let reg = CCSR_BASE + 4 + 8 * u64::from(channel);
-        let cur = self.read_uvm_ccsr_status(reg)?;
-        self.pci_write32_checked(reg, (cur & 0xfff0_ffff) | ((runlist & 0xf) << 16))
-    }
-
-    /// Allocates and programs a live CE GPFIFO channel instance block + CCSR bind/enable,
-    /// programming `NV_PCCSR_CHANNEL_RUNLIST` on pre-Volta architectures.
+    /// Allocates and programs a live CE GPFIFO channel instance block + CCSR bind/enable.
     #[inline(never)]
-    pub fn uvm_bind_ce_channel_on_runlist(
+    pub fn uvm_bind_ce_channel(
         &mut self,
         hw_chid: u32,
-        runlist: u32,
         pde3: u64,
         gpfifo_va: u64,
         gpfifo_entries: u32,
@@ -5344,7 +5331,6 @@ impl LiveEngine {
             return Err((status::NO_MEMORY, None));
         }
         let bind = (|| {
-            self.set_legacy_ccsr_runlist_checked(hw_chid, runlist)?;
             self.pci_write32_checked(CCSR_BASE + 8 * u64::from(hw_chid), word)?;
             let reg = CCSR_BASE + 4 + 8 * u64::from(hw_chid);
             let cur = self.read_uvm_ccsr_status(reg)?;
@@ -5357,20 +5343,6 @@ impl LiveEngine {
             Ok(())
         })();
         bind.map(|()| inst).map_err(|status| (status, Some(inst)))
-    }
-
-    /// Allocates and programs a live GV100 CE GPFIFO channel instance block + CCSR bind/enable.
-    #[allow(dead_code)]
-    #[inline(never)]
-    pub fn uvm_bind_ce_channel(
-        &mut self,
-        hw_chid: u32,
-        pde3: u64,
-        gpfifo_va: u64,
-        gpfifo_entries: u32,
-        userd_phys: u64,
-    ) -> Result<u64, (NvStatus, Option<u64>)> {
-        self.uvm_bind_ce_channel_on_runlist(hw_chid, 0, pde3, gpfifo_va, gpfifo_entries, userd_phys)
     }
 
     fn read_uvm_ccsr_status(&self, reg: u64) -> Result<u32, NvStatus> {
@@ -10674,13 +10646,6 @@ impl Engine for LiveEngine {
         status::OK
     }
 
-    fn bind_on_runlist(&mut self, gpu: u32, channel: u32, runlist: u32, word: u32) -> NvStatus {
-        if let Err(err) = self.set_legacy_ccsr_runlist_checked(channel, runlist) {
-            return err;
-        }
-        self.bind(gpu, channel, word)
-    }
-
     fn enable(&mut self, _gpu: u32, channel: u32) -> NvStatus {
         self.record_channel(channel);
         let reg = CCSR_BASE + 4 + 8 * u64::from(channel);
@@ -13376,13 +13341,6 @@ impl Engine for LiveEnginePool {
     fn bind(&mut self, gpu: u32, channel: u32, word: u32) -> NvStatus {
         match self.by_gpu_mut(gpu) {
             Some(e) => e.bind(gpu, channel, word),
-            None => status::INVALID_STATE,
-        }
-    }
-
-    fn bind_on_runlist(&mut self, gpu: u32, channel: u32, runlist: u32, word: u32) -> NvStatus {
-        match self.by_gpu_mut(gpu) {
-            Some(e) => e.bind_on_runlist(gpu, channel, runlist, word),
             None => status::INVALID_STATE,
         }
     }
@@ -24666,7 +24624,7 @@ mod tests {
     }
 
     #[test]
-    fn uvm_bind_ce_channel_on_runlist_pascal_programs_ccsr_runlist_and_pre_volta_ramfc() {
+    fn uvm_bind_ce_channel_pascal_programs_stock_pre_volta_ramfc() {
         let mock = MockPraminGuard::install();
         let (cursor, floor, _) = gv100_vram_window(0x1_8000_0000);
         let mut eng = LiveEngine::new();
@@ -24685,14 +24643,14 @@ mod tests {
             nv_rs_core::uvm::interface_dispatch::UVM_CE_CHANNEL_BLOCKS
         );
         assert_eq!(
-            eng.uvm_bind_ce_channel_on_runlist(17, 6, pde3, 0x1_0000_0000, 1024, 0x20_0000),
+            eng.uvm_bind_ce_channel(17, pde3, 0x1_0000_0000, 1024, 0x20_0000),
             Err((status::INVALID_STATE, None))
         );
         mock.with(|m| assert!(m.ccsr_writes.is_empty()));
 
         let uvm_chid = nv_rs_core::uvm::interface_dispatch::UVM_CE_HW_CHID_BASE + 17;
         let inst = eng
-            .uvm_bind_ce_channel_on_runlist(uvm_chid, 6, pde3, 0x1_0000_0000, 1024, 0x20_0000)
+            .uvm_bind_ce_channel(uvm_chid, pde3, 0x1_0000_0000, 1024, 0x20_0000)
             .unwrap();
         let expected_bind_reg = CCSR_BASE + 8 * u64::from(uvm_chid);
         let expected_enable_reg = CCSR_BASE + 4 + 8 * u64::from(uvm_chid);
@@ -24701,14 +24659,18 @@ mod tests {
             assert_eq!(
                 m.ccsr_writes,
                 &[
-                    (expected_enable_reg, 6 << 16),
                     (expected_bind_reg, expected_bind_word),
-                    (expected_enable_reg, (6 << 16) | 0x400),
+                    (expected_enable_reg, 0x400),
                 ]
             );
             assert_eq!(*m.vram.get(&(inst + 0x10)).unwrap_or(&0), 0xface);
-            assert_eq!(*m.vram.get(&(inst + 0xfc)).unwrap_or(&0), 0x1000_0010);
-            assert_eq!(*m.vram.get(&(inst + 0xf4)).unwrap_or(&0), 0);
+            assert_eq!(*m.vram.get(&(inst + 0x30)).unwrap_or(&0), 0x7fff_f902);
+            assert_eq!(*m.vram.get(&(inst + 0xe4)).unwrap_or(&0), 0x20);
+            assert_eq!(*m.vram.get(&(inst + 0xf4)).unwrap_or(&0), 0x100);
+            assert_eq!(*m.vram.get(&(inst + 0xf8)).unwrap_or(&0), 0x1000_3080);
+            assert_eq!(*m.vram.get(&(inst + 0xac)).unwrap_or(&0), 0);
+            assert_eq!(*m.vram.get(&(inst + 0xb8)).unwrap_or(&0), 0);
+            assert_eq!(*m.vram.get(&(inst + 0xfc)).unwrap_or(&0), 0);
             assert_eq!(*m.vram.get(&(inst + 0x298)).unwrap_or(&0), 0);
         });
         eng.clear_and_free();
