@@ -1001,6 +1001,20 @@ fn legacy_vga_console_is_the_boot_vga_device_without_a_firmware_console() {
 }
 
 #[test]
+fn r580_console_reservation_ignores_primary_vga_under_passthrough() {
+    // Bare metal: the same as `reserved_console_size`.
+    assert_eq!(reserved_console_size_r580(0, true, false), 0x4_0000);
+    assert_eq!(reserved_console_size_r580(0, false, false), 0);
+    assert_eq!(
+        reserved_console_size_r580(0x30_0000, true, false),
+        0x30_0000
+    );
+    // Passed through: no VGA text reservation, but a firmware console on the GPU keeps its size.
+    assert_eq!(reserved_console_size_r580(0, true, true), 0);
+    assert_eq!(reserved_console_size_r580(0x30_0000, true, true), 0x30_0000);
+}
+
+#[test]
 fn zero_fb_address_region_is_the_hal_default() {
     use crate::gpu::gsp_boot::GspFirmwareChipFamily as F;
     // g_mem_mgr_nvoc.c (615.71.09): TU102..TU117, GA102..GA107, AD102..AD107

@@ -2759,6 +2759,8 @@ pub struct GpuFacts {
     pub bios_version_read: bool,
     /// Per-board P0 / Boost clock ratings parsed from PROM VBIOS (`BIT 'C'` + `BIT 'P'`).
     pub vbios_clocks: Option<crate::rmapi::nvml_ctrl::VbiosP0Clocks>,
+    /// Tesla P40 only ([`GpuFacts::refresh_tesla_clocks`]).
+    pub vbios_tesla_clocks: Option<&'static crate::rmapi::nvml_ctrl::VbiosTeslaClocks>,
     /// Live `NV_THERM` threshold registers (`0x20054`, `0x204a0`, `0x2070c`, `0x20714`, `0x20718`)
     /// read after Devinit on Pascal/Volta (`0x20808546`); `None` falls back to board constants.
     pub thermal_event_regs: Option<crate::rmapi::nvml_ctrl::ThermalEventRegs>,
@@ -3140,6 +3142,7 @@ impl GpuFacts {
             bios_oem_version: 0x03,
             bios_version_read: false,
             vbios_clocks: None,
+            vbios_tesla_clocks: None,
             thermal_event_regs: None,
             perf_test_spec: None,
             vbios_ecc_capable: None,
@@ -3344,12 +3347,18 @@ impl GpuFacts {
         self.maxwell_pascal_chip().map(|profile| profile.hal_index)
     }
     /// The chip profile of a Maxwell or Pascal GPU (see `maxwell_pascal_chip_index`).
+    /// Kepler profiles share this lookup but are not Maxwell/Pascal: their 470 RM
+    /// caps, clocks and DMA tables have not been ported, so exclude them here.
     pub fn maxwell_pascal_chip(
         &self,
     ) -> Option<&'static crate::gpu::legacy_hal::chip::ChipProfile> {
         let [architecture, implementation, _] = self.arch();
         let architecture = u8::try_from(architecture >> 4).ok()?;
-        crate::gpu::legacy_hal::chip::profile_for_arch_impl(architecture, implementation as u8)
+        let profile = crate::gpu::legacy_hal::chip::profile_for_arch_impl(
+            architecture,
+            implementation as u8,
+        )?;
+        (!profile.id.is_kepler()).then_some(profile)
     }
     /// The chip the commands of this module were established for (`GV100`, `0x140:0`).
     pub fn is_gv100(&self) -> bool {
@@ -3373,6 +3382,62 @@ impl GpuFacts {
         let p0 = if rating != 0 { rating } else { default };
         p0.max(self.live_mclk_khz)
     }
+
+    /// The clock-reporting scope beyond GP100: the Tesla P40 (`10de:1b38`), the only other board
+    /// with stock captures of the whole reply set. A Tesla P4 has no capture of `0x20809001` or
+    /// `0x2080a026`, and a GTX 1060 capture has an unexplained +152 MHz in `0x2080a0a8`.
+    pub fn is_tesla_p40(&self) -> bool {
+        let [architecture, implementation, _] = self.arch();
+        (architecture, implementation, self.pci_device_id >> 16) == (0x130, 2, 0x1b38)
+    }
+
+    /// Activation: reads the VBIOS tables [`GpuFacts::tesla_clocks`] needs into `slot`, the
+    /// record kept for this GPU, or clears the reference on another board.
+    #[inline(never)]
+    pub fn refresh_tesla_clocks(
+        &mut self,
+        try_rd32: impl FnMut(u64) -> Option<u32>,
+        slot: &'static mut crate::rmapi::nvml_ctrl::VbiosTeslaClocks,
+    ) {
+        self.vbios_tesla_clocks = None;
+        if self.is_tesla_p40() {
+            crate::rmapi::nvml_ctrl::read_prom_vbios_tesla_clocks(try_rd32, slot);
+            self.vbios_tesla_clocks = Some(slot);
+        }
+    }
+
+    /// Whether this board answers `0x20809001`, `0x20809004`, `0x20809019`, `0x20809064`,
+    /// `0x2080a026`, `0x2080a060` and `0x2080a0a4`/`a6`/`a7`/`a8` in stock's 2x domains. NVML
+    /// joins these by domain and row position, so all of them ask this one question. `0x2080a026`
+    /// answers from `vbios_clocks`, so that record must agree with the virtual P-states of the
+    /// others.
+    #[inline(never)]
+    pub fn tesla_clocks(&self) -> Option<&crate::rmapi::nvml_ctrl::VbiosTeslaClocks> {
+        let tables = self.vbios_tesla_clocks?;
+        if !self.is_tesla_p40() || !tables.read {
+            return None;
+        }
+        let clocks = self.vbios_clocks?;
+        // GPC2CLK MHz of the selected entry, as GPCCLK kHz. The reader bounded the selectors.
+        let gpc_khz = |selector: usize| {
+            let index = usize::from(tables.vpstate_selectors[selector]);
+            tables
+                .vpstates
+                .get(index)
+                .map_or(0, |v| u32::from(v[0]) * 500)
+        };
+        (clocks.base_gpc_khz == gpc_khz(0)
+            && clocks.boost_gpc_khz == gpc_khz(1)
+            && clocks.cuda_max_gpc_khz == gpc_khz(5)
+            // 0x2080a026 gives the P0 memory clock with each of the three; an entry with 0 names none.
+            && [0, 1, 5].into_iter().all(|selector| {
+                let index = usize::from(tables.vpstate_selectors[selector]);
+                let mclk = tables.vpstates.get(index).map_or(0, |v| u32::from(v[2]) * 1000);
+                mclk == 0 || mclk == clocks.p0_mclk_khz
+            }))
+        .then_some(tables)
+    }
+
     /// Tesla P100 (`GP100`, `0x130:0`).
     pub fn is_gp100(&self) -> bool {
         let [architecture, implementation, _] = self.arch();
@@ -3517,17 +3582,23 @@ impl GpuFacts {
     pub fn is_volta(&self) -> bool {
         self.is_gv100() || self.is_gv11b()
     }
-    /// P8/P0 cutoff on the live GPC clock (kHz). The 555 MHz value is the
-    /// 7.5 MHz NAFLL step at NDIV 74 (the GP100/GV100 P8 low-power ceiling).
-    /// Keep that NDIV-74 ceiling when the decoded step differs: GP10x uses
-    /// `405 MHz / 32` per NDIV, and an idle desktop GP107 in P8 can request
-    /// NDIV 48 (`607.5 MHz`), which a fixed 555 MHz cutoff misclassifies as P0.
+    /// P8/P0 cutoff on the live GPC clock (kHz); a clock below it is reported as P8.
+    ///
+    /// This is an approximation of this driver. Stock does not use a clock here: `_nv058389rm`
+    /// (0x20802068) returns the P-state of the performance level that is stored as current [D].
+    ///
+    /// - GP100: 0, so never P8. This is shown for the Tesla P100 only: one VBIOS image
+    ///   (86.00.41.00.06) has one performance level, P0 [D], and stock shows four boards with
+    ///   86.00.4D.00.01 in P0 at 405 MHz [O]. The levels of a Quadro GP100 are not known.
+    /// - GP10x: NDIV 74 at its step of `405 MHz / 32`. An idle desktop GP107 in P8 can request
+    ///   NDIV 48 (`607.5 MHz`), which a fixed 555 MHz cutoff misclassifies as P0.
+    /// - Others: `555_000`, GV100's NDIV 74 at 7.5 MHz.
     pub fn p8_ceiling_khz(boot0: u32) -> u32 {
         let boot_id = crate::gpu::chip_arch::BootId::decode(boot0, 0);
-        if boot_id.boot0_arch == 0x130 && boot_id.boot0_impl != 0 {
-            74 * 405_000 / 32
-        } else {
-            555_000
+        match (boot_id.boot0_arch, boot_id.boot0_impl) {
+            (0x130, 0) => 0,
+            (0x130, _) => 74 * 405_000 / 32,
+            _ => 555_000,
         }
     }
     /// Current performance state index (`0` for `P0`, `8` for `P8`) derived from the
@@ -3588,6 +3659,39 @@ impl Default for SystemProps {
 
 fn put(params: &mut [u8], offset: usize, value: u32) {
     params[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+}
+
+/// Serializes the InfoROM `PBL` entries as stock `_nv057676rm` answers
+/// `NV2080_CTRL_CMD_FB_GET_OFFLINED_PAGES` (`0x2080_1322`) into the 0x808-byte
+/// `NV2080_CTRL_FB_GET_OFFLINED_PAGES_PARAMS`: the buffer is zeroed first, then each
+/// `offlined[]` entry gets its ECC-on page number (`+0`), ECC-off page number (`+8`), RBC
+/// address (`+16`), source (`+20`) and v3.00 timestamp (`+28`), and `validEntries` goes to
+/// `+0x800`. Stock writes `bRetirementPending` (`+0x804`) and `retirementPending` (`+0x805`)
+/// from its live retirement state; nvdriver keeps none, so they stay zero (as does the
+/// `+0x806` padding stock never writes).
+fn fb_get_offlined_pages(
+    entries: &crate::gpu::vbios_devinit::PblEntries,
+    params: &mut [u8],
+) -> NvStatus {
+    clear(params);
+    if params.len() < 0x808 {
+        return status::OK;
+    }
+    let count = entries
+        .count
+        .min(crate::gpu::vbios_devinit::INFOROM_PBL_MAX_ENTRIES);
+    let mut i = 0usize;
+    while i < count {
+        let base = i * 32;
+        put(params, base, entries.ecc_on[i]);
+        put(params, base + 8, entries.ecc_off[i]);
+        put(params, base + 16, entries.rbc[i]);
+        put(params, base + 20, u32::from(entries.sources[i]));
+        put(params, base + 28, entries.timestamps[i]);
+        i += 1;
+    }
+    put(params, 0x800, count as u32);
+    status::OK
 }
 fn get(params: &[u8], offset: usize) -> u32 {
     u32::from_le_bytes(params[offset..offset + 4].try_into().unwrap())
@@ -3670,6 +3774,37 @@ const fn gp100_utilization_v2_extra(domain: u32) -> Option<(u32, u32)> {
 /// map: nvidia-smi shows half of every GPC2CLK / SYS2CLK value it reads [O].
 const GP100_GPC2CLK: u32 = 0x1000;
 const GP100_SYS2CLK: u32 = 0x8000;
+
+/// GP100, and the Tesla P40 when [`GpuFacts::tesla_clocks`] holds: the same public map and
+/// doubled rates.
+fn uses_2x_clock_domains(gpu: &GpuFacts) -> bool {
+    gpu.is_gp100() || gpu.tesla_clocks().is_some()
+}
+
+/// `0x20809001` on a Tesla P40, as stock answers [O].
+const fn tesla_clock_domains(dom_type: u32) -> u32 {
+    match dom_type {
+        0 => crate::rmapi::nvml_ctrl::TESLA_CLK_DOMAINS_ALL,
+        1 => crate::rmapi::nvml_ctrl::TESLA_CLK_DOMAINS_PROGRAMMABLE,
+        _ => 0,
+    }
+}
+
+/// The clock table controls of a board in [`GpuFacts::tesla_clocks`]; `None` for another command.
+#[inline(never)]
+fn tesla_clock_table(gpu: &GpuFacts, cmd: u32, params: &mut [u8]) -> Option<NvStatus> {
+    use crate::rmapi::nvml_ctrl as nvml;
+    let clocks = gpu.tesla_clocks()?;
+    Some(match cmd {
+        CMD_CLK_DOMAINS_GET_INFO => nvml::clk_domains_info_tesla(clocks, params),
+        CMD_PERF_VPSTATES_GET_INFO => nvml::perf_vpstates_info_tesla(clocks, params),
+        CMD_PERF_VPSTATES_GET_CONTROL => nvml::perf_vpstates_control_tesla(clocks, params),
+        CMD_PERF_PSTATES_GET_INFO => nvml::perf_pstates_info_tesla(clocks, params),
+        CMD_PERF_PSTATES_GET_STATUS => nvml::perf_pstates_status_tesla(clocks, params),
+        CMD_PERF_GET_PSTATES20_BOOST => nvml::perf_pstates20_boost_tesla(params),
+        _ => return None,
+    })
+}
 
 /// `0x20809064` on GP100: (clock domain, flags, percent) for a public domain, as stock
 /// answers on a Tesla P100 [O]. Memory is MCLK, 1, 100 as on every chip.
@@ -4359,6 +4494,20 @@ pub fn fb_info_v2_with_usable(
     fb_info_v2_with_heap(bars, usable_vram_bytes, None, allocated_vram_bytes, params)
 }
 
+/// `(usable_vram_bytes, explicit_heap_bytes)` for `FB_GET_INFO_V2`: when the total VRAM is
+/// known and a video region is published, the client heap is exactly that published region
+/// (`last - base + 1`), which is what the memory allocator hands out.
+pub fn fb_info_usable_and_heap(gpu: &GpuFacts) -> (u64, Option<u64>) {
+    let usable = gpu.usable_vram_bytes();
+    let heap = if gpu.vram_total_bytes != 0 {
+        gpu.video
+            .map(|v| v.last.saturating_sub(v.base).saturating_add(1))
+    } else {
+        None
+    };
+    (usable, heap)
+}
+
 fn fb_topology_from_geometry(geo: FbGeometry) -> FbTopology {
     let ltc_mask = if geo.ltc_count < 32 {
         (1u32 << geo.ltc_count) - 1
@@ -4394,15 +4543,7 @@ fn dispatch_fb_info<A: RmAlloc>(
     let Some(bars) = &gpu.bars else {
         return status::NOT_SUPPORTED;
     };
-    let (usable_vram, explicit_heap) = if gpu.vram_total_bytes != 0 {
-        (
-            gpu.usable_vram_bytes(),
-            gpu.video
-                .map(|v| v.last.saturating_sub(v.base).saturating_add(1)),
-        )
-    } else {
-        (gpu.usable_vram_bytes(), None)
-    };
+    let (usable_vram, explicit_heap) = fb_info_usable_and_heap(gpu);
     let stats = match gpu.video {
         Some(v) => memory_table
             .video_heap_stats_with_base_and_engine(
@@ -4531,6 +4672,29 @@ pub fn fb_info_v2_for_gpu_with_heap(
         None,
         allocated_vram_bytes,
         heap_stats,
+        None,
+        params,
+    )
+}
+
+/// Architecture-aware `0x20801303` handler with an explicit client heap size, for callers
+/// that already know the published video region and need `HEAP_SIZE` to agree with it.
+pub fn fb_info_v2_for_gpu_with_explicit_heap(
+    gpu: &GpuFacts,
+    bars: &PciBars,
+    usable_vram_bytes: u64,
+    explicit_heap_bytes: Option<u64>,
+    allocated_vram_bytes: u64,
+    params: &mut [u8],
+) -> NvStatus {
+    fb_info_v2_for_gpu_with_explicit_heap_and_stats(
+        gpu,
+        bars,
+        gpu.fb_geo,
+        usable_vram_bytes,
+        explicit_heap_bytes,
+        allocated_vram_bytes,
+        None,
         None,
         params,
     )
@@ -5157,6 +5321,8 @@ fn pre_gsp_gr_caps(
         Some(ChipId::Gp100) => &[(1, 0x40), (12, 0x01), (20, 0xe0)],
         Some(ChipId::Gp102 | ChipId::Gp104 | ChipId::Gp106) => &[(1, 0x40), (12, 0x01), (21, 0x03)],
         Some(ChipId::Gp107 | ChipId::Gp108) => &[(1, 0x40), (12, 0x01), (21, 0x02)],
+        // Kepler caps are 470-derived and not ported; never borrow Maxwell/Pascal bits.
+        Some(ChipId::Gk104 | ChipId::Gk106 | ChipId::Gk107) => &[],
         None => &[(1, 0x0c), (12, 0x01), (18, 0x80)],
     };
     let mut caps = GR_CAPS_PRE_GSP;
@@ -6630,7 +6796,7 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
             device_read_only: false,
             duped: false,
         };
-        memory::release(&tmp, os);
+        memory::release(&tmp, os, engine);
     }
 
     /// Drops one export pin for `(gpu, backing)` and releases the backing if no live memory
@@ -9399,6 +9565,7 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
         if gpu_id == 0 {
             return;
         }
+        self.events.clear_host_trigger_marks(gpu_id);
         for idx in 0..self.entries.len() {
             if let Some(entry) = self.entries[idx] {
                 if entry.gpu_id == gpu_id && !should_skip_client(entry.client) {
@@ -10684,6 +10851,34 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
         status::OK
     }
 
+    /// `sysmemCtrlCmdGetSurfaceNumPhysPages_IMPL` and `sysmemCtrlCmdGetSurfacePhysPages_IMPL`, for kernel
+    /// callers only: `pPages` (+0) is a kernel address, `numPages` (+8) its capacity and the count stored.
+    fn surface_phys_pages(&mut self, object: &ObjectRef, cmd: u32, params: &mut [u8]) -> NvStatus {
+        let Some(Backing::System { pages, .. } | Backing::UserPages { pages, .. }) = self
+            .classes
+            .memory
+            .find(object.client, object.handle)
+            .map(|memory| memory.backing)
+        else {
+            return status::NOT_SUPPORTED;
+        };
+        let (out, max, at) = if cmd == ctrl_ext10::CMD_CLS_003E_0102 {
+            (0, u32::MAX, 0)
+        } else {
+            (quad(params, 0), get(params, 8), 8)
+        };
+        if at != 0 && out == 0 {
+            return status::INVALID_ARGUMENT;
+        }
+        match self.os.page_structs(pages, out, max) {
+            Ok(count) => {
+                put(params, at, count);
+                status::OK
+            }
+            Err(error) => error,
+        }
+    }
+
     /// 0x503c0104 and 0x503c0105 on a ThirdPartyP2P object: the registration of a video
     /// memory object. Only the workload's form is established: a video memory object of
     /// the client, registered once, then unregistered.
@@ -10874,7 +11069,7 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
         );
         classes
             .channels
-            .drain_retired_userds(&mut classes.memory, self.os);
+            .drain_retired_userds(&mut classes.memory, self.os, self.engine);
         if result != status::OK {
             return result;
         }
@@ -11141,7 +11336,7 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
             };
         classes
             .channels
-            .drain_retired_userds(&mut classes.memory, self.os);
+            .drain_retired_userds(&mut classes.memory, self.os, self.engine);
         st
     }
 
@@ -12168,7 +12363,7 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 {
                     if let Some(mem) = self.classes.memory.remove(object.client, object.handle) {
                         if !self.classes.memory.has_backing_ref(mem.gpu, mem.backing) {
-                            memory::release(&mem, self.os);
+                            memory::release(&mem, self.os, self.engine);
                         }
                     }
                     let _ = self.classes.remove(object.client, object.handle);
@@ -12194,7 +12389,7 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                         if let Some(mem) = self.classes.memory.remove(object.client, object.handle)
                         {
                             if !self.classes.memory.has_backing_ref(mem.gpu, mem.backing) {
-                                memory::release(&mem, self.os);
+                                memory::release(&mem, self.os, self.engine);
                             }
                         }
                         let _ = self.classes.remove(object.client, object.handle);
@@ -12307,10 +12502,8 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                             &self.classes.channels,
                             &mut self.classes.memory,
                             self.os,
-                            channel.gpu,
-                            channel.userd_aperture,
-                            channel.userd_base,
-                            channel.userd_pages,
+                            self.engine,
+                            &channel::RetiredUserd::of(&channel),
                         );
                     }
                 }
@@ -13039,6 +13232,12 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             params[0..8].copy_from_slice(&page.to_le_bytes());
             return status::OK;
         }
+        if matches!(
+            method.id,
+            ctrl_ext10::CMD_CLS_003E_0102 | ctrl_ext10::CMD_CLS_003E_0103
+        ) {
+            return self.surface_phys_pages(object, method.id, params);
+        }
         let gsp_short_name = self.gpus.gpu_short_name(entry.gpu_id);
         let Some(gpu) = self.gpus.facts_mut(entry.gpu_id) else {
             // The GPU left the driver while the object was alive.
@@ -13319,7 +13518,20 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 let dev_id = if dev_id != 0 { dev_id } else { 0x1db5 };
                 crate::rmapi::nvml_ctrl::gpu_part_number(dev_id, params)
             }
-            CMD_FB_GET_OFFLINED_PAGES | CMD_NVLINK_GET_PLATFORM_INFO => {
+            CMD_FB_GET_OFFLINED_PAGES => {
+                // Stock answers this from the GPU's PBL list (`_nv057676rm`, reached through
+                // the method table); GSP-RM GPUs keep their GSP route. A GPU whose PBL was
+                // not read keeps the previous zero reply.
+                let gsp = gpu.uses_gsp_rm();
+                if !gsp {
+                    if let Some(entries) = self.gpus.pbl_entries(entry.gpu_id) {
+                        return fb_get_offlined_pages(entries, params);
+                    }
+                }
+                clear(params);
+                status::OK
+            }
+            CMD_NVLINK_GET_PLATFORM_INFO => {
                 clear(params);
                 status::OK
             }
@@ -13366,6 +13578,17 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             CMD_THERMAL_EVENT_STATS => crate::rmapi::nvml_ctrl::thermal_event_stats(params),
             CMD_THERMAL_EVENT_TEMP => {
                 crate::rmapi::nvml_ctrl::thermal_event_temp_for_gpu(gpu, params)
+            }
+            // Tesla P40: the same set from the board's VBIOS.
+            CMD_CLK_DOMAINS_GET_INFO
+            | CMD_PERF_VPSTATES_GET_INFO
+            | CMD_PERF_VPSTATES_GET_CONTROL
+            | CMD_PERF_PSTATES_GET_INFO
+            | CMD_PERF_PSTATES_GET_STATUS
+            | CMD_PERF_GET_PSTATES20_BOOST
+                if gpu.tesla_clocks().is_some() =>
+            {
+                tesla_clock_table(gpu, method.id, params).unwrap_or(status::NOT_SUPPORTED)
             }
             // GP100: stock's clock domain list and the tables NVML reads by its order (the
             // doubled domains of `0x20809064`), `nvml_ctrl::clk_domains_info_gp100` [O].
@@ -13698,6 +13921,7 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 let dom_type = get(params, 4);
                 let mask = match dom_type {
                     _ if gpu.is_gp100() => gp100_clock_domains(dom_type),
+                    _ if gpu.tesla_clocks().is_some() => tesla_clock_domains(dom_type),
                     0 => 0x003c_0037, // ALL
                     1 => 0x0038_0037, // PROGRAMMABLE_ONLY
                     _ => 0,
@@ -13722,11 +13946,15 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 for i in 0..count {
                     let base = 8 + i * 48;
                     let dom = get(params, base + 4);
-                    let doubled = gp100_doubled_clock_khz(gpu, dom).filter(|_| gpu.is_gp100());
+                    let doubled =
+                        gp100_doubled_clock_khz(gpu, dom).filter(|_| uses_2x_clock_domains(gpu));
                     // Stock `_nv057542rm` (`0x188eb0..0x188ebb`) writes the domain frequency to
-                    // actualFreq (+0x08), targetFreq (+0x0c), and resultFreq (+0x14). On pre-Volta
-                    // GPUs libnvidia-ml (`0x10fd93..0x10fde7`) computes
+                    // actualFreq (+0x08), targetFreq (+0x0c), and resultFreq (+0x14). Before
+                    // Pascal, libnvidia-ml (`0x10fd93..0x10fde7`) computes
                     // `(targetFreq * resultFreq) / actualFreq`, so leaving +0x14 zero yields 0 MHz.
+                    // From Pascal on it prints targetFreq alone (`0x10fcb4..0x10fce9`).
+                    // Stock's resultFreq is not always the target: on a Tesla P40 at P8 it answers
+                    // GPC2CLK 1088000, 1088000 and 25777 kHz [O]. Its source is not known.
                     let (flags, freq, src) = match dom {
                         _ if doubled.is_some() => (0x0, doubled.unwrap_or(0), 0x00),
                         0x0000_0001 => (0x0, gpu.live_gpc_khz, 0x00), // GPCCLK
@@ -13778,7 +14006,8 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 for i in 0..count {
                     let base = 8 + i * 16;
                     let pub_dom = get(params, base);
-                    let gp100 = gp100_public_clock_domain(pub_dom).filter(|_| gpu.is_gp100());
+                    let gp100 =
+                        gp100_public_clock_domain(pub_dom).filter(|_| uses_2x_clock_domains(gpu));
                     let (clk_dom, flags, pct) = match pub_dom {
                         _ if gp100.is_some() => gp100.unwrap_or((0, 0, 0)),
                         0x1 => (0x0000_0001, 1, 100), // GRAPHICS -> GPCCLK
@@ -13868,7 +14097,7 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                     // graphics (GPC2CLK) and reports half of it as the clock rate (stock:
                     // 2657000 kHz, clock rate 1328500) [O]; twice GPCCLK keeps that rate.
                     let freq = match dom {
-                        GP100_GPC2CLK if gpu.is_gp100() => gpc_khz.saturating_mul(2),
+                        GP100_GPC2CLK if uses_2x_clock_domains(gpu) => gpc_khz.saturating_mul(2),
                         0x0000_0001 => gpc_khz,  // GPCCLK
                         0x0000_0010 => mclk_khz, // MCLK
                         _ => 0,

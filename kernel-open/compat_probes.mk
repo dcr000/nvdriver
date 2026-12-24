@@ -36,6 +36,11 @@ ifeq ($(shell grep -A2 'long pin_user_pages.unsigned long start' $(srctree)/incl
 ccflags-y += -DNV_RS_PIN_USER_PAGES_HAS_VMAS
 endif
 
+# pm_runtime_get_if_active() lost its ign_usage_count argument in 6.9 (Ubuntu 6.8 backports that)
+ifeq ($(shell grep -qs 'pm_runtime_get_if_active.struct device .dev, bool' $(srctree)/include/linux/pm_runtime.h && echo y),y)
+ccflags-y += -DNV_RS_PM_GET_IF_ACTIVE_HAS_IGN_USAGE
+endif
+
 # video_is_primary_device() moved to <asm/video.h> in 6.9 (fb_is_primary_device() before)
 ifeq ($(shell grep -qs 'video_is_primary_device' $(srctree)/arch/$(SRCARCH)/include/asm/video.h $(srctree)/include/asm-generic/video.h && echo y),y)
 ccflags-y += -DNV_RS_HAVE_VIDEO_IS_PRIMARY_DEVICE
@@ -208,6 +213,11 @@ ifeq ($(SRCARCH),x86)
 ifeq ($(shell grep -qs 'int set_pages_array_wc' $(srctree)/arch/x86/include/asm/set_memory.h && grep -qsw 'set_pages_array_wc' $(objtree)/Module.symvers && grep -qs 'bool pat_enabled' $(srctree)/arch/x86/include/asm/memtype.h && grep -qsw 'pat_enabled' $(objtree)/Module.symvers && echo y),y)
 ccflags-y += -DNV_RS_HAVE_PAT_WC_POOL
 endif
+endif
+
+# dma_dev_need_sync() was added to <linux/dma-mapping.h> in 6.10 (dev->dma_skip_sync, later DEV_FLAG_DMA_SKIP_SYNC).
+ifeq ($(shell grep -qsw 'dma_dev_need_sync' $(srctree)/include/linux/dma-mapping.h && echo y),y)
+ccflags-y += -DNV_RS_HAVE_DMA_DEV_NEED_SYNC
 endif
 
 # Reclaimable non-slab kernel page accounting (`NR_KERNEL_MISC_RECLAIMABLE` +

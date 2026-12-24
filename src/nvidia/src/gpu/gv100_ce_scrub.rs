@@ -5,6 +5,8 @@
 //! `uvm_hal_volta_ce_memcopy`, `uvm_hal_volta_ce_semaphore_release`), `clc3b5.h`,
 //! `clc36f.h`, `clb06f.h`, and `cla06fsubch.h` bit-for-bit.
 
+use crate::fifo::init::clear_pending_pbdma_interrupts;
+
 /// Fixed hardware subchannel for Copy Engine (`NVA06F_SUBCHANNEL_COPY_ENGINE`, `cla06fsubch.h:30`).
 pub const SUBCH_CE: u32 = 4;
 
@@ -1053,10 +1055,6 @@ pub const REG_PFIFO_SCHED_DISABLE: u64 = 0x2630;
 pub const REG_PFIFO_PREEMPT: u64 = 0x2634;
 pub const REG_PFIFO_RUNLIST_EVENT: u64 = 0x2a00;
 pub const REG_PFIFO_ENG_FAULT_BASE: u64 = 0x2a30;
-pub const REG_PBDMA_INTR_0_BASE: u64 = 0x4_0108;
-pub const REG_PBDMA_INTR_1_BASE: u64 = 0x4_0148;
-pub const PBDMA_STRIDE: u64 = 0x2000;
-pub const PBDMA_COUNT: u64 = 14;
 pub const REG_MMU_CTRL: u64 = 0x10_0c80;
 pub const REG_MMU_INVALIDATE_PDB: u64 = 0x10_0cb8;
 pub const REG_MMU_INVALIDATE: u64 = 0x10_0cbc;
@@ -1073,6 +1071,10 @@ pub const NOTE_RC_RECOVERED: u32 = 0x5243_0001;
 
 /// Hardware abstraction for GV100 Scrub-CE retirement and bounded RC recovery.
 pub trait ScrubCeHw {
+    /// PBDMA count of a chip that has no count register ([`crate::fifo::init::fixed_pbdma_count`]).
+    fn fixed_pbdma_count(&self) -> Option<u32> {
+        None
+    }
     fn rd32(&self, offset: u64) -> u32;
     fn wr32(&mut self, offset: u64, value: u32);
     /// Checked register write; returns `false` if the underlying MMIO/PCI write failed.
@@ -1247,21 +1249,16 @@ fn poll_bit_clear<H: ScrubCeHw>(hw: &mut H, reg: u64, mask: u32, iters: u32) -> 
 /// W1C-clears pending PBDMA (`0x40108`/`0x40148`), PFIFO (`0x2100`/`0x2a00`), and non-replayable
 /// HUB MMU fault (`0x100e60`/`0x259c`) status bits.
 pub fn clear_pfifo_pbdma_mmu_intrs<H: ScrubCeHw>(hw: &mut H) {
-    for p in 0..PBDMA_COUNT {
-        let i0 = hw.rd32(REG_PBDMA_INTR_0_BASE + p * PBDMA_STRIDE);
-        if i0 == u32::MAX {
-            return;
-        }
-        if i0 != 0 {
-            hw.wr32(REG_PBDMA_INTR_0_BASE + p * PBDMA_STRIDE, i0);
-        }
-        let i1 = hw.rd32(REG_PBDMA_INTR_1_BASE + p * PBDMA_STRIDE);
-        if i1 == u32::MAX {
-            return;
-        }
-        if i1 != 0 {
-            hw.wr32(REG_PBDMA_INTR_1_BASE + p * PBDMA_STRIDE, i1);
-        }
+    let fixed_count = hw.fixed_pbdma_count();
+    if clear_pending_pbdma_interrupts(
+        hw,
+        fixed_count,
+        |hw, offset| hw.rd32(u64::from(offset)),
+        |hw, offset, value| hw.wr32(u64::from(offset), value),
+    )
+    .is_err()
+    {
+        return;
     }
     let intr = hw.rd32(REG_PFIFO_INTR_0);
     if intr == u32::MAX {
@@ -2309,6 +2306,7 @@ mod tests {
 
     struct MockCeHw {
         regs: std::collections::BTreeMap<u64, u32>,
+        writes: std::vec::Vec<(u64, u32)>,
         busy: bool,
         preempt_ok: bool,
         submit_ok: bool,
@@ -2346,6 +2344,7 @@ mod tests {
             regs.insert(REG_MMU_FAULT_STATUS, 0);
             Self {
                 regs,
+                writes: std::vec::Vec::new(),
                 busy: false,
                 preempt_ok: true,
                 submit_ok: true,
@@ -2372,6 +2371,7 @@ mod tests {
             self.regs.get(&offset).copied().unwrap_or(0)
         }
         fn wr32(&mut self, offset: u64, value: u32) {
+            self.writes.push((offset, value));
             if offset == REG_PMC_ENABLE {
                 let prev = self.rd32(REG_PMC_ENABLE);
                 let lce3_bit = crate::gpu::nvlink_gv100::gv100_ce_pmc_enable_bit_for_runlist(7);
@@ -2434,6 +2434,26 @@ mod tests {
         fn keep_sched_disabled(&self, runlist: u32) -> bool {
             (self.keep_sched_disabled_mask & (1u32 << (runlist & 31))) != 0
         }
+    }
+
+    #[test]
+    fn pbdma_interrupt_clear_stops_at_the_count() {
+        let mut hw = MockCeHw::new();
+        // Two PBDMAs; unit 2 is absent and answers a PRI error.
+        hw.regs.insert(0x2004, 2);
+        hw.regs.insert(0x4_0108, 0x0100_0000);
+        hw.regs.insert(0x4_4108, 0xbad0_0100);
+        hw.regs.insert(0x4_4148, 0xbad0_0100);
+        clear_pfifo_pbdma_mmu_intrs(&mut hw);
+        assert!(hw.writes.contains(&(0x4_0108, 0x0100_0000)));
+        assert!(
+            !hw.writes
+                .iter()
+                .any(|&(reg, _)| (0x4_0000..0x6_0000).contains(&reg)
+                    && (reg - 0x4_0000) / 0x2000 >= 2),
+            "wrote to a PBDMA above the chip's count: {:x?}",
+            hw.writes
+        );
     }
 
     #[test]

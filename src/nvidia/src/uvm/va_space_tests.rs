@@ -72,6 +72,8 @@ struct Mock {
     release_replace_calls: Vec<String>,
     /// Every `flush_pending_external_rollback` call observed.
     rollback_flush_calls: Vec<String>,
+    /// GPU VA space whose `flush_pending_external_rollback` refuses with this status.
+    not_ready: Option<(u64, NvStatus)>,
     /// Every `external_alloc_access` call observed.
     external_access_calls: Vec<String>,
     /// When true, `external_alloc_access` models a `device_read_only` backing (rejecting
@@ -86,6 +88,10 @@ struct Mock {
     /// destroyed with the GPU VA space unless kept, with what unconfirmed stops made of it and
     /// the VA ranges mapped in it (external mappings and managed memory only).
     trees: Vec<MockTree>,
+    /// Every `[start, end)` span retired through `managed_unmap_range`.
+    managed_unmap_ranges: Vec<(u64, u64)>,
+    /// The base of every mapping `release` retired through `managed_unmap`.
+    managed_unmap_bases: Vec<u64>,
     /// The live references `pin_external` gave (not logged).
     pins: Vec<u32>,
     next_pin: u32,
@@ -525,9 +531,12 @@ impl Backend for Mock {
     }
     fn bind_channel(
         &mut self,
+        gpu_va_space: u64,
         channel: u64,
         bindings: &[(u32, u64)],
     ) -> Result<NvStatus, Unavailable> {
+        // the bind names the GPU VA space that `add_user_channel` entered the channel in
+        assert!(self.instance_table.contains(&(gpu_va_space, channel)));
         let pairs: Vec<String> = bindings
             .iter()
             .map(|(id, va)| format!("{id}@{va:x}"))
@@ -631,6 +640,23 @@ impl Backend for Mock {
         }
         Ok(result)
     }
+    fn managed_unmap(&mut self, base: u64) -> Result<(), Unavailable> {
+        self.managed_unmap_bases.push(base);
+        Ok(())
+    }
+    fn managed_unmap_range(&mut self, start: u64, end: u64) -> Result<NvStatus, Unavailable> {
+        if let Some(("managed_unmap_range", result)) = self.fail {
+            return Ok(result);
+        }
+        self.managed_unmap_ranges.push((start, end));
+        if end > start {
+            let len = end - start;
+            for tree in self.trees.iter_mut() {
+                tree.subtract_mapped(start, len);
+            }
+        }
+        Ok(status::OK)
+    }
     fn map_sked_reflected(
         &mut self,
         token: u64,
@@ -698,7 +724,10 @@ impl Backend for Mock {
     fn flush_pending_external_rollback(&mut self, token: u64) -> Result<NvStatus, Unavailable> {
         self.rollback_flush_calls
             .push(format!("flush_pending_external_rollback {token:x}"));
-        Ok(status::OK)
+        Ok(match self.not_ready {
+            Some((refused, st)) if refused == token => st,
+            _ => status::OK,
+        })
     }
     fn quarantine_uninvalidated_va_space(
         &mut self,
@@ -6653,36 +6682,238 @@ fn kernel_initialize<const R: usize, const C: usize>(
     ioctl::get32(&block, 8)
 }
 
+fn vma(start: u64, end: u64) -> Vma {
+    Vma {
+        start,
+        end,
+        offset: start,
+        shared_rw: true,
+        same_mm: true,
+    }
+}
+
+/// `UVM_VALIDATE_VA_RANGE`: `status::OK` when one range covers exactly `[start, end)`.
+fn validate_range<const R: usize, const C: usize>(
+    file: &mut KernelFile<R, C>,
+    mock: &mut Mock,
+    start: u64,
+    end: u64,
+) -> u32 {
+    let mut block = [0u8; 0x18];
+    put64(&mut block, 0, start);
+    put64(&mut block, 8, end - start);
+    let command = ioctl::UVM_VALIDATE_VA_RANGE;
+    assert_eq!(
+        file.ioctl(&ENV, mock, command, &mut block, false, None, None, false),
+        Ok(0)
+    );
+    ioctl::get32(&block, 16)
+}
+
 /// A dying process keeps its managed ranges until the file is released; `munmap` drops them at once.
 #[test]
 fn managed_range_outlives_the_vma_of_a_dying_process() {
     const BASE: u64 = 0x7f00_0000_0000;
-    fn validate(file: &mut KernelFile<16, 4>, mock: &mut Mock) -> u32 {
-        let mut block = [0u8; 0x18];
-        put64(&mut block, 0, BASE);
-        put64(&mut block, 8, 0x20_0000);
-        let command = ioctl::UVM_VALIDATE_VA_RANGE;
-        assert_eq!(
-            file.ioctl(&ENV, mock, command, &mut block, false, None, None, false),
-            Ok(0)
-        );
-        ioctl::get32(&block, 16)
-    }
+    const END: u64 = BASE + 0x20_0000;
     let mut mock = Mock::default();
     let mut file = KernelFile::<16, 4>::new();
     assert_eq!(kernel_initialize(&mut file, &mut mock, 0), 0);
-    let vma = Vma {
-        start: BASE,
-        end: BASE + 0x20_0000,
-        offset: BASE,
-        shared_rw: true,
-        same_mm: true,
-    };
-    assert_eq!(file.mmap(&ENV, &mut mock, &vma), Ok(0));
-    file.vma_closed(&mut mock, BASE, true);
-    assert_eq!(validate(&mut file, &mut mock), 0);
-    file.vma_closed(&mut mock, BASE, false);
-    assert_eq!(validate(&mut file, &mut mock), ADDRESS);
+    assert_eq!(file.mmap(&ENV, &mut mock, &vma(BASE, END)), Ok(0));
+    assert_eq!(
+        file.vma_closed_range(&mut mock, BASE, END, true),
+        Ok(status::OK)
+    );
+    assert_eq!(validate_range(&mut file, &mut mock, BASE, END), 0);
+    assert!(mock.managed_unmap_ranges.is_empty());
+    assert_eq!(
+        file.vma_closed_range(&mut mock, BASE, END, false),
+        Ok(status::OK)
+    );
+    assert_eq!(validate_range(&mut file, &mut mock, BASE, END), ADDRESS);
+    assert_eq!(mock.managed_unmap_ranges, [(BASE, END)]);
+}
+
+/// The process dies with a split mapping, a partly unmapped one and a semaphore pool, while another
+/// process uses the same file: no range goes at the closes, each goes once at the release.
+#[test]
+fn split_managed_ranges_outlive_a_dying_process_and_go_once_at_release() {
+    const BASE: u64 = 0x7f00_0000_0000;
+    const MID: u64 = BASE + 0x10_0000;
+    const END: u64 = BASE + 0x20_0000;
+    const CUT: u64 = BASE + 0x100_0000;
+    const OTHER: u64 = BASE + 0x200_0000;
+    const POOL: u64 = 0x8000_0000;
+    const SPAN: u64 = 0x4000;
+    let mut file = KernelFile::<8, 4>::new();
+    let mut mock = Mock::default();
+    assert_eq!(kernel_initialize(&mut file, &mut mock, 0), 0);
+    assert_eq!(file.mmap(&ENV, &mut mock, &vma(BASE, END)), Ok(0));
+    assert_eq!(file.vma_split(MID), status::OK);
+    // A hole punched while the process lives: only that part goes.
+    assert_eq!(file.mmap(&ENV, &mut mock, &vma(CUT, CUT + SPAN)), Ok(0));
+    let hole = (CUT + 0x1000, CUT + 0x2000);
+    assert_eq!(
+        file.vma_closed_range(&mut mock, hole.0, hole.1, false),
+        Ok(status::OK)
+    );
+    assert_eq!(file.mmap(&ENV, &mut mock, &vma(OTHER, OTHER + SPAN)), Ok(0));
+    let mut pool = vec![
+        0u8;
+        ioctl::route_of(ioctl::UVM_ALLOC_SEMAPHORE_POOL)
+            .unwrap()
+            .size
+    ];
+    put64(&mut pool, 0, POOL);
+    put64(&mut pool, 8, SPAN);
+    let command = ioctl::UVM_ALLOC_SEMAPHORE_POOL;
+    assert_eq!(
+        file.ioctl(&ENV, &mut mock, command, &mut pool, false, None, None, false),
+        Ok(0)
+    );
+    let pool_vma = vma(POOL, POOL + SPAN);
+    assert_eq!(file.mmap(&ENV, &mut mock, &pool_vma), Ok(0));
+    mock.managed_unmap_ranges.clear();
+
+    let kept = [(BASE, MID), (MID, END), (CUT, hole.0), (hole.1, CUT + SPAN)];
+    // The last close would cut a range in a live process.
+    for (start, end) in kept
+        .into_iter()
+        .chain([(POOL, POOL + SPAN), (BASE + 0x1000, BASE + 0x2000)])
+    {
+        assert_eq!(
+            file.vma_closed_range(&mut mock, start, end, true),
+            Ok(status::OK)
+        );
+    }
+    assert!(mock.managed_unmap_ranges.is_empty());
+    for (start, end) in kept {
+        assert_eq!(validate_range(&mut file, &mut mock, start, end), 0);
+        // The other process cannot take the addresses while the range is there.
+        assert_eq!(file.mmap(&ENV, &mut mock, &vma(start, end)), Ok(-98));
+    }
+    // It can map the pool, and its own munmap frees its own range only.
+    assert_eq!(file.mmap(&ENV, &mut mock, &pool_vma), Ok(0));
+    assert_eq!(
+        file.vma_closed_range(&mut mock, OTHER, OTHER + SPAN, false),
+        Ok(status::OK)
+    );
+    assert_eq!(mock.managed_unmap_ranges, [(OTHER, OTHER + SPAN)]);
+
+    assert!(mock.managed_unmap_bases.is_empty());
+    assert_eq!(file.release(&mut mock), Ok(()));
+    assert_eq!(mock.managed_unmap_bases, kept.map(|(start, _)| start));
+    assert_eq!(mock.managed_unmap_ranges, [(OTHER, OTHER + SPAN)]);
+}
+
+/// A VA space with an mm: its mm file closes first ([`KernelFile::mm_shutdown`]), whose `mmput` runs `exit_mmap()`
+/// at the latest when the process is gone. The shutdown stops the channels and touches no managed range. A split and
+/// a `munmap` after it work as before, no new mapping is taken, the closes of the dying mm keep their ranges (SD-81),
+/// and the release frees each once. A stop the shutdown could not confirm is tried again only by the release, and
+/// the page tree is kept with what it maps before the ranges go.
+#[test]
+fn managed_ranges_outlive_the_mm_shutdown_and_go_once_at_release() {
+    const BASE: u64 = 0x7f00_0000_0000;
+    const MID: u64 = BASE + 0x10_0000;
+    const CUT: u64 = BASE + 0x18_0000;
+    const END: u64 = BASE + 0x20_0000;
+    for confirmed in [true, false] {
+        let mut mock = Mock::default();
+        let mut file = KernelFile::<16, 4>::new();
+        assert_eq!(kernel_initialize(&mut file, &mut mock, 0), 0);
+        let mut mm_file = KernelFile::<16, 4>::new();
+        let mut block = [0u8; 8];
+        let command = ioctl::UVM_MM_INITIALIZE;
+        assert_eq!(
+            mm_file.ioctl(
+                &MM_ENV,
+                &mut mock,
+                command,
+                &mut block,
+                false,
+                Some(&mut file),
+                Some(&MM_ENV),
+                true
+            ),
+            Ok(0)
+        );
+        assert!(mm_file.is_mm());
+        let [fd, rm_fd, client, vas, channel] =
+            [u32::MAX, 8, 0xc1d0_0001, 0x5c00_0038, 0x60].map(u32::to_le_bytes);
+        let calls: [(u32, &[(usize, &[u8])]); 3] = [
+            (ioctl::UVM_REGISTER_GPU, &[(0, &UUID_A), (0x18, &fd)]),
+            (
+                ioctl::UVM_REGISTER_GPU_VASPACE,
+                &[(0, &UUID_A), (0x10, &rm_fd), (0x14, &client), (0x18, &vas)],
+            ),
+            (
+                ioctl::UVM_REGISTER_CHANNEL,
+                &[(0, &UUID_A), (0x14, &client), (0x18, &channel)],
+            ),
+        ];
+        for (command, fill) in calls {
+            let route = ioctl::route_of(command).unwrap();
+            let mut block = vec![0u8; route.size];
+            for (offset, bytes) in fill {
+                block[*offset..*offset + bytes.len()].copy_from_slice(bytes);
+            }
+            assert_eq!(
+                file.ioctl(&MM_ENV, &mut mock, command, &mut block, false, None, None, false),
+                Ok(0)
+            );
+            assert_eq!(ioctl::get32(&block, route.status), 0, "{}", route.name);
+        }
+        assert_eq!(file.mmap(&MM_ENV, &mut mock, &vma(BASE, END)), Ok(0));
+        mock.taken();
+
+        if !confirmed {
+            mock.stop_replies = Some([Err(ETIMEDOUT), Err(ETIMEDOUT)]);
+        }
+        file.mm_shutdown(&mut mock).unwrap();
+        let log = mock.taken();
+        assert!(log.contains(&"stop_channel 9060".into()), "{log:?}");
+        let held = log.contains(&"hold_gpu_va_space 101".into());
+        assert_eq!(held, !confirmed, "{log:?}");
+        assert!(mock.managed_unmap_ranges.is_empty() && mock.managed_unmap_bases.is_empty());
+        assert_eq!(validate_range(&mut file, &mut mock, BASE, END), 0);
+
+        // The VA space has no mm any more, so no caller has the same one.
+        let refused = Vma {
+            same_mm: false,
+            ..vma(END, END + 0x1000)
+        };
+        assert_eq!(file.mmap(&MM_ENV, &mut mock, &refused), Ok(-95));
+        assert_eq!(
+            validate_range(&mut file, &mut mock, END, END + 0x1000),
+            ADDRESS
+        );
+
+        // The process lives on: an mprotect() split, then a munmap() of the tail.
+        assert_eq!(file.vma_split(MID), status::OK);
+        assert_eq!(
+            file.vma_closed_range(&mut mock, CUT, END, false),
+            Ok(status::OK)
+        );
+        assert_eq!(mock.managed_unmap_ranges, [(CUT, END)]);
+
+        // It dies.
+        for (start, end) in [(BASE, MID), (MID, CUT)] {
+            assert_eq!(
+                file.vma_closed_range(&mut mock, start, end, true),
+                Ok(status::OK)
+            );
+            assert_eq!(validate_range(&mut file, &mut mock, start, end), 0);
+        }
+        assert_eq!(mock.managed_unmap_ranges, [(CUT, END)]);
+
+        mock.taken();
+        assert_eq!(file.release(&mut mock), Ok(()));
+        let log = mock.taken();
+        let stopped_again = log.contains(&"stop_channel 9060".into());
+        let kept = log.contains(&"keep_gpu_va_space 101".into());
+        assert_eq!((stopped_again, kept), (!confirmed, !confirmed), "{log:?}");
+        assert_eq!(mock.managed_unmap_ranges, [(CUT, END)]);
+        assert_eq!(mock.managed_unmap_bases, [BASE, MID]);
+    }
 }
 
 /// `UVM_INITIALIZE` on the host model's file type; returns rmStatus.
@@ -7022,6 +7253,64 @@ fn failed_map_external_rollback_stops_channels_and_quarantines_va_space() {
     assert!(hold_idx2 < quarantine_positions2[0].0);
 }
 
+/// The pin of a mapping whose removal was not confirmed, by the rollback of a failed map or by an unmap, stays while
+/// the GPU VA space exists and is released with its page tree, not before and not twice.
+#[test]
+fn an_unconfirmed_external_pin_is_released_with_the_page_tree() {
+    let uuid = [7u8; 16];
+    let (base, length) = (0x20_0000, 0x1_0000);
+    let entry = [attributes(&uuid, [1, 1, 0, 0, 0])];
+    for unmap in [false, true] {
+        let mut file = TestFile::open();
+        let mut mock = Mock {
+            known: vec![uuid],
+            defer_destroy: true,
+            ..Mock::default()
+        };
+        assert_eq!(call(&mut file, &mut mock, ioctl::UVM_INITIALIZE, &[]).0, 0);
+        assert_eq!(register_gpu(&mut file, &mut mock, &uuid).0, 0);
+        assert_eq!(register_va_space(&mut file, &mut mock, &uuid), 0);
+        let create = range(
+            &mut file,
+            &mut mock,
+            ioctl::UVM_CREATE_EXTERNAL_RANGE,
+            base,
+            length,
+        );
+        assert_eq!(create, 0);
+        if unmap {
+            assert_eq!(map(&mut file, &mut mock, base, length, &entry, 1), 0);
+            mock.fail = Some(("unmap_external", NvStatus(0x65)));
+            assert_eq!(
+                range(&mut file, &mut mock, ioctl::UVM_FREE, base, length),
+                0
+            );
+        } else {
+            mock.rollback_pending = true;
+            mock.fail = Some(("map_external", NvStatus(0x65)));
+            assert_eq!(map(&mut file, &mut mock, base, length, &entry, 1), 0x65);
+        }
+        mock.fail = None;
+        assert_eq!(mock.pins.len(), 1, "unmap {unmap}");
+        assert_eq!(mock.trees[0].deferred_pins, mock.pins, "unmap {unmap}");
+
+        let token = mock.trees[0].token;
+        assert_eq!(
+            call(
+                &mut file,
+                &mut mock,
+                ioctl::UVM_UNREGISTER_GPU_VASPACE,
+                &[(0, &uuid)]
+            )
+            .0,
+            0
+        );
+        assert_eq!(mock.pins.len(), 1, "the tree is still being retired");
+        mock.complete_deferred_destroy(token);
+        assert!(mock.pins.is_empty(), "unmap {unmap}");
+    }
+}
+
 #[test]
 fn multi_gpu_unconfirmed_unmap_rollback_quarantines_gpu_and_preserves_map_error() {
     let mut file = TestFile::open();
@@ -7245,6 +7534,9 @@ mod policy_tests {
         fn set_page_directory(&mut self, _gpu_va_space: u64) -> Result<NvStatus, Unavailable> {
             Ok(status::OK)
         }
+        fn managed_unmap_range(&mut self, _start: u64, _end: u64) -> Result<NvStatus, Unavailable> {
+            Ok(status::OK)
+        }
         fn destroy_gpu_va_space(&mut self, _gpu_va_space: u64) -> Result<(), Unavailable> {
             Ok(())
         }
@@ -7308,6 +7600,7 @@ mod policy_tests {
         }
         fn bind_channel(
             &mut self,
+            _gpu_va_space: u64,
             _channel: u64,
             _bindings: &[(u32, u64)],
         ) -> Result<NvStatus, Unavailable> {
@@ -7877,6 +8170,57 @@ fn uvm_discard_unmap_continues_across_remaining_gpus_on_split_failure() {
         RangeKind::Managed { policy, .. } => assert_eq!(policy.last_prefetch, None),
         other => panic!("expected Managed range covering page2, got {other:?}"),
     }
+}
+
+/// A GPU VA space that takes no new mapping (`ensure_ready` refuses it) must refuse a replacement before any old
+/// mapping is removed, on the refusing GPU and on the others of the same call.
+#[test]
+fn external_replace_on_a_gpu_va_space_that_is_not_ready_keeps_all_old_maps() {
+    let (mut file, mut mock) = ready();
+    assert_eq!(register_gpu(&mut file, &mut mock, &UUID_B).0, 0);
+    assert_eq!(register_va_space(&mut file, &mut mock, &UUID_B), 0);
+    let (base, len) = (0x2_0000_0000u64, 0x20_0000u64);
+    assert_eq!(
+        range(
+            &mut file,
+            &mut mock,
+            ioctl::UVM_CREATE_EXTERNAL_RANGE,
+            base,
+            len
+        ),
+        0
+    );
+    let gpus = [attributes(&UUID_A, [0; 5]), attributes(&UUID_B, [0; 5])];
+    assert_eq!(map(&mut file, &mut mock, base, len, &gpus, 2), 0);
+    let old = checked_maps(&file);
+    mock.taken();
+
+    mock.not_ready = Some((0x102, status::INVALID_STATE));
+    for (first, count) in [(1, 1), (0, 2)] {
+        mock.prepare_replace_calls.clear();
+        assert_eq!(
+            map(&mut file, &mut mock, base, len, &gpus[first..], count),
+            status::INVALID_STATE.0
+        );
+        assert_eq!(checked_maps(&file), old);
+        assert_eq!(mock.mapped(0x101), vec![(base, base + len)]);
+        assert_eq!(mock.mapped(0x102), vec![(base, base + len)]);
+        assert!(
+            mock.prepare_replace_calls.is_empty(),
+            "a refused replacement must not prepare any GPU: {:?}",
+            mock.prepare_replace_calls
+        );
+        let log = mock.taken();
+        assert!(
+            !log.iter()
+                .any(|m| m.starts_with("unmap_external") || m.starts_with("map_external")),
+            "a refused replacement must not touch a mapping: {log:?}"
+        );
+    }
+
+    mock.not_ready = None;
+    assert_eq!(map(&mut file, &mut mock, base, len, &gpus, 2), 0);
+    assert_eq!(checked_maps(&file), old);
 }
 
 /// Multi-GPU external replacement must prepare required splits and small tables across ALL
@@ -9076,6 +9420,383 @@ fn managed_unmap_gpu_distinguishes_cpu_migrate_from_explicit_revoke() {
         core::mem::take(&mut mock.managed_unmap_reasons),
         vec![ManagedUnmapReason::CpuMigrate]
     );
+}
+
+#[test]
+fn eager_managed_vma_split_and_partial_close_preserves_surviving_range() {
+    let mut kfile = KernelFile::<16, 4>::new();
+    let mut mock = Mock::default();
+    assert_eq!(kernel_initialize(&mut kfile, &mut mock, 0), 0);
+
+    // 1. Eager mmap of 2 MiB reports kind 2.
+    let base = 0x7000_0000u64;
+    let two_m = 0x20_0000u64;
+    let one_m = 0x10_0000u64;
+    let vma = Vma {
+        start: base,
+        end: base + two_m,
+        offset: base,
+        shared_rw: true,
+        same_mm: true,
+    };
+    assert_eq!(kfile.mmap(&ENV, &mut mock, &vma), Ok(0));
+    assert_eq!(kfile.managed_range_kind_at(base), 2);
+
+    // 2. Partial munmap of first 1 MiB: split at base + 1M then close [base, base + 1M).
+    assert_eq!(kfile.vma_split(base + one_m), status::OK);
+    assert_eq!(
+        kfile.vma_closed_range(&mut mock, base, base + one_m, false),
+        Ok(status::OK)
+    );
+    // Surviving half [base + 1M, base + 2M) MUST still be tracked in VaSpace!
+    assert_eq!(kfile.managed_range_kind_at(base), 0);
+    assert_eq!(kfile.managed_range_kind_at(base + one_m), 2);
+
+    // 3. Re-mmap of freed [base, base + 1M) succeeds cleanly without colliding with surviving half.
+    let vma_left = Vma {
+        start: base,
+        end: base + one_m,
+        offset: base,
+        shared_rw: true,
+        same_mm: true,
+    };
+    assert_eq!(kfile.mmap(&ENV, &mut mock, &vma_left), Ok(0));
+    assert_eq!(kfile.managed_range_kind_at(base), 2);
+    assert_eq!(kfile.managed_range_kind_at(base + one_m), 2);
+
+    // 4. Shrinking mremap on [base + 1M, base + 2M) -> [base + 1M, base + 1.5M): split + close tail.
+    let half_m = 0x8_0000u64;
+    assert_eq!(kfile.vma_split(base + one_m + half_m), status::OK);
+    assert_eq!(
+        kfile.vma_closed_range(&mut mock, base + one_m + half_m, base + two_m, false),
+        Ok(status::OK)
+    );
+    assert_eq!(kfile.managed_range_kind_at(base + one_m), 2);
+    assert_eq!(kfile.managed_range_kind_at(base + one_m + half_m), 0);
+
+    // 5. Semaphore pool mmap reports kind 0 and vma_closed_range clears cpu_mapped without deleting the range.
+    let sem_base = 0x8000_0000u64;
+    let sem_route = ioctl::route_of(ioctl::UVM_ALLOC_SEMAPHORE_POOL).unwrap();
+    let mut alloc_sem = vec![0u8; sem_route.size];
+    put64(&mut alloc_sem, 0, sem_base);
+    put64(&mut alloc_sem, 8, 0x1000);
+    assert_eq!(
+        kfile.ioctl(
+            &ENV,
+            &mut mock,
+            ioctl::UVM_ALLOC_SEMAPHORE_POOL,
+            &mut alloc_sem,
+            false,
+            None,
+            None,
+            false
+        ),
+        Ok(0)
+    );
+    assert_eq!(ioctl::get32(&alloc_sem, sem_route.status), status::OK.0);
+    let sem_vma = Vma {
+        start: sem_base,
+        end: sem_base + 0x1000,
+        offset: sem_base,
+        shared_rw: true,
+        same_mm: true,
+    };
+    assert_eq!(kfile.mmap(&ENV, &mut mock, &sem_vma), Ok(0));
+    assert_eq!(kfile.managed_range_kind_at(sem_base), 0);
+    // A second concurrent mmap of an already-CPU-mapped semaphore pool (e.g. from another
+    // address space sharing the same UVM fd) must be rejected so closing one VMA cannot
+    // revoke another participant's live PTEs or race with close revocation.
+    let sem_vma_other_mm = Vma {
+        same_mm: false,
+        ..sem_vma
+    };
+    assert_eq!(kfile.mmap(&ENV, &mut mock, &sem_vma_other_mm), Ok(-98));
+    // Empty-VMA rollback close (vm_start == vm_end) must be a no-op and leave cpu_mapped intact.
+    assert_eq!(
+        kfile.vma_closed_range(&mut mock, sem_base, sem_base, false),
+        Ok(status::OK)
+    );
+    assert_eq!(kfile.mmap(&ENV, &mut mock, &sem_vma_other_mm), Ok(-98));
+    assert_eq!(
+        kfile.vma_closed_range(&mut mock, sem_base, sem_base + 0x1000, false),
+        Ok(status::OK)
+    );
+    // Re-mmap of semaphore pool succeeds once the prior VMA closed and cleared cpu_mapped.
+    assert_eq!(kfile.mmap(&ENV, &mut mock, &sem_vma), Ok(0));
+}
+
+#[test]
+fn close_managed_handles_full_table_clips_interior_capacity_and_backend_oom() {
+    let mut kfile = KernelFile::<4, 4>::new();
+    let mut mock = Mock::default();
+    assert_eq!(kernel_initialize(&mut kfile, &mut mock, 0), 0);
+
+    let span = 0x4000u64;
+    let bases = [
+        0x4000_0000u64,
+        0x4010_0000u64,
+        0x4020_0000u64,
+        0x4030_0000u64,
+    ];
+    for &b in &bases {
+        let vma = Vma {
+            start: b,
+            end: b + span,
+            offset: b,
+            shared_rw: true,
+            same_mm: true,
+        };
+        assert_eq!(kfile.mmap(&ENV, &mut mock, &vma), Ok(0));
+    }
+    // Range table is now completely full (4/4).
+    assert!(!kfile.can_vma_split(bases[0] + 0x2000));
+
+    // 1. Strict interior hole [base + 4K, base + 12K) on a full table cannot allocate a second
+    //    slot: must explicitly return NO_MEMORY and leave the original range intact.
+    assert_eq!(
+        kfile.vma_closed_range(&mut mock, bases[0] + 0x1000, bases[0] + 0x3000, false),
+        Ok(status::NO_MEMORY)
+    );
+    assert_eq!(kfile.managed_range_kind_at(bases[0]), 2);
+
+    // 2. Left clip [base, base + 8K) on a full table needs 0 spare slots and succeeds in place.
+    mock.managed_unmap_ranges.clear();
+    assert_eq!(
+        kfile.vma_closed_range(&mut mock, bases[0], bases[0] + 0x2000, false),
+        Ok(status::OK)
+    );
+    assert_eq!(
+        mock.managed_unmap_ranges,
+        vec![(bases[0], bases[0] + 0x2000)]
+    );
+    assert_eq!(kfile.managed_range_kind_at(bases[0]), 0);
+    assert_eq!(kfile.managed_range_kind_at(bases[0] + 0x2000), 2);
+
+    // 3. Right clip [base + 8K, base + 16K) on a full table also needs 0 spare slots.
+    mock.managed_unmap_ranges.clear();
+    assert_eq!(
+        kfile.vma_closed_range(&mut mock, bases[1] + 0x2000, bases[1] + span, false),
+        Ok(status::OK)
+    );
+    assert_eq!(
+        mock.managed_unmap_ranges,
+        vec![(bases[1] + 0x2000, bases[1] + span)]
+    );
+    assert_eq!(kfile.managed_range_kind_at(bases[1]), 2);
+    assert_eq!(kfile.managed_range_kind_at(bases[1] + 0x2000), 0);
+
+    // 4. Backend OOM during managed_unmap_range must leave VaSpace untouched and propagate NO_MEMORY.
+    mock.managed_unmap_ranges.clear();
+    mock.fail = Some(("managed_unmap_range", status::NO_MEMORY));
+    assert_eq!(
+        kfile.vma_closed_range(&mut mock, bases[2], bases[2] + 0x2000, false),
+        Ok(status::NO_MEMORY)
+    );
+    assert!(mock.managed_unmap_ranges.is_empty());
+    assert_eq!(kfile.managed_range_kind_at(bases[2]), 2);
+    mock.fail = None;
+
+    // 5. Freeing one whole range leaves 1 spare slot (3/4): a strict interior hole needs only
+    //    that 1 spare slot (not 2) and allows re-mapping the closed interior span.
+    mock.managed_unmap_ranges.clear();
+    assert_eq!(
+        kfile.vma_closed_range(&mut mock, bases[3], bases[3] + span, false),
+        Ok(status::OK)
+    );
+    assert_eq!(
+        kfile.vma_closed_range(&mut mock, bases[2] + 0x1000, bases[2] + 0x3000, false),
+        Ok(status::OK)
+    );
+    assert_eq!(
+        mock.managed_unmap_ranges,
+        vec![
+            (bases[3], bases[3] + span),
+            (bases[2] + 0x1000, bases[2] + 0x3000),
+        ]
+    );
+    assert_eq!(kfile.managed_range_kind_at(bases[2]), 2);
+    assert_eq!(kfile.managed_range_kind_at(bases[2] + 0x1000), 0);
+    assert_eq!(kfile.managed_range_kind_at(bases[2] + 0x3000), 2);
+    // Closing another whole range frees a slot so re-mapping the closed middle hole succeeds.
+    assert_eq!(
+        kfile.vma_closed_range(&mut mock, bases[0] + 0x2000, bases[0] + span, false),
+        Ok(status::OK)
+    );
+    let hole_vma = Vma {
+        start: bases[2] + 0x1000,
+        end: bases[2] + 0x3000,
+        offset: bases[2] + 0x1000,
+        shared_rw: true,
+        same_mm: true,
+    };
+    assert_eq!(kfile.mmap(&ENV, &mut mock, &hole_vma), Ok(0));
+    assert_eq!(kfile.managed_range_kind_at(bases[2] + 0x1000), 2);
+
+    // 6. Multi-range close spanning across two adjacent ranges passes the exact [start, end)
+    //    interval to the backend and retires both overlapped sub-ranges cleanly.
+    mock.managed_unmap_ranges.clear();
+    let multi_start = bases[2] + 0x1000;
+    let multi_end = bases[2] + 0x3800;
+    assert_eq!(
+        kfile.vma_closed_range(&mut mock, multi_start, multi_end, false),
+        Ok(status::OK)
+    );
+    assert_eq!(mock.managed_unmap_ranges, vec![(multi_start, multi_end)]);
+    assert_eq!(kfile.managed_range_kind_at(bases[2]), 2);
+    assert_eq!(kfile.managed_range_kind_at(bases[2] + 0x1000), 0);
+    assert_eq!(kfile.managed_range_kind_at(bases[2] + 0x3000), 0);
+    assert_eq!(kfile.managed_range_kind_at(bases[2] + 0x3800), 2);
+}
+
+/// `enclosing_managed_span` and `close_managed` agree on what overlaps: one shared byte at either
+/// end of a managed range does, a neighbour or an external range does not.
+#[test]
+fn managed_overlap_counts_both_edges_and_managed_ranges_only() {
+    let page = PAGE_SIZE;
+    let (base, end) = (0x4000_0000u64, 0x4000_0000 + 2 * PAGE_SIZE);
+    for (start, close_end, span) in [
+        (base - page, base, None),
+        (base - page, base + 1, Some((base - page, end))),
+        (end - 1, end + page, Some((base, end + page))),
+        (end, end + page, None),
+    ] {
+        let mut kfile = KernelFile::<4, 4>::new();
+        let mut mock = Mock::default();
+        assert_eq!(kernel_initialize(&mut kfile, &mut mock, 0), 0);
+        assert_eq!(kfile.mmap(&ENV, &mut mock, &vma(base, end)), Ok(0));
+        let create = ioctl::UVM_CREATE_EXTERNAL_RANGE;
+        let route = ioctl::route_of(create).unwrap();
+        let mut block = vec![0u8; route.size];
+        put64(&mut block, 0, end);
+        put64(&mut block, 8, page);
+        assert_eq!(
+            kfile.ioctl(&ENV, &mut mock, create, &mut block, false, None, None, false),
+            Ok(0)
+        );
+        assert_eq!(ioctl::get32(&block, route.status), 0);
+
+        assert_eq!(kfile.enclosing_managed_span(start, close_end), span);
+        assert_eq!(
+            kfile.vma_closed_range(&mut mock, start, close_end, false),
+            Ok(status::OK)
+        );
+        let closed: &[(u64, u64)] = if span.is_some() {
+            &[(start, close_end)]
+        } else {
+            &[]
+        };
+        assert_eq!(mock.managed_unmap_ranges, closed);
+        // The external range stays, whichever way the managed one was clipped.
+        assert_eq!(validate_range(&mut kfile, &mut mock, end, end + page), 0);
+    }
+}
+
+/// Linux 6.1/6.2 `__split_vma` calls `.open` (`vma_split`), can fail in `vma_adjust` and closes the
+/// emptied new VMA (`vma_unsplit`), leaving the original VMA whole.
+#[test]
+fn rolled_back_vma_split_restores_the_range_and_its_table_slot() {
+    let mut kfile = KernelFile::<3, 4>::new();
+    let mut mock = Mock::default();
+    assert_eq!(kernel_initialize(&mut kfile, &mut mock, 0), 0);
+    let page = 0x1000u64;
+    let base = 0x4000_0000u64;
+    let end = base + 16 * page;
+    let map = |kfile: &mut KernelFile<3, 4>, mock: &mut Mock, start: u64, end: u64| {
+        let vma = Vma {
+            start,
+            end,
+            offset: start,
+            shared_rw: true,
+            same_mm: true,
+        };
+        kfile.mmap(&ENV, mock, &vma)
+    };
+    assert_eq!(map(&mut kfile, &mut mock, base, end), Ok(0));
+
+    // 1. More rolled-back splits, each at a new boundary, than the table has slots.
+    for i in 1..16 {
+        let boundary = base + i * page;
+        assert!(
+            kfile.can_vma_split(boundary),
+            "failed split {i} leaked a slot"
+        );
+        assert_eq!(kfile.vma_split(boundary), status::OK);
+        assert_eq!(kfile.managed_range_kind_at(boundary), 2);
+        kfile.vma_unsplit(boundary);
+        assert_eq!(kfile.managed_range_kind_at(boundary), 0);
+        assert_eq!(
+            kfile.enclosing_managed_span(base, base + page),
+            Some((base, end))
+        );
+    }
+
+    // 2. With the table full, a committed split survives the rollback of a later one, and undoing
+    //    needs no free slot.
+    let mid = base + 8 * page;
+    assert_eq!(kfile.vma_split(mid), status::OK);
+    assert_eq!(kfile.vma_split(base + page), status::OK);
+    assert!(!kfile.can_vma_split(base + 4 * page));
+    kfile.vma_unsplit(base + page);
+    assert_eq!(
+        kfile.enclosing_managed_span(base, base + page),
+        Some((base, mid))
+    );
+    assert_eq!(kfile.enclosing_managed_span(mid, end), Some((mid, end)));
+
+    // 3. A boundary without a split, no boundary at all, and a free address change nothing.
+    for boundary in [base + 4 * page, 0, base, end + page] {
+        kfile.vma_unsplit(boundary);
+    }
+    assert_eq!(
+        kfile.enclosing_managed_span(base, base + page),
+        Some((base, mid))
+    );
+    assert_eq!(kfile.enclosing_managed_span(mid, end), Some((mid, end)));
+
+    // 4. A policy call between `.open` and the rollback `.close` keeps the halves apart, but both
+    //    belong to the original VMA again: dropping that VMA drops both, and only them.
+    let quarter = base + 4 * page;
+    let roll_back_across_policy = |kfile: &mut KernelFile<3, 4>, mock: &mut Mock| {
+        assert_eq!(kfile.vma_split(quarter), status::OK);
+        let route = ioctl::route_of(ioctl::UVM_SET_PREFERRED_LOCATION).unwrap();
+        let mut block = vec![0u8; route.size];
+        put64(&mut block, 0, quarter);
+        put64(&mut block, 8, mid - quarter);
+        block[16..32].copy_from_slice(&CPU_UUID);
+        let command = ioctl::UVM_SET_PREFERRED_LOCATION;
+        assert_eq!(
+            kfile.ioctl(&ENV, mock, command, &mut block, false, None, None, false),
+            Ok(0)
+        );
+        assert_eq!(ioctl::get32(&block, route.status), status::OK.0);
+        kfile.vma_unsplit(quarter);
+        assert_eq!(kfile.managed_range_kind_at(quarter), 2);
+    };
+    roll_back_across_policy(&mut kfile, &mut mock);
+    assert_eq!(
+        kfile.vma_closed_range(&mut mock, base, mid, false),
+        Ok(status::OK)
+    );
+    assert_eq!(kfile.enclosing_managed_span(base, mid), None);
+    assert_eq!(kfile.managed_range_kind_at(mid), 2);
+
+    // 5. Whole-range teardown after a rollback leaves the span free for a new mapping.
+    assert_eq!(kfile.vma_split(mid + page), status::OK);
+    kfile.vma_unsplit(mid + page);
+    mock.managed_unmap_ranges.clear();
+    assert_eq!(
+        kfile.vma_closed_range(&mut mock, mid, end, false),
+        Ok(status::OK)
+    );
+    assert_eq!(mock.managed_unmap_ranges, vec![(mid, end)]);
+    assert_eq!(kfile.enclosing_managed_span(base, end), None);
+
+    // 6. The release retires one mapping per VMA: the halves of step 4 count as the one at `base`.
+    assert_eq!(map(&mut kfile, &mut mock, base, mid), Ok(0));
+    roll_back_across_policy(&mut kfile, &mut mock);
+    assert_eq!(map(&mut kfile, &mut mock, mid, end), Ok(0));
+    assert_eq!(kfile.release(&mut mock), Ok(()));
+    assert_eq!(mock.managed_unmap_bases, [base, mid]);
 }
 
 #[test]

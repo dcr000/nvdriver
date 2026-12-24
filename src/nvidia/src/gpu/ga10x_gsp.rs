@@ -2266,7 +2266,11 @@ impl FbLayout {
         boot_manifest: u64,
         sig: u64,
         sig_len: u64,
+        boost_clocks: bool,
     ) {
+        if boost_clocks {
+            m.flags |= crate::gpu::gsp_boot::GSP_FW_WPR_META_FLAG_BOOST_CLOCKS;
+        }
         m.magic = crate::gpu::gsp_boot::GSP_FW_WPR_META_MAGIC;
         m.revision = crate::gpu::gsp_boot::GSP_FW_WPR_META_REVISION;
         m.sysmem_addr_of_radix3_elf = radix3;
@@ -5225,7 +5229,11 @@ mod tests {
         // 0 + 8 + 4 + 96 MiB, not cut by the scrubbed 256 MiB
         assert_eq!(l.heap_size, 108 << 20);
         let mut m = GspFwWprMeta::zeroed();
-        l.fill_wpr_meta(&mut m, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+        l.fill_wpr_meta(&mut m, 0, 0, 0, 0, 0, 0, 0, 0, 0, true);
+        assert_eq!(
+            m.flags,
+            crate::gpu::gsp_boot::GSP_FW_WPR_META_FLAG_BOOST_CLOCKS
+        );
         assert_eq!(m.gsp_fw_wpr_end, 0x9_fec0_0000);
         assert_eq!(l.wpr2_end(), m.gsp_fw_wpr_end);
         assert_eq!(m.vga_workspace_offset, 0x9_fff0_0000);
@@ -5242,7 +5250,8 @@ mod tests {
         assert_eq!(l, before);
         // with no cap (Turing, GA10x) the WPR2 end is the old value, align_down(vga_addr, 128 KiB)
         let mut m = GspFwWprMeta::zeroed();
-        l.fill_wpr_meta(&mut m, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+        l.fill_wpr_meta(&mut m, 0, 0, 0, 0, 0, 0, 0, 0, 0, false);
+        assert_eq!(m.flags, 0);
         assert_eq!(m.gsp_fw_wpr_end, align_down(l.vga_addr, 0x2_0000));
     }
 
@@ -8948,6 +8957,45 @@ mod tests {
         body.split_once("\n}\n").unwrap().0
     }
 
+    /// The C code `src` without its comments, so what is found in it runs. String and character
+    /// literals stay as they are.
+    fn c_code(src: &str) -> std::string::String {
+        let mut code = std::string::String::with_capacity(src.len());
+        let mut rest = src;
+        while let Some(at) = rest.find(['"', '\'', '/']) {
+            code.push_str(&rest[..at]);
+            rest = &rest[at..];
+            let bytes = rest.as_bytes();
+            let end = match (bytes[0], bytes.get(1)) {
+                (b'/', Some(b'/')) => rest.find('\n').unwrap_or(rest.len()),
+                (b'/', Some(b'*')) => rest[2..].find("*/").map_or(rest.len(), |end| end + 4),
+                (b'/', _) => {
+                    code.push('/');
+                    1
+                }
+                (quote, _) => {
+                    let mut end = 1;
+                    while bytes.get(end).is_some_and(|&byte| byte != quote) {
+                        end += if bytes[end] == b'\\' { 2 } else { 1 };
+                    }
+                    let end = (end + 1).min(rest.len());
+                    code.push_str(&rest[..end]);
+                    end
+                }
+            };
+            rest = &rest[end..];
+        }
+        code + rest
+    }
+
+    #[test]
+    fn c_code_drops_comments_and_keeps_literals() {
+        assert_eq!(
+            c_code("a(\"//\\\"/*\"); /* b(); */ c('\"') / 2; // d();\ne();"),
+            "a(\"//\\\"/*\");  c('\"') / 2; \ne();"
+        );
+    }
+
     /// The needles appear in order and the one at `live` is not commented out.
     fn assert_glue_order<const N: usize>(body: &str, needles: [&str; N], live: usize) {
         let at = glue_offsets(body, needles);
@@ -9215,7 +9263,48 @@ mod tests {
             "pm_runtime_mark_last_busy(",
             "pm_runtime_put_noidle(",
         ];
-        const ALLOWED: [(&str, &str, usize); 4] = [
+        // Verify opt-in RTD3 remains disabled by default so unopted GPUs (e.g. GB202)
+        // never re-zero the client heap on idle runtime suspend.
+        let pci_driver_src = std::fs::read_to_string(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../kernel-open/nvidia/pci_driver.c"),
+        )
+        .unwrap();
+        assert!(
+            pci_driver_src.contains("static bool rtd3_enable = false;"),
+            "rtd3_enable must remain opt-in (default false) while runtime suspend forgets heap zero"
+        );
+        // The guard needs the opt-in, and probe lets the GPU suspend only behind the guard.
+        let guard = c_code(glue_fn(
+            &pci_driver_src,
+            "static inline bool nv_rs_rtd3_active(",
+        ));
+        assert!(
+            guard.contains("return rtd3_enable && rtd3_delay_ms <= (unsigned int)INT_MAX;"),
+            "nv_rs_rtd3_active() must require rtd3_enable"
+        );
+        let probe = c_code(glue_fn(&pci_driver_src, "static int nv_rs_probe("));
+        let (before, rest) = probe
+            .split_once("\n    if (nv_rs_rtd3_active()) {\n")
+            .unwrap();
+        let (enabled, after) = rest.split_once("\n    }").unwrap();
+        for call in [
+            "pm_runtime_set_autosuspend_delay(",
+            "pm_runtime_use_autosuspend(",
+            "pm_runtime_allow(",
+            "pm_runtime_put_autosuspend(",
+            "nv_rs_rmapi_set_rtd3_enabled(",
+        ] {
+            assert!(
+                enabled.contains(call),
+                "probe does not call {call} with RTD3 on"
+            );
+            assert!(
+                !before.contains(call) && !after.contains(call),
+                "probe calls {call} with RTD3 off"
+            );
+        }
+        const ALLOWED: [(&str, &str, usize); 11] = [
             (
                 // `release_retained_store`, balancing its own pm_runtime_resume_and_get on a GPU without a driver.
                 "kernel-open/nvidia/pci_driver.c",
@@ -9226,6 +9315,39 @@ mod tests {
                 "kernel-open/nvidia/pci_adapter.c",
                 "pm_runtime_put_noidle(",
                 2,
+            ),
+            (
+                // Opt-in RTD3 helper; probe only drops its initial usage ref when rtd3_enable=1.
+                "kernel-open/nvidia/pci_adapter.c",
+                "pm_runtime_mark_last_busy(",
+                1,
+            ),
+            (
+                "kernel-open/nvidia/pci_adapter.c",
+                "pm_runtime_put_autosuspend(",
+                1,
+            ),
+            (
+                // Guarded by `nv_rs_rtd3_active()` (default false) in nv_rs_probe.
+                "kernel-open/nvidia/pci_driver.c",
+                "pm_runtime_set_autosuspend_delay(",
+                1,
+            ),
+            (
+                "kernel-open/nvidia/pci_driver.c",
+                "pm_runtime_use_autosuspend(",
+                1,
+            ),
+            (
+                "kernel-open/nvidia/pci_driver.c",
+                "pm_runtime_mark_last_busy(",
+                1,
+            ),
+            ("kernel-open/nvidia/pci_driver.c", "pm_runtime_allow(", 1),
+            (
+                "kernel-open/nvidia/pci_driver.c",
+                "pm_runtime_put_autosuspend(",
+                1,
             ),
             (
                 "kernel-open/nvidia/platform_driver.c",
@@ -9293,6 +9415,167 @@ mod tests {
         let eld = glue_fn(modeset, "static u32 kms_set_eld_audio_caps_gsp(");
         assert!(eld.contains("pm_runtime_resume_and_get(&hda_pdev->dev)"));
         assert!(eld.contains("pm_runtime_put_autosuspend(&hda_pdev->dev)"));
+    }
+
+    /// The raw BAR1 export wakes the GPU through the owner it admitted under the node lock, which
+    /// the unbind waits for, so it cannot wake a GPU bound later on the same PCI function.
+    #[test]
+    fn raw_bar1_export_wakes_only_the_binding_it_admitted() {
+        let rmapi = include_str!("../../../../kernel-open/nvidia/rmapi_node.c");
+        let export = c_code(glue_fn(
+            rmapi,
+            "static noinline int nv_rs_rmapi_export_dmabuf(",
+        ));
+        let raw = export
+            .split_once("num_objects == 0) {\n")
+            .unwrap()
+            .1
+            .split_once("goto reply;")
+            .unwrap()
+            .0;
+        assert_glue_order(
+            raw,
+            [
+                "nv_rs_gpu_slot_is_live_gen((u32)gpu, context->generation)",
+                "atomic_inc(&nv_rs_rmapi_gpu_nodes[gpu].runtime_start_users);",
+                "mutex_unlock(&nv_rs_rmapi_lock);",
+                "nv_rs_rmapi_owner_pm_hold(owner, &wake)",
+                "nv_rs_dmabuf_export_bar1(",
+                "nv_rs_rmapi_start_done(",
+            ],
+            0,
+        );
+        let p2p = include_str!("../../../../kernel-open/nvidia/dmabuf_p2p.c");
+        let hold = c_code(glue_fn(p2p, "static int nv_rs_dmabuf_pm_hold("));
+        assert!(hold.contains("nv_rs_pci_dev_power_get_if_active(priv->pdev)"));
+    }
+
+    /// The unbind takes these locks before the device can be bound again, so a release gives its
+    /// runtime-PM reference back under them: a late one would act on the next binding.
+    #[test]
+    fn runtime_pm_references_go_back_before_the_unbind_ends() {
+        let pci = include_str!("../../../../kernel-open/nvidia/pci_adapter.c");
+        for (release, put) in [
+            (
+                "void nv_rs_pci_pm_hold_release(",
+                "nv_rs_pci_power_put_autosuspend(hold->pci);",
+            ),
+            (
+                "void nv_rs_pci_pm_holds_retire_all(",
+                "nv_rs_pci_power_put(p);",
+            ),
+        ] {
+            let body = c_code(glue_fn(pci, release));
+            assert_glue_order(
+                &body,
+                [
+                    "spin_lock_irqsave(&nv_rs_pci_pm_hold_lock, flags);",
+                    put,
+                    "spin_unlock_irqrestore(&nv_rs_pci_pm_hold_lock, flags);",
+                ],
+                1,
+            );
+            // A hold has no adapter reference that could outlive the unbind.
+            assert!(!body.contains("nv_rs_pci_put("), "{release}");
+        }
+        let acquire = c_code(glue_fn(pci, "int nv_rs_pci_pm_hold_acquire("));
+        assert!(!acquire.contains("nv_rs_pci_get("));
+        let p2p = include_str!("../../../../kernel-open/nvidia/dmabuf_p2p.c");
+        assert_glue_order(
+            &c_code(glue_fn(p2p, "static void nv_rs_dmabuf_release(")),
+            [
+                "mutex_lock(&nv_rs_dmabuf_list_lock);",
+                "schedule_work(&nv_rs_dmabuf_unpin_work);",
+                "nv_rs_dmabuf_pm_drop(priv);",
+                "atomic_dec(&nv_rs_dmabuf_live_count);",
+                "mutex_unlock(&nv_rs_dmabuf_list_lock);",
+            ],
+            2,
+        );
+        let create = c_code(glue_fn(
+            p2p,
+            "static struct dma_buf *nv_rs_dmabuf_create_internal(",
+        ));
+        let export = create
+            .split_once("nv_rs_dmabuf_removing_locked(pdev)")
+            .unwrap()
+            .1;
+        assert_glue_order(
+            export,
+            [
+                "error = nv_rs_dmabuf_pm_hold(priv);",
+                "dmabuf = dma_buf_export(&exp_info);",
+                "nv_rs_dmabuf_pm_drop(priv);",
+                "list_add_tail(&priv->list, &nv_rs_dmabuf_list);",
+            ],
+            0,
+        );
+    }
+
+    /// A kernel open and close take the PCI reference of the GPU under the node lock, and the
+    /// open goes ahead only if the slot still has the GPU it powered and started.
+    #[test]
+    fn kernel_open_and_close_stay_on_one_binding() {
+        let rmapi = include_str!("../../../../kernel-open/nvidia/rmapi_node.c");
+        let open = c_code(glue_fn(rmapi, "int nv_rs_rmapi_kernel_open_gpu("));
+        assert_glue_order(
+            &open,
+            [
+                "pci = nv_rs_gpu_owner_pci_get(owner);",
+                "mutex_unlock(&nv_rs_rmapi_lock);",
+                "nv_rs_pci_power_get(pci)",
+                "nv_rs_rmapi_node_is_same(node, owner, generation)",
+                "nv_rs_rmapi_gpu_open(",
+            ],
+            0,
+        );
+        let close = c_code(glue_fn(rmapi, "void nv_rs_rmapi_kernel_close_gpu("));
+        assert_glue_order(
+            &close,
+            [
+                "pci = nv_rs_gpu_owner_pci_get(",
+                "mutex_unlock(&nv_rs_rmapi_lock);",
+                "nv_rs_pci_power_put_autosuspend(pci);",
+            ],
+            0,
+        );
+    }
+
+    /// The runtime suspend discounts only the lease of a parked worker, and leaves the power
+    /// state to the PCI core, which saves the configuration when it is not marked saved.
+    #[test]
+    fn runtime_suspend_leaves_the_power_state_to_the_pci_core() {
+        let pci_driver = include_str!("../../../../kernel-open/nvidia/pci_driver.c");
+        assert!(!pci_driver.contains("PCI_D3cold"));
+        let enter = c_code(glue_fn(pci_driver, "static int nv_rs_pm_enter_d3hot("));
+        assert_glue_order(
+            &enter,
+            [
+                "if (runtime) {",
+                "pdev->state_saved = false;",
+                "return 0;",
+                "pci_set_power_state(pdev, PCI_D3hot);",
+            ],
+            1,
+        );
+        let suspend = c_code(glue_fn(
+            pci_driver,
+            "static int nv_rs_pmops_runtime_suspend(",
+        ));
+        assert!(suspend.contains("nv_rs_gpu_owner_runtime_pm_parked(owner)"));
+        // The parked flag is read after the references, so a worker that retires in between
+        // cannot have an external lease discounted in its place.
+        let gpu = include_str!("../../kernel/gpu.rs");
+        let decide = c_code(glue_fn(gpu, "fn nv_rs_gpu_pm_runtime_suspend("));
+        assert_glue_order(
+            &decide,
+            [
+                "(*storage).lifetime",
+                "(*worker_parked).load(",
+                "effective_runtime_suspend_refs(",
+            ],
+            1,
+        );
     }
 
     /// The poll itself drains. A drain only above `poll_sleep` does not count.

@@ -70,9 +70,9 @@ class _FakePopen:
 
 
 _TREE = {"head": "h" * 40, "diff_sha256": "d" * 64, "tracked_sha256": "t" * 64, "untracked_sha256": "u" * 64}
-_CFG = {"cmd": "w", "romfile": False, "romfile_sha256": None, "tree": _TREE, "kernel_sha256": "k", "ignored_inputs": {"a": "absent", "kernel-open/nvidia_rs.ko": "a" * 64}, "host_userspace": {"/usr/bin/nvidia-smi": "h"},
+_CFG = {"cmd": "w", "kernel_sha256": "c" * 64, "romfile": False, "romfile_sha256": None, "tree": _TREE, "ignored_inputs": {"a": "absent", "kernel-open/nvidia_rs.ko": "a" * 64}, "host_userspace": {"/usr/bin/nvidia-smi": "h"},
         "host_firmware": {"/usr/lib/firmware/nvidia": "absent"}, "guest_devices": ["q35"], "userspace": None, "home_mount": None, "extra_blk": [],
-        "home_mount_stat": None, "extra_blk_stat": []}
+        "home_mount_stat": None, "extra_blk_stat": [], "modparams": "", "acpi_pr3": False, "with_companions": False, "pass_audio": False, "rombar_off": False}
 
 
 def _no_host(cmd: str, td: str) -> str:
@@ -609,6 +609,43 @@ class VfioParityDiffTests(unittest.TestCase):
         self.assertTrue(res["passed"])
         self.assertEqual([d["check"] for d in res["volatile_check_details"]], ["t"])
 
+    def test_parse_num_unit_converts_to_the_fields_canonical_unit(self) -> None:
+        self.assertEqual(vdiff._parse_num_unit("8188 MiB"), 8188.0)
+        self.assertEqual(vdiff._parse_num_unit("8188"), 8188.0)  # a bare number is already MiB
+        self.assertEqual(vdiff._parse_num_unit("4 GiB"), 4096.0)
+        self.assertEqual(vdiff._parse_num_unit("4 gib"), 4096.0)  # the case of a spelling is not a unit
+        self.assertEqual(vdiff._parse_num_unit("4194304 KiB"), 4096.0)
+        self.assertEqual(vdiff._parse_num_unit("2 TiB"), 2097152.0)
+        self.assertEqual(vdiff._parse_num_unit("12.50 W", "w"), 12.5)
+        self.assertEqual(vdiff._parse_num_unit("1250 mW", "w"), 1.25)
+        self.assertEqual(vdiff._parse_num_unit("1 kW", "w"), 1000.0)
+        self.assertEqual(vdiff._parse_num_unit("12", "w"), 12.0)
+
+    def test_parse_num_unit_refuses_a_unit_the_family_does_not_know(self) -> None:
+        # Refusing is what "N/A" already does: the metric reads as missing telemetry, never as a wrong number.
+        for val in ("12.50 W", "41 C", "1392 MHz", "100%", "1024 MB", "N/A", "", "1e3", "MiB 8188", "1.2.3 GiB"):
+            self.assertIsNone(vdiff._parse_num_unit(val), val)
+        self.assertIsNone(vdiff._parse_num_unit("41 C", "w"))
+        self.assertIsNone(vdiff._parse_num_unit("8188 MiB", "w"))
+        self.assertIsNone(vdiff._parse_num_unit(None))
+        self.assertIsNone(vdiff._parse_num_unit(8188))  # a number is not a "<number>[ unit]" reading
+
+    def test_telemetry_metrics_keep_the_unit_of_the_reading(self) -> None:
+        ok = {"state": "passed", "passed": True}
+        res = _compare(ok, "PASS a\n" + self._smi_tele(reserved="512 MiB", power="12.50 W"),
+                       ok, "PASS a\n" + self._smi_tele(reserved="512 GiB", power="12.50 kW"))
+        self.assertEqual(res["stock"]["metrics"]["reserved_vram_mib"], 512.0)
+        self.assertEqual(res["rust"]["metrics"]["reserved_vram_mib"], 524288.0)
+        self.assertEqual(res["perf_delta"]["reserved_vram_mib_diff"], 523776.0)
+        self.assertEqual(res["stock"]["metrics"]["power_draw_w"], 12.5)
+        self.assertEqual(res["rust"]["metrics"]["power_fields"], {"average_power_draw": 12500.0})
+        self.assertEqual(res["perf_delta"]["power_draw_w_diff"], 12487.5)
+        same = _compare(ok, "PASS a\n" + self._smi_tele(reserved="512 MiB", power="12.50 W"),
+                        ok, "PASS a\n" + self._smi_tele(reserved="524288 KiB", power="12500 mW"))
+        self.assertEqual(same["rust"]["metrics"]["reserved_vram_mib"], 512.0)
+        self.assertEqual(same["perf_delta"]["reserved_vram_mib_diff"], 0.0)
+        self.assertEqual(same["perf_delta"]["power_draw_w_diff"], 0.0)
+
     def test_stock_uvm_missing_or_unknown_is_never_a_plain_pass(self) -> None:
         ok = {"state": "passed", "passed": True}
         log = "PASS a\n" + self._smi_tele()
@@ -915,7 +952,7 @@ class VfioParityDiffTests(unittest.TestCase):
             self.assertIn("stock_module_version", self._cli(self._co(s2, r2, "--out-dir", str(p / "o"))))
 
     def test_every_recorded_input_must_match_between_the_arms(self) -> None:
-        base = {"cmd": "w", "modparams": "", "romfile": True, "romfile_sha256": "a" * 64, "kernel_sha256": "b" * 64, "userspace": "f" * 64,
+        base = {**_CFG, "cmd": "w", "romfile": True, "romfile_sha256": "a" * 64, "kernel_sha256": "b" * 64, "userspace": "f" * 64,
                 "tree": {**_TREE, "diff_sha256": "c" * 64}, "cpu_effective": "host", "hole64_gb": 64, "pcie_switch": False}
         with tempfile.TemporaryDirectory() as td:
             p = Path(td)
@@ -1235,6 +1272,48 @@ class VfioParityDiffTests(unittest.TestCase):
             c = {x: v for x, v in _CFG.items() if x != k}
             rep = {"bdfs": ["0000:01:00.0"], "config": c, "stock": {"uvm_loaded": True}, **ok}
             self.assertFalse(_ca(dict(rep), log, dict(rep), log)["passed"], k)
+
+    def test_config_fields_absent_from_both_arms_are_not_agreement(self) -> None:
+        # the equality loop compares keys at least one arm wrote, and REQUIRED_CONFIG only covers values that must
+        # be non-empty, so an option neither report carries used to read as "the two arms ran the same thing"
+        good = {"bdfs": ["0000:01:00.0"], "config": dict(_CFG), "rust_module": {"sha256": "a" * 64}}
+        self.assertEqual(vdiff.config_problems(good, good), [])
+        for k in ("modparams", "acpi_pr3", "with_companions", "pass_audio", "rombar_off", "home_mount", "extra_blk"):
+            cfg = {x: v for x, v in _CFG.items() if x != k}
+            rep = {**good, "config": cfg}
+            probs = vdiff.config_problems(rep, rep)
+            self.assertIn(f"config.{k}.stock", [p["field"] for p in probs], k)
+            self.assertIn(f"config.{k}.rust", [p["field"] for p in probs], k)
+        # a falsy recorded value is the runner saying "not used", which stays accepted
+        for k, v in (("modparams", ""), ("pass_audio", False), ("home_mount", None), ("extra_blk", [])):
+            cfg = {**_CFG, k: v}
+            self.assertEqual(vdiff.config_problems({**good, "config": cfg}, {**good, "config": cfg}), [], (k, v))
+        # dropping home_mount is not cosmetic: it also hides the --home-mount/--extra-blk refusal
+        cfg = {**_CFG, "home_mount": "/mnt/host"}
+        rep = {**good, "config": {x: v for x, v in cfg.items() if x != "home_mount"}}
+        self.assertTrue(any("home_mount" in p["field"] for p in vdiff.config_problems(rep, rep)))
+
+    def test_kernel_sha256_must_be_a_digest(self) -> None:
+        # every other digest in this function is checked as one ("[0-9a-f]{64}" for romfile_sha256 and for
+        # rust_module.sha256); kernel_sha256 only had to be non-empty, so a report could claim a kernel by name
+        good = {"bdfs": ["0000:01:00.0"], "config": dict(_CFG), "rust_module": {"sha256": "a" * 64}}
+        self.assertEqual(vdiff.config_problems(good, good), [])
+        for bad in ("unknown", "k", "abcd", "a" * 63, "c" * 65, ("c" * 64).upper(), "sha256:" + "c" * 64, 1234, ["c" * 64]):
+            rep = {**good, "config": {**_CFG, "kernel_sha256": bad}}
+            probs = vdiff.config_problems(rep, rep)  # equal in both arms, which is exactly what must not be enough
+            self.assertIn("config.kernel_sha256.stock", [p["field"] for p in probs], repr(bad))
+            self.assertIn("config.kernel_sha256.rust", [p["field"] for p in probs], repr(bad))
+        for good_sha in ("c" * 64, ("0123456789abcdef" * 4)):
+            rep = {**good, "config": {**_CFG, "kernel_sha256": good_sha}}
+            self.assertEqual(vdiff.config_problems(rep, rep), [], good_sha)
+        # what REQUIRED_CONFIG already calls missing or unknown - absent, empty, an empty container, a container
+        # holding a None - stays its problem, reported once per arm and never again as a malformed digest
+        for bad in (None, "", [], {}, [None], {"a": None}):
+            rep = {**good, "config": {**_CFG, "kernel_sha256": bad}}
+            probs = [p for p in vdiff.config_problems(rep, rep) if "kernel_sha256" in p["field"]]
+            self.assertEqual([p["field"] for p in probs], ["config.kernel_sha256.stock", "config.kernel_sha256.rust"], bad)
+            self.assertEqual(len(probs), 2, bad)  # one per arm, not two per arm
+            self.assertTrue(all("unknown" in p["problem"] for p in probs), probs)
 
     def test_arms_that_differ_in_pass_audio_are_not_the_same_experiment(self) -> None:
         log = "PASS a ok\n" + _smi_block("1 MHz")
@@ -1671,6 +1750,19 @@ class FinalRoundTests(unittest.TestCase):
 
 
 class LastRoundTests(unittest.TestCase):
+    def test_a_live_run_without_root_is_told_to_rerun_this_tool_not_the_runner(self) -> None:
+        err = io.StringIO()
+        with mock.patch.object(vdiff._rvg().os, "geteuid", return_value=1000), mock.patch.object(vdiff, "run_vfio_arm") as arm, \
+                contextlib.redirect_stderr(err), self.assertRaises(SystemExit) as stop:
+            vdiff.main(["--bdf", "0000:26:00.0"])
+        self.assertEqual(stop.exception.code, 2)
+        arm.assert_not_called()
+        msg = err.getvalue().strip().splitlines()[-1]
+        self.assertTrue(msg.endswith("error: the live run must be root: sudo python3 tools/vm/vfio_parity_diff.py ... "
+                                     "(--compare-only works without root)"), msg)
+        for other in ("run_vfio_guest.py", "--self-check"):  # the runner's script and an option this tool does not have
+            self.assertNotIn(other, msg)
+
     """Review fixes before the final push: each case fails without its fix."""
     OK = {"state": "passed", "passed": True}
 
@@ -1734,6 +1826,54 @@ class LastRoundTests(unittest.TestCase):
                 self.assertFalse(res["passed"])
                 self.assertEqual([d["field"] for d in res["strict_diffs"]], [f'suite["verified.{key}"]'])
                 self.assertEqual([d["field"] for d in res["volatile_deltas"]], [f"suite.verified.{key}"])
+
+    def test_the_acpi_rom_pair_must_be_consistent(self) -> None:
+        # an image served to the guest has to be identifiable by digest, and a digest has to mean an image was
+        # served; a report from before --acpi-rom exists carries neither field and is still comparable
+        rep = lambda cfg: {"bdfs": ["0000:01:00.0"], "config": cfg, "rust_module": {"sha256": "a" * 64}}  # noqa: E731
+        self.assertEqual(vdiff.config_problems(rep(dict(_CFG)), rep(dict(_CFG))), [])  # neither field at all
+        for cfg in ({**_CFG, "acpi_rom": True, "acpi_rom_sha256": "a" * 64},  # served and hashed
+                    {**_CFG, "acpi_rom": False, "acpi_rom_sha256": None}):  # the runner's own "no ACPI ROM"
+            self.assertEqual(vdiff.config_problems(rep(cfg), rep(cfg)), [], cfg)
+        for mutate in (lambda c: c.update(acpi_rom=True), lambda c: c.update(acpi_rom=True, acpi_rom_sha256="zz"),
+                       lambda c: c.update(acpi_rom=True, acpi_rom_sha256=None),
+                       lambda c: c.update(acpi_rom=False, acpi_rom_sha256="a" * 64),
+                       lambda c: c.update(acpi_rom="yes", acpi_rom_sha256="a" * 64),
+                       lambda c: c.update(acpi_rom_sha256="a" * 64)):
+            bad = dict(_CFG)
+            mutate(bad)
+            self.assertTrue(vdiff.config_problems(rep(bad), rep(bad)), bad)
+
+    def test_an_explicit_null_acpi_rom_is_not_an_absent_key(self) -> None:
+        # the legacy exception is for keys a report could not have had; a key written as null says nothing,
+        # and --compare-only must not read that silence as "no ACPI ROM was served"
+        rep = lambda cfg: {"bdfs": ["0000:01:00.0"], "config": cfg, "rust_module": {"sha256": "a" * 64}}  # noqa: E731
+        for cfg in ({**_CFG, "acpi_rom": None}, {**_CFG, "acpi_rom": None, "acpi_rom_sha256": None},
+                    {**_CFG, "acpi_rom": None, "acpi_rom_sha256": "a" * 64}):
+            self.assertTrue(vdiff.config_problems(rep(cfg), rep(cfg)), cfg)
+
+    def test_a_half_recorded_acpi_rom_pair_is_refused(self) -> None:
+        # outside the legacy both-absent case both halves must be recorded: "acpi_rom": false with no
+        # acpi_rom_sha256 (and the reverse) is the half-recorded pair; the runner's false/null and a
+        # true/digest pair, and the all-absent legacy report, stay comparable
+        rep = lambda cfg: {"bdfs": ["0000:01:00.0"], "config": cfg, "rust_module": {"sha256": "a" * 64}}  # noqa: E731
+        for cfg in ({**_CFG, "acpi_rom": False}, {**_CFG, "acpi_rom": True},
+                    {**_CFG, "acpi_rom_sha256": None}, {**_CFG, "acpi_rom_sha256": "a" * 64}):
+            self.assertTrue(vdiff.config_problems(rep(cfg), rep(cfg)), cfg)
+        for cfg in ({**_CFG, "acpi_rom": False, "acpi_rom_sha256": None},
+                    {**_CFG, "acpi_rom": True, "acpi_rom_sha256": "a" * 64}, dict(_CFG)):
+            self.assertEqual(vdiff.config_problems(rep(cfg), rep(cfg)), [], cfg)
+
+    def test_a_legacy_pair_stays_comparable_with_a_recorded_no_rom(self) -> None:
+        # the arms of a comparison can come from different runner versions: an absent ACPI ROM pair and the
+        # false/null the current runner writes describe one experiment and must not read as a mismatch,
+        # while a run that really served an image still differs from either of them
+        rep = lambda cfg: {"bdfs": ["0000:01:00.0"], "config": cfg, "rust_module": {"sha256": "a" * 64}}  # noqa: E731
+        legacy, recorded = dict(_CFG), {**_CFG, "acpi_rom": False, "acpi_rom_sha256": None}
+        self.assertEqual(vdiff.config_problems(rep(legacy), rep(recorded)), [])
+        self.assertEqual(vdiff.config_problems(rep(recorded), rep(legacy)), [])
+        self.assertTrue(vdiff.config_problems(rep(dict(_CFG)), rep({**_CFG, "acpi_rom": True,
+                                                                    "acpi_rom_sha256": "a" * 64})))
 
     def test_only_a_timing_field_itself_is_exempt_in_suite_summaries(self) -> None:
         def suite(elapsed):

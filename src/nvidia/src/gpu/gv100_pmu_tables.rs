@@ -18,6 +18,10 @@
 //! Every VBIOS read is bounds-checked: a table this code does not understand yields
 //! `None`, never a panic.
 
+#[cfg(not(target_os = "none"))]
+use super::pmu_volt::Gv100ThermDeviceClass;
+use super::pmu_volt::{self, ThermChannelCalibration, THERM_CHANNEL_ENTRY_BYTES};
+use super::rom_bit::{BitDirHeader, BitTokenId};
 use super::rom_dcb::{self, DcbGpioEntry, DcbI2cEntry};
 use crate::le;
 
@@ -173,9 +177,7 @@ pub(super) fn pmu_rom_offset(len: usize, pointer: u32, base: u32, expansion: u32
 #[derive(Clone, Copy)]
 pub struct Vbios<'a> {
     rom: &'a [u8],
-    p: usize,
-    /// The 'P' token's declared data size: slots at or past it are absent.
-    p_len: usize,
+    directory: BitDirHeader,
     /// Pointers above `base` (the legacy image length) live in the extended image: add
     /// `expansion` (`gr_level::vbios_expansion`; strict `>` as in `gr_level::vbios_overrides`).
     base: u32,
@@ -185,31 +187,26 @@ pub struct Vbios<'a> {
 impl<'a> Vbios<'a> {
     /// `bit`: offset of the BIT header (`rom_bit::locate`).
     pub fn new(rom: &'a [u8], bit: u32, base: u32, expansion: u32) -> Option<Self> {
-        let bit = bit as usize;
-        let header_size = usize::from(*rom.get(bit + 8)?);
-        let token_size = usize::from(*rom.get(bit + 9)?);
-        let tokens = usize::from(*rom.get(bit + 10)?);
-        if !(6..8).contains(&token_size) {
-            return None;
-        }
-        let mut i = 0;
-        while i < tokens {
-            let t = bit + header_size + token_size * i;
-            if *rom.get(t)? == 0x50 && *rom.get(t + 1)? == 2 {
-                // BIT token: id, version, data size (u16), data pointer (u16).
-                let size = usize::from(u16::from_le_bytes([*rom.get(t + 2)?, *rom.get(t + 3)?]));
-                let data = usize::from(u16::from_le_bytes([*rom.get(t + 4)?, *rom.get(t + 5)?]));
-                return Some(Self {
-                    rom,
-                    p: data,
-                    p_len: size,
-                    base,
-                    expansion,
-                });
-            }
-            i += 1;
-        }
-        None
+        let directory =
+            BitDirHeader::read_dimensions(&mut |at| rom.get(at).copied(), bit as usize)?;
+        let vbios = Self {
+            rom,
+            directory,
+            base,
+            expansion,
+        };
+        vbios.perf_token(0)?;
+        Some(vbios)
+    }
+
+    fn perf_token(&self, min_size: usize) -> Option<usize> {
+        let (ptr, _) = self.directory.find_token(
+            &mut |at| self.rom.get(at).copied(),
+            self.rom.len(),
+            (BitTokenId::Perf, 2),
+            min_size,
+        )?;
+        Some(ptr)
     }
 
     fn b(&self, at: usize) -> Option<u8> {
@@ -232,11 +229,229 @@ impl<'a> Vbios<'a> {
     /// BIT 'P' table pointer at `slot` (byte offset into the 'P' data). A slot outside
     /// the token's declared data size is absent, not read from whatever follows it.
     fn table(&self, slot: usize) -> Option<usize> {
-        if slot.checked_add(4)? > self.p_len {
+        self.table_with_min_size(slot, 0)
+    }
+
+    fn table_with_min_size(&self, slot: usize, min_size: usize) -> Option<usize> {
+        let p = self.perf_token(min_size.max(slot.checked_add(4)?))?;
+        self.remap(self.u32(p + slot)?)
+    }
+
+    /// Opens the GV100 thermal channels backed by internal GPU device 0.
+    /// Requires the checked BIT directory and the 1.x device and extended
+    /// channel tables. The adjustment table is optional.
+    pub fn gv100_gpu_thermal_channels(&self) -> Option<Gv100GpuThermalChannels<'a>> {
+        let (token, devices) = self.thermal_device_table()?;
+        if devices.at(0)?[0] != 1 {
             return None;
         }
-        self.remap(self.u32(self.p + slot)?)
+        Some(Gv100GpuThermalChannels(self.thermal_channel_tables(token)?))
     }
+
+    /// Opens the checked host view for channel references to the four supported
+    /// non-device-0 classes. All tables use the same authoritative BIT P token.
+    #[cfg(not(target_os = "none"))]
+    pub fn gv100_thermal_channel_references(&self) -> Option<Gv100ThermalChannelReferences<'a>> {
+        let (token, devices) = self.thermal_device_table()?;
+        Some(Gv100ThermalChannelReferences {
+            devices: Gv100ThermalDeviceCandidates { devices },
+            tables: self.thermal_channel_tables(token)?,
+        })
+    }
+
+    fn thermal_channel_tables(&self, token: usize) -> Option<ThermChannelTables<'a>> {
+        Some(ThermChannelTables {
+            channels: self.p_v1_rows(token, 0x48, 9, 5)??,
+            adjustments: self.p_v1_rows(token, 0x4c, 4, 5)?,
+        })
+    }
+
+    /// Opens a host view of the four supported non-GPU THERM_DEVICE classes.
+    /// Uses the full thermal BIT P v2 layout shared with the channel view.
+    /// Only the device table is needed to inspect these ROM candidates.
+    #[cfg(not(target_os = "none"))]
+    pub fn gv100_thermal_device_candidates(&self) -> Option<Gv100ThermalDeviceCandidates<'a>> {
+        let (_, devices) = self.thermal_device_table()?;
+        Some(Gv100ThermalDeviceCandidates { devices })
+    }
+
+    /// Opens the v1 Fan Policy ROM table through the checked last BIT P v2
+    /// token. The returned view describes candidates for host inspection.
+    #[cfg(not(target_os = "none"))]
+    pub fn gv100_fan_policy_candidates(&self) -> Option<Gv100FanPolicyCandidates<'a>> {
+        // _nv037435rm: the 24-dword layout first includes slot 0x5c.
+        // Stock divergence SD-94: require the full admitted token and table.
+        let token = self.checked_last_perf_token(0x60)?;
+        self.fan_policy_candidates(token)
+    }
+
+    #[cfg(not(target_os = "none"))]
+    fn fan_policy_candidates(&self, token: usize) -> Option<Gv100FanPolicyCandidates<'a>> {
+        let rows = self.p_v1_rows(token, 0x5c, 4, 33)??;
+        Some(Gv100FanPolicyCandidates { rows })
+    }
+
+    /// Resolves the cooler and any explicit thermal channel at their original
+    /// ROM ordinals. A missing channel selector stays unspecified.
+    /// This checks ROM references and mode compatibility for host inspection.
+    /// Platform-dependent cooler setup and policy admission remain separate.
+    #[cfg(not(target_os = "none"))]
+    pub fn gv100_fan_policy_reference_at(&self, slot: u8) -> Option<Gv100FanPolicyReference> {
+        self.resolve_fan_policy(slot)
+            .map(|(reference, _)| reference)
+    }
+
+    #[cfg(not(target_os = "none"))]
+    fn resolve_fan_policy(&self, slot: u8) -> Option<(Gv100FanPolicyReference, &'a [u8])> {
+        let token = self.checked_last_perf_token(0x60)?;
+        let (policy, row) = self
+            .fan_policy_candidates(token)?
+            .candidate_with_row(slot)?;
+        // The PROM check in nvml_ctrl.rs walks dword reads and returns an
+        // aggregate. This slice needs a bounded row and its original ordinal.
+        let coolers = self.p_v1_rows(token, 0x58, 4, 22)??;
+        let cooler = coolers.at(usize::from(policy.cooler_slot))?;
+        let cooler_class = cooler[0];
+        // _nv013306rm asks the cooler for PWM (1) or RPM (2).
+        // _nv027020rm supports PWM on type 1. _nv013267rm adds RPM on type 2.
+        if !matches!(cooler_class, 1 | 2) || (!policy.use_pwm && cooler_class != 2) {
+            return None;
+        }
+        let rpm_bounds = (le::idx::u16(cooler, 14), le::idx::u16(cooler, 16));
+        if rpm_bounds.0 > rpm_bounds.1 || coolers.iter().len() > u32::BITS as usize {
+            return None;
+        }
+        if let Some(channel) = policy.thermal_channel_slot {
+            self.check_fan_policy_channel(token, channel)?;
+        }
+        Some((
+            Gv100FanPolicyReference {
+                policy,
+                cooler_class,
+                rpm_bounds,
+            },
+            row,
+        ))
+    }
+
+    /// Encodes the class-0x17 type-1 row for the 54-byte v1 ROM layout.
+    /// Requires an explicit, resolved thermal channel and no fan-stop power
+    /// topology reference. A refusal leaves `out` untouched. The caller
+    /// retains responsibility for platform-specific policy admission.
+    #[cfg(not(target_os = "none"))]
+    pub fn write_gv100_fan_policy_set_row(
+        &self,
+        slot: u8,
+        out: &mut [u8; GV100_FAN_POLICY_SET_ROW_BYTES],
+    ) -> Option<()> {
+        use crate::gpu::fan_cooler::policy_curve::{
+            write_fan_policy_curve, FanPolicyCurvePoint, FAN_POLICY_CURVE_OFFSET,
+        };
+        use crate::le::idx;
+
+        let (reference, row) = self.resolve_fan_policy(slot)?;
+        let policy = reference.policy;
+        let thermal_channel = policy.thermal_channel_slot?;
+        if row.len() != 54 || row[49] != 0xff {
+            return None;
+        }
+
+        // _nv017944rm clears the row before the policy callbacks write it.
+        let mut encoded = [0; GV100_FAN_POLICY_SET_ROW_BYTES];
+        let points = core::array::from_fn(|point| FanPolicyCurvePoint {
+            temperature_q5: idx::u16(row, 21 + point * 4),
+            pwm_percent: row[17 + point],
+            rpm: idx::u16(row, 23 + point * 4),
+        });
+        write_fan_policy_curve(
+            encoded[FAN_POLICY_CURVE_OFFSET..].first_chunk_mut()?,
+            points,
+        )?;
+
+        // _nv027093rm and _nv027098rm serialize the parsed _nv013030rm fields.
+        encoded[0] = row[0];
+        encoded[0x05] = thermal_channel;
+        encoded[0x06] = policy.cooler_slot;
+        idx::put_u16(&mut encoded, 0x08, policy.sampling_period_ms);
+        encoded[0x0d] = u8::from(policy.use_pwm);
+        for (wire, rom) in [(0x10, 5), (0x14, 7), (0x18, 9), (0x58, 45)] {
+            idx::put_u32(&mut encoded, wire, u32::from(idx::u16(row, rom)));
+        }
+        encoded[0x1c] = row[11];
+        encoded[0x1d] = row[12];
+        for (wire, rom) in [(0x20, 15), (0x24, 13), (0x48, 33), (0x4c, 35)] {
+            idx::put_u32(&mut encoded, wire, u32::from(idx::u16(row, rom)) << 3);
+        }
+        encoded[0x44] = (row[1] >> 1) & 1;
+        encoded[0x45] = (row[1] >> 2) & 1;
+        idx::put_u32(&mut encoded, 0x50, idx::u32(row, 37));
+        idx::put_u32(&mut encoded, 0x54, idx::u32(row, 41));
+        let hold = ((u64::from(idx::u16(row, 47)) * 1_000_000) >> 10) as u32;
+        idx::put_u32(&mut encoded, 0x5c, hold);
+        encoded[0x60] = row[49];
+        idx::copy(out, &encoded);
+        Some(())
+    }
+
+    #[cfg(not(target_os = "none"))]
+    fn check_fan_policy_channel(&self, token: usize, slot: u8) -> Option<()> {
+        let devices = self.thermal_device_rows(token)?;
+        let tables = self.thermal_channel_tables(token)?;
+        if tables.channels.at(usize::from(slot))?[1] == 0 {
+            if devices.at(0)?[0] != 1 {
+                return None;
+            }
+            let (_, provider) = tables.gpu_channel_fields(slot)??;
+            Gv100ThermDeviceClass::Gpu.provider_bounds(provider)?;
+        } else {
+            Gv100ThermalChannelReferences {
+                devices: Gv100ThermalDeviceCandidates { devices },
+                tables,
+            }
+            .reference_at(slot)?;
+        }
+        Some(())
+    }
+
+    fn thermal_device_table(&self) -> Option<(usize, RomRows<'a>)> {
+        // The 18-dword layout omits both channel and adjustment pointers.
+        let token = self.checked_last_perf_token(0x50)?;
+        Some((token, self.thermal_device_rows(token)?))
+    }
+
+    fn thermal_device_rows(&self, token: usize) -> Option<RomRows<'a>> {
+        self.p_v1_rows(token, 0x14, 4, 3)?
+    }
+
+    fn checked_last_perf_token(&self, min_size: usize) -> Option<usize> {
+        let mut read = |at| self.rom.get(at).copied();
+        let directory = self.directory.validate(&mut read, self.rom.len())?;
+        // _nv037435rm stores table pointers only after a successful unpack.
+        // Refuse an inadmissible final entry (SD-86/87).
+        let (token, size) =
+            directory.find_last_token(&mut read, self.rom.len(), (BitTokenId::Perf, 2))?;
+        (size >= min_size).then_some(token)
+    }
+
+    fn p_v1_rows(
+        &self,
+        token: usize,
+        slot: usize,
+        min_header: usize,
+        min_stride: usize,
+    ) -> Option<Option<RomRows<'a>>> {
+        let pointer = self.u32(token + slot)?;
+        if pointer == 0 {
+            return Some(None);
+        }
+        let table = self.rom.get(self.remap(pointer)?..)?;
+        if table[0] & 0xf0 != 0x10 {
+            return None;
+        }
+        // Stock divergences SD-91 and SD-94: require complete declared rows.
+        RomRows::new(table, 3, 2, min_header, min_stride).map(Some)
+    }
+
     fn pmgr_dcb(&self) -> Option<&'a [u8]> {
         let dcb = usize::from(self.u16(0x36)?);
         let header = self.rom.get(dcb..)?;
@@ -259,12 +474,332 @@ impl<'a> Vbios<'a> {
         (table[0] == 0x40).then_some(rows)
     }
 
+    fn dcb_gpio_rows(&self, dcb: &[u8]) -> Option<RomRows<'a>> {
+        let table = self.dcb_table(dcb, 0x0a)?;
+        let rows = RomRows::new(table, 2, 3, 6, 5)?;
+        (table[0] == 0x41).then_some(rows)
+    }
+
     fn dcb_table(&self, dcb: &[u8], field: usize) -> Option<&'a [u8]> {
         let offset = usize::from(le::get::u16(dcb, field)?);
         if offset == 0 {
             return None;
         }
         self.rom.get(offset..)
+    }
+}
+
+/// Initial fields of a GV100 fan policy at its original ROM ordinal.
+#[cfg(not(target_os = "none"))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Gv100FanPolicyCandidate {
+    pub cooler_slot: u8,
+    /// An explicit thermal channel. The short formats and 0xff leave it open.
+    pub thermal_channel_slot: Option<u8>,
+    pub sampling_period_ms: u16,
+    pub use_pwm: bool,
+}
+
+/// A host ROM policy together with its checked cooler class and RPM bounds.
+#[cfg(not(target_os = "none"))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Gv100FanPolicyReference {
+    pub policy: Gv100FanPolicyCandidate,
+    pub cooler_class: u8,
+    pub rpm_bounds: (u16, u16),
+}
+
+/// Size of one class-0x17 SET row.
+#[cfg(not(target_os = "none"))]
+pub const GV100_FAN_POLICY_SET_ROW_BYTES: usize = 0x70;
+
+#[cfg(not(target_os = "none"))]
+pub struct Gv100FanPolicyCandidates<'a> {
+    rows: RomRows<'a>,
+}
+
+#[cfg(not(target_os = "none"))]
+impl<'a> Gv100FanPolicyCandidates<'a> {
+    /// Returns a type-1 policy candidate in the E32 window. The referenced
+    /// cooler and channel need independent resolution before use.
+    pub fn candidate_at(&self, slot: u8) -> Option<Gv100FanPolicyCandidate> {
+        self.candidate_with_row(slot)
+            .map(|(candidate, _)| candidate)
+    }
+
+    fn candidate_with_row(&self, slot: u8) -> Option<(Gv100FanPolicyCandidate, &'a [u8])> {
+        if u32::from(slot) >= u32::BITS {
+            return None;
+        }
+        let row = self.rows.at(usize::from(slot))?;
+        let &[kind, flags, cooler_slot] = row.first_chunk()?;
+        // _nv013030rm keeps type 1 and reads the channel byte only beyond 53.
+        let sampling_period_ms = le::idx::u16(row, 3);
+        let thermal_channel_slot = match row.get(53).copied() {
+            None | Some(0xff) => None,
+            Some(channel) if u32::from(channel) < u32::BITS => Some(channel),
+            Some(_) => return None,
+        };
+        // _nv027115rm checks the cooler reference and nonzero sample period.
+        if kind != 1 || u32::from(cooler_slot) >= u32::BITS || sampling_period_ms == 0 {
+            return None;
+        }
+        Some((
+            Gv100FanPolicyCandidate {
+                cooler_slot,
+                thermal_channel_slot,
+                sampling_period_ms,
+                use_pwm: flags & 1 == 0,
+            },
+            row,
+        ))
+    }
+}
+
+/// A ROM candidate's RM device class and optional selector.
+#[cfg(not(target_os = "none"))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Gv100ThermalDeviceCandidate {
+    pub class: u8,
+    pub selector: Option<u8>,
+}
+
+/// Checked host view of supported thermal device candidates by original ROM slot.
+#[cfg(not(target_os = "none"))]
+pub struct Gv100ThermalDeviceCandidates<'a> {
+    devices: RomRows<'a>,
+}
+
+#[cfg(not(target_os = "none"))]
+impl Gv100ThermalDeviceCandidates<'_> {
+    /// Reads an E32 slot. Holes, GPU rows and unsupported classes are absent.
+    /// A candidate describes the ROM and conveys no physical availability.
+    pub fn candidate_at(&self, slot: u8) -> Option<Gv100ThermalDeviceCandidate> {
+        self.resolve(slot).map(|(device, _)| device)
+    }
+
+    fn resolve(&self, slot: u8) -> Option<(Gv100ThermalDeviceCandidate, Gv100ThermDeviceClass)> {
+        use Gv100ThermDeviceClass::*;
+        if u32::from(slot) >= u32::BITS {
+            return None;
+        }
+        let &[kind, selector] = self.devices.at(usize::from(slot))?.first_chunk()?;
+        // _nv013051rm maps the ROM class, preserves the ordinal and passes
+        // byte 1 to selector-bearing constructors 0x02 and 0x10.
+        let (class, selector, device_class) = match kind {
+            0x02 => (0x02, Some(selector), I2cMax6649),
+            0x03 => (0x03, None, GpuGpcCombined),
+            0x70 => (0x10, Some(selector), GpuGpcSci),
+            0x71 => (0x11, None, Hbm2Combined),
+            _ => return None,
+        };
+        Some((
+            Gv100ThermalDeviceCandidate { class, selector },
+            device_class,
+        ))
+    }
+
+    /// Encodes a single default descriptor after the caller admits its slot
+    /// and candidate using independent evidence. An absent or declined slot
+    /// returns `None` and leaves `out` untouched.
+    pub fn write_admitted_slot(
+        &self,
+        slot: u8,
+        admit: impl FnOnce(u8, Gv100ThermalDeviceCandidate) -> bool,
+        out: &mut [u8; pmu_volt::THERM_DEVICE_ENTRY_BYTES],
+    ) -> Option<()> {
+        let candidate = self.candidate_at(slot)?;
+        if !admit(slot, candidate) {
+            return None;
+        }
+        pmu_volt::write_gv100_therm_device_default_entry(out, candidate.class, candidate.selector)
+    }
+}
+
+/// A checked ROM channel reference with the original THERM_DEVICE slot.
+#[cfg(not(target_os = "none"))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Gv100ThermalChannelReference {
+    pub device_slot: u8,
+    pub device: Gv100ThermalDeviceCandidate,
+    pub provider: u8,
+    pub channel_type: u8,
+    /// Unscaled signed bounds in units of 1/256 degrees Celsius.
+    pub provider_bounds: (i32, i32),
+}
+
+/// Host inspection of non-device-0 channels at their original ROM slots.
+#[cfg(not(target_os = "none"))]
+pub struct Gv100ThermalChannelReferences<'a> {
+    devices: Gv100ThermalDeviceCandidates<'a>,
+    tables: ThermChannelTables<'a>,
+}
+
+#[cfg(not(target_os = "none"))]
+impl Gv100ThermalChannelReferences<'_> {
+    /// Resolves a ROM reference in the E32 window. A valid reference says
+    /// nothing about device admission, physical availability or usable readings.
+    pub fn reference_at(&self, slot: u8) -> Option<Gv100ThermalChannelReference> {
+        self.resolve(slot).map(|(reference, _)| reference)
+    }
+
+    fn resolve(&self, slot: u8) -> Option<(Gv100ThermalChannelReference, Gv100ThermDeviceClass)> {
+        if u32::from(slot) >= u32::BITS {
+            return None;
+        }
+        let &[class, device_slot, provider, flags] =
+            self.tables.channels.at(usize::from(slot))?.first_chunk()?;
+        if class != 1 || device_slot == 0 {
+            return None;
+        }
+        let channel_type = thermal_channel_type(flags)?;
+        let (device, device_class) = self.devices.resolve(device_slot)?;
+        let reference = Gv100ThermalChannelReference {
+            device_slot,
+            device,
+            provider,
+            channel_type,
+            provider_bounds: device_class.provider_bounds(provider)?,
+        };
+        Some((reference, device_class))
+    }
+
+    /// Encodes one row after independent caller admission of the resolved
+    /// reference. Returns `None` on refusal and leaves `out` untouched.
+    pub fn write_admitted_channel(
+        &self,
+        slot: u8,
+        admit: impl FnOnce(u8, Gv100ThermalChannelReference) -> bool,
+        out: &mut [u8; THERM_CHANNEL_ENTRY_BYTES],
+    ) -> Option<()> {
+        let (reference, device_class) = self.resolve(slot)?;
+        if !admit(slot, reference) {
+            return None;
+        }
+        pmu_volt::write_gv100_therm_channel_device_entry_calibrated(
+            out,
+            reference.channel_type,
+            reference.device_slot,
+            device_class,
+            reference.provider,
+            self.tables.adjustment_at(slot),
+        )
+    }
+}
+
+fn thermal_channel_type(flags: u8) -> Option<u8> {
+    let channel_type = flags & 0xf;
+    // _nv000263rm rejects type > 4 or target bit 7.
+    (channel_type <= 4 && flags & 0x80 == 0).then_some(channel_type)
+}
+
+struct ThermChannelTables<'a> {
+    channels: RomRows<'a>,
+    adjustments: Option<RomRows<'a>>,
+}
+
+impl ThermChannelTables<'_> {
+    fn gpu_channel_fields(&self, slot: u8) -> Option<Option<(u8, u8)>> {
+        let Some(row) = self.channels.at(usize::from(slot)) else {
+            return Some(None);
+        };
+        let &[class, device, provider, flags] = row.first_chunk()?;
+        if class != 1 || device != 0 {
+            return Some(None);
+        }
+        Some(Some((thermal_channel_type(flags)?, provider)))
+    }
+
+    fn adjustment_at(&self, slot: u8) -> Option<ThermChannelCalibration> {
+        // _nv000261rm applies matching adjustment rows in ROM order.
+        let row = self
+            .adjustments
+            .as_ref()?
+            .iter()
+            .rfind(|row| row[0] == slot)?;
+        Some(ThermChannelCalibration {
+            scaling: le::idx::u16(row, 1) as i16,
+            offset_sw: le::idx::u16(row, 3) as i16,
+        })
+    }
+}
+
+/// Checked THERM_CHANNEL slot view for channels backed by GV100 GPU device 0.
+pub struct Gv100GpuThermalChannels<'a>(ThermChannelTables<'a>);
+
+impl Gv100GpuThermalChannels<'_> {
+    /// Writes one SET row for its original ROM ordinal, which is also the PMU
+    /// group slot. `Some(false)` denotes a hole or a channel outside this
+    /// device-0 view. `None` denotes invalid channel metadata. Both leave
+    /// the destination untouched.
+    pub fn write_group_slot(
+        &self,
+        slot: u8,
+        out: &mut [u8; THERM_CHANNEL_ENTRY_BYTES],
+    ) -> Option<bool> {
+        let Some((channel_type, provider)) = self.0.gpu_channel_fields(slot)? else {
+            return Some(false);
+        };
+        pmu_volt::write_therm_channel_device_entry_calibrated(
+            out,
+            channel_type,
+            provider,
+            self.0.adjustment_at(slot),
+        )?;
+        Some(true)
+    }
+}
+
+#[cfg(not(target_os = "none"))]
+const GV100_THERM_CHANNEL_PROJECTION_SLOTS: usize = 32;
+
+/// Scratch bytes for the host device-0 projection header and its 32 sparse slots.
+#[cfg(not(target_os = "none"))]
+pub const GV100_THERM_CHANNEL_PROJECTION_BYTES: usize = pmu_volt::THERM_CHANNEL_HDR_BYTES
+    + GV100_THERM_CHANNEL_PROJECTION_SLOTS * THERM_CHANNEL_ENTRY_BYTES;
+
+#[cfg(not(target_os = "none"))]
+impl Gv100GpuThermalChannels<'_> {
+    /// Projects the checked device-0 rows in their original slots for offline
+    /// inspection. Returns the initialized mask and leaves holes zeroed.
+    ///
+    /// The header describes only these rows. Its class-specific group metadata
+    /// is zero. Firmware upload requires a full group with independently
+    /// sourced metadata and validated slot references.
+    ///
+    /// Empty selections, malformed device-0 rows, and selected slots above 31
+    /// return `None`. On failure the header remains zero and rows may be partial.
+    pub fn write_device0_projection(
+        &self,
+        out: &mut [u8; GV100_THERM_CHANNEL_PROJECTION_BYTES],
+    ) -> Option<u32> {
+        le::idx::zero(out);
+        let (header, rows) =
+            out.split_first_chunk_mut::<{ pmu_volt::THERM_CHANNEL_HDR_BYTES }>()?;
+
+        // The checked ROM count is a byte. Falcon 0x8e9d..0x8eb0 and
+        // 0x17a42..0x17a62 establish the 32-slot window for this layout.
+        let mut overflow_row = [0; THERM_CHANNEL_ENTRY_BYTES];
+        for slot in GV100_THERM_CHANNEL_PROJECTION_SLOTS..self.0.channels.iter().len() {
+            if self.write_group_slot(slot as u8, &mut overflow_row)? {
+                return None;
+            }
+        }
+
+        let mut mask = 0;
+        let (rows, _) = rows.as_chunks_mut::<THERM_CHANNEL_ENTRY_BYTES>();
+        for (slot, row) in rows.iter_mut().enumerate() {
+            if self.write_group_slot(slot as u8, row)? {
+                mask |= 1 << slot;
+            }
+        }
+        if mask == 0 {
+            return None;
+        }
+
+        pmu_volt::write_therm_channel_grp_hdr(header, mask);
+        header[1] = 1; // Captured GV100 class-0x23 group tag.
+        Some(mask)
     }
 }
 
@@ -310,10 +845,20 @@ impl<S: FnMut(u32, u8)> Out<'_, S> {
         Some(())
     }
     fn e32_header(&mut self, class: u8, count: u16, mask: u32, byte6: u16) -> Option<()> {
-        self.u32(0, 0x01 | 0xff << 8 | u32::from(class) << 16)?;
-        self.u16(4, count)?;
-        self.u16(6, byte6)?;
-        self.u32(8, mask)
+        self.e32_header_at(0, class, count, mask, byte6)
+    }
+    fn e32_header_at(
+        &mut self,
+        at: usize,
+        class: u8,
+        count: u16,
+        mask: u32,
+        byte6: u16,
+    ) -> Option<()> {
+        self.u32(at, 0x01 | 0xff << 8 | u32::from(class) << 16)?;
+        self.u16(at + 4, count)?;
+        self.u16(at + 6, byte6)?;
+        self.u32(at + 8, mask)
     }
     fn mask_bits(&mut self, at: usize, n: usize) -> Option<()> {
         let mut i = 0;
@@ -973,6 +1518,28 @@ fn pwr_equation<S: FnMut(u32, u8)>(vb: &Vbios<'_>, o: &mut Out<'_, S>) -> Option
     o.e32_header(0x26, mask.count_ones() as u16, mask, 0)
 }
 
+/// Refuse duplicate pins in primary ROM routes (stock divergence SD-54 and SD-75).
+fn visit_pmgr_gpio(
+    rows: &RomRows<'_>,
+    mut visit: impl FnMut(DcbGpioEntry, u64, &[u8]) -> Option<()>,
+) -> Option<()> {
+    let mut seen = 0u64;
+    for row in rows.iter() {
+        let Some(gpio) = DcbGpioEntry::decode_v41(le::idx::u32(row, 0), u16::from(row[4])) else {
+            continue;
+        };
+        let Some(pin) = 1u64.checked_shl(u32::from(gpio.pin)) else {
+            continue;
+        };
+        if seen & pin != 0 {
+            return None;
+        }
+        seen |= pin;
+        visit(gpio, pin, row)?;
+    }
+    Some(())
+}
+
 /// _nv059375rm searches effective GPIO routes in event order and checks
 /// both the unique event pin and the first pin in the function's reverse map.
 #[inline(never)]
@@ -981,27 +1548,11 @@ fn pwr_sensor_gpio_event(vb: &Vbios<'_>, dcb: &[u8], selector: u8) -> Option<u32
     if function == 0 || le::idx::u16(dcb, 0x0a) == 0 {
         return Some(0);
     }
-    let table = vb.dcb_table(dcb, 0x0a)?;
-    let rows = RomRows::new(table, 2, 3, 6, 5)?;
     // Replay the primary DCB 4.1 routes (stock divergence SD-54).
-    if table[0] != 0x41 {
-        return None;
-    }
-    let mut seen = 0u64;
+    let rows = vb.dcb_gpio_rows(dcb)?;
     let mut reverse = 0u64;
     let mut event_pins = [0u64; 4];
-    for row in rows.iter() {
-        let Some(gpio) = DcbGpioEntry::decode_v41(le::idx::u32(row, 0), u16::from(row[4])) else {
-            continue;
-        };
-        if gpio.pin == u8::MAX {
-            continue;
-        }
-        let pin = 1u64 << gpio.pin;
-        if seen & pin != 0 {
-            return None;
-        }
-        seen |= pin;
+    visit_pmgr_gpio(&rows, |gpio, pin, row| {
         if rom_dcb::primary_gpio_function(gpio.function) == function {
             reverse |= pin;
         }
@@ -1014,7 +1565,8 @@ fn pwr_sensor_gpio_event(vb: &Vbios<'_>, dcb: &[u8], selector: u8) -> Option<u32
             0x13 => event_pins[3] |= pin, // 0x80000
             _ => {}
         }
-    }
+        Some(())
+    })?;
     let first = reverse.isolate_lowest_one();
     for (pins, mask) in event_pins.into_iter().zip([2, 4, 0x8000, 0x10000]) {
         if pins != 0 && pins == first {
@@ -1022,6 +1574,10 @@ fn pwr_sensor_gpio_event(vb: &Vbios<'_>, dcb: &[u8], selector: u8) -> Option<u32
         }
     }
     Some(0)
+}
+
+fn pwr_sensor_class(raw_type: u8) -> u8 {
+    raw_type & 0x0f
 }
 
 fn pwr_sensor<S: FnMut(u32, u8)>(
@@ -1042,7 +1598,7 @@ fn pwr_sensor<S: FnMut(u32, u8)>(
     let mut mask = 0u32;
     for (i, row) in rows.iter().enumerate() {
         let e = 0x20 + i * 0x3f0;
-        match row[0] & 0x0f {
+        match pwr_sensor_class(row[0]) {
             0 => continue,
             1 => {
                 let index = row[1];
@@ -1244,6 +1800,39 @@ fn pwr_devices(vb: &Vbios<'_>) -> Option<PwrDevices> {
     })
 }
 
+// _nv051697rm builds the polling mask through each channel's +0x60 callback.
+// The ROM-only inputs are described in stock divergence SD-74.
+fn pwr_channel_poll_mask(vb: &Vbios<'_>, channels: &PwrDevices) -> Option<u32> {
+    // Match the older topology-only inputs accepted by the existing encoder.
+    let Some(devices) = vb.table(0x28).filter(|&offset| offset != 0) else {
+        return Some(channels.mask & 0xff);
+    };
+    // The polling callback only needs the sensor type and I2C slot.
+    let devices = RomRows::new(vb.rom.get(devices..)?, 3, 2, 4, 2)?;
+    let mut i2c_devices = None;
+    let mut mask = channels.mask & !channels.phys_mask;
+    for i in 0..channels.n {
+        let bit = 1 << i;
+        if channels.phys_mask & bit == 0 {
+            continue;
+        }
+        let channel = channels.t + channels.hs + i * channels.es;
+        let index = usize::from(vb.b(channel + 14)?);
+        // _nv015452rm forwards the query to the underlying device. The
+        // INA3221 channels, including Quadro's channel 10, are polled.
+        let device = devices.at(index)?;
+        if pwr_sensor_class(device[0]) == 1 {
+            if i2c_devices.is_none() {
+                i2c_devices = Some(vb.dcb_i2c_devices(vb.pmgr_dcb()?)?);
+            }
+            if i2c_devices.as_ref()?.at(usize::from(device[1]))?[0] == 0x4e {
+                mask |= bit;
+            }
+        }
+    }
+    Some(mask)
+}
+
 fn pwr_device<S: FnMut(u32, u8)>(vb: &Vbios<'_>, o: &mut Out<'_, S>) -> Option<()> {
     let d = pwr_devices(vb)?;
 
@@ -1313,8 +1902,10 @@ fn pwr_device<S: FnMut(u32, u8)>(vb: &Vbios<'_>, o: &mut Out<'_, S>) -> Option<(
             let e = 0x30 + i * 0x150;
             o.u32(e, if ty == 0x01 { 3 } else { 1 })?;
             o.u32(e + 4, u32::from(vb.b(v + 1)?))?;
-            o.u32(e + 0x0c, u32::from(vb.u16(v + 6)?))?;
-            o.u32(e + 0x18, 0x1000)?; // FXP4.12 1.0 (+0x1c is 0 in stock V100 PCIe capture)
+            // _nv053388rm exports the normalized coefficient and the VBIOS scale
+            // separately. Both are unity on most rows, masking the offset difference.
+            o.u32(e + 0x0c, 0x1000)?;
+            o.u32(e + 0x18, u32::from(vb.u16(v + 6)?))?;
             o.u8(e + 0x30, vb.b(v + 14)?)?;
             o.u8(e + 0x31, vb.b(v + 15)?)?;
             if ty == 0x02 {
@@ -1329,12 +1920,12 @@ fn pwr_device<S: FnMut(u32, u8)>(vb: &Vbios<'_>, o: &mut Out<'_, S>) -> Option<(
     // Header extras verified against stock 580.178.04 super-surface captures (`0x203b0`):
     // +0x0c = 2 (PWR_MONITOR_TYPE_2X), +0x12 = 100 (samplingPeriodms), +0x14 = 1,
     // +0x18 = physicalChannelMask (type-1 channels: 0x03 SXM2, 0x833c PCIe),
-    // +0x1c = low-8 channel mask (`d.mask & 0xff`: 0x83 SXM2, 0xff PCIe), +0x20..+0x24 = 5x 0xff.
+    // +0x1c = channels available to the PMU poller, +0x20..+0x24 = five unused selectors.
     o.u32(0x0c, 2)?;
     o.u16(0x12, 100)?;
     o.u32(0x14, 1)?;
     o.u32(0x18, d.phys_mask)?;
-    o.u32(0x1c, d.mask & 0xff)?;
+    o.u32(0x1c, pwr_channel_poll_mask(vb, &d)?)?;
     let mut k = 0;
     while k < 5 {
         o.u8(0x20 + k, 0xff)?;
@@ -1399,13 +1990,7 @@ pub fn pwr_policy_tgp_limits(vb: &Vbios<'_>) -> Option<(u32, u32, u32)> {
         return None;
     }
     let v = t + hs + tgp_idx * es;
-    let min_mw = vb.u32(v + 2)?;
-    let rated_mw = vb.u32(v + 6)?;
-    let max_mw = vb.u32(v + 10)?;
-    if min_mw == 0 || min_mw > rated_mw || rated_mw > max_mw || max_mw > 1_000_000 {
-        return None;
-    }
-    Some((min_mw, rated_mw, max_mw))
+    validate_tgp_limits(pwr_policy_limits_at(vb, v)?)
 }
 
 /// SKU-specific GV100 V/F, clock, and voltage envelope parsed directly from the card's own
@@ -1548,6 +2133,214 @@ pub fn extract_vbios_vf_profile(vb: &Vbios<'_>) -> Option<Gv100VbiosVfProfile> {
     })
 }
 
+fn pwr_policy_limits_at(vb: &Vbios<'_>, row: usize) -> Option<(u32, u32, u32)> {
+    Some((vb.u32(row + 2)?, vb.u32(row + 6)?, vb.u32(row + 10)?))
+}
+
+fn validate_tgp_limits(limits: (u32, u32, u32)) -> Option<(u32, u32, u32)> {
+    let (min, rated, max) = limits;
+    (min != 0 && min <= rated && rated <= max && max <= 1_000_000).then_some(limits)
+}
+
+fn e32_contains(mask: u32, index: u8) -> bool {
+    mask.checked_shr(u32::from(index))
+        .is_some_and(|bits| bits & 1 != 0)
+}
+
+const PWR_POLICY_HEADER: usize = 0xa0;
+const PWR_POLICY_STRIDE: usize = 0x1e0;
+const PWR_POLICY_REL_HEADER: usize = PWR_POLICY_HEADER + 32 * PWR_POLICY_STRIDE;
+const PWR_POLICY_REL_STRIDE: usize = 0x30;
+const PWR_POLICY_VIOL_HEADER: usize = PWR_POLICY_REL_HEADER + 0x10 + 32 * PWR_POLICY_REL_STRIDE;
+const PWR_POLICY_VIOL_STRIDE: usize = 0x20;
+
+struct PwrPolicyTail<'a> {
+    rows: core::slice::ChunksExact<'a, u8>,
+    mask: u32,
+}
+
+impl<'a> PwrPolicyTail<'a> {
+    fn parse(
+        rom: &'a [u8],
+        offset: usize,
+        stride: u8,
+        count: u8,
+        min_stride: u8,
+        type_mask: u8,
+    ) -> Option<Self> {
+        if count > 32 || (count != 0 && stride < min_stride) {
+            return None;
+        }
+        let size = usize::from(stride) * usize::from(count);
+        let rows = rom
+            .get(offset..offset + size)?
+            .chunks_exact(usize::from(stride.max(1)));
+        let mask = rows.clone().enumerate().fold(0, |mask, (i, row)| {
+            mask | (u32::from(row[0] & type_mask != 0) << i)
+        });
+        Some(Self { rows, mask })
+    }
+}
+
+fn pwr_policy_gpio(vb: &Vbios<'_>, logical_function: u8) -> Option<u8> {
+    use crate::gpu::fan_cooler::PwmSource;
+
+    let rows = vb.dcb_gpio_rows(vb.pmgr_dcb()?)?;
+    if rows.stride != 5 {
+        return None;
+    }
+    // _nv059995rm translates DCB rows. _nv051580rm uses the policy's logical ID directly.
+    let mut mode = None;
+    visit_pmgr_gpio(&rows, |gpio, _, _| {
+        if rom_dcb::primary_gpio_function(gpio.function) == logical_function {
+            // Refuse conflicting PWM routes (stock divergence SD-75).
+            if mode.is_some_and(|previous| previous != gpio.mode) {
+                return None;
+            }
+            mode = Some(gpio.mode);
+        }
+        Some(())
+    })?;
+    // _nv051586rm accepts the two VID PWM selectors in addition to the fan sources.
+    match mode? {
+        0x5d => Some(4),
+        0x57 => Some(5),
+        selector => PwmSource::from_out_hw_enum(selector).map(|source| source as u8),
+    }
+}
+
+fn pwr_policy_balance<S: FnMut(u32, u8)>(
+    vb: &Vbios<'_>,
+    o: &mut Out<'_, S>,
+    at: usize,
+    row: &[u8],
+    policy_mask: u32,
+) -> Option<()> {
+    use crate::le::idx;
+    if !e32_contains(policy_mask, row[2]) {
+        return None;
+    }
+    let source = pwr_policy_gpio(vb, row[3])?;
+    let frequency = idx::u32(row, 6) & 0xff_ffff;
+    // _nv051643rm halves the 27 MHz crystal clock; _nv051644rm uses UTILSCLK.
+    let clock_hz = if matches!(source, 1 | 2) {
+        27_000_000 / 2
+    } else {
+        VOLT_UTILSCLK_HZ
+    };
+    let period = clock_hz.checked_div(frequency)?;
+    if period == 0 {
+        return None;
+    }
+    // _nv013040rm scales the percent duty fields to 16.16 and rounds ties down.
+    let duty = |value: u8| (u32::from(value) * 0x10000 + 49) / 100;
+    o.u8(at, 1)?;
+    o.u32(at + 0x08, period)?;
+    o.u32(at + 0x0c, duty(row[4]))?;
+    o.u32(at + 0x10, duty(row[5]))?;
+    o.u32(at + 0x14, u32::from(source))?;
+    o.u8(at + 0x18, row[2])?;
+    o.u8(at + 0x19, row[9])?;
+    // _nv013040rm decodes the sample multiplier in the 2b3d and 2b4d layouts.
+    let sample_multiplier = if row.len() >= 14 { row[10].max(1) } else { 1 };
+    o.u8(at + 0x1b, sample_multiplier)
+}
+
+fn pwr_policy_tails<S: FnMut(u32, u8)>(
+    vb: &Vbios<'_>,
+    o: &mut Out<'_, S>,
+    policy_mask: u32,
+    relationships: &PwrPolicyTail<'_>,
+    violations: &PwrPolicyTail<'_>,
+) -> Option<()> {
+    use crate::le::idx;
+    for (i, row) in relationships.rows.clone().enumerate() {
+        let ty = row[0] & 0x0f;
+        if ty == 0 {
+            continue;
+        }
+        let target = row[1];
+        if !e32_contains(policy_mask, target) {
+            return None;
+        }
+        let at = PWR_POLICY_REL_HEADER + 0x10 + i * PWR_POLICY_REL_STRIDE;
+        o.u8(at + 4, target)?;
+        match ty {
+            1 => o.u32(at + 8, u32::from(idx::u16(row, 2)))?,
+            2 => pwr_policy_balance(vb, o, at, row, policy_mask)?,
+            _ => return None,
+        }
+    }
+    for (i, row) in violations.rows.clone().enumerate() {
+        match row[0] & 7 {
+            0 => continue,
+            1 => {}
+            _ => return None,
+        }
+        let (first, last) = (row[9], row[10]);
+        let range_mask = u32::MAX.checked_shl(u32::from(first))?
+            & u32::MAX.checked_shr(u32::from(31u8.checked_sub(last)?))?;
+        if range_mask == 0 || relationships.mask & range_mask != range_mask {
+            return None;
+        }
+        let at = PWR_POLICY_VIOL_HEADER + 0x10 + i * PWR_POLICY_VIOL_STRIDE;
+        o.u8(at + 5, (row[0] >> 3) & 1)?;
+        o.u8(at + 6, row[1])?;
+        o.u8(at + 7, row[2])?;
+        o.u16(at + 8, idx::u16(row, 3))?;
+        o.u32(at + 0x0c, idx::u32(row, 5))?;
+        o.u8(at + 0x10, first)?;
+        o.u8(at + 0x11, last)?;
+    }
+    for (at, mask) in [
+        (PWR_POLICY_REL_HEADER, relationships.mask),
+        (PWR_POLICY_VIOL_HEADER, violations.mask),
+    ] {
+        o.e32_header_at(at, 0xff, pwr_device_slots(mask), mask, 0)?;
+    }
+    Some(())
+}
+
+fn pwr_policy_tgp<S: FnMut(u32, u8)>(
+    o: &mut Out<'_, S>,
+    at: usize,
+    row: &[u8],
+    relationships: &PwrPolicyTail<'_>,
+    rows: &core::slice::ChunksExact<'_, u8>,
+) -> Option<()> {
+    // _nv013040rm reads inflection at +46 and +50 even on the short stride.
+    if row[0] & 0xe0 != 0
+        || row[34] & !2 != 0
+        || row[16..34].iter().chain(&row[46..]).any(|&byte| byte != 0)
+    {
+        return None;
+    }
+    // _nv015817rm validates both relationship endpoints and their units.
+    for i in 0..2 {
+        let index = row[14 + i];
+        let rel = relationships.rows.clone().nth(usize::from(index))?;
+        if rel[0] & 0x0f != 1 {
+            return None;
+        }
+        let target = rows.clone().nth(usize::from(rel[1]))?;
+        if (row[0] ^ target[0]) & 0x10 != 0 {
+            return None;
+        }
+        o.u8(at + 0xf1 + i, index)?;
+    }
+    // _nv053558rm exports unity-derived coefficients for disabled dynamic modes.
+    if row[34] & 2 != 0 {
+        for (i, &byte) in row[35..41].iter().enumerate() {
+            o.u8(at + 0xb4 + i, byte)?;
+        }
+    }
+    o.u32(at + 0x110, u32::MAX)?;
+    for offset in [0x116, 0x118, 0x138, 0x13c, 0x184, 0x188] {
+        o.u16(at + offset, 0x1000)?;
+    }
+    Some(())
+}
+
 fn pwr_policy<S: FnMut(u32, u8)>(vb: &Vbios<'_>, o: &mut Out<'_, S>) -> Option<()> {
     let t = vb.table(0x2c)?;
     let (hs, es, n) = (
@@ -1558,103 +2351,209 @@ fn pwr_policy<S: FnMut(u32, u8)>(vb: &Vbios<'_>, o: &mut Out<'_, S>) -> Option<(
     if es < 42 || n > 32 {
         return None;
     }
+    let first = t + hs;
+    let tail = first + es * n;
+    let rows = vb.rom.get(first..tail)?.chunks_exact(es);
+    let tgp_selector = vb.b(t + 0x0a)?;
+    let extended = vb.b(t)? == 0x30
+        && hs >= 0x27
+        && es >= 54
+        && rows
+            .clone()
+            .nth(usize::from(tgp_selector))
+            .is_some_and(|row| pwr_policy_class(row[0]) == 1);
+    let (relationships, violations, channel_mask, limit_selector, alternate_selector) = if extended
+    {
+        if es > 0x41 {
+            return None;
+        }
+        let (rel_stride, rel_count) = (vb.b(t + 8)?, vb.b(t + 9)?);
+        let rel = PwrPolicyTail::parse(vb.rom, tail, rel_stride, rel_count, 10, 0x0f)?;
+        let viol = PwrPolicyTail::parse(
+            vb.rom,
+            tail + usize::from(rel_stride) * usize::from(rel_count),
+            vb.b(t + 0x22)?,
+            if rel_count == 0 { 0 } else { vb.b(t + 0x23)? },
+            13,
+            7,
+        )?;
+        (
+            Some(rel),
+            Some(viol),
+            pwr_devices(vb)?.mask,
+            vb.b(t + 0x1f)?,
+            vb.b(t + 0x20)?,
+        )
+    } else {
+        (None, None, u32::MAX, vb.b(t + 9)?, 0xff)
+    };
     let mut mask = 0u32;
-    let mut i = 0;
-    while i < n {
-        let v = t + hs + i * es;
+    let mut workload = 0u32;
+    let mut secondary = 0u32;
+    let mut limit = 0u32;
+    let mut violation_policy = 0u32;
+    for i in 0..n {
+        let v = first + i * es;
         let ty = vb.b(v)?;
         let class = pwr_policy_class(ty);
-        let (pmu_type, b5) = match class {
-            0x0a => (0x0b, 3),
-            0x04 => (0x03, 1),
-            _ => {
-                i += 1;
-                continue;
-            }
+        let bit = 1 << i;
+        let wire_type = match class {
+            1 if extended => 0,
+            4 => 3,
+            5 if extended => 4,
+            8 if extended => 9,
+            0x0a => 0x0b,
+            0 | 7 => continue,
+            _ if !extended => continue,
+            _ => return None,
         };
-        mask |= 1 << i;
-        let e = 0xa0 + i * 0x1e0;
-        o.u32(e, pmu_type)?;
-        o.u8(e + 4, vb.b(v + 1)?)?;
-        o.u8(e + 5, b5)?;
-        o.u8(e + 7, vb.b(v + 41)?)?;
-        o.copy(e + 8, vb, v + 2, 12)?; // min / rated / max limit (mW)
-        o.u32(e + 0x14, 0xffff_ffff)?;
-        o.u32(e + 0x18, 0xffff_ffff)?;
-        o.u32(e + 0x1c, 0x100)?;
-        o.u32(e + 0x20, vb.u32(v + 6)?)?;
-        o.u32(e + 0x24, vb.u32(v + 10)?)?;
-        o.u32(e + 0x28, 0xfe)?;
-        o.u32(e + 0x2c, vb.u32(v + 10)?)?;
-        o.u32(e + 0x68, 0x100)?;
-        o.u32(e + 0x6c, 0xffff_ffff)?;
-        o.u32(e + 0x74, 0xfe)?;
-        o.u32(e + 0x78, 0xffff_ffff)?;
-        if class == 0x0a {
-            // Stock _nv053528rm exports object +0x348 to this payload at +0xc8.
-            o.u8(e + 0xc8, u8::from(ty & 0x20 != 0))?;
-            o.u8(e + 0xd2, vb.b(v + 21)?)?;
-            o.u8(e + 0xd5, vb.b(v + 18)?)?;
-            o.u8(e + 0xd7, vb.b(v + 15)?)?;
-            o.copy(e + 0xd8, vb, v + 16, 2)?;
-            o.u32(e + 0xe4, 0x94)?; // [O]
-            o.u16(e + 0xe8, 1)?;
-            o.u16(e + 0xea, 0xffff)?;
-        } else {
-            o.u8(e + 0xc9, 1)?;
-            o.u8(e + 0xca, vb.b(v + 16)?)?;
+        if extended && wire_type != 0 && vb.b(v + 34)? & 0x3e != 0 {
+            return None;
         }
-        i += 1;
-    }
-    o.e32_header(0x29, 16, mask, 0)?;
-    // Header extras. Derived: +0x24/+0x26 = VBIOS header u16s at 4/6; +0x28 mask of
-    // type-0x0a policies, split by entry byte 34 into +0x2c (0) / +0x30 (1); +0x34 mask
-    // of type-0x04 policies. [O] AMBIGUOUS on one card: +0x0c (= hdr[0]), +0x0d/+0x0e
-    // = 1, +0x10 (= hdr[0x1e]), the 0xff array +0x11..+0x23 with +0x12 = hdr[0x0a] and
-    // +0x15 = hdr[9] (0x0f is also hdr[0x1f]), +0x4c / +0x88 = 0xff, +0x58 = 1.
-    if hs < 0x1f {
-        return None;
-    }
-    let (mut m0a, mut m0a0, mut m0a1, mut m04) = (0u32, 0u32, 0u32, 0u32);
-    let mut i = 0;
-    while i < n {
-        let v = t + hs + i * es;
-        match pwr_policy_class(vb.b(v)?) {
-            0x0a => {
-                m0a |= 1 << i;
-                if vb.b(v + 34)? != 0 {
-                    m0a1 |= 1 << i;
+        let channel = vb.b(v + 1)?;
+        if extended && !e32_contains(channel_mask, channel) {
+            return None;
+        }
+        mask |= bit;
+        match wire_type {
+            0 | 3 | 4 => limit |= bit,
+            9 => violation_policy |= bit,
+            0x0b => {
+                workload |= bit;
+                let is_secondary = if extended {
+                    i == usize::from(limit_selector) || i == usize::from(alternate_selector)
                 } else {
-                    m0a0 |= 1 << i;
+                    vb.b(v + 34)? != 0
+                };
+                if is_secondary {
+                    secondary |= bit;
                 }
             }
-            0x04 => m04 |= 1 << i,
             _ => {}
         }
-        i += 1;
+        let e = PWR_POLICY_HEADER + i * PWR_POLICY_STRIDE;
+        o.u8(e, wire_type)?;
+        o.u8(e + 4, channel)?;
+        let initial_clients: u8 = if wire_type == 0x0b {
+            if !extended || i == usize::from(limit_selector) {
+                3
+            } else if i == usize::from(alternate_selector) {
+                2
+            } else {
+                // [O] Initial primary workload clients (stock divergence SD-75).
+                5
+            }
+        } else {
+            1
+        };
+        let violation_clients = match (&relationships, &violations) {
+            (Some(rel), Some(viol)) => pwr_policy_violation_refs(rel, viol, i)?,
+            _ => 0,
+        };
+        o.u8(e + 5, initial_clients.checked_add(violation_clients)?)?;
+        if extended {
+            o.u8(e + 6, (ty >> 4) & 1)?;
+        }
+        let sample = vb.b(v + 41)?;
+        o.u8(e + 7, if extended { sample.max(1) } else { sample })?;
+        let limits = pwr_policy_limits_at(vb, v)?;
+        let (min, rated, max) = if wire_type == 0 {
+            validate_tgp_limits(limits)?
+        } else {
+            limits
+        };
+        o.u32(e + 8, min)?;
+        o.u32(e + 0x0c, if extended { max } else { rated })?;
+        o.u32(e + 0x10, if extended { rated } else { max })?;
+        o.u32(e + 0x14, u32::MAX)?;
+        o.u32(e + 0x18, u32::MAX)?;
+        o.u32(e + 0x1c, 0x100)?;
+        o.u32(e + 0x20, rated)?;
+        o.u32(e + 0x24, if extended { rated } else { max })?;
+        o.u32(e + 0x28, 0xfe)?;
+        o.u32(e + 0x2c, if extended { rated } else { max })?;
+        o.u32(e + 0x68, 0x100)?;
+        o.u32(e + 0x6c, u32::MAX)?;
+        o.u32(e + 0x74, 0xfe)?;
+        o.u32(e + 0x78, u32::MAX)?;
+        match wire_type {
+            0 => pwr_policy_tgp(o, e, rows.clone().nth(i)?, relationships.as_ref()?, &rows)?,
+            3 => {
+                o.u8(e + 0xc9, 1)?;
+                o.u8(e + 0xca, vb.b(v + 16)?)?;
+            }
+            4 => {
+                // _nv013040rm class 5 with both optional limit sources disabled.
+                if vb.b(v + 16)? & 3 != 0 {
+                    return None;
+                }
+                o.u8(e + 0xc8, vb.b(v + 14)?)?;
+                o.u8(e + 0xcc, 0xff)?;
+                o.u8(e + 0xcf, 0xff)?;
+            }
+            9 => o.copy(e + 0xc8, vb, v + 14, 2)?,
+            0x0b => {
+                // _nv053528rm exports object +0x348 at +0xc8.
+                let enabled = ty & 0x20 != 0;
+                o.u8(e + 0xc8, u8::from(enabled))?;
+                // _nv013074rm sets object +0x352 to 0xff00 for strides up to
+                // 0x41. _nv053528rm copies that word to SET +0xd1.
+                o.u8(e + 0xd2, if extended { 0xff } else { vb.b(v + 21)? })?;
+                o.u8(e + 0xd5, vb.b(v + 18)?)?;
+                o.u8(e + 0xd7, vb.b(v + 15)?)?;
+                o.copy(e + 0xd8, vb, v + 16, 2)?;
+                o.u32(e + 0xe4, 0x94)?; // [O]
+                o.u16(e + 0xe8, 1)?;
+                o.u16(e + 0xea, u16::MAX)?;
+            }
+            _ => return None,
+        }
+    }
+    // _nv053493rm exports the E32 objects, then the masks assembled by
+    // _nv053486rm. This subset has no host-only policy exclusions.
+    o.e32_header(
+        0x29,
+        if extended { pwr_device_slots(mask) } else { 16 },
+        mask,
+        0,
+    )?;
+    if hs < 0x1f {
+        return None;
     }
     o.u8(0x0c, vb.b(t)?)?;
     o.u8(0x0d, 1)?;
     o.u8(0x0e, 1)?;
     o.u8(0x10, vb.b(t + 0x1e)?)?;
-    let mut k = 0x11;
-    while k < 0x24 {
+    for k in 0x11..0x24 {
         o.u8(k, 0xff)?;
-        k += 1;
     }
-    o.u8(0x12, vb.b(t + 0x0a)?)?;
-    o.u8(0x15, vb.b(t + 9)?)?;
+    o.u8(0x12, tgp_selector)?;
+    o.u8(0x15, limit_selector)?;
+    o.u8(0x16, alternate_selector)?;
     o.copy(0x24, vb, t + 4, 4)?;
-    o.u32(0x28, m0a)?;
-    o.u32(0x2c, m0a0)?;
-    o.u32(0x30, m0a1)?;
-    o.u32(0x34, m04)?;
+    let masks = [
+        workload,
+        workload & !secondary,
+        secondary,
+        limit,
+        violation_policy,
+        0,
+        0,
+        0,
+        0,
+    ];
+    for (i, mask) in masks.into_iter().enumerate() {
+        o.u32(0x28 + i * 4, mask)?;
+    }
     o.u8(0x4c, 0xff)?;
     o.u8(0x58, 1)?;
     o.u8(0x88, 0xff)?;
-    // The current subset builds subgroup 1 from BIT 'P' slot 0x4c (5-byte entries:
-    // type, u16 weight FXP8.8 -> FXP4.12).
-    let sub = 0xa0 + 32 * 0x1e0;
+    if let (Some(rel), Some(viol)) = (relationships, violations) {
+        return pwr_policy_tails(vb, o, mask, &rel, &viol);
+    }
+
+    // Compatibility for the short policy headers handled by the original
+    // V100 encoder. Their first auxiliary group uses the P+0x4c input.
     let rel = vb.table(0x4c)?;
     let (rhs, res, rn) = (
         usize::from(vb.b(rel + 1)?),
@@ -1664,22 +2563,39 @@ fn pwr_policy<S: FnMut(u32, u8)>(vb: &Vbios<'_>, o: &mut Out<'_, S>) -> Option<(
     if res < 3 || rn > 32 {
         return None;
     }
-    let mut i = 0;
-    while i < rn {
+    for i in 0..rn {
         let r = rel + rhs + i * res;
-        o.u32(sub + 0x10 + i * 0x30 + 4, u32::from(vb.b(r)?))?;
-        o.u32(sub + 0x10 + i * 0x30 + 8, u32::from(vb.u16(r + 1)?) << 4)?;
-        i += 1;
+        let at = PWR_POLICY_REL_HEADER + 0x10 + i * PWR_POLICY_REL_STRIDE;
+        o.u8(at + 4, vb.b(r)?)?;
+        o.u32(at + 8, u32::from(vb.u16(r + 1)?) << 4)?;
     }
-    o.u32(sub, 0x01 | 0xff << 8 | 0xff << 16)?;
-    o.u16(sub + 4, rn as u16)?;
-    o.u32(sub + 8, if rn == 32 { u32::MAX } else { (1u32 << rn) - 1 })?;
-    let sub2 = sub + 0x10 + 32 * 0x30;
-    // Stock _nv013040rm takes subgroup 2 records from the tail of PWR_POLICY.
-    // Falcon 0x17a0f reads the E32 slot count at subgroup +4. This encoder
-    // emits an empty subgroup 2, so its slot count is zero.
-    o.u32(sub2, 0x01 | 0xff << 8 | 0xff << 16)?;
-    o.u16(sub2 + 4, 0)
+    o.e32_header_at(
+        PWR_POLICY_REL_HEADER,
+        0xff,
+        rn as u16,
+        u32::MAX.checked_shr((32 - rn) as u32).unwrap_or(0),
+        0,
+    )?;
+    o.e32_header_at(PWR_POLICY_VIOL_HEADER, 0xff, 0, 0, 0)
+}
+
+// _nv053694rm visits each violation's original relationship range. The
+// relationship's _nv015719rm callback increments its primary policy.
+fn pwr_policy_violation_refs(
+    relationships: &PwrPolicyTail<'_>,
+    violations: &PwrPolicyTail<'_>,
+    target: usize,
+) -> Option<u8> {
+    let mut references = 0u8;
+    for row in violations.rows.clone().filter(|row| row[0] & 7 == 1) {
+        for relation in row[9]..=row[10] {
+            let rel = relationships.rows.clone().nth(usize::from(relation))?;
+            if rel[0] & 0x0f != 0 && usize::from(rel[1]) == target {
+                references = references.checked_add(1)?;
+            }
+        }
+    }
+    Some(references)
 }
 
 /// Power Policy 3.x uses this entry type's low nibble as the class. Stock builds the class
@@ -1867,10 +2783,9 @@ fn volt_table<'a>(
     vb: &Vbios<'a>,
     slot: usize,
 ) -> Option<(u8, u8, core::slice::ChunksExact<'a, u8>)> {
-    if vb.p_len < VOLT_BIT_P_MIN_BYTES || vb.p.checked_add(vb.p_len)? > vb.rom.len() {
-        return None;
-    }
-    let at = vb.table(slot).filter(|&at| at != 0)?;
+    let at = vb
+        .table_with_min_size(slot, VOLT_BIT_P_MIN_BYTES)
+        .filter(|&at| at != 0)?;
     let &[ver, hs, es, n] = vb.rom.get(at..)?.first_chunk::<4>()?;
     let ver_hi = ver >> 4;
     let (min_hs, min_es) = match (slot, ver_hi) {

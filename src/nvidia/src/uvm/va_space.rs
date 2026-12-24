@@ -574,9 +574,10 @@ pub trait Backend {
     ) -> Result<NvStatus, Unavailable> {
         Ok(status::OK)
     }
-    /// Attaches an external memory pin (`map.pin`) to `gpu_va_space` during VA-space teardown when
-    /// per-mapping unmap aborted (`UnmapOutcome::PreUnmapFailed`), so the pin stays held while the
-    /// page tree may still be walked and is released via `unpin_external` only once
+    /// Attaches an external memory pin to `gpu_va_space` when the GPU may still reach the memory: a
+    /// per-mapping unmap aborted during VA-space teardown (`UnmapOutcome::PreUnmapFailed`), or an
+    /// unmap or the rollback of a failed map was not confirmed. The pin stays held while the page
+    /// tree may still be walked and is released via `unpin_external` only once
     /// [`Self::destroy_gpu_va_space`] confirms the tree is retired and destroyed.
     fn defer_external_pin_on_va_space_destroy(
         &mut self,
@@ -696,9 +697,10 @@ pub trait Backend {
         Ok(())
     }
     /// `bind_channel_resources` (`BindChannelResources` with one (resource id, VA) pair per
-    /// buffer).
+    /// buffer) of a channel that `add_user_channel` entered in `gpu_va_space`.
     fn bind_channel(
         &mut self,
+        gpu_va_space: u64,
         channel: u64,
         bindings: &[(u32, u64)],
     ) -> Result<NvStatus, Unavailable>;
@@ -747,6 +749,12 @@ pub trait Backend {
     fn managed_unmap(&mut self, _base: u64) -> Result<(), Unavailable> {
         Ok(())
     }
+    /// Unmap and release backing pages of a closed `RangeKind::Managed` VMA span `[start, end)`.
+    /// Required (no base-only default fallback) so partial/interior closes can never silently
+    /// over-unmap or drop `end`. Returns `Ok(status::NO_MEMORY)` if splitting a straddling backing
+    /// slot fails under OOM so `VaSpace::close_managed` leaves its range table consistent with the
+    /// retained backing.
+    fn managed_unmap_range(&mut self, start: u64, end: u64) -> Result<NvStatus, Unavailable>;
     /// Eagerly populate GPU 5-level PTEs for managed range `[base, base + length)` and
     /// flush the GPU TLB (`UVM_MIGRATE` -> GPU, `UVM_SET_ACCESSED_BY` -> GPU).
     fn managed_prefetch_gpu(
@@ -897,8 +905,9 @@ impl ManagedPolicy {
 /// `uvm_va_range_type_t` with the state each type carries.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RangeKind {
-    /// Created by `mmap` on the file. `vma_base` is the original VMA start so
-    /// sub-range policy splits still unmap together on `vma_closed(vma_base)`.
+    /// Created by `mmap` on the file. `vma_base` is the start of the VMA that holds the range:
+    /// policy splits keep it, and it moves when Linux splits or clips the VMA. `destroy` retires
+    /// one mapping per `vma_base`.
     Managed {
         vma_base: u64,
         policy: ManagedPolicy,
@@ -945,6 +954,18 @@ pub struct Range {
     /// Inclusive.
     pub end: u64,
     pub kind: RangeKind,
+}
+
+impl Range {
+    /// Shares at least one byte with `[first, last]` (inclusive).
+    const fn overlaps(&self, first: u64, last: u64) -> bool {
+        self.start <= last && first <= self.end
+    }
+
+    /// A managed range that [`Self::overlaps`] `[first, last]`.
+    const fn overlaps_managed(&self, first: u64, last: u64) -> bool {
+        matches!(self.kind, RangeKind::Managed { .. }) && self.overlaps(first, last)
+    }
 }
 
 /// `uvm_ext_gpu_map_t`: one GPU mapping inside an external range.
@@ -1249,8 +1270,16 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
                     return Ok(UnmapOutcome::PreUnmapFailed(st));
                 }
                 UnmapOutcome::PostUnmapUnconfirmed(st) => {
-                    // An unconfirmed invalidate keeps the pin: the GPU may still reach the memory,
-                    // so it stays allocated (a leak on a TLB fault, never a reuse).
+                    // An unconfirmed invalidate keeps the pin: the GPU may still reach the memory. It goes with the
+                    // page tree, whose end is a confirmed invalidate.
+                    if unpin
+                        && let Some(token) = token
+                        && let Err(error) =
+                            backend.defer_external_pin_on_va_space_destroy(token, map.pin)
+                    {
+                        self.remove_maps(first, index);
+                        return Err(error);
+                    }
                     if unconfirmed == status::OK {
                         unconfirmed = st;
                     }
@@ -1618,7 +1647,7 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
         // already have a preferred location (uvm_range_group.c:330-340).
         if !migratable {
             for range in self.ranges[..self.range_count].iter().flatten() {
-                if range.start <= end && base <= range.end {
+                if range.overlaps(base, end) {
                     let RangeKind::Managed { policy, .. } = &range.kind else {
                         return Ok(status::INVALID_ADDRESS);
                     };
@@ -2219,55 +2248,57 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
                             return Ok(st);
                         }
                     }
-                    // Preflight bookkeeping table capacity across all target GPUs in execution
-                    // order before preparing any tables or removing any mappings.
-                    let mut checked_gpus = 0u32;
+                    // Preflight bookkeeping table capacity, GPU VA-space readiness, deferred-pin
+                    // capacity, and page-table preparations across all target GPUs in separate
+                    // passes so an early refusal on any GPU never reserves, splits, or removes
+                    // mappings on earlier GPUs.
                     let mut projected_maps = self.map_count;
                     let mut peak_maps = self.map_count;
-                    for index in 0..count as usize {
-                        let attributes =
-                            MappingAttributes::read(block, 0x18 + ioctl::ATTRIBUTES_SIZE * index);
-                        let Some((gpu, _)) = self.gpu_with_va_space(&attributes.gpu_uuid) else {
-                            return Ok(status::INVALID_DEVICE);
-                        };
-                        if (checked_gpus >> gpu.id) & 1 == 0 {
-                            checked_gpus |= 1 << gpu.id;
+                    let st =
+                        self.for_each_unique_external_gpu(block, count as usize, |gpu_id, _| {
                             projected_maps = self.projected_map_count_after_replace(
                                 projected_maps,
-                                gpu.id,
+                                gpu_id,
                                 base,
                                 end,
                             );
                             if projected_maps > R {
-                                backend.external_map_table_full(gpu.id);
+                                backend.external_map_table_full(gpu_id);
                                 return Ok(status::NO_MEMORY);
                             }
                             peak_maps = peak_maps.max(projected_maps);
-                        }
+                            Ok(status::OK)
+                        })?;
+                    if st != status::OK {
+                        return Ok(st);
                     }
-                    for index in 0..count as usize {
-                        let attributes =
-                            MappingAttributes::read(block, 0x18 + ioctl::ATTRIBUTES_SIZE * index);
-                        let Some((gpu, token)) = self.gpu_with_va_space(&attributes.gpu_uuid)
-                        else {
-                            return Ok(status::INVALID_DEVICE);
-                        };
-                        if (prepared_gpus >> gpu.id) & 1 == 0 {
-                            let reserve_status = backend.reserve_deferred_external_pins(
-                                token,
-                                peak_maps.saturating_add(2),
-                            )?;
-                            if reserve_status != status::OK {
-                                return Ok(reserve_status);
-                            }
-                            prepared_gpus |= 1 << gpu.id;
-                            let st = self.prepare_external_replace_for_gpu(
-                                backend, gpu.id, token, base, end, &memory, offset,
-                            )?;
-                            if st != status::OK {
-                                return Ok(st);
-                            }
-                        }
+                    let st =
+                        self.for_each_unique_external_gpu(block, count as usize, |_, token| {
+                            backend.flush_pending_external_rollback(token)
+                        })?;
+                    if st != status::OK {
+                        return Ok(st);
+                    }
+                    let pin_reserve = peak_maps.saturating_add(2);
+                    let st =
+                        self.for_each_unique_external_gpu(block, count as usize, |_, token| {
+                            backend.reserve_deferred_external_pins(token, pin_reserve)
+                        })?;
+                    if st != status::OK {
+                        return Ok(st);
+                    }
+                    let st = self.for_each_unique_external_gpu(
+                        block,
+                        count as usize,
+                        |gpu_id, token| {
+                            prepared_gpus |= 1 << gpu_id;
+                            self.prepare_external_replace_for_gpu(
+                                backend, gpu_id, token, base, end, &memory, offset,
+                            )
+                        },
+                    )?;
+                    if st != status::OK {
+                        return Ok(st);
                     }
                 }
             }
@@ -2290,11 +2321,11 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
                         break;
                     }
                 };
-                // Reserve deferred-pin capacity before removing or splitting any
-                // existing mappings of this GPU so a NO_MEMORY failure leaves
-                // prior records and PTEs intact.
-                let reserve_status = backend
-                    .reserve_deferred_external_pins(token, self.map_count.saturating_add(2))?;
+                // Check the GPU VA space and reserve deferred-pin capacity before
+                // removing or splitting any existing mappings of this GPU so a
+                // refusal leaves prior records and PTEs intact.
+                let reserve_status =
+                    Self::ready_external_replace(backend, token, self.map_count.saturating_add(2))?;
                 if reserve_status != status::OK {
                     result = reserve_status;
                     break;
@@ -2345,7 +2376,8 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
                     if backend.external_map_rollback_pending(token) {
                         // Rollback TLB invalidation was not confirmed: quarantine the GPU VA
                         // space and retain the pin so backing cannot be freed while cached GPU
-                        // translations may survive.
+                        // translations may survive. The page tree releases it when it is destroyed.
+                        backend.defer_external_pin_on_va_space_destroy(token, pin)?;
                         self.quarantine_gpu_va_space(backend, gpu.id, Some(token))?;
                     } else {
                         backend.unpin_external(pin)?;
@@ -2611,6 +2643,45 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
             Some(err) => Err(err),
             None => Ok(()),
         }
+    }
+
+    /// Invokes `f(gpu_id, token)` once per distinct target GPU in `block[0..count]`, stopping on
+    /// the first non-OK status (or `INVALID_DEVICE` if an entry lacks a registered GPU VA space).
+    fn for_each_unique_external_gpu(
+        &self,
+        block: &[u8],
+        count: usize,
+        mut f: impl FnMut(u8, u64) -> Result<NvStatus, Unavailable>,
+    ) -> Result<NvStatus, Unavailable> {
+        let mut seen = 0u32;
+        for index in 0..count {
+            let attributes = MappingAttributes::read(block, 0x18 + ioctl::ATTRIBUTES_SIZE * index);
+            let Some((gpu, token)) = self.gpu_with_va_space(&attributes.gpu_uuid) else {
+                return Ok(status::INVALID_DEVICE);
+            };
+            if (seen >> gpu.id) & 1 == 0 {
+                seen |= 1 << gpu.id;
+                let st = f(gpu.id, token)?;
+                if st != status::OK {
+                    return Ok(st);
+                }
+            }
+        }
+        Ok(status::OK)
+    }
+
+    /// What can refuse a replacement on `token` without looking at its range: a GPU VA space that takes no new
+    /// mapping, and room for `pins` deferred pins. Called before any old mapping is removed.
+    fn ready_external_replace(
+        backend: &mut impl Backend,
+        token: u64,
+        pins: usize,
+    ) -> Result<NvStatus, Unavailable> {
+        let ready_status = backend.flush_pending_external_rollback(token)?;
+        if ready_status != status::OK {
+            return Ok(ready_status);
+        }
+        backend.reserve_deferred_external_pins(token, pins)
     }
 
     /// Prepares boundary page-table splits for any existing external mappings of `gpu_id`
@@ -3202,7 +3273,7 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
             result = backend.add_user_channel(token, rm, info.token)?;
             if result == status::OK {
                 *added = true;
-                result = backend.bind_channel(info.token, &bindings[..count])?;
+                result = backend.bind_channel(token, info.token, &bindings[..count])?;
             }
         }
         Ok(result)
@@ -3428,7 +3499,7 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
         let has_overlap = self.ranges[..self.range_count]
             .iter()
             .flatten()
-            .any(|r| r.start <= last && base <= r.end);
+            .any(|r| r.overlaps(base, last));
         if !has_overlap && ats_enabled {
             ApiRangeType::Ats
         } else {
@@ -3524,59 +3595,280 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
         if let Some(idx) = self.find(base) {
             if let Some(Range {
                 start,
-                end: r_end,
-                kind: RangeKind::Managed { vma_base, policy },
+                kind: RangeKind::Managed { policy, .. },
+                ..
             }) = self.ranges[idx]
             {
                 if start < base && needs_split(&policy) {
-                    if self.range_count == R {
-                        return Err(status::NO_MEMORY);
-                    }
-                    self.ranges[idx] = Some(Range {
-                        start,
-                        end: base - 1,
-                        kind: RangeKind::Managed { vma_base, policy },
-                    });
-                    self.insert_range(
-                        idx + 1,
-                        Range {
-                            start: base,
-                            end: r_end,
-                            kind: RangeKind::Managed { vma_base, policy },
-                        },
-                    );
+                    self.cut_range(idx, base, base)?;
                 }
             }
         }
         // Split right boundary if a managed range extends past `end`.
         if let Some(idx) = self.find(end) {
             if let Some(Range {
-                start,
                 end: r_end,
-                kind: RangeKind::Managed { vma_base, policy },
+                kind: RangeKind::Managed { policy, .. },
+                ..
             }) = self.ranges[idx]
             {
                 if r_end > end && needs_split(&policy) {
-                    if self.range_count == R {
-                        return Err(status::NO_MEMORY);
-                    }
-                    self.ranges[idx] = Some(Range {
-                        start,
-                        end,
-                        kind: RangeKind::Managed { vma_base, policy },
-                    });
-                    self.insert_range(
-                        idx + 1,
-                        Range {
-                            start: end + 1,
-                            end: r_end,
-                            kind: RangeKind::Managed { vma_base, policy },
-                        },
-                    );
+                    self.cut_range(idx, end + 1, end + 1)?;
                 }
             }
         }
         Ok(())
+    }
+
+    /// Cuts the range at `idx` into `[start, left_end)` and `[right_start, end]` of the same kind.
+    /// The caller picks `start < left_end <= right_start <= end`: equal bounds split the range,
+    /// a gap between them drops `[left_end, right_start)`. Needs one free slot and returns
+    /// `NO_MEMORY` without changing the table when there is none.
+    fn cut_range(&mut self, idx: usize, left_end: u64, right_start: u64) -> Result<(), NvStatus> {
+        if self.range_count == R {
+            return Err(status::NO_MEMORY);
+        }
+        if let Some(Range { start, end, kind }) = self.ranges[idx] {
+            self.ranges[idx] = Some(Range {
+                start,
+                end: left_end - 1,
+                kind,
+            });
+            self.insert_range(
+                idx + 1,
+                Range {
+                    start: right_start,
+                    end,
+                    kind,
+                },
+            );
+        }
+        Ok(())
+    }
+
+    /// Moves the managed ranges at or above `from` from the VMA at `old_base` to the one at
+    /// `new_base`.
+    fn rebase_managed(&mut self, old_base: u64, from: u64, new_base: u64) {
+        for slot in 0..self.range_count {
+            if let Some(Range {
+                start: rs,
+                kind: RangeKind::Managed { vma_base: base, .. },
+                ..
+            }) = self.ranges[slot].as_mut()
+                && *base == old_base
+                && *rs >= from
+            {
+                *base = new_base;
+            }
+        }
+    }
+
+    /// Returns `true` if `split_managed(boundary)` has capacity (or needs no split).
+    fn can_split_managed(&self, boundary: u64) -> bool {
+        let Some(idx) = self.find(boundary) else {
+            return true;
+        };
+        let Some(Range {
+            start,
+            kind: RangeKind::Managed { .. },
+            ..
+        }) = self.ranges[idx]
+        else {
+            return true;
+        };
+        start >= boundary || self.range_count < R
+    }
+
+    /// Splits any managed range crossing `boundary` and updates `vma_base` on the upper half
+    /// so partial `munmap` / shrinking `mremap` / `mprotect` splits close only the unmapped piece.
+    fn split_managed(&mut self, boundary: u64) -> NvStatus {
+        let Some(idx) = self.find(boundary) else {
+            return status::OK;
+        };
+        let Some(Range {
+            start,
+            kind: RangeKind::Managed { vma_base, .. },
+            ..
+        }) = self.ranges[idx]
+        else {
+            return status::OK;
+        };
+        if start < boundary
+            && let Err(st) = self.cut_range(idx, boundary, boundary)
+        {
+            return st;
+        }
+        self.rebase_managed(vma_base, boundary, boundary);
+        status::OK
+    }
+
+    /// Undoes `split_managed(boundary)` after Linux rolled the VMA split back: the upper ranges
+    /// return to the VMA of the range below `boundary`, and the two halves become one range again.
+    /// If a policy call gave the halves different policies in between, `boundary` stays as a
+    /// policy split (`split_managed_span`) inside the one VMA. Never needs a free slot.
+    fn join_managed(&mut self, boundary: u64) {
+        let Some(upper) = self.find(boundary) else {
+            return;
+        };
+        let Some(lower) = upper.checked_sub(1) else {
+            return;
+        };
+        let (
+            Some(Range {
+                start,
+                end: lower_end,
+                kind:
+                    RangeKind::Managed {
+                        vma_base,
+                        policy: lower_policy,
+                    },
+            }),
+            Some(Range {
+                start: upper_start,
+                end,
+                kind:
+                    RangeKind::Managed {
+                        vma_base: upper_base,
+                        policy,
+                    },
+            }),
+        ) = (self.ranges[lower], self.ranges[upper])
+        else {
+            return;
+        };
+        if upper_start != boundary || upper_base != boundary || lower_end != boundary - 1 {
+            return;
+        }
+        self.rebase_managed(boundary, boundary, vma_base);
+        if lower_policy == policy {
+            self.ranges[lower] = Some(Range {
+                start,
+                end,
+                kind: RangeKind::Managed { vma_base, policy },
+            });
+            self.remove_range(upper);
+        }
+    }
+
+    /// Returns the minimal half-open span `[full_start, full_end)` enclosing `[start, end)` and
+    /// every `RangeKind::Managed` entry overlapping `[start, end)`, or `None` if none overlap.
+    /// Used by infallible `.close` OOM fallback so whole-span teardown needs zero splits.
+    fn enclosing_managed_span(&self, start: u64, end: u64) -> Option<(u64, u64)> {
+        if end <= start {
+            return None;
+        }
+        let last = end - 1;
+        let mut full_start = start;
+        let mut full_end = end;
+        let mut found = false;
+        for range in self.ranges[..self.range_count].iter().flatten() {
+            if range.overlaps_managed(start, last) {
+                found = true;
+                if range.start < full_start {
+                    full_start = range.start;
+                }
+                let range_end = range.end.saturating_add(1);
+                if range_end > full_end {
+                    full_end = range_end;
+                }
+            }
+        }
+        if found {
+            Some((full_start, full_end))
+        } else {
+            None
+        }
+    }
+
+    /// Closes all managed subranges within `[start, end)`, preserving adjacent split halves.
+    /// Full removals and left/right clips operate in-place with zero extra range slots (even
+    /// when `range_count == R`); a strict interior hole inside a single unsplit range requires
+    /// one spare slot and returns `Ok(status::NO_MEMORY)` without mutating state when full.
+    /// Backend backing retirement runs before mutating `self.ranges` so an OOM split failure
+    /// in the kernel backing table keeps both layers consistent.
+    fn close_managed(
+        &mut self,
+        backend: &mut impl Backend,
+        start: u64,
+        end: u64,
+    ) -> Result<NvStatus, Unavailable> {
+        if end <= start {
+            return Ok(status::OK);
+        }
+        let last = end - 1;
+        let mut overlaps_any = false;
+        let mut interior_split_idx: Option<usize> = None;
+        for (slot, entry) in self.ranges.iter().enumerate().take(self.range_count) {
+            if let Some(range) = entry
+                && range.overlaps_managed(start, last)
+            {
+                overlaps_any = true;
+                if range.start < start && range.end > last {
+                    interior_split_idx = Some(slot);
+                }
+            }
+        }
+        if !overlaps_any {
+            return Ok(status::OK);
+        }
+        if interior_split_idx.is_some() && self.range_count == R {
+            return Ok(status::NO_MEMORY);
+        }
+        let backend_st = backend.managed_unmap_range(start, end)?;
+        if backend_st != status::OK {
+            return Ok(backend_st);
+        }
+        let boundary_vma_base = self.find(end).and_then(|idx| match self.ranges[idx] {
+            Some(Range {
+                kind: RangeKind::Managed { vma_base, .. },
+                ..
+            }) => Some(vma_base),
+            _ => None,
+        });
+        if let Some(idx) = interior_split_idx {
+            // The free slot was checked before the backing went, so this cannot fail.
+            if let Err(st) = self.cut_range(idx, start, end) {
+                return Ok(st);
+            }
+            if let Some(old_base) = boundary_vma_base {
+                self.rebase_managed(old_base, end, end);
+            }
+            return Ok(status::OK);
+        }
+        let mut kept = 0;
+        for slot in 0..self.range_count {
+            let Some(range) = self.ranges[slot] else {
+                continue;
+            };
+            let next = if !range.overlaps_managed(start, last) {
+                Some(range)
+            } else if range.start >= start && range.end <= last {
+                None
+            } else if range.start < start {
+                Some(Range {
+                    end: start - 1,
+                    ..range
+                })
+            } else {
+                Some(Range {
+                    start: end,
+                    ..range
+                })
+            };
+            if let Some(kept_range) = next {
+                // `black_box` keeps compaction a scalar copy loop rather than a `memmove` libcall.
+                self.ranges[kept] = core::hint::black_box(Some(kept_range));
+                kept += 1;
+            }
+        }
+        for slot in kept..self.range_count {
+            self.ranges[slot] = None;
+        }
+        self.range_count = kept;
+        if let Some(old_base) = boundary_vma_base {
+            self.rebase_managed(old_base, end, end);
+        }
+        Ok(status::OK)
     }
 
     /// Walks sorted `RangeKind::Managed` entries inside `[base, end]` starting at `range_lower(base)`,
@@ -3877,7 +4169,7 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
                 }
             }
             for range in self.ranges[..self.range_count].iter_mut().flatten() {
-                if range.start <= end && base <= range.end {
+                if range.overlaps(base, end) {
                     if let RangeKind::Managed { policy, .. } = &mut range.kind {
                         policy.last_prefetch = Some(dest_proc);
                     }
@@ -4158,7 +4450,8 @@ fn mmap_va_space<const R: usize, const C: usize>(
                     start: s,
                     end: e,
                     kind: RangeKind::SemaphorePool { cpu_mapped, .. },
-                }) if *s == start && *e + 1 == end => {
+                    // one CPU mapping at a time: stock divergence SD-76
+                }) if *s == start && *e + 1 == end && !*cpu_mapped => {
                     let result = backend.semaphore_pool_map_cpu(start)?;
                     *cpu_mapped |= result == status::OK;
                     result
@@ -4436,6 +4729,24 @@ impl<const R: usize, const C: usize> KernelFile<R, C> {
         self.va_space.external_object(va, len)
     }
 
+    /// Transitions an uninitialized file to a VA space with `flags` (`UVM_INITIALIZE`),
+    /// respecting `init_mask`.
+    pub fn initialize_va_space(&mut self, flags: u64, init_mask: u64) -> NvStatus {
+        match self.kind {
+            0 => {
+                if flags & !init_mask != 0 {
+                    status::INVALID_ARGUMENT
+                } else {
+                    self.va_space.flags = flags;
+                    self.kind = 1;
+                    status::OK
+                }
+            }
+            1 if self.va_space.flags == flags => status::OK,
+            _ => status::INVALID_ARGUMENT,
+        }
+    }
+
     pub fn is_va_space(&self) -> bool {
         self.kind == 1
     }
@@ -4508,19 +4819,8 @@ impl<const R: usize, const C: usize> KernelFile<R, C> {
             result = match command {
                 ioctl::UVM_INITIALIZE => {
                     let flags = get64(block, 0);
-                    match self.kind {
-                        0 => {
-                            if flags & !self.init_flags_mask() != 0 {
-                                status::INVALID_ARGUMENT
-                            } else {
-                                self.va_space.flags = flags;
-                                self.kind = 1;
-                                status::OK
-                            }
-                        }
-                        1 if self.va_space.flags == flags => status::OK,
-                        _ => status::INVALID_ARGUMENT,
-                    }
+                    let init_mask = self.init_flags_mask();
+                    self.initialize_va_space(flags, init_mask)
                 }
                 ioctl::UVM_MM_INITIALIZE => {
                     if mm_target_same {
@@ -4570,30 +4870,89 @@ impl<const R: usize, const C: usize> KernelFile<R, C> {
         mmap_va_space(&mut self.va_space, environment, backend, vma)
     }
 
-    /// `exiting`: the process is dying. Its files are still open and its channels may still run, so
-    /// unmapping managed pages now would fault them (Xid 31); [`Self::release`] frees the ranges.
-    pub fn vma_closed(&mut self, backend: &mut impl Backend, start: u64, exiting: bool) {
+    /// Returns `true` if `vma_split(boundary)` has capacity (or needs no split).
+    pub fn can_vma_split(&self, boundary: u64) -> bool {
         if self.kind != 1 {
-            return;
+            return true;
         }
-        let Some(index) = self.va_space.find(start) else {
-            return;
-        };
-        match &mut self.va_space.ranges[index] {
+        self.va_space.can_split_managed(boundary)
+    }
+
+    /// A VMA of a managed mapping split at `boundary` (`vm_ops->open`).
+    pub fn vma_split(&mut self, boundary: u64) -> NvStatus {
+        if self.kind != 1 {
+            return status::OK;
+        }
+        self.va_space.split_managed(boundary)
+    }
+
+    /// Linux rolled back the VMA split at `boundary` that `vma_split` had recorded
+    /// (`vm_ops->close` on the emptied new VMA).
+    pub fn vma_unsplit(&mut self, boundary: u64) {
+        if self.kind == 1 {
+            self.va_space.join_managed(boundary);
+        }
+    }
+
+    /// Kind of VMA range starting at `start`: `2` = eager managed, `0` = non-managed (semaphore pool).
+    /// `NV_RS_UVM_VMA_*` in `kernel-open/nvidia/uvm_node.c`, which also says why `1` is unused.
+    pub fn managed_range_kind_at(&self, start: u64) -> u8 {
+        if self.kind != 1 {
+            return 0;
+        }
+        match self
+            .va_space
+            .find(start)
+            .and_then(|i| self.va_space.ranges[i])
+        {
             Some(Range {
+                start: s,
+                kind: RangeKind::Managed { .. },
+                ..
+            }) if s == start => 2,
+            _ => 0,
+        }
+    }
+
+    /// Returns the minimal half-open span enclosing `[start, end)` and all overlapping
+    /// `RangeKind::Managed` entries in this file's VA space.
+    pub fn enclosing_managed_span(&self, start: u64, end: u64) -> Option<(u64, u64)> {
+        if self.kind != 1 {
+            return None;
+        }
+        self.va_space.enclosing_managed_span(start, end)
+    }
+
+    /// The VMA `[start, end)` closed (`vm_ops->close`).
+    ///
+    /// `exiting`: `exit_mmap()` closes it, at process exit or for the old mm of an `exec`. Without an
+    /// mm file the files are still open and the channels may still run, so unmapping managed pages now
+    /// would fault them (Xid 31); with one, [`Self::mm_shutdown`] has stopped them, except for a stop
+    /// that was not confirmed. [`Self::release`] frees the ranges in both cases.
+    /// stock divergence SD-81.
+    pub fn vma_closed_range(
+        &mut self,
+        backend: &mut impl Backend,
+        start: u64,
+        end: u64,
+        exiting: bool,
+    ) -> Result<NvStatus, Unavailable> {
+        if self.kind != 1 || end <= start {
+            return Ok(status::OK);
+        }
+        if let Some(index) = self.va_space.find(start)
+            && let Some(Range {
                 kind: RangeKind::SemaphorePool { cpu_mapped, .. },
                 ..
-            }) => *cpu_mapped = false,
-            Some(Range {
-                kind: RangeKind::Managed { vma_base, .. },
-                ..
-            }) if !exiting => {
-                let base = *vma_base;
-                let _ = backend.managed_unmap(base);
-                self.va_space.remove_vma_ranges(base);
-            }
-            _ => {}
+            }) = self.va_space.ranges[index].as_mut()
+        {
+            *cpu_mapped = false;
+            return Ok(status::OK);
         }
+        if exiting {
+            return Ok(status::OK);
+        }
+        self.va_space.close_managed(backend, start, end)
     }
 
     pub fn release(&mut self, backend: &mut impl Backend) -> Result<(), Unavailable> {

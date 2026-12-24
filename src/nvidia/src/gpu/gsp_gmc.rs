@@ -955,6 +955,17 @@ pub const fn reserved_console_size(fb_console: u64, primary_vga: bool) -> u64 {
     size.div_ceil(0x1_0000).saturating_mul(0x1_0000)
 }
 
+/// [`reserved_console_size`] as the 580 CPU-RM computes it for `GspSystemInfo.consoleMemSize`. The size rule is the
+/// same (580.178.04 osinit.c:1020), but `RmDeterminePrimaryDevice` (osinit.c:968) first clears `nv->primary_vga` and
+/// returns before `RmAssignPrimaryVga` sets it when the GPU is passed through (`IS_PASSTHRU`): in a VM the boot VGA
+/// device gets no VGA text reservation. The closed 580.178.04 binary has both inlined in `_nv000790rm`: `nv+0x28b`
+/// cleared at `0xd6e80a`, the `GPU+0x4de6` (passthrough) exit at `0xd6e811`, the `0x40000` default at `0xd6f4b7`.
+/// A firmware console's size does not depend on passthrough. 595.45.04 has the same source; 615.71.09 and later take
+/// `primary_vga` at PCI probe and never clear it, so the GMCAPI path does not use this.
+pub const fn reserved_console_size_r580(fb_console: u64, primary_vga: bool, passthru: bool) -> u64 {
+    reserved_console_size(fb_console, primary_vga && !passthru)
+}
+
 /// `MemoryManager.bReserveZeroFbAddressAsRegion`, which `_kgspEncodeSystemInfo` sends as
 /// `NVGMC_SI_PLATFORM_FLAGS_RESERVE_ZERO_FB_ADDR_AS_REGION` (615.71.09 kernel_gsp.c:5165) and on which GSP-RM keeps the
 /// first 64 KiB of video memory out of use (the CPU-RM's own reservation, `memmgrReserveZeroFbAddressAsRegion`

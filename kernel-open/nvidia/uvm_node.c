@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 /* Character-device adapter for /dev/nvidia-rs-uvm. User memory is copied here;
  * all UVM ioctl and VA-space rules live in Rust (src/nvidia/src/uvm). */
+#include <linux/atomic.h>
 #include <linux/device.h>
 #include <linux/dma-mapping.h>
 #include <linux/file.h>
@@ -11,6 +12,8 @@
 #include <linux/mm.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
+#include <linux/rwsem.h>
+#include <linux/sched.h>
 #include <linux/sched/mm.h>
 #include <linux/slab.h>
 #include <linux/swiotlb.h>
@@ -24,6 +27,7 @@
 #include "gpu_bridge.h"
 #include "gpu_owner.h"
 #include "dmabuf_p2p.h"
+#include "nv_rs_vm_flags.h"
 #include "nv_rs_wq.h"
 #include "rmapi_node.h"
 #include "uvm_node.h"
@@ -54,9 +58,18 @@ extern int nv_rs_uvm_file_tools_copy(void *file, u32 command, u8 *block, size_t 
 extern bool nv_rs_uvm_file_mm_enabled(void *file);
 extern bool nv_rs_uvm_file_is_mm(void *file);
 extern void nv_rs_uvm_file_mm_shutdown(void *file);
+/* VMA kinds, as managed_range_kind_at() returns them. The value 1 is unused: it stays free for
+ * managed ranges that are populated by CPU faults, which this driver does not have. */
+#define NV_RS_UVM_VMA_SEMAPHORE 0u
+#define NV_RS_UVM_VMA_EAGER     2u
+
 extern int nv_rs_uvm_file_mmap(void *file, void *vma, u64 start, u64 end,
-                               u64 offset, bool shared_rw, bool same_mm);
-extern void nv_rs_uvm_file_vma_closed(void *file, u64 start, bool exiting);
+                               u64 offset, bool shared_rw, bool same_mm, u8 *kind_out);
+extern bool nv_rs_uvm_file_vma_closed(void *file, u64 start, u64 end, bool exiting,
+                                      u64 *enclosing_start, u64 *enclosing_end);
+extern int nv_rs_uvm_file_vma_split(void *file, u64 boundary);
+extern void nv_rs_uvm_file_vma_unsplit(void *file, u64 boundary);
+extern int nv_rs_uvm_file_vma_remap_cpu(void *file, void *vma, u64 start, u64 end);
 extern void nv_rs_uvm_file_release(void *file);
 extern void nv_rs_uvm_node_cleanup(void);
 extern void nv_rs_uvm_retire_gpu_page_trees(struct device *dev);
@@ -769,32 +782,88 @@ void nv_rs_uvm_zero64_batch_for_dev(void *dev_ptr, void *cpu_ptr, u64 dma_addr,
                                     first_offset, NULL, count);
 }
 
-static void nv_rs_uvm_preset_dirty(struct vm_area_struct *vma)
+/*
+ * The VA space's mm (HMM H2, 615 uvm_va_space_mm.c / uvm.c), for a VA space with an mm association
+ * (nv_rs_uvm_file_mm_enabled):
+ * - UVM_INITIALIZE keeps the creating mm in the VA-space file's handle with a reference on the structure (mmgrab,
+ *   uvm_va_space_mm_register);
+ * - UVM_MM_INITIALIZE on a second file takes a user reference on it (mmget_not_zero) and holds the VA-space file
+ *   (fget), so that file outlives it;
+ * - closing that mm file shuts the VA space down (nv_rs_uvm_file_mm_shutdown), then drops the structure
+ *   reference, the user reference and the file (uvm_release_mm: mmdrop in uvm_va_space_mm_unregister, mmput,
+ *   fput), with no lock held: mmput can tear the mm down, and that closes this module's VMAs;
+ * - a VA-space file closed without an mm file drops the structure reference (uvm_va_space_destroy for
+ *   UVM_VA_SPACE_MM_STATE_UNINITIALIZED).
+ * mm and mm_uvm_file change under nv_rs_uvm_lock.
+ */
+struct nv_rs_uvm_handle {
+    void *state;
+    /* Per-file address_space (stock uvm_open, uvm.c:152-177) so unmap_mapping_range
+     * never zaps PTEs of another /dev/nvidia-uvm open sharing the same offset. */
+    struct address_space *mapping;
+    /* Leaf rw_semaphore, as vma_wrapper->lock in stock uvm_cpu_insert_page: serializes
+     * restoring vma->vm_page_prot from vma->vm_flags against concurrent inserts. */
+    struct rw_semaphore vma_prot_lock;
+    /* VA-space file: the mm the UVM_INITIALIZE that created the VA space grabbed; NULL once its mm file released
+     * it, as uvm_release_mm clears va_space_mm.mm (uvm.c:245) */
+    struct mm_struct *mm;
+    /* mm file: the VA-space file it holds */
+    struct file *mm_uvm_file;
+};
+
+/* Page protection for the CPU PTEs of a UVM VMA: vm_get_page_prot() as in stock, and on x86
+ * _PAGE_DIRTY for writable PTEs, which saves the hardware dirty-bit update on the first CPU write
+ * to each page (stock divergence SD-78). Dirty without _PAGE_RW marks a shadow stack on x86 (pfn_pte() warns about it), so
+ * a read-only protection never gets it. */
+static pgprot_t nv_rs_uvm_page_prot(vm_flags_t flags)
 {
+    pgprot_t prot = vm_get_page_prot(flags);
+
 #ifdef CONFIG_X86
-    /* Pre-set hardware _PAGE_DIRTY on writable anonymous UVM CPU PTEs (safe: _PAGE_RW is set
-     * so x86 pfn_pte shadow-stack checks pass, and alloc_page() has mapping == NULL) to avoid
-     * hardware dirty-bit RMW PTE walks on first CPU write to each 4 KiB page. */
-    {
-        pgprot_t cur_prot = READ_ONCE(vma->vm_page_prot);
-        if ((vma->vm_flags & VM_WRITE) &&
-            (pgprot_val(cur_prot) & _PAGE_RW) &&
-            !(pgprot_val(cur_prot) & _PAGE_DIRTY))
-            WRITE_ONCE(vma->vm_page_prot,
-                       __pgprot(pgprot_val(cur_prot) | _PAGE_DIRTY));
-    }
+    if (pgprot_val(prot) & _PAGE_RW)
+        prot = __pgprot(pgprot_val(prot) | _PAGE_DIRTY);
 #endif
+    return prot;
+}
+
+/* Sets vma->vm_page_prot to nv_rs_uvm_page_prot(vma->vm_flags) and returns handle->vma_prot_lock
+ * held for reading, for the caller to keep across vm_insert_page(). Same lock sequence as stock
+ * uvm_cpu_insert_page. The value has to be derived anew for every insert: x86 pgprot_modify()
+ * keeps _PAGE_DIRTY, so mprotect(PROT_READ) leaves it in vm_page_prot without _PAGE_RW. */
+static struct rw_semaphore *nv_rs_uvm_vma_prot_read_lock(struct vm_area_struct *vma)
+{
+    struct nv_rs_uvm_handle *handle = vma->vm_file ? vma->vm_file->private_data : NULL;
+    struct rw_semaphore *lock = handle ? &handle->vma_prot_lock : NULL;
+    pgprot_t target_prot = nv_rs_uvm_page_prot(vma->vm_flags);
+
+    if (!lock)
+        return NULL;
+    down_read(lock);
+    if (pgprot_val(vma->vm_page_prot) != pgprot_val(target_prot)) {
+        up_read(lock);
+        down_write(lock);
+        if (pgprot_val(vma->vm_page_prot) != pgprot_val(target_prot))
+            vma->vm_page_prot = target_prot;
+        downgrade_write(lock);
+    }
+    return lock;
 }
 
 int nv_rs_uvm_insert_page(void *vma_ptr, u64 addr, void *cpu_ptr)
 {
     struct vm_area_struct *vma = vma_ptr;
+    struct rw_semaphore *prot_lock;
     struct page *page;
+    int rc;
+
     if (!vma || !cpu_ptr)
         return -EINVAL;
-    nv_rs_uvm_preset_dirty(vma);
     page = virt_to_page(cpu_ptr);
-    return vm_insert_page(vma, (unsigned long)addr, page);
+    prot_lock = nv_rs_uvm_vma_prot_read_lock(vma);
+    rc = vm_insert_page(vma, (unsigned long)addr, page);
+    if (prot_lock)
+        up_read(prot_lock);
+    return rc;
 }
 
 /* Most pages one nv_rs_uvm_alloc_insert_pages call takes (the Rust caller's chunk). */
@@ -812,8 +881,10 @@ int nv_rs_uvm_alloc_insert_pages(void *vma_ptr, u64 addr, void **cpu_out, u32 co
 {
     struct vm_area_struct *vma = vma_ptr;
     struct page *pages[NV_RS_UVM_INSERT_BATCH];
+    struct rw_semaphore *prot_lock;
     bool blocks;
     u32 done = 0, i;
+    int rc = 0;
 
     if (!vma || !cpu_out || !count || count > NV_RS_UVM_INSERT_BATCH)
         return -EINVAL;
@@ -839,73 +910,60 @@ int nv_rs_uvm_alloc_insert_pages(void *vma_ptr, u64 addr, void **cpu_out, u32 co
             cpu_out[done] = page_address(head + i);
         }
     }
-    nv_rs_uvm_preset_dirty(vma);
+    prot_lock = nv_rs_uvm_vma_prot_read_lock(vma);
 #ifdef NV_RS_HAVE_VM_INSERT_PAGES
     {
         unsigned long remaining = count;
-        int rc = vm_insert_pages(vma, (unsigned long)addr, pages, &remaining);
 
-        return rc ? rc : remaining ? -EAGAIN : 0;
+        rc = vm_insert_pages(vma, (unsigned long)addr, pages, &remaining);
+        if (!rc && remaining)
+            rc = -EAGAIN;
     }
 #else
-    for (i = 0; i < count; i++) {
-        int rc = vm_insert_page(vma, (unsigned long)addr + i * PAGE_SIZE, pages[i]);
-
-        if (rc)
-            return rc;
-    }
-    return 0;
+    for (i = 0; i < count && !rc; i++)
+        rc = vm_insert_page(vma, (unsigned long)addr + i * PAGE_SIZE, pages[i]);
 #endif
+    if (prot_lock)
+        up_read(prot_lock);
+    return rc;
 }
-
-/*
- * The VA space's mm (HMM H2, 615 uvm_va_space_mm.c / uvm.c), for a VA space with an mm association
- * (nv_rs_uvm_file_mm_enabled):
- * - UVM_INITIALIZE keeps the creating mm in the VA-space file's handle with a reference on the structure (mmgrab,
- *   uvm_va_space_mm_register);
- * - UVM_MM_INITIALIZE on a second file takes a user reference on it (mmget_not_zero) and holds the VA-space file
- *   (fget), so that file outlives it;
- * - closing that mm file shuts the VA space down (nv_rs_uvm_file_mm_shutdown), then drops the structure
- *   reference, the user reference and the file (uvm_release_mm: mmdrop in uvm_va_space_mm_unregister, mmput,
- *   fput), with no lock held: mmput can tear the mm down, and that closes this module's VMAs;
- * - a VA-space file closed without an mm file drops the structure reference (uvm_va_space_destroy for
- *   UVM_VA_SPACE_MM_STATE_UNINITIALIZED).
- * mm and mm_uvm_file change under nv_rs_uvm_lock.
- */
-struct nv_rs_uvm_handle {
-    void *state;
-    /* VA-space file: the mm the UVM_INITIALIZE that created the VA space grabbed; NULL once its mm file released
-     * it, as uvm_release_mm clears va_space_mm.mm (uvm.c:245) */
-    struct mm_struct *mm;
-    /* mm file: the VA-space file it holds */
-    struct file *mm_uvm_file;
-};
 
 static int nv_rs_uvm_open(struct inode *inode, struct file *file)
 {
     struct nv_rs_uvm_handle *handle;
     int err;
-    (void)inode;
     if (nv_rs_uvm_file_align() > ARCH_KMALLOC_MINALIGN ||
         nv_rs_uvm_file_size() > 4 * 1024 * 1024)
         return -EINVAL;
     handle = kzalloc(sizeof(*handle), GFP_KERNEL_ACCOUNT);
     if (!handle)
         return -ENOMEM;
+    init_rwsem(&handle->vma_prot_lock);
     handle->state = kvmalloc(nv_rs_uvm_file_size(), GFP_KERNEL_ACCOUNT);
     if (!handle->state) {
         kfree(handle);
         return -ENOMEM;
     }
+    handle->mapping = kzalloc(sizeof(*handle->mapping), GFP_KERNEL_ACCOUNT);
+    if (!handle->mapping) {
+        kvfree(handle->state);
+        kfree(handle);
+        return -ENOMEM;
+    }
+    address_space_init_once(handle->mapping);
+    handle->mapping->host = inode;
+    handle->mapping->a_ops = inode->i_mapping->a_ops;
     memcpy(handle->state, nv_rs_uvm_file_template(), nv_rs_uvm_file_size());
     nv_rs_rmapi_node_lock();
     err = nv_rs_uvm_file_init(handle->state);
     nv_rs_rmapi_node_unlock();
     if (err) {
+        kfree(handle->mapping);
         kvfree(handle->state);
         kfree(handle);
         return err;
     }
+    file->f_mapping = handle->mapping;
     file->private_data = handle;
     return 0;
 }
@@ -942,6 +1000,10 @@ static int nv_rs_uvm_release(struct inode *inode, struct file *file)
         fput(handle->mm_uvm_file);
     } else if (mm) {
         mmdrop(mm);
+    }
+    if (handle->mapping) {
+        file->f_mapping = NULL;
+        kfree(handle->mapping);
     }
     kvfree(handle->state);
     kfree(handle);
@@ -1192,46 +1254,357 @@ static long nv_rs_uvm_compat_ioctl(struct file *file, unsigned int cmd, unsigned
 }
 #endif
 
+static vm_fault_t nv_rs_uvm_vm_fault_sigbus(struct vm_fault *vmf)
+{
+    (void)vmf;
+    return VM_FAULT_SIGBUS;
+}
+
+static const struct vm_operations_struct nv_rs_uvm_vm_ops_disabled = {
+    .fault = nv_rs_uvm_vm_fault_sigbus,
+};
+static const struct vm_operations_struct nv_rs_uvm_vm_ops;
+static const struct vm_operations_struct nv_rs_uvm_vm_ops_eager;
+
+static void nv_rs_uvm_zap_file_va_span(struct vm_area_struct *vma, u64 full_start, u64 full_end)
+{
+    /* unmap_mapping_range() treats holelen == 0 as "unmap to EOF"; skip empty spans. */
+    if (!vma || !vma->vm_file || !vma->vm_file->f_mapping || full_start >= full_end)
+        return;
+    if (full_start <= (u64)vma->vm_start) {
+        u64 vma_off = (u64)vma->vm_pgoff << PAGE_SHIFT;
+        u64 delta = (u64)vma->vm_start - full_start;
+        if (vma_off >= delta)
+            unmap_mapping_range(vma->vm_file->f_mapping, (loff_t)(vma_off - delta),
+                                full_end - full_start, 1);
+    }
+}
+
+static void nv_rs_uvm_zap_vma_file_range(struct vm_area_struct *vma)
+{
+    if (vma)
+        nv_rs_uvm_zap_file_va_span(vma, (u64)vma->vm_start, (u64)vma->vm_end);
+}
+
+/*
+ * Per-VMA ownership context stored in `vma->vm_private_data`, one for each VMA and never shared,
+ * as stock's uvm_vma_wrapper_t (uvm_va_range.h). `.open(new_vma)` reads the copied parent `ctx` to
+ * locate `original`, while `.close(vma)` verifies `ctx->vma == vma` so an un-opened rollback copy
+ * (e.g. Linux 6.1 `__split_vma` error rollback) never frees or tears down the parent VMA's live
+ * context. `split_boundary` is the address where `.open(vma)` split the Rust range (0 for the VMA
+ * of `mmap`), for the rollback.
+ */
+struct nv_rs_uvm_vma_ctx {
+    struct vm_area_struct *vma;
+    u64 split_boundary;
+};
+
+static struct nv_rs_uvm_vma_ctx *nv_rs_uvm_vma_ctx_alloc(struct vm_area_struct *vma)
+{
+    struct nv_rs_uvm_vma_ctx *ctx = kzalloc(sizeof(*ctx), GFP_KERNEL_ACCOUNT);
+
+    if (ctx)
+        ctx->vma = vma;
+    return ctx;
+}
+
+static void nv_rs_uvm_detach_vma(struct vm_area_struct *vma)
+{
+    struct nv_rs_uvm_vma_ctx *ctx = vma->vm_private_data;
+
+    vma->vm_ops = &nv_rs_uvm_vm_ops_disabled;
+    vma->vm_private_data = NULL;
+    if (ctx && ctx->vma == vma)
+        kfree(ctx);
+}
+
+static void nv_rs_uvm_disable_vma(struct vm_area_struct *vma)
+{
+    nv_rs_uvm_zap_vma_file_range(vma);
+    nv_rs_uvm_detach_vma(vma);
+}
+
+/* `exiting`: .close from exit_mmap(). Rust then keeps the managed ranges, so nothing can hit OOM. */
+static void nv_rs_uvm_close_vma_range_locked(struct nv_rs_uvm_handle *handle,
+                                             struct vm_area_struct *vma, bool exiting)
+{
+    u64 full_start = 0, full_end = 0;
+    bool closed;
+
+    if (!handle || !vma)
+        return;
+    mutex_lock(&nv_rs_uvm_lock);
+    closed = nv_rs_uvm_file_vma_closed(handle->state, (u64)vma->vm_start,
+                                       (u64)vma->vm_end, exiting, &full_start, &full_end);
+    mutex_unlock(&nv_rs_uvm_lock);
+    if (!closed && full_start < full_end) {
+        /*
+         * `vma` covers only a part of a Rust range, and there is no memory to split it. .open splits
+         * the range at every new VMA edge or disables both VMAs, so a VMA covers whole ranges and no
+         * close should get here (stock asserts the same in uvm_destroy_vma_managed). Linux does not
+         * retry .close: retire the whole span, which needs no allocation. Zap it first, other VMAs in
+         * it may still map its pages. They are not changed, munmap() may hold mmap_lock for read
+         * only: their faults get SIGBUS and their own .close finds no range, unless another process
+         * that shares the file has mapped the offsets again (that .close then retires the new range).
+         */
+        nv_rs_uvm_zap_file_va_span(vma, full_start, full_end);
+        mutex_lock(&nv_rs_uvm_lock);
+        nv_rs_uvm_file_vma_closed(handle->state, full_start, full_end, false, NULL, NULL);
+        mutex_unlock(&nv_rs_uvm_lock);
+    }
+}
+
+static void nv_rs_uvm_disable_forked_vma(struct vm_area_struct *vma,
+                                         struct vm_area_struct *original,
+                                         struct nv_rs_uvm_handle *handle)
+{
+#if LINUX_VERSION_CODE < KERNEL_VERSION(6, 9, 0)
+    bool had_wipeonfork = (vma->vm_flags & VM_WIPEONFORK) != 0;
+#endif
+
+    /*
+     * Preserve the parent's CPU PTEs while ensuring the forked child cannot inherit
+     * usable PTEs. On Linux >= 6.9, dup_mmap() calls vm_ops->open(child) BEFORE
+     * inserting child into f_mapping->i_mmap and BEFORE testing VM_WIPEONFORK to
+     * decide whether to run copy_page_range(). Setting VM_WIPEONFORK here skips
+     * copy_page_range() even if userspace cleared both VM_DONTCOPY (MADV_DOFORK)
+     * and VM_WIPEONFORK (MADV_KEEPONFORK), without ever calling unmap_mapping_range()
+     * on the parent's mapping.
+     */
+    nv_rs_vm_flags_set(vma, VM_WIPEONFORK);
+    nv_rs_uvm_detach_vma(vma);
+
+#if LINUX_VERSION_CODE < KERNEL_VERSION(6, 9, 0)
+    /*
+     * Pre-6.9 dup_mmap() inserted child into f_mapping->i_mmap and ran
+     * copy_page_range() before vm_ops->open(). If VM_WIPEONFORK was still set,
+     * copy_page_range() was already skipped and the parent stays untouched; only
+     * when userspace cleared both VM_DONTCOPY and VM_WIPEONFORK must we zap the
+     * shared file offset range and re-populate the parent VMA (stock uvm.c:611-624).
+     */
+    if (!had_wipeonfork && vma->vm_file && vma->vm_file->f_mapping && vma->vm_start < vma->vm_end) {
+        nv_rs_uvm_zap_vma_file_range(vma);
+        if (handle && original && original->vm_mm &&
+            original->vm_ops != &nv_rs_uvm_vm_ops_disabled) {
+            int rc;
+            mutex_lock(&nv_rs_uvm_lock);
+            rc = nv_rs_uvm_file_vma_remap_cpu(handle->state, original,
+                                              (u64)original->vm_start,
+                                              (u64)original->vm_end);
+            mutex_unlock(&nv_rs_uvm_lock);
+            if (rc) {
+                nv_rs_uvm_disable_vma(original);
+                nv_rs_uvm_close_vma_range_locked(handle, original, false);
+            }
+        }
+    }
+#else
+    (void)original;
+    (void)handle;
+#endif
+}
+
+static bool nv_rs_uvm_vma_open_prepare(struct vm_area_struct *vma,
+                                       struct vm_area_struct **orig_out,
+                                       struct nv_rs_uvm_handle **handle_out)
+{
+    struct nv_rs_uvm_vma_ctx *orig_ctx = vma->vm_private_data;
+    struct vm_area_struct *original = orig_ctx ? orig_ctx->vma : NULL;
+    struct nv_rs_uvm_handle *handle = vma->vm_file ? vma->vm_file->private_data : NULL;
+    bool is_fork = !original || vma->vm_mm != original->vm_mm;
+
+    vma->vm_private_data = NULL;
+    if (is_fork) {
+        nv_rs_uvm_disable_forked_vma(vma, original, handle);
+        return false;
+    }
+    *orig_out = original;
+    *handle_out = handle;
+    return true;
+}
+
+static void nv_rs_uvm_vma_open_semaphore(struct vm_area_struct *vma)
+{
+    struct vm_area_struct *original;
+    struct nv_rs_uvm_handle *handle;
+
+    if (!nv_rs_uvm_vma_open_prepare(vma, &original, &handle))
+        return;
+    /*
+     * Stock 580.178.04 parity (kernel-open/nvidia-uvm/uvm.c:577-635,
+     * uvm_vm_open_semaphore_pool): semaphore pool VMAs cannot be split or moved.
+     * On any same-mm .open() (mprotect/munmap split or mremap move), stock
+     * disables both origin_vma and vma (uvm_vm_ops_disabled) and unmaps CPU
+     * user PTEs (uvm_mem_unmap_cpu_user), leaving the SemaphorePool VA range
+     * alive for UVM_FREE while clearing cpu_mapped. Revoke CPU PTEs across both
+     * pieces BEFORE clearing cpu_mapped in Rust so neither UVM_FREE retirement
+     * nor a concurrent mmap on a shared handle can observe cpu_mapped == false
+     * while any CPU PTE is still live.
+     */
+    nv_rs_uvm_disable_vma(vma);
+    nv_rs_uvm_disable_vma(original);
+    nv_rs_uvm_close_vma_range_locked(handle, original, false);
+}
+
+static void nv_rs_uvm_vma_open_eager(struct vm_area_struct *vma)
+{
+    struct vm_area_struct *original;
+    struct nv_rs_uvm_handle *handle;
+    struct nv_rs_uvm_vma_ctx *new_ctx;
+    u64 boundary;
+    int rc;
+
+    if (!nv_rs_uvm_vma_open_prepare(vma, &original, &handle))
+        return;
+    if (!handle ||
+        vma->vm_start < original->vm_start || vma->vm_end > original->vm_end ||
+        (vma->vm_start == original->vm_start && vma->vm_end == original->vm_end) ||
+        (vma->vm_start != original->vm_start && vma->vm_end != original->vm_end)) {
+        /*
+         * Non-split same-mm .open() (e.g. mremap move via copy_vma()): new `vma` has no
+         * CPU PTEs yet (move_page_tables() runs after .open()). Detach `vma` to disabled
+         * ops WITHOUT calling unmap_mapping_range(), which operates by file offset and
+         * would zap the still-live `original` VMA even if move_page_tables() fails and
+         * rolls back. Once move_page_tables() commits, Linux invokes
+         * original->vm_ops->mremap(new_vma) -> nv_rs_uvm_vma_mremap_eager(), which
+         * revokes transferred PTEs BEFORE do_vmi_munmap(old) runs (so even a partial-move
+         * source-unmap OOM that skips original->close() leaves zero accessible PTEs).
+         */
+        nv_rs_uvm_detach_vma(vma);
+        return;
+    }
+    boundary = (vma->vm_start == original->vm_start) ? (u64)vma->vm_end : (u64)vma->vm_start;
+    new_ctx = nv_rs_uvm_vma_ctx_alloc(vma);
+    if (!new_ctx) {
+        rc = -ENOMEM;
+    } else {
+        mutex_lock(&nv_rs_uvm_lock);
+        rc = nv_rs_uvm_file_vma_split(handle->state, boundary);
+        mutex_unlock(&nv_rs_uvm_lock);
+    }
+    if (rc) {
+        /*
+         * Stock 580.178.04 parity (kernel-open/nvidia-uvm/uvm.c:371-394,
+         * 470-492, uvm_vm_open_managed -> uvm_vm_open_failure): Linux's
+         * vm_ops->open() returns void and offers no fallible pre-split
+         * reservation hook. When splitting fails (ctx OOM, range table
+         * full, or backing pointer-array OOM), nv_rs_uvm_file_vma_split()
+         * leaves both VaSpace and MANAGED_RANGES unmodified. Disable both
+         * VMAs and tear down `original`'s full unsplit range (needing zero
+         * extra allocations or splits). VMAs split off earlier have their
+         * own ctx and range and keep working.
+         */
+        kfree(new_ctx);
+        nv_rs_uvm_disable_vma(original);
+        nv_rs_uvm_disable_vma(vma);
+        nv_rs_uvm_close_vma_range_locked(handle, original, false);
+        return;
+    }
+    new_ctx->split_boundary = boundary;
+    vma->vm_private_data = new_ctx;
+}
+
+static int nv_rs_uvm_vma_mremap_eager(struct vm_area_struct *new_vma)
+{
+    /*
+     * Linux move_vma() invokes source->vm_ops->mremap(new_vma) strictly AFTER
+     * move_page_tables() succeeds and strictly BEFORE do_vmi_munmap() tears down the
+     * source interval (mm/mremap.c across Linux 5.15 through 7.x). Zap the transferred
+     * file-offset range here so even if a partial move's source VMA split hits OOM
+     * (preventing source->vm_ops->close()), the detached destination VMA cannot retain
+     * accessible CPU PTEs.
+     */
+    nv_rs_uvm_zap_vma_file_range(new_vma);
+    return 0;
+}
+
 static void nv_rs_uvm_vma_close(struct vm_area_struct *vma)
 {
     struct nv_rs_uvm_handle *handle;
-    if (!vma || !vma->vm_file)
+    struct nv_rs_uvm_vma_ctx *ctx;
+    u64 split_boundary;
+    bool exiting;
+
+    if (!vma)
         return;
-    handle = vma->vm_file->private_data;
-    if (!handle)
+    ctx = vma->vm_private_data;
+    vma->vm_private_data = NULL;
+    if (!ctx || ctx->vma != vma)
         return;
-    mutex_lock(&nv_rs_uvm_lock);
-    /* mm_users is 0 in exit_mmap() of a dying process */
-    nv_rs_uvm_file_vma_closed(handle->state, (u64)vma->vm_start,
-                              atomic_read(&vma->vm_mm->mm_users) == 0);
-    mutex_unlock(&nv_rs_uvm_lock);
+    split_boundary = ctx->split_boundary;
+    kfree(ctx);
+
+    handle = vma->vm_file ? vma->vm_file->private_data : NULL;
+    if (handle && vma->vm_start == vma->vm_end) {
+        /*
+         * Only a failed split closes an empty VMA: Linux 6.1 and 6.2 __split_vma() calls .open,
+         * then vma_adjust() can fail in mas_preallocate(), and the new VMA is emptied and closed.
+         * The original VMA still covers both halves, so undo the split .open committed; repeated
+         * failures would otherwise fill the fixed-size Rust range table. Linux 6.3 and later
+         * preallocates before .open. stock divergence SD-90.
+         */
+        mutex_lock(&nv_rs_uvm_lock);
+        nv_rs_uvm_file_vma_unsplit(handle->state, split_boundary);
+        mutex_unlock(&nv_rs_uvm_lock);
+    } else if (handle) {
+        /*
+         * mm_users is 0 only in exit_mmap() (process exit, or the old mm of an exec), which has
+         * already unmapped every CPU page of the mm. An mm file (UVM_MM_INITIALIZE) holds a
+         * user reference until nv_rs_uvm_release() has shut the VA space down; that release may run
+         * in another process, so current->mm says nothing here. Without an mm file, or after a stop
+         * that was not confirmed, the GPU may still use the managed ranges: they stay until the
+         * VA-space file closes, in every case.
+         * stock divergence SD-81.
+         */
+        exiting = atomic_read(&vma->vm_mm->mm_users) == 0;
+        /* Zap PTEs at this VMA's per-file offset so a moved mremap() VMA sharing vm_pgoff
+         * cannot retain copied writable CPU PTEs after the old VMA closes (stock uvm.c:353-357). */
+        if (!exiting)
+            nv_rs_uvm_zap_vma_file_range(vma);
+        nv_rs_uvm_close_vma_range_locked(handle, vma, exiting);
+    }
 }
 
 static const struct vm_operations_struct nv_rs_uvm_vm_ops = {
+    .open = nv_rs_uvm_vma_open_semaphore,
     .close = nv_rs_uvm_vma_close,
+    .fault = nv_rs_uvm_vm_fault_sigbus,
+};
+
+static const struct vm_operations_struct nv_rs_uvm_vm_ops_eager = {
+    .open = nv_rs_uvm_vma_open_eager,
+    .close = nv_rs_uvm_vma_close,
+    .mremap = nv_rs_uvm_vma_mremap_eager,
+    .fault = nv_rs_uvm_vm_fault_sigbus,
 };
 
 static int nv_rs_uvm_mmap(struct file *file, struct vm_area_struct *vma)
 {
     struct nv_rs_uvm_handle *handle = file->private_data;
+    struct nv_rs_uvm_vma_ctx *ctx;
     bool shared_rw;
+    u8 kind = NV_RS_UVM_VMA_SEMAPHORE;
     int rc;
 
     if (!handle)
         return -EBADFD;
+    ctx = nv_rs_uvm_vma_ctx_alloc(vma);
+    if (!ctx)
+        return -ENOMEM;
+
     shared_rw = (vma->vm_flags & (VM_SHARED | VM_READ | VM_WRITE)) ==
                 (VM_SHARED | VM_READ | VM_WRITE);
-#if defined(NV_RS_HAVE_VMA_FLAGS_SET_WORD)
-    vma_flags_set_word(&vma->flags, VM_MIXEDMAP | VM_DONTEXPAND | VM_DONTCOPY);
-#elif defined(NV_RS_HAVE_VM_FLAGS_SET) || LINUX_VERSION_CODE >= KERNEL_VERSION(6, 3, 0)
-    vm_flags_set(vma, VM_MIXEDMAP | VM_DONTEXPAND | VM_DONTCOPY);
-#else
-    vma->vm_flags |= VM_MIXEDMAP | VM_DONTEXPAND | VM_DONTCOPY;
-#endif
+    /* VM_WIPEONFORK from the start: stock divergence SD-77 */
+    nv_rs_vm_flags_set(vma, VM_MIXEDMAP | VM_DONTEXPAND | VM_DONTCOPY | VM_WIPEONFORK);
     vma->vm_ops = &nv_rs_uvm_vm_ops;
+    vma->vm_private_data = ctx;
 
-    if (mutex_lock_interruptible(&nv_rs_uvm_lock))
+    if (mutex_lock_interruptible(&nv_rs_uvm_lock)) {
+        vma->vm_ops = NULL;
+        vma->vm_private_data = NULL;
+        kfree(ctx);
         return -ERESTARTSYS;
+    }
     /* uvm_mmap: with an mm association every vma must come from the VA space's mm (va_space_mm.mm != current->mm
      * -> -EOPNOTSUPP, uvm.c:782-788). handle->mm is NULL once the mm file released it, as stock's va_space_mm.mm
      * (uvm.c:245), so every mapping is refused from then on, and a freed mm's address is never compared. Without an
@@ -1239,8 +1612,16 @@ static int nv_rs_uvm_mmap(struct file *file, struct vm_area_struct *vma)
     rc = nv_rs_uvm_file_mmap(handle->state, vma, (u64)vma->vm_start,
                              (u64)vma->vm_end,
                              (u64)vma->vm_pgoff << PAGE_SHIFT,
-                             shared_rw, handle->mm && handle->mm == current->mm);
+                             shared_rw, handle->mm && handle->mm == current->mm, &kind);
     mutex_unlock(&nv_rs_uvm_lock);
+    if (rc == 0) {
+        if (kind == NV_RS_UVM_VMA_EAGER)
+            vma->vm_ops = &nv_rs_uvm_vm_ops_eager;
+    } else {
+        vma->vm_ops = NULL;
+        vma->vm_private_data = NULL;
+        kfree(ctx);
+    }
     if (nv_rs_runtime_engines() && rc != 0)
         pr_info("nvidia_rs: rt UVM mmap [0x%lx, 0x%lx) off=0x%lx rc=%d\n",
                 vma->vm_start, vma->vm_end, vma->vm_pgoff << PAGE_SHIFT, rc);
