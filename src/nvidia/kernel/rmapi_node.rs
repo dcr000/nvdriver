@@ -4922,6 +4922,26 @@ pub(crate) unsafe fn activate_legacy_runtime(
             if (ecc_ctl >> 20) != 0xbad && ecc_ctl != u32::MAX {
                 facts.ecc_enabled = (ecc_ctl & 1) != 0;
             }
+            // Read NV_PNVL_LINK_STATE (0xa1_0000..0xa3_8000, same registers as attach
+            // slots 23..29) on GP100 so UVM receives the live NVLink mask on first open,
+            // before `nv_rs_rmapi_gpu_attach_registers` runs.
+            if facts.is_gp100() {
+                let mut nvlink_words = [u32::MAX; 6];
+                let mut any_nvlink_read = false;
+                for (dst, &reg) in nvlink_words
+                    .iter_mut()
+                    .zip(nv_rs_core::rmapi::node::NVLINK_LINK_STATUS_REGS.iter())
+                {
+                    if let Some(val) = try_rd(u64::from(reg)) {
+                        *dst = val;
+                        any_nvlink_read = true;
+                    }
+                }
+                if any_nvlink_read {
+                    facts.active_nvlink_mask =
+                        nv_rs_core::rmapi::node::active_nvlink_mask_from_words(&nvlink_words);
+                }
+            }
             refresh_live_pdi_from_fuses(facts, &try_rd);
             refresh_live_fb_geometry(facts, &rd);
             facts.thermal_event_regs = if profile.id.is_pascal() {
