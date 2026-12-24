@@ -54,15 +54,27 @@ fn slice(data: &[u8], at: u32, size: u32) -> Result<&[u8], Error> {
     data.get(at as usize..end as usize).ok_or(Error::Firmware)
 }
 
+fn overlap(a: &Range<u32>, b: &Range<u32>) -> bool {
+    a.start < b.end && b.start < a.end
+}
+
 fn container(data: &[u8], header_len: u32) -> Result<Container<'_>, Error> {
     let early_release = match word(data, 0)? {
         EARLY_RELEASE_MAGIC => true,
         MAGIC if word(data, 4)? == 1 && word(data, 8)? as usize == data.len() => false,
         _ => return Err(Error::Firmware),
     };
+    let (header_at, image_at, image_len) = (word(data, 12)?, word(data, 16)?, word(data, 20)?);
+    let header = slice(data, header_at, header_len)?;
+    let image = slice(data, image_at, image_len)?;
+    // Both ends are inside `data`, so neither sum wraps.
+    let header_span = header_at..header_at + header_len;
+    if overlap(&header_span, &(image_at..image_at + image_len)) {
+        return Err(Error::Firmware);
+    }
     Ok(Container {
-        header: slice(data, word(data, 12)?, header_len)?,
-        image: slice(data, word(data, 16)?, word(data, 20)?)?,
+        header,
+        image,
         early_release,
     })
 }
@@ -75,10 +87,6 @@ fn segment(header: &[u8], field: usize, image: &[u8]) -> Result<Range<u32>, Erro
         return Err(Error::Firmware);
     }
     Ok(start..start + length)
-}
-
-fn overlap(a: &Range<u32>, b: &Range<u32>) -> bool {
-    a.start < b.end && b.start < a.end
 }
 
 /// The ACR's load image as `gp100.fw` holds it: the decoded records, whose layout record is a

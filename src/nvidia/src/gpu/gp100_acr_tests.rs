@@ -78,6 +78,7 @@ fn malformed_files_are_refused() {
         (0, 0x1234),
         (12, u32::MAX),
         (16, 0x200),      // image past the end of the file
+        (16, 0x3f),       // image over the last byte of the header
         (0x24, 192),      // debug signature size
         (0x2c, 192),      // production signature size
         (0x28, 0x6f8),    // production signature past the end
@@ -99,12 +100,17 @@ fn malformed_files_are_refused() {
         let result = AcrFirmware::parse(&bad, &boot).err();
         assert_eq!(result, Some(Error::Firmware), "{offset:#x} = {value:#x}");
     }
-    for (offset, value) in [(0x18, 0x0100_0000), (0x20, 0x200), (0x24, 0)] {
+    let bad_boot = [(16, 0x2f), (0x18, 0x0100_0000), (0x20, 0x200), (0x24, 0)];
+    for (offset, value) in bad_boot {
         let mut bad = boot.clone();
         le::set::u32(&mut bad, offset, value);
         let result = AcrFirmware::parse(&good, &bad).err();
         assert_eq!(result, Some(Error::Firmware), "{offset:#x} = {value:#x}");
     }
+    // An image that begins right behind the header is fine.
+    let mut next = boot.clone();
+    le::set::u32(&mut next, 16, 0x30);
+    assert!(AcrFirmware::parse(&good, &next).is_ok());
     // The later container's version and size are checked.
     for (version, size) in [(2, 0x700), (1, 0x6ff)] {
         let bad = ucode(MAGIC, version, size, [0x90, 0x94]);
@@ -257,4 +263,53 @@ fn damaged_580_records_are_refused() {
     let mut out = vec![0u8; 0x800];
     let result = acr.load_image_with_shadow(SHADOW, WPR, 0x10_0000, false, &mut out);
     assert_eq!(result, Err(Error::Firmware));
+}
+
+/// The files of a user's own system pass every check. Prints no content.
+#[test]
+#[ignore = "set NV_RS_GP100_FIRMWARE to gp100.fw and NV_RS_GP100_LINUX_FIRMWARE to nvidia/gp100"]
+fn the_installed_firmware_is_accepted() {
+    use crate::gpu::{
+        firmware_pack::Pack,
+        firmware_unpack::{self, Workspace},
+    };
+    use std::{boxed::Box, env::var_os, fs::read, path::PathBuf};
+    let bytes = read(var_os("NV_RS_GP100_FIRMWARE").unwrap()).unwrap();
+    let directory = PathBuf::from(var_os("NV_RS_GP100_LINUX_FIRMWARE").unwrap());
+    let pack = Pack::parse(&bytes).unwrap();
+    let mut workspace = Box::new(Workspace::new());
+    let records = [
+        0x114_fb60, 0x114_fb78, 0x114_fc50, 0x114_fc68, 0x114_fc80, 0x114_fc98,
+    ]
+    .map(|descriptor| {
+        let record = pack.descriptor(descriptor).unwrap();
+        let mut output = vec![0; record.header.decoded_size as usize];
+        let limits = firmware_unpack::Limits {
+            max_output: output.len(),
+            max_blocks: 4096,
+            max_symbols: 1 << 24,
+        };
+        let (header, stored) = (record.header, record.stored);
+        firmware_unpack::unpack(header, stored, &mut output, &mut workspace, limits).unwrap();
+        output
+    });
+    let [image, layout, production, debug, patch_location, signature_index] = &records;
+    let records = LoadRecords {
+        image,
+        layout,
+        production,
+        debug,
+        patch_location,
+        signature_index,
+    };
+    let boot = read(directory.join("acr/bl.bin")).unwrap();
+    let load = AcrFirmware::from_records(&records, &boot).unwrap();
+    let mut out = vec![0; load.image_size()];
+    load.load_image_with_shadow(SHADOW, WPR, 0x10_0000, false, &mut out)
+        .unwrap();
+
+    let ucode = read(directory.join("acr/ucode_unload.bin")).unwrap();
+    let unload = AcrFirmware::parse(&ucode, &boot).unwrap();
+    let mut out = vec![0; unload.image_size()];
+    unload.unload_image(false, &mut out).unwrap();
 }
