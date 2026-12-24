@@ -706,10 +706,6 @@ unsafe extern "C" {
     #[cfg(not(nv_rs_edu_guest))]
     fn nv_rs_rmapi_revoke_runtime_userd(gpu_id: u32, pm_lost: bool);
     #[cfg(not(nv_rs_edu_guest))]
-    fn nv_rs_rmapi_runtime_userd_degraded(gpu_id: u32);
-    #[cfg(not(nv_rs_edu_guest))]
-    fn nv_rs_rmapi_pascal_bar1_identity_exposed(gpu_id: u32) -> bool;
-    #[cfg(not(nv_rs_edu_guest))]
     fn nv_rs_rmapi_os_acquire_kms_pages(
         token: u64,
         expected_bytes: u64,
@@ -4647,15 +4643,13 @@ pub(crate) unsafe fn activate_legacy_runtime(
             raw_vram,
             crate::adapter_start::effective_vram_limit_mb(pci),
         );
-        let effective_vram_probed =
-            vram_probed && !nv_rs_rmapi_pascal_bar1_identity_exposed(gpu_id);
         (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).activate_legacy(
             gpu_id,
             pci,
             profile,
             main_ctx_size,
             total_vram,
-            effective_vram_probed,
+            vram_probed,
         )?;
         let (_legacy_cursor, legacy_floor, legacy_video_last) =
             nv_rs_core::mmu::vram::legacy_vram_window(total_vram);
@@ -4954,13 +4948,12 @@ pub(crate) unsafe fn activate_legacy_runtime(
             });
         let retired_pages =
             apply_live_inforom_retired_pages(node, gpu_id, legacy_ecc_enabled, pci, is_gp100);
-        let (has_pascal_userd_bar1, is_pascal_driver_userd_degraded, legacy_copy_runlists) =
+        let (has_pascal_userd_bar1, legacy_copy_runlists) =
             (&mut *ptr::addr_of_mut!(LIVE_ENGINES))
                 .by_gpu_mut(gpu_id)
-                .map_or((false, false, Some([None; 9])), |engine| {
+                .map_or((false, Some([None; 9])), |engine| {
                     (
                         engine.has_pascal_userd_bar1(),
-                        engine.is_pascal_driver_userd_degraded(),
                         Some(engine.uvm_copy_runlists().unwrap_or([None; 9])),
                     )
                 });
@@ -5020,8 +5013,6 @@ pub(crate) unsafe fn activate_legacy_runtime(
         crate::modeset_ffi::register_live_gpu(gpu_id);
         if has_pascal_userd_bar1 {
             nv_rs_rmapi_runtime_userd_ready(gpu_id, false);
-        } else if is_pascal_driver_userd_degraded {
-            nv_rs_rmapi_runtime_userd_degraded(gpu_id);
         }
     }
     Ok(())
