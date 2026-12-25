@@ -1013,11 +1013,23 @@ void nv_rs_ga10x_link_caps(void *pci, u32 *gpu, u32 *root, u32 *gpu_ctrl_status,
     if (irq)
         *irq = 0;
 }
-UNEXPECTED_KERNEL_CALL(int, nv_rs_irq_arm, void *)
-UNEXPECTED_KERNEL_CALL(int, nv_rs_irq_bind, void *, const struct nv_rs_irq_ops *, void *)
+/* Armed: an interrupt owner that takes callbacks and can be armed and quiesced. */
+static bool test_irq_armed = false;
+void nv_rs_test_irq_arm(bool armed) { test_irq_armed = armed; }
+static int test_irq_call(const char *name)
+{
+    if (!test_irq_armed) {
+        fprintf(stderr, "unexpected kernel call: %s\n", name);
+        abort();
+    }
+    return 0;
+}
+int nv_rs_irq_arm(void *irq) { (void)irq; return test_irq_call("nv_rs_irq_arm"); }
+int nv_rs_irq_bind(void *irq, const struct nv_rs_irq_ops *ops, void *context)
+{ (void)irq; (void)ops; (void)context; return test_irq_call("nv_rs_irq_bind"); }
+int nv_rs_irq_quiesce(void *irq) { (void)irq; return test_irq_call("nv_rs_irq_quiesce"); }
 UNEXPECTED_KERNEL_CALL(int, nv_rs_irq_close, void *)
 UNEXPECTED_KERNEL_CALL(int, nv_rs_irq_close_lost, void *)
-UNEXPECTED_KERNEL_CALL(int, nv_rs_irq_quiesce, void *)
 UNEXPECTED_KERNEL_CALL(u64, nv_rs_os_cpu_clock, u32)
 UNEXPECTED_KERNEL_CALL(int, nv_rs_pci_bar1_map, void *, u64, u64)
 UNEXPECTED_KERNEL_CALL(int, nv_rs_pci_bar1_read32, void *, u64, u32 *)

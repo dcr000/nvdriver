@@ -15427,6 +15427,8 @@ mod tests {
         /// What the allocation of a fault ring returns.
         static RING_ALLOC_ERROR: Cell<i32> = const { Cell::new(-19) };
         static RINGS_HELD: Cell<u32> = const { Cell::new(0) };
+        /// The `live_pci_irq` module parameter.
+        static LIVE_PCI_IRQ: Cell<bool> = const { Cell::new(false) };
     }
 
     #[unsafe(no_mangle)]
@@ -15434,7 +15436,7 @@ mod tests {
 
     #[unsafe(no_mangle)]
     extern "C" fn nv_rs_live_pci_irq() -> bool {
-        false
+        LIVE_PCI_IRQ.with(Cell::get)
     }
 
     #[unsafe(no_mangle)]
@@ -29103,6 +29105,65 @@ mod tests {
         assert!(events(EngineArchMode::Pascal(ChipId::Gp100), true));
         assert!(!events(EngineArchMode::Pascal(ChipId::Gp100), false));
         assert!(!events(EngineArchMode::Pascal(ChipId::Gp104), false));
+    }
+
+    /// What `nv_rs_rmapi_service_interrupts_for_gpu` does with a quiesced IRQ of a GP100.
+    #[test]
+    fn a_polled_service_arms_a_quarantined_gp100_interrupt_again() {
+        const BITS: u32 = PMC_BIT_PFIFO | PMC_BIT_PGRAPH;
+        let mock = MockPraminGuard::install();
+        LIVE_PCI_IRQ.with(|on| on.set(true));
+        let mut eng = signed_gp100_engine(&mock);
+        eng.irq_servicer.active_mask = PMC_BIT_PFIFO;
+        eng.irq_servicer.stuck_mask = PMC_BIT_PGRAPH;
+        let mut batch = FatalFaultBatch::new(0x100);
+        // PGRAPH is still asserted: it stays out of the armed set.
+        mock.with(|m| m.plain_regs.insert(u64::from(PMC_INTR_0), PMC_BIT_PGRAPH));
+        eng.refresh_pgraph_irq_servicer(true, &mut batch);
+        assert_eq!(eng.irq_servicer.stuck_mask, PMC_BIT_PGRAPH);
+        // It was cleared: both are armed again, and the next poll changes nothing.
+        mock.with(|m| m.plain_regs.insert(u64::from(PMC_INTR_0), 0));
+        for _ in 0..2 {
+            eng.refresh_pgraph_irq_servicer(true, &mut batch);
+        }
+        LIVE_PCI_IRQ.with(|on| on.set(false));
+        assert_eq!((eng.irq_servicer.active_mask, eng.irq_servicer.stuck_mask), (BITS, 0));
+        assert_eq!(mock_writes_to(u64::from(PMC_INTR_EN_SET_0)), [PMC_BIT_PFIFO, BITS]);
+        eng.clear_and_free();
+    }
+
+    /// The poll of `nv_rs_rmapi_service_interrupts_for_gpu` with a registered interrupt: only a GP100
+    /// that runs channels gets a new servicer.
+    #[test]
+    fn a_poll_through_the_node_arms_a_quarantined_gp100_interrupt_again() {
+        const GPU: u32 = 0x100;
+        unsafe extern "C" {
+            safe fn nv_rs_test_irq_arm(armed: bool);
+        }
+        let _lock = crate::rmapi_node::lock_test_engine_pool();
+        LIVE_PCI_IRQ.with(|on| on.set(true));
+        nv_rs_test_irq_arm(true);
+        let handle = core::ptr::dangling_mut::<c_void>();
+        for (signed, stuck) in [(true, 0), (false, PMC_BIT_PGRAPH)] {
+            let mock = MockPraminGuard::install();
+            let engine = || {
+                // SAFETY: the test holds the pool lock, and no borrow outlives its statement.
+                unsafe { (*crate::rmapi_node::test_engine_pool()).test_engine() }
+            };
+            *engine() = LiveEngine { signed_gr: signed, ..signed_gp100_engine(&mock) };
+            engine().irq_servicer.active_mask = PMC_BIT_PFIFO;
+            engine().irq_servicer.stuck_mask = PMC_BIT_PGRAPH;
+            register_live_irq_handle(GPU, handle);
+            // SAFETY: as above; the test is the only user of the engines.
+            unsafe { crate::rmapi_node::nv_rs_rmapi_service_interrupts_for_gpu(GPU) };
+            register_live_irq_handle(GPU, core::ptr::null_mut());
+            assert_eq!(engine().irq_servicer.stuck_mask, stuck, "{signed}");
+            engine().active = false;
+            // SAFETY: as above.
+            unsafe { (*crate::rmapi_node::test_engine_pool()).clear_test_engine() };
+        }
+        nv_rs_test_irq_arm(false);
+        LIVE_PCI_IRQ.with(|on| on.set(false));
     }
 
     /// Retires a GP100 with channel 5 of TSG 3 on runlist 0 after `hang` has set up the mock.

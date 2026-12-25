@@ -11069,6 +11069,9 @@ pub unsafe extern "C" fn nv_rs_rmapi_service_interrupts_for_gpu(gpu_id: u32) {
     {
         let _ = gpu_id;
     }
+    // SAFETY: the caller's lock serialises every use of the live engines outside the interrupt. A
+    // live interrupt of this GPU is quiesced before the mutable borrow and armed again after that
+    // has ended, so its thread does not use the engine at the same time.
     #[cfg(not(nv_rs_edu_guest))]
     unsafe {
         if gpu_id == 0 {
@@ -11111,6 +11114,14 @@ pub unsafe extern "C" fn nv_rs_rmapi_service_interrupts_for_gpu(gpu_id: u32) {
                 }
             }
             engines.service_interrupts_for_gpu(gpu_id);
+            // The service above clears what the storm breaker took out of the armed set. Without a
+            // new servicer the stall interrupts of a GP100 would stay off until the runtime ends.
+            if irq_quiesced
+                && let Some(eng) = engines.by_gpu_mut(gpu_id)
+                && eng.has_signed_gr()
+            {
+                eng.refresh_pgraph_irq_servicer(true, &mut follow_up_faults);
+            }
             engines
                 .by_gpu_mut(gpu_id)
                 .map_or((0, core::ptr::null_mut()), |e| (e.runtime_gen, e.pci))
