@@ -20,9 +20,7 @@ Enforces all AGENTS.md safety rules:
 from __future__ import annotations
 
 import argparse
-import fcntl
 import json
-import os
 import re
 import subprocess
 import sys
@@ -43,8 +41,10 @@ STOCK_BDF = "0000:1a:00.0"
 RUST_BDF = "0000:b3:00.0"
 REPORT_OUT = ROOT / "reports/dual-gpu-parity.json"
 OUT_DIR = ROOT / "target/stage8b"
-# Locked for the whole run, so one run at a time per host whatever the checkout: nvidia_rs loads only once.
-HOST_LOCK = Path("/sys/bus/pci")
+# What every checkout on the host has to see. Only root writes here, and a reboot clears it.
+RUN_DIR = Path("/run")
+# The lock of dev_reload.sh, held for the whole run: one at a time per host, because nvidia_rs loads only once.
+HOST_LOCK = RUN_DIR / "nv-rs-dev-reload.lock"
 
 
 class Profile(NamedTuple):
@@ -65,8 +65,16 @@ PROFILES = {
 
 
 def dirty_sentinel(bdf: str) -> Path:
-    # The default GPU keeps the name that HANDOFF.md gives.
-    return OUT_DIR / f"{'b3' if bdf == RUST_BDF else bdf}_dirty_boot_id"
+    return RUN_DIR / f"nv-rs-dirty-{bdf}"
+
+
+def host_lock() -> subprocess.Popen:
+    """Start a root process that says "locked" once it has HOST_LOCK, and holds it until its stdin is closed.
+
+    The file is only for root, so that no other user can hold it. Ctrl-C must not end the lock before the teardown."""
+    return subprocess.Popen(
+        ["sudo", "sh", "-c", 'trap "" INT; umask 077; exec flock -n "$0" sh -c "echo locked; cat"', str(HOST_LOCK)],
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
 
 
 def pci_device_id(bdf: str) -> str | None:
@@ -74,10 +82,6 @@ def pci_device_id(bdf: str) -> str | None:
         return Path(f"/sys/bus/pci/devices/{bdf}/device").read_text().strip()
     except OSError:
         return None
-
-
-def current_boot_id() -> str:
-    return Path("/proc/sys/kernel/random/boot_id").read_text().strip()
 
 
 def sh(cmd: str, check: bool = True, timeout: int = 45) -> subprocess.CompletedProcess:
@@ -224,16 +228,12 @@ def main() -> int:
         if stock_id is None or stock_id != rust_id:
             print(f"ABORT: {stock_bdf} ({stock_id}) and {rust_bdf} ({rust_id}) are not two GPUs of the same model!")
             return 1
-    lock = os.open(HOST_LOCK, os.O_RDONLY)
-    try:
-        try:
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            print("ABORT: another dual_gpu_parity.py run is active on this host!")
+    with host_lock() as lock:
+        if lock.stdout.readline() != "locked\n":
+            print(f"ABORT: cannot lock {HOST_LOCK}: another dual_gpu_parity.py or dev_reload.sh is running, "
+                  "or sudo or flock failed!")
             return 1
         return run_parity(args, profile, stock_bdf, rust_bdf)
-    finally:
-        os.close(lock)
 
 
 def run_parity(args: argparse.Namespace, profile: Profile, stock_bdf: str, rust_bdf: str) -> int:
@@ -252,7 +252,7 @@ def run_parity(args: argparse.Namespace, profile: Profile, stock_bdf: str, rust_
     if not healthy:
         print("ABORT: D-state nvidia/nv_open_q task detected!")
         return 1
-    already_dirty = sentinel.exists() and sentinel.read_text().strip() == current_boot_id()
+    already_dirty = sentinel.exists()
     if already_dirty and not args.no_rebind:
         print(f"ABORT: {rust_bdf} had an unclean GR unload in this boot ({sentinel}); reboot before rebinding stock nvidia!")
         return 2
@@ -278,13 +278,19 @@ def run_parity(args: argparse.Namespace, profile: Profile, stock_bdf: str, rust_
     # 2. Bind the other GPU to nvidia_rs and run the EXACT same binary in private mount namespace
     print(f"=== Running parity suite on RUST nvidia_rs ({rust_bdf}) ===")
     dmesg_ts = last_dmesg_timestamp(sh("sudo dmesg").stdout)
-    if Path(f"/sys/bus/pci/devices/{rust_bdf}/driver").exists():
-        sh(f"sudo python3 {ROOT}/tools/gpu_binding.py release {rust_bdf}")
-    strace_out = OUT_DIR / "dual-gpu-parity.strace"
-    dmesg_out = OUT_DIR / "dual-gpu-parity.dmesg"
     # The GPU counts as dirty from here until the kernel log confirms a clean unload. So a run that raises or
     # is killed on the way leaves the mark, also when insmod fails: that can happen after the probe.
-    sentinel.write_text(current_boot_id() + "\n")
+    if not already_dirty:
+        sh(f"sudo touch {sentinel}")
+    if Path(f"/sys/bus/pci/devices/{rust_bdf}/driver").exists():
+        try:
+            sh(f"sudo python3 {ROOT}/tools/gpu_binding.py release {rust_bdf}")
+        except BaseException:
+            if not already_dirty:  # nvidia_rs was not loaded
+                sh(f"sudo rm {sentinel}", check=False)
+            raise
+    strace_out = OUT_DIR / "dual-gpu-parity.strace"
+    dmesg_out = OUT_DIR / "dual-gpu-parity.dmesg"
     insmod_done = False
     rust_proc = None
     rust_ms = 0.0
@@ -315,7 +321,7 @@ def run_parity(args: argparse.Namespace, profile: Profile, stock_bdf: str, rust_
 
     clean_unload = unload_confirmed(dmesg_text, rust_bdf, profile.unload_note) if profile.unload_note else None
     if clean_unload and cleanup_ok and not already_dirty:
-        sentinel.unlink()
+        sh(f"sudo rm {sentinel}")
     post_base_out = "skipped (--no-rebind)"
     if args.no_rebind:
         if not clean_unload:

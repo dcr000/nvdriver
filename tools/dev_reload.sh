@@ -111,7 +111,7 @@ if [ -w "$LOCK_DIR" ]; then
         exit 1
     }
     if ! flock -n 9; then
-        echo "refusing: another dev_reload.sh is already running ($LOCK_FILE)" >&2
+        echo "refusing: another dev_reload.sh is already running, or dual_gpu_parity.py ($LOCK_FILE)" >&2
         exit 2
     fi
 else
@@ -151,7 +151,7 @@ else
     case "$lock_status" in
     ok) ;;
     busy)
-        echo "refusing: another dev_reload.sh is already running ($LOCK_FILE)" >&2
+        echo "refusing: another dev_reload.sh is already running, or dual_gpu_parity.py ($LOCK_FILE)" >&2
         exit 2
         ;;
     symlink)
