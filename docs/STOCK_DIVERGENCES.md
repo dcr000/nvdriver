@@ -2941,9 +2941,9 @@ a new entry starts at SD-26.
 ### SD-247: `FB_FLUSH_GPU_CACHE` on Maxwell, Pascal and Volta evicts all system-memory lines, and nothing else
 
 - **Stock:** `0x2080130e` takes an aperture, write back and/or invalidate, the full cache or up to 500 addresses, and an
-  FB flush (`ctrl2080fb.h` [D]). For system memory `kmemsysCacheOp_GM200` [D] writes `0x70000`, then `0x70010`, then for
-  an invalidate `0x70004`; for peer memory it uses `0x70008`; for video memory the open sources hand the request to the
-  physical RM. An undefined request "will result in an error" (`ctrl2080fb.h`).
+  FB flush (`ctrl2080fb.h`, public source). For system memory `kmemsysCacheOp_GM200` (public source) writes `0x70000`,
+  then `0x70010`, then for an invalidate `0x70004`; for peer memory it uses `0x70008`; for video memory the open sources
+  hand the request to the physical RM. An undefined request "will result in an error" (`ctrl2080fb.h`).
 - **nvdriver:** each request for system memory, and each FB flush, runs the one eviction of SD-70: all system-memory lines
   are written back and invalidated, also for a list of addresses or a write back alone. Requests for video and peer memory
   still answer OK and do nothing. The time limit is that of SD-70.
