@@ -99,7 +99,7 @@ unsafe extern "C" {
         entries: u32,
     );
     fn nv_rs_uvm_fault_poll_start();
-    fn nv_rs_uvm_fault_poll_stop();
+    fn nv_rs_uvm_fault_poll_stop() -> bool;
     #[cfg(not(nv_rs_edu_guest))]
     fn nv_rs_rmapi_pgraph_rc_reserve_slot(gpu_id: u32, mark_poll_retry: bool) -> u64;
     #[cfg(not(nv_rs_edu_guest))]
@@ -1891,6 +1891,8 @@ pub struct LiveEngine {
     pub fault_ring_cpu: *mut c_void,
     pub fault_ring_dev: *mut c_void,
     pub fault_ring_entries: u32,
+    /// `deactivate` stopped the worker that polls the rings of all GPUs ([`LiveEnginePool::resume_fault_poll`]).
+    fault_poll_stopped: bool,
     /// Persistent kernel UVM CE channel entries per runlist so RM user runlist
     /// rebuilds (`runlist_begin`) preserve stock `nvidia-uvm.ko`'s paging channels.
     pub uvm_rl_entries: [KernelVec<(u16, u16, u64, u64)>; MAX_RUNLISTS],
@@ -2130,6 +2132,7 @@ impl LiveEngine {
             fault_ring_cpu: core::ptr::null_mut(),
             fault_ring_dev: core::ptr::null_mut(),
             fault_ring_entries: 0,
+            fault_poll_stopped: false,
             uvm_rl_entries: [const { KernelVec::new() }; MAX_RUNLISTS],
             p2p_peers: [P2pPeerSlot::empty(); 8],
             nvlink_ready: false,
@@ -2317,7 +2320,7 @@ impl LiveEngine {
     /// (`has_retirement_work`), and the next teardown or start of the GPU asks again.
     #[inline(never)]
     pub fn disable_replayable_fault_buffer(&mut self) {
-        unsafe { nv_rs_uvm_fault_poll_stop() };
+        self.fault_poll_stopped |= unsafe { nv_rs_uvm_fault_poll_stop() };
         if self.arch_mode.is_pascal() && !self.pci.is_null() {
             if let Ok(op) =
                 mmu_v2_pascal::fault_intr_mmio(mmu_v2_pascal::PASCAL_FAULT_QUEUE_REPLAYABLE, false)
@@ -12137,7 +12140,21 @@ impl LiveEnginePool {
                 }
             }
         }
+        self.resume_fault_poll();
         all_clean && !self.has_retained_recovery(gpu_id)
+    }
+
+    /// Starts the worker that polls the fault rings again when a `deactivate` stopped it and another
+    /// GPU still has a ring.
+    fn resume_fault_poll(&mut self) {
+        let mut stopped = false;
+        for engine in &mut self.engines {
+            stopped |= core::mem::take(&mut engine.fault_poll_stopped);
+        }
+        if stopped && self.any_fault_buffer_enabled() {
+            // SAFETY: only queues the fault worker.
+            unsafe { nv_rs_uvm_fault_poll_start() };
+        }
     }
 
     #[allow(dead_code)]
@@ -12229,6 +12246,7 @@ impl LiveEnginePool {
                 clean &= engine.retry_retirement(pci);
             }
         }
+        self.resume_fault_poll();
         clean
     }
 
@@ -14859,8 +14877,8 @@ mod tests {
     }
 
     #[unsafe(no_mangle)]
-    extern "C" fn nv_rs_uvm_fault_poll_stop() {
-        FAULT_POLL.set(false);
+    extern "C" fn nv_rs_uvm_fault_poll_stop() -> bool {
+        FAULT_POLL.replace(false)
     }
 
     #[unsafe(no_mangle)]
@@ -28562,6 +28580,29 @@ mod tests {
             reported.push((gpu_id, fault.inst_ptr));
         }
         reported
+    }
+
+    #[test]
+    fn stopping_one_gpu_keeps_the_fault_worker_for_the_other() {
+        let mock = MockPraminGuard::install();
+        // The worker is off when stock's UVM services the rings (`nv_rs_uvm_iface_own_page_fault_intr`).
+        for polled in [true, false] {
+            let mut rings = [[[0u32; 8]; 8]; 2];
+            let mut pool = LiveEnginePool::new();
+            for (index, ring) in rings.iter_mut().enumerate() {
+                let engine = &mut pool.engines[index];
+                install_replayable_fault_ring(engine, index as u32 + 1, mock.pci(), ring);
+                // This memory is not from the allocator, so nobody may free it.
+                engine.fault_ring_cpu = core::ptr::null_mut();
+            }
+            FAULT_POLL.set(polled);
+            pool.deactivate_gpu(1);
+            assert!(pool.gpu_fault_buffer_enabled(2));
+            assert_eq!(FAULT_POLL.get(), polled);
+            pool.deactivate_gpu(2);
+            assert!(!FAULT_POLL.get());
+            pool.clear_and_free();
+        }
     }
 
     #[test]
