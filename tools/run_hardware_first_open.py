@@ -264,7 +264,8 @@ finally:
         # The release was killed, crashed or timed out. A restore clears a driver_override, also
         # on a GPU that was never released, so that is left to the operator.
         message = (f"NOT RESTORED: it is not known whether the release changed anything. {bdf} is "
-                   f"bound to {driver()} now. If it was released, run tools/gpu_binding.py restore {bdf}")
+                   f"bound to {driver()} now. If it was released, run "
+                   f"sudo python3 tools/gpu_binding.py restore {bdf}")
         print("=" * 78 + "\n" + message + "\n" + "=" * 78, file=sys.stderr)
         failure = f"{failure}; {message}"
 dmesg_status, dmesg_error, lines = kernel_log()
