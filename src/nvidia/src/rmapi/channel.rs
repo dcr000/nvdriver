@@ -5713,6 +5713,19 @@ impl<A: RmAlloc> Table<A> {
         !self.has_other_active_group_on_runlist(gpu, 0, None)
     }
 
+    /// Keeps `info`, the `NV_PFIFO_INTR_MMU_FAULT_INFO` of an MMU fault, in the group of the live channel
+    /// with this instance block.
+    pub fn keep_mmu_fault(&mut self, gpu: u32, instance_address: u64, info: u32) {
+        let mut live = self.channels.iter().flatten();
+        if let Some((client, group)) = live
+            .find(|ch| Self::is_live_rc_channel(ch, gpu, instance_address))
+            .map(|ch| (ch.client, ch.group))
+            && let Some(group) = self.group_mut(client, group)
+        {
+            group.mmu_fault = Some(info);
+        }
+    }
+
     /// Moves the errors that the interrupt found on the SMs from the engine into the group of the
     /// live channel with this instance block. The recovery does this again after it has cleared the
     /// engine, because that can find more errors.
@@ -5901,11 +5914,6 @@ impl<A: RmAlloc> Table<A> {
                 group.in_use = false;
             }
             group.schedule_pending = SchedulePending::None;
-            if xid_code == crate::gpu::rc_recovery::xid::FIFO_MMU_FAULT {
-                // `_nv040797rm`: valid(bit 31) | client_type=GPC(bit 20) | access_type=WRITE(2<<16)
-                // | replayable(bit 7) | fault_type=PDE(0).
-                group.mmu_fault = Some(0x8012_0080);
-            }
             group.compute_preemption_restore_pending = false;
         }
         self.keep_sm_errors(engine, gpu, instance_address);
