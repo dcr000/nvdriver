@@ -40,6 +40,7 @@
 #endif
 void nv_rs_uvm_unmap_gpu_dev(struct device *dev) { (void)dev; }
 u32 nv_rs_gp100_stop_reason(struct nv_rs_pci *pci) { (void)pci; return 0; }
+bool nv_rs_gp100_region_held(struct nv_rs_pci *pci) { (void)pci; return false; }
 void *nv_rs_uvm_kvzalloc(size_t size);
 void nv_rs_uvm_kvfree(void *ptr);
 void nv_rs_uvm_cond_resched(void);
