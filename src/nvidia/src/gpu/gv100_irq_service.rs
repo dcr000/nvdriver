@@ -482,6 +482,7 @@ impl Gp100SmEcc {
             self.tpcs &= !bit;
             let (gpc, tpc) = (i / 7, i % 7);
             let base = 0x0050_4000 + gpc * 0x8000 + tpc * 0x800;
+            let mut late = 0;
             for ((off, double_bit, unit), seen) in GP100_SM_ECC_STATUS.into_iter().zip(self.seen) {
                 let status = match read_gp100_sm_ecc(io, base + off) {
                     Ok(0) => continue,
@@ -491,7 +492,13 @@ impl Gp100SmEcc {
                 };
                 // Before the write takes the error out of the register: a later access can fail.
                 if status & double_bit != 0 {
-                    out.sm_ecc_uncorrected |= unit;
+                    late |= unit;
+                }
+                // NVIDIA's driver writes bit 30 to both words at every graphics start of a GP100.
+                io.write32(base + off, status | PGRAPH_HWW_RESET_BIT30)?;
+            }
+            if late != 0 {
+                    out.sm_ecc_uncorrected |= late;
                     merge_gpc_detail_fields(
                         &mut out.gpc_detail,
                         &mut out.gpc_detail_valid,
@@ -499,9 +506,6 @@ impl Gp100SmEcc {
                         (gpc << 28) | (tpc << 24),
                         true,
                     );
-                }
-                // NVIDIA's driver writes bit 30 to both words at every graphics start of a GP100.
-                io.write32(base + off, status | PGRAPH_HWW_RESET_BIT30)?;
             }
         }
         Ok(())
