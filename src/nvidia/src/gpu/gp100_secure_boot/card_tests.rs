@@ -33,11 +33,18 @@ pub const FB_MMU_CTRL: u32 = 0x10_0c80;
 pub const FB_MMU_BUFFER_SIZE: u32 = 0x10_0cc4;
 pub const FB_MMU_WRITE: u32 = 0x10_0cc8;
 pub const FB_MMU_READ: u32 = 0x10_0ccc;
-const MMU: [(u32, u32); 4] = [
+/// From each of these registers to its copy.
+pub const MMU_COPY: u32 = 0xf_a000;
+const MMU: [(u32, u32); 8] = [
     (FB_MMU_CTRL, 0x0100_8063),
     (FB_MMU_BUFFER_SIZE, 0x0002_0011),
     (FB_MMU_WRITE, 0x0123_4500),
     (FB_MMU_READ, 0x0123_6500),
+    // Not the same words, to see that each goes back to its place.
+    (0x1f_ac80, 0),
+    (0x1f_acc4, 0x0000_0011),
+    (0x1f_acc8, 0x0123_8500),
+    (0x1f_accc, 0x0123_a500),
 ];
 pub const PMU: u32 = 0x10_a000;
 pub const FECS: u32 = 0x40_9000;
@@ -314,6 +321,8 @@ impl RegisterIo for Card {
                 }
                 self.pmu_live = false;
             }
+            // It does not keep every bit.
+            0x1f_ac80 => self.set(register, value & 1),
             // The bind trigger, then its acknowledge.
             0x10_a480 => self.set(PMU + 0x20c, 5 << 12),
             0x10_a058 => self.set(PMU + 0x20c, 0),
