@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-//! A P100 as far as [`start`] and [`stop`] reach, for the tests.
+//! A P100 as far as [`start`], [`stop`] and the recovery reach, for the tests.
 extern crate std;
 use super::{
     memory::{CODE_BYTES, CODE_VA, SURFACE_VA, TABLE_BYTES},
@@ -16,8 +16,8 @@ use crate::{
         legacy_hal::pre_gsp_boot::NV_PMC_ENABLE_PMU_BIT,
         pmu_fbq::{
             tests::{init_message, message_element},
-            Transport, COMMAND_ELEMENT, LPQ_OFFSET, MESSAGE_ELEMENT, MSGQ_HEAD, MSGQ_OFFSET,
-            REQUEST_OFFSET,
+            Transport, COMMAND_ELEMENT, ELEMENTS, LPQ_OFFSET, MESSAGE_ELEMENT, MSGQ_HEAD,
+            MSGQ_OFFSET, REQUEST_OFFSET,
         },
         pmu_irq_service::{BIT_HALT, BIT_MESSAGE, IRQSTAT},
     },
@@ -35,6 +35,8 @@ const DEVICE_TABLE: u32 = 0x2_2700;
 pub const PMC: u32 = 0x4c00_312d;
 /// The bits of `NV_PMC_ENABLE` that keep a one. All ones would read as a dead card.
 pub const PMC_BITS: u32 = 0x7fff_ffff;
+/// Graphics' bit of `NV_PMC_ENABLE` in the device table below.
+pub const GRAPHICS: u32 = 1 << 12;
 const WINDOW: u32 = 0x0003_fff0;
 const RELEASED: [u32; 4] = [0x0fff_ff00, 0, 0, 0];
 pub const FB_MMU_CTRL: u32 = 0x10_0c80;
@@ -93,6 +95,8 @@ pub enum Wrong {
     VoltageWithFecs,
     /// One word of the arguments does not reach the PMU's memory.
     Arguments,
+    /// Requests from `.0` on take `.1` ms each.
+    Slow(usize, u64),
 }
 
 /// Video memory behind the PRAMIN window, the indexed region register, a PMU that runs whatever its
@@ -141,6 +145,12 @@ pub struct Card {
     /// Added to the limit the load sets.
     pub limit_error: u32,
     pub fecs_answers: bool,
+    /// FECS and GPCCS were loaded since graphics was last in reset.
+    pub loaded: [bool; 2],
+    /// Graphics' bit of `NV_PMC_ENABLE` cannot be cleared.
+    pub graphics_stays_on: bool,
+    /// The steps of the recovery with their errno.
+    pub steps: Vec<(RecoveryStep, i32)>,
     /// The size of FECS's main image.
     pub main_image: u32,
     /// A video memory word that does not keep writes.
@@ -200,6 +210,9 @@ impl Card {
             code_pulled_away: false,
             limit_error: 0,
             fecs_answers: true,
+            loaded: [false; 2],
+            graphics_stays_on: false,
+            steps: Vec::new(),
             main_image: 0x15_c600,
             stuck: None,
             wrong: Wrong::Nothing,
@@ -324,10 +337,10 @@ impl Card {
     }
 
     fn post(&mut self, message: &[u8]) {
-        let index = self.messages;
+        let slot = self.messages % ELEMENTS;
         self.messages += 1;
-        self.surface_put(MSGQ_OFFSET + index * MESSAGE_ELEMENT, message);
-        self.set(MSGQ_HEAD, index + 1);
+        self.surface_put(MSGQ_OFFSET + slot * MESSAGE_ELEMENT, message);
+        self.set(MSGQ_HEAD, (slot + 1) % ELEMENTS);
         self.set(IRQSTAT, BIT_MESSAGE);
     }
 
@@ -353,7 +366,7 @@ impl Card {
 
     /// A command queue's head moved: take the command and answer it.
     fn take_command(&mut self, head: u32) {
-        let element = LPQ_OFFSET + (head - 1) * COMMAND_ELEMENT;
+        let element = LPQ_OFFSET + (head + ELEMENTS - 1) % ELEMENTS * COMMAND_ELEMENT;
         let sequence = (self.surface_get(element + 8) >> 24) as u8;
         let request = element + REQUEST_OFFSET;
         let word = self.surface_get(request);
@@ -377,7 +390,11 @@ impl Card {
                 self.surface_put(request + 4, &status.to_le_bytes());
             }
             Wrong::VoltageAt(at) if at == index => self.change_voltage(),
+            Wrong::Slow(at, ms) if at <= index => self.clock += ms * 1_000_000,
             _ => {}
+        }
+        if call.1 == 2 {
+            self.loaded[parameter as usize - 2] = true;
         }
         self.post(&answer);
     }
@@ -490,6 +507,14 @@ impl RegisterIo for Card {
         if let Some((_, bad)) = self.bad_after.take_if(due) {
             self.bad_reads = Some(bad);
         }
+        if register == PMC_ENABLE && value & GRAPHICS == 0 {
+            if self.graphics_stays_on {
+                self.set(PMC_ENABLE, value | GRAPHICS);
+            } else {
+                self.loaded = [false; 2];
+                self.set(FECS_MAILBOX0, 0);
+            }
+        }
         match register {
             PMC_ENABLE if value & !PMC_BITS != 0 => self.set(PMC_ENABLE, value & PMC_BITS),
             PMC_ENABLE if value & NV_PMC_ENABLE_PMU_BIT == 0 => {
@@ -518,7 +543,7 @@ impl RegisterIo for Card {
             0x10_a130 if value == 2 => self.run_firmware(),
             0x10_a004 => self.set(IRQSTAT, 0),
             0x10_a4a4 => self.take_command(value),
-            0x40_9130 if self.fecs_answers => {
+            0x40_9130 if self.fecs_answers && self.loaded == [true; 2] => {
                 if self.wrong == Wrong::VoltageWithFecs {
                     self.change_voltage();
                 }
@@ -551,6 +576,9 @@ impl Host for Card {
     }
     fn note(&mut self, code: u32, value: u32) {
         self.notes.push((code, value));
+    }
+    fn recovery_step(&mut self, step: RecoveryStep, errno: i32, _microseconds: u64) {
+        self.steps.push((step, errno));
     }
 }
 
@@ -587,14 +615,39 @@ pub fn with_images<T>(run: impl FnOnce(Layout, &Images<'_>) -> T) -> T {
     run(layout, &images)
 }
 
+/// Runs `start`, then `then` with the transport of the start.
+pub fn with_transport(
+    card: &mut Card,
+    session: &mut Session,
+    init: impl FnOnce(&mut Card) -> Result<(), Error>,
+    then: impl FnOnce(
+        &mut Card,
+        &mut Session,
+        &mut Transport,
+        AcrImage<'_>,
+        Result<ContextSizes, Error>,
+    ),
+) {
+    with_images(|layout, images| {
+        let mut transport = Transport::default();
+        let firmware = PmuFirmware {
+            boot_vector: BOOT_VECTOR,
+            transport: &mut transport,
+        };
+        let result = start(card, session, layout, images, firmware, init);
+        // A recovery goes on with it.
+        assert!(result.is_err() || transport.is_ready());
+        then(card, session, &mut transport, images.unload, result);
+    });
+}
+
 /// Runs `start`, then `then`.
 pub fn with_start_after(
     card: &mut Card,
     init: impl FnOnce(&mut Card) -> Result<(), Error>,
     then: impl FnOnce(&mut Card, &mut Session, AcrImage<'_>, Result<ContextSizes, Error>),
 ) {
-    let mut session = Session::default();
-    with_start_in(card, &mut session, init, then);
+    with_start_in(card, &mut Session::default(), init, then);
 }
 
 /// The same with a session that may have a past.
@@ -604,15 +657,8 @@ pub fn with_start_in(
     init: impl FnOnce(&mut Card) -> Result<(), Error>,
     then: impl FnOnce(&mut Card, &mut Session, AcrImage<'_>, Result<ContextSizes, Error>),
 ) {
-    with_images(|layout, images| {
-        let mut transport = Transport::default();
-        let firmware = PmuFirmware {
-            boot_vector: BOOT_VECTOR,
-            transport: &mut transport,
-        };
-        let result = start(card, session, layout, images, firmware, init);
-        assert!(!transport.is_ready());
-        then(card, session, images.unload, result);
+    with_transport(card, session, init, |card, session, _, unload, result| {
+        then(card, session, unload, result);
     });
 }
 

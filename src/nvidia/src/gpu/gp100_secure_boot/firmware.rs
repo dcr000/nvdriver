@@ -4,9 +4,9 @@
 //! The ACR of driver 580.178.04 only protects the region. The PMU's firmware, which it
 //! authenticated and left ready in the PMU, loads the two falcons out of the region when it is
 //! asked to. This module starts it, takes its first message, and sends it exactly the requests of
-//! [`REQUESTS`]. It never sends another one, and it writes no clock, voltage, power or fan register
-//! (stock divergence SD-262). The firmware could change the voltage by itself, so every step
-//! compares it first.
+//! [`REQUESTS`], and the last two once more for every [`recovery`](super::recovery). It never sends
+//! another one, and it writes no clock, voltage, power or fan register (stock divergence SD-262).
+//! The firmware could change the voltage by itself, so every step compares it first.
 use super::{
     answer,
     memory::{fetch, store_image, store_zeros, Layout, SURFACE_BYTES, SURFACE_VA},
@@ -48,7 +48,8 @@ const LIGHT_SECURE: u32 = 1;
 /// `INSTANCE` without its reserved bits.
 const INSTANCE_BITS: u32 = 0x0fff_ffff | INSTANCE_VALID;
 
-/// Everything this driver ever asks of the PMU's firmware, in this order.
+/// Everything this driver ever asks of the PMU's firmware, in this order. A recovery leaves out the
+/// region, which the firmware knows from the start.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Request {
     /// The region the ACR protected: region 1, offset 0.
@@ -66,7 +67,8 @@ const REQUESTS: [Request; 3] = [
 pub struct PmuFirmware<'a> {
     /// The PMU's entry in the region image, see [`boot_vector`].
     pub boot_vector: u32,
-    /// A fresh one. It is shut down after the last request.
+    /// A fresh one. After a good start [`recover`](super::recovery::recover) goes on with it: the
+    /// firmware counts its messages, and says only once where its queues are.
     pub transport: &'a mut Transport,
 }
 
@@ -246,17 +248,18 @@ pub fn start<H: Host>(
     Ok(())
 }
 
-/// Sends [`REQUESTS`]. The firmware runs on afterwards, without another request, until the teardown
-/// resets the PMU.
+/// Sends [`REQUESTS`], without the region when it is done `again`. The firmware runs on afterwards,
+/// until the teardown or a failure resets the PMU.
 #[inline(never)]
 pub fn request_graphics<H: Host>(
     host: &mut H,
     surface: u64,
     before: &Voltage,
     transport: &mut Transport,
+    again: bool,
 ) -> Result<(), Error> {
     let mut result = Ok(());
-    for (stage, request) in (11..).zip(REQUESTS) {
+    for (stage, request) in (11..).zip(REQUESTS).skip(usize::from(again)) {
         result = send(host, surface, before, transport, request);
         if result.is_err() {
             break;
@@ -264,7 +267,9 @@ pub fn request_graphics<H: Host>(
         host.note(note::LOAD_STAGE, stage);
     }
     note_queue(host, transport);
-    transport.shut_down();
+    if result.is_err() {
+        transport.shut_down();
+    }
     result?;
     for base in [FECS_FALCON_BASE, GPCCS_FALCON_BASE] {
         let value = host.read32(base + FALCON_SCTL)?;
@@ -418,7 +423,7 @@ impl<H: Host> pmu_fbq::Io for Queues<'_, H> {
         self.keep(checked)?;
         self.host.tick();
         let elapsed = self.host.monotonic_ns().wrapping_sub(*started);
-        Ok(if elapsed >= ANSWER_NS {
+        Ok(if elapsed >= ANSWER_NS || self.host.expired() {
             pmu_fbq::TIMEOUT
         } else {
             NvStatus::OK
