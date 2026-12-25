@@ -565,6 +565,16 @@ impl<'a> Thermal<'a> {
             .count()
     }
 
+    /// The device rows as they are in the VBIOS: class and two more bytes.
+    pub fn devices(&self) -> &'a [[u8; 3]] {
+        self.devices
+    }
+
+    /// The channel rows as they are in the VBIOS: class, device, provider, channel type, flags.
+    pub fn channels(&self) -> &'a [[u8; 5]] {
+        self.channels
+    }
+
     pub fn device_rows(&self) -> usize {
         self.devices.len()
     }

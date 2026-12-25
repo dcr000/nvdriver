@@ -37,6 +37,7 @@ pub enum Table {
     VfieldRegisters,
     ThermDevices,
     ThermChannels,
+    PowerEquations,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
