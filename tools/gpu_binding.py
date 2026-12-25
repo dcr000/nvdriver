@@ -7,7 +7,8 @@
   restore <bdf> <bdf>..  rebind GPUs that share nvidia_rs: unbind all, unload once, rebind each
   cycle <bdf>            release then restore, as a recovery rehearsal
 
-`release` refuses a GPU that has compute processes or allocated memory, and
+`release` refuses a GPU that has compute processes or allocated memory, or whose
+/dev/nvidia<minor> a process holds open (a monitor, nvidia-persistenced), and
 refuses when nvidia_rs is already loaded. `restore` checks that unloading
 would not remove another GPU, then verifies the target through nvidia-smi. Nothing
 here loads the replacement driver. Run with sudo.
@@ -120,6 +121,22 @@ def compute_processes(bdf):
     return matches
 
 
+def open_holders(bdf):
+    """Processes that hold this GPU's own /dev/nvidia<minor> open, as (pid, name, node)."""
+    sys.path.insert(0, str(Path(__file__).resolve().parent / "vm"))
+    try:
+        from run_vfio_guest import find_nvidia_dev_holders, target_gpu_dev_nodes
+    finally:
+        sys.path.pop(0)
+    nodes = [node for node in target_gpu_dev_nodes(bdf) if re.search(r"/nvidia\d+$", node)]
+    if len(nodes) != 1:
+        raise SystemExit(f"cannot tell which /dev/nvidia<minor> belongs to {bdf}: {nodes}")
+    try:
+        return find_nvidia_dev_holders(node=nodes[0])
+    except RuntimeError as error:
+        raise SystemExit(f"cannot tell who has {nodes[0]} open: {error}") from error
+
+
 def write(path, text):
     with open(path, "w") as handle:
         handle.write(text)
@@ -138,6 +155,12 @@ def release(bdf, report):
     busy = compute_processes(bdf)
     if busy or row["memory_used_mib"] != 0:
         raise SystemExit(f"{bdf} is in use: {busy or row}")
+    # A monitor shows up neither as a compute process nor as used memory. The original driver
+    # waits in its remove path until every open file of the GPU is closed, so the unbind would hang.
+    holders = open_holders(bdf)
+    if holders:
+        raise SystemExit(f"{bdf} is held open by " + ", ".join(
+            f"{name} (pid {pid})" for pid, name, _ in holders) + "; stop it first")
     report["released"] = {"device": row, "bindings_before": before}
     write(ORIGINAL / "unbind", bdf)
     after = functions()
