@@ -57,8 +57,10 @@ pub const CLASS_3D_VOLTA: u32 = 0xc397;
 pub const CLASS_TWOD: u32 = 0x902d;
 pub const CLASS_NVDEC_GM107: u32 = 0xa0b0;
 pub const CLASS_NVENC_GM107: u32 = 0xc0b7;
+pub const CLASS_NVDEC_GP100: u32 = 0xc1b0;
 pub const CLASS_NVDEC_GP104: u32 = 0xc2b0;
 pub const CLASS_NVDEC: u32 = 0xc3b0;
+pub const CLASS_NVENC_GP100: u32 = 0xc1b7;
 pub const CLASS_NVENC_GP104: u32 = 0xc2b7;
 pub const CLASS_NVENC: u32 = 0xc3b7;
 
@@ -321,6 +323,10 @@ pub struct ContextBuffer {
 ///
 /// Unless a method says otherwise a failure status is returned to the client as it is.
 pub trait Engine {
+    fn eviction_engine(&mut self, _gpu: u32) -> Option<&mut dyn super::gpu::EvictionEngine> {
+        None
+    }
+
     /// Whether the FIFO side of `gpu` exists at all. `false` makes every channel-class
     /// constructor answer NOT_SUPPORTED after its parameter checks, before any state is
     /// made. Precondition for `true`: level 6 (KernelFifo and OBJFIFO loaded: CHID
@@ -3974,7 +3980,7 @@ impl<A: RmAlloc> Table<A> {
             // (gpuGetClassByClassId), which selects CE0.
             c if is_copy_class(c) => (ENGDESC_COPY, ENGINE_COPY0),
             c if is_gr_class(c) => (ENGDESC_GR0, ENGINE_GR0),
-            CLASS_NVDEC_GM107 | CLASS_NVDEC_GP104 | CLASS_NVDEC => {
+            CLASS_NVDEC_GM107 | CLASS_NVDEC_GP100 | CLASS_NVDEC_GP104 | CLASS_NVDEC => {
                 let instance = if request.params.len() >= 12 {
                     word(request.params, 8)
                 } else {
@@ -3985,7 +3991,7 @@ impl<A: RmAlloc> Table<A> {
                 }
                 (ENGDESC_NVDEC | instance, ENGINE_NVDEC0 + instance)
             }
-            CLASS_NVENC_GM107 | CLASS_NVENC_GP104 | CLASS_NVENC => {
+            CLASS_NVENC_GM107 | CLASS_NVENC_GP100 | CLASS_NVENC_GP104 | CLASS_NVENC => {
                 let instance = if request.params.len() >= 12 {
                     word(request.params, 8)
                 } else {
@@ -4001,10 +4007,15 @@ impl<A: RmAlloc> Table<A> {
         if !(request.class_on)(request.class, descriptor) {
             return status::INVALID_CLASS;
         }
-        // GM107 and GP10x advertise these classes, but have no supported video constructor.
+        // GM107 and the Pascal chips advertise these classes, but have no supported video constructor.
         if matches!(
             request.class,
-            CLASS_NVDEC_GM107 | CLASS_NVENC_GM107 | CLASS_NVDEC_GP104 | CLASS_NVENC_GP104
+            CLASS_NVDEC_GM107
+                | CLASS_NVENC_GM107
+                | CLASS_NVDEC_GP100
+                | CLASS_NVENC_GP100
+                | CLASS_NVDEC_GP104
+                | CLASS_NVENC_GP104
         ) {
             return status::NOT_SUPPORTED;
         }
@@ -8431,7 +8442,9 @@ mod unit_tests {
             fn reserve_page_tables(&mut self, g: u32, b: u64, s: u64) -> NvStatus {
                 NoOs.reserve_page_tables(g, b, s)
             }
-            fn flush_gpu_cache(&mut self, _: u32) {}
+            fn flush_gpu_cache(&mut self, _: u32) -> Result<(), nv_rs_abi::NvStatus> {
+                Ok(())
+            }
             fn map_video(&mut self, g: u32, o: u64, l: u64, d: i32) -> Result<u64, NvStatus> {
                 NoOs.map_video(g, o, l, d)
             }
