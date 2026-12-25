@@ -56,6 +56,7 @@ use crate::gpu::{
     chip_arch::{ArchFamily, MmuFormat},
     cpu_rm_info,
 };
+use crate::mmu::bar1_dynamic::force_64k_for_aperture;
 use crate::mmu::ramin::Aperture;
 use crate::resources::ResourceDescriptor;
 use crate::rmapi::channel::{self, Engine, MemoryInfo, PageDir, Resolver, SpaceInfo};
@@ -5472,7 +5473,16 @@ fn fb_info_index_val(
     idx: u32,
 ) -> Result<u32, NvStatus> {
     let val = match idx {
-        0x10 | 0x17 | 0x18 | 0x30 | 0x32 | 0x33 | 0x34 | 0x36 | 0x3a => 0,
+        // TILE_REGION_COUNT, TILE_REGION_FREE_COUNT, OVERLAY_OFFSET_ADJUSTMENT: 0 on every GPU.
+        0x0 | 0x3 | 0xf => 0,
+        // BANK_COUNT: 1 on every GPU.
+        0xe => 1,
+        0x10 | 0x17 | 0x18 | 0x33 | 0x34 | 0x36 | 0x3a => 0,
+        // P2P_MAILBOX_SIZE, _ALIGNMENT and _BAR1_MAX_OFFSET_64KB: 0 unless clients allocate the
+        // mailboxes, which stock does on Windows or with a registry key.
+        0x30..=0x32 => 0,
+        // FORCED_BAR1_64KB_MAPPING_ENABLED.
+        0x2f => u32::from(force_64k_for_aperture(u64::from(bar1_kib) << 10)),
         0x4 => match topology {
             Some(t) => t.partition_mask.count_ones(),
             None => return Err(status::NOT_SUPPORTED),

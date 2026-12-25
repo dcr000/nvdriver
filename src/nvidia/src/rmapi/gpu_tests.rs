@@ -19187,6 +19187,46 @@ impl Gp100Subdevice {
     }
 }
 
+/// The indexes of FB_GET_INFO_V2 whose answer is the same on every board in NVIDIA's open source
+/// (`_kmemsysGetFbInfos`), and FORCED_BAR1_64KB_MAPPING_ENABLED, which is 1 up to a BAR1 of 256 MiB.
+#[test]
+fn fb_info_answers_the_indexes_that_need_no_register() {
+    for (boot0, pci) in [
+        (0x1170_00a2, 0x1391_10de),
+        (0x1300_00a1, 0x15f8_10de),
+        (0x1400_00a1, 0x1db5_10de),
+    ] {
+        let mut sub = Gp100Subdevice::with_chip(boot0, pci);
+        for (bar1_size, forced) in [(256 << 20, 1), (512 << 20, 0), (16 << 30, 0)] {
+            sub.facts().bars = Some(PciBars {
+                bar0: 0xde00_0000,
+                bar0_size: 0x100_0000,
+                bar1: 0x38_0000_0000,
+                bar1_size,
+                bar2: 0x3c_0000_0000,
+                bar2_size: 0x200_0000,
+            });
+            let answers = [
+                (0x00, 0),
+                (0x03, 0),
+                (0x0e, 1),
+                (0x0f, 0),
+                (0x2f, forced),
+                (0x30, 0),
+                (0x31, 0),
+                (0x32, 0),
+            ];
+            for (index, value) in answers {
+                let mut params = std::vec![0xaa; 1028];
+                params[..4].copy_from_slice(&1u32.to_le_bytes());
+                params[4..8].copy_from_slice(&u32::to_le_bytes(index));
+                assert_eq!(sub.control(CMD_FB_INFO_V2, &mut params), 0, "{index:#x}");
+                assert_eq!(word(&params, 8), value, "{index:#x}");
+            }
+        }
+    }
+}
+
 /// Three public stock 580 captures of `0x20809040`: time, graphics clock in stock's doubled domain,
 /// memory clock. The two of Maxwell boards are from #1834. The Tesla P40 one is greg-a-atkinson's (#2751);
 /// its times count from the first record. Only the flags and the source of each clock are not compared (SD-168), and
@@ -31042,8 +31082,7 @@ mod pr10_tests {
             bar2_size: 0x200_0000,
         };
         for bad_idx in [
-            0x0u32, 0x1, 0x2, 0x3, 0xc, 0xe, 0xf, 0x15, 0x1c, 0x1e, 0x21, 0x24, 0x29, 0x2a, 0x2c,
-            0x2f, 0x31, 0x35, 0x39,
+            0x1u32, 0x2, 0xc, 0x15, 0x1c, 0x1e, 0x21, 0x24, 0x29, 0x2a, 0x2c, 0x35, 0x39,
         ] {
             let mut fb_params = [0u8; 12];
             fb_params[0..4].copy_from_slice(&1u32.to_le_bytes());
