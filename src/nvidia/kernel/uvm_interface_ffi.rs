@@ -53,7 +53,7 @@ unsafe extern "C" {
     fn nv_rs_rmapi_node_unlock();
     #[cfg(not(nv_rs_edu_guest))]
     fn nv_rs_os_sleep_us(us: u32);
-    fn nv_rs_uvm_fault_poll_stop();
+    fn nv_rs_uvm_fault_poll_stop() -> bool;
     fn nv_rs_rmapi_gpu_dma_bits(gpu_id: u32) -> u32;
     #[cfg(not(nv_rs_edu_guest))]
     fn nv_rs_rmapi_os_page_dma(gpu_id: u32, token: u64, page_index: u64, dma_out: *mut u64) -> u32;
@@ -1506,7 +1506,7 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_own_page_fault_intr(device: u64, own: b
     unsafe {
         if own {
             // Yield hardware replayable fault buffer polling to stock nvidia-uvm.ko.
-            nv_rs_uvm_fault_poll_stop();
+            let _ = nv_rs_uvm_fault_poll_stop();
         }
         let _guard = LockGuard::acquire();
         iface_mut().own_page_fault_intr(device, own).0
