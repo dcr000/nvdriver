@@ -11,6 +11,7 @@ use core::sync::atomic::{fence, AtomicBool, AtomicPtr, AtomicU32, AtomicU64, Ord
 use nv_rs_abi::NvStatus;
 use nv_rs_core::gpu::bar0_poll::is_pri_fault_word;
 use nv_rs_core::gpu::chip_arch::ArchFamily;
+use nv_rs_core::gpu::cilp_preempt::ComputePreemptMode;
 use nv_rs_core::gpu::gp100_cold_post;
 use nv_rs_core::gpu::gr_global_buffers;
 use nv_rs_core::gpu::gv100_irq_service::{
@@ -25,6 +26,7 @@ use nv_rs_core::gpu::legacy_hal::{
     chip::{ChipId, ChipProfile as LegacyChipProfile},
     fifo as legacy_fifo, mmu_v1, mmu_v2_pascal, MmioOp,
 };
+use nv_rs_core::gpu::pascal_cilp;
 use nv_rs_core::gpu::rc_recovery::{
     KernelMigManager, MigComputeInstance, MigGiProfile, MigGpuInstance,
 };
@@ -1737,6 +1739,8 @@ pub struct LiveEngine {
     /// A GP100 whose FECS and GPCCS this driver started (`gp100_signed_gr`): `gr_ctx_vram`
     /// holds a golden image and channels can run. False on every other legacy chip.
     signed_gr: bool,
+    /// Contexts of this activation whose save counters were noted.
+    context_saves_noted: u32,
     /// Per-TSG copies of the golden GR MAIN context buffer so concurrent processes/contexts
     /// never clobber each other's PGRAPH context state.
     pub tsg_gr_ctxs: KernelVec<TsgGrCtx>,
@@ -2016,6 +2020,7 @@ impl LiveEngine {
             gr_ctx_count: 0,
             gr_ctx_vram: 0,
             signed_gr: false,
+            context_saves_noted: 0,
             tsg_gr_ctxs: KernelVec::new(),
             free_blocks: KernelVec::new(),
             bundle_cb_phys: 0,
@@ -6424,6 +6429,7 @@ impl LiveEngine {
         } else if st == status::TIMEOUT && timeout_us.is_none() {
             self.preempt_overdue[byte] |= bit;
         }
+        self.note_signed_preempt(2, group, st);
         st
     }
 
@@ -6464,11 +6470,23 @@ impl LiveEngine {
         } else if st == status::TIMEOUT && timeout_us.is_none() {
             self.preempt_overdue[byte] |= bit;
         }
+        self.note_signed_preempt(1, group, st);
         if st == status::OK {
             Ok(u32::try_from(waited).unwrap_or(u32::MAX))
         } else {
             Err(st)
         }
+    }
+
+    /// Notes a preempt of a GP100 that runs channels that did not end well. `stage`: 1 an earlier
+    /// one was still pending, 2 the one of `group`.
+    fn note_signed_preempt(&self, stage: u32, group: u32, st: NvStatus) {
+        if !self.signed_gr || st == status::OK {
+            return;
+        }
+        let value = stage << 16 | (group & 0xfff);
+        // SAFETY: `pci` is the live device of this engine; a note only stores the two words.
+        unsafe { nv_rs_bringup_note(self.pci, pascal_cilp::note::PREEMPT_TIMEOUT, value) };
     }
 
     fn preempt_bit(group: u32) -> (usize, u8) {
@@ -7836,6 +7854,7 @@ impl LiveEngine {
                 return Ok((slot.vram, main_sz));
             }
         }
+        let mode = runlists.compute_preemption(self.gpu_id, group_id);
         // Resolve any already-pending CE retirement BEFORE selecting an inactive cached slot
         // or allocating fresh VRAM from the monotonic internal arena.
         if self.scrub_ce.retire_pending && !self.stop_scrub_ce(runlists) {
@@ -7868,7 +7887,7 @@ impl LiveEngine {
                     return Err(NvStatus(0x65));
                 }
             }
-            if !self.finish_cloned_context(vram) {
+            if !self.finish_cloned_context(vram, mode) {
                 // Kept inactive: the next bind rewrites it.
                 self.tsg_gr_ctxs.as_mut_slice()[pos].vram = vram;
                 return Err(NvStatus(0x65));
@@ -7907,7 +7926,7 @@ impl LiveEngine {
                 return Err(NvStatus(0x65));
             }
         }
-        if !self.finish_cloned_context(vram) {
+        if !self.finish_cloned_context(vram, mode) {
             let _ = self.tsg_gr_ctxs.push(TsgGrCtx {
                 active: false,
                 group_id: 0,
@@ -7923,9 +7942,10 @@ impl LiveEngine {
         Ok((vram, main_sz))
     }
 
-    /// Gives a copy of the GP100 golden image the header of a context that has not run yet, and
-    /// reads it back. True, with nothing written, for every other chip.
-    fn finish_cloned_context(&self, vram: u64) -> bool {
+    /// Gives a copy of the GP100 golden image the header of a context that has not run yet and the
+    /// compute mode of its group, and reads both back. True, with nothing written, for every other
+    /// chip.
+    fn finish_cloned_context(&self, vram: u64, mode: Option<ComputePreemptMode>) -> bool {
         if !self.signed_gr {
             return true;
         }
@@ -7938,6 +7958,63 @@ impl LiveEngine {
             && header
                 .iter()
                 .all(|&(offset, value)| self.pramin_read32_checked(vram + offset) == Some(value))
+            && mode.is_none_or(|mode| self.write_compute_mode(vram, mode))
+    }
+
+    /// Writes `mode` to the context image at `main` and reads it back. An image that does not take
+    /// CILP gets CTA.
+    fn write_compute_mode(&self, main: u64, mode: ComputePreemptMode) -> bool {
+        let word = main + pascal_cilp::COMPUTE_MODE;
+        let write = |mode: ComputePreemptMode| {
+            self.pramin_write32_checked(word, mode as u32).is_ok()
+                && self.flush_bus_checked().is_ok()
+                && self.pramin_read32_checked(word) == Some(mode as u32)
+        };
+        if write(mode) {
+            return true;
+        }
+        if mode != ComputePreemptMode::Cilp {
+            return false;
+        }
+        let cta = write(ComputePreemptMode::Cta);
+        // SAFETY: `pci` is the live device of this engine; a note only stores the two words.
+        unsafe {
+            nv_rs_bringup_note(self.pci, pascal_cilp::note::FALLBACK, if cta { 1 } else { 2 });
+        }
+        cta
+    }
+
+    /// The image of `group`'s own context.
+    fn gr_context_of(&self, group: u32) -> Option<u64> {
+        self.tsg_gr_ctxs
+            .iter()
+            .find(|slot| slot.active && slot.group_id == group)
+            .map(|slot| slot.vram)
+    }
+
+    /// Notes how FECS saved the context of a group that goes, for the first contexts of an
+    /// activation. Only reads the image.
+    fn note_context_saves(&mut self, group: u32) {
+        use pascal_cilp::note;
+        if !self.signed_gr || self.context_saves_noted >= note::CONTEXTS {
+            return;
+        }
+        let Some(main) = self.gr_context_of(group) else {
+            return;
+        };
+        self.context_saves_noted += 1;
+        let read = |offset: u64| self.pramin_read32_checked(main + offset);
+        let (saves, mode_wfi) = pascal_cilp::save_notes(
+            read(pascal_cilp::COMPUTE_MODE),
+            read(pascal_cilp::WFI_SAVES),
+            read(pascal_cilp::CTA_SAVES),
+            read(pascal_cilp::CILP_SAVES),
+        );
+        // SAFETY: as above.
+        unsafe {
+            nv_rs_bringup_note(self.pci, note::SAVES, saves);
+            nv_rs_bringup_note(self.pci, note::MODE_WFI, mode_wfi);
+        }
     }
 
     /// Returns `(va, phys, size)` triples for the 3 global GR circular buffers
@@ -9252,6 +9329,7 @@ impl LiveEngine {
             EngineArchMode::Pascal(profile.id)
         };
         self.signed_gr = graphics.is_some();
+        self.context_saves_noted = 0;
         self.bar2_plan = None;
         self.bar2_hidden_next = 0;
         self.method_buf_bytes = 0x1000;
@@ -11022,6 +11100,7 @@ impl Engine for LiveEngine {
         // The id can go to a new group.
         let (byte, bit) = Self::preempt_bit(group);
         self.preempt_overdue[byte] &= !bit;
+        self.note_context_saves(group);
         for slot in self.tsg_gr_ctxs.iter_mut() {
             if slot.active && slot.group_id == group {
                 slot.active = false;
@@ -11516,6 +11595,29 @@ impl Engine for LiveEngine {
         _microseconds: u64,
     ) -> NvStatus {
         status::OK
+    }
+
+    fn sets_compute_preemption(&self, gpu: u32) -> bool {
+        self.present(gpu) && self.signed_gr
+    }
+
+    fn has_gr_context(&self, gpu: u32, group: u32) -> bool {
+        self.present(gpu) && self.gr_context_of(group).is_some()
+    }
+
+    fn write_compute_preemption(
+        &mut self,
+        gpu: u32,
+        group: u32,
+        mode: ComputePreemptMode,
+    ) -> NvStatus {
+        if !self.sets_compute_preemption(gpu) {
+            return status::NOT_SUPPORTED;
+        }
+        match self.gr_context_of(group) {
+            Some(main) if self.write_compute_mode(main, mode) => status::OK,
+            _ => status::INVALID_STATE,
+        }
     }
 
     fn preempt_group(
@@ -14195,6 +14297,26 @@ impl Engine for LiveEnginePool {
     ) -> NvStatus {
         match self.by_gpu_mut(gpu) {
             Some(e) => e.set_timeslice(gpu, runlist, group, microseconds),
+            None => status::INVALID_STATE,
+        }
+    }
+
+    fn sets_compute_preemption(&self, gpu: u32) -> bool {
+        self.by_gpu(gpu).is_some_and(|e| e.sets_compute_preemption(gpu))
+    }
+
+    fn has_gr_context(&self, gpu: u32, group: u32) -> bool {
+        self.by_gpu(gpu).is_some_and(|e| e.has_gr_context(gpu, group))
+    }
+
+    fn write_compute_preemption(
+        &mut self,
+        gpu: u32,
+        group: u32,
+        mode: ComputePreemptMode,
+    ) -> NvStatus {
+        match self.by_gpu_mut(gpu) {
+            Some(e) => e.write_compute_preemption(gpu, group, mode),
             None => status::INVALID_STATE,
         }
     }
@@ -28066,6 +28188,31 @@ mod tests {
             Ok((vram, size))
         );
 
+        // A group whose client asked for CILP.
+        struct CilpGroup;
+        impl RunlistOwner for CilpGroup {
+            fn submit_runlist(&self, _engine: &mut dyn Engine, _gpu: u32, _rl: u32) -> NvStatus {
+                status::OK
+            }
+            fn compute_preemption(&self, gpu: u32, group: u32) -> Option<ComputePreemptMode> {
+                assert_eq!((gpu, group), (80, 4));
+                Some(ComputePreemptMode::Cilp)
+            }
+        }
+        let (other, _) = eng.gr_context_buffer_for_group(4, &CilpGroup).unwrap();
+        assert_ne!(other, vram);
+        let word = |address: u64| mock.with(|m| m.vram.get(&address).copied().unwrap_or(0));
+        assert_eq!((word(other + 0x84), word(vram + 0x84)), (2, 1));
+        // The next group with the same memory starts again from 0 saves and CTA.
+        mock.with(|m| {
+            m.vram.insert(other + 0xd4, 7);
+            m.vram.insert(other + 0xdc, 9);
+        });
+        assert_eq!(eng.context_saves_noted, 0);
+        eng.method_buffers_free(80, 4);
+        assert_eq!(eng.context_saves_noted, 1);
+        assert_eq!(eng.gr_context_buffer_for_group(5, &IdleRunlists), Ok((other, size)));
+        assert_eq!([0x84, 0xd4, 0xdc].map(|offset| word(other + offset)), [1, 0, 0]);
         assert!(eng.deactivate());
         assert!(!eng.has_signed_gr());
         eng.clear_and_free();
@@ -28188,6 +28335,50 @@ mod tests {
     }
 
     #[test]
+    fn signed_gp100_writes_the_compute_mode_into_the_context_of_the_group() {
+        use nv_rs_core::rmapi::channel::Engine;
+        use ComputePreemptMode::{Cilp, Cta, Wfi};
+        const GPU: u32 = 0x100;
+        const MAIN: u64 = 0x12_0000;
+        const WORD: u64 = MAIN + 0x84;
+        let mock = MockPraminGuard::install();
+        let mut eng = signed_gp100_engine(&mock);
+        for (active, group_id, vram) in [(false, 3, 0x10_0000), (true, 3, MAIN)] {
+            assert!(eng.tsg_gr_ctxs.push(TsgGrCtx { active, group_id, vram }).is_some());
+        }
+        let word = || mock.with(|m| m.vram.get(&WORD).copied().unwrap_or(0));
+        assert!(eng.sets_compute_preemption(GPU) && eng.has_gr_context(GPU, 3));
+        assert!(!eng.sets_compute_preemption(GPU + 1) && !eng.has_gr_context(GPU, 4));
+        for mode in [Cta, Wfi, Cilp] {
+            assert_eq!(eng.write_compute_preemption(GPU, 3, mode), status::OK);
+            assert_eq!(word(), mode as u32);
+        }
+        assert_eq!(eng.write_compute_preemption(GPU, 4, Cilp), status::INVALID_STATE);
+
+        // CILP does not get there, CTA does.
+        mock.with(|m| {
+            m.fail_write_phys = Some(WORD);
+            m.fail_write_remaining = Some(1);
+        });
+        assert_eq!(eng.write_compute_preemption(GPU, 3, Cilp), status::OK);
+        assert_eq!(word(), 1);
+        // Neither does.
+        mock.with(|m| m.fail_write_remaining = Some(2));
+        assert_eq!(eng.write_compute_preemption(GPU, 3, Cilp), status::INVALID_STATE);
+        // Only CILP has something to fall back to.
+        mock.with(|m| m.fail_write_remaining = Some(1));
+        assert_eq!(eng.write_compute_preemption(GPU, 3, Wfi), status::INVALID_STATE);
+        assert_eq!(word(), 1);
+
+        // Without the signed firmware the mode stays with the client.
+        eng.signed_gr = false;
+        assert!(!eng.sets_compute_preemption(GPU));
+        assert_eq!(eng.write_compute_preemption(GPU, 3, Cta), status::NOT_SUPPORTED);
+        eng.active = false;
+        eng.clear_and_free();
+    }
+
+    #[test]
     fn signed_gp100_keeps_the_context_pointer_of_a_channel_that_did_not_stop() {
         use nv_rs_core::rmapi::channel::Instance;
         const POINTER: u64 = 0x10_0210;
@@ -28288,6 +28479,32 @@ mod tests {
         assert_eq!(mock_writes_to(TSG_PREEMPT_REG).len(), 4);
         eng.active = false;
         eng.clear_and_free();
+    }
+
+    #[test]
+    fn signed_gp100_notes_the_group_whose_preempt_timed_out() {
+        use nv_rs_core::rmapi::channel::Engine;
+        const PENDING: u32 = TSG_PREEMPT_PENDING;
+        let _host_time = HostTimeStopped::new();
+        let notes = |signed: bool, reads: &[u32], then: u32| {
+            let mock = MockPraminGuard::install();
+            mock.with(|m| m.read_seq.insert(TSG_PREEMPT_REG, reads.iter().copied().collect()));
+            set_reg(TSG_PREEMPT_REG, then);
+            let mut eng = signed_gp100_engine(&mock);
+            eng.signed_gr = signed;
+            NOTES.take();
+            let _ = eng.preempt_group(0x100, 5, true, Some(10));
+            eng.active = false;
+            eng.clear_and_free();
+            let notes = NOTES.take().into_iter().filter(|note| note.0 == 0x4349_0015);
+            notes.map(|note| note.1).collect::<Vec<_>>()
+        };
+        // An earlier preempt stays pending; this one does; both end in time.
+        assert_eq!(notes(true, &[], PENDING), [0x1_0005]);
+        assert_eq!(notes(true, &[0], PENDING), [0x2_0005]);
+        assert!(notes(true, &[PENDING, 0, PENDING], 0).is_empty());
+        // Without the signed firmware there is no note.
+        assert!(notes(false, &[], PENDING).is_empty());
     }
 
     /// Retires a GP100 with channel 5 of TSG 3 on runlist 0 after `hang` has set up the mock.
