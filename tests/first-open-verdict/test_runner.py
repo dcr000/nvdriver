@@ -18,7 +18,7 @@ sys.path.insert(0, str(ROOT / 'tools'))
 
 class FirstOpenVerdict(unittest.TestCase):
     def exercise(self, runtime=False, bringup=0, open_errno=None, restore_error=False, inventory=True,
-                 stock_driver=True, python_executable=None):
+                 stock_driver=True, python_executable=None, log='nvidia_rs inventory 000a00 140000a1\n'):
         # No real child process, device open, sysfs access or file write is allowed.
         expected_python = python_executable or sys.executable
         state = {'loaded': False, 'logs': 0, 'calls': [], 'report': None}
@@ -61,9 +61,9 @@ class FirstOpenVerdict(unittest.TestCase):
                 if marker:
                     output = marker + '\n'
                     if inventory:
-                        output += 'nvidia_rs inventory 000a00 140000a1\n'
+                        output += log
                 elif state['logs'] > 1 and inventory:
-                    output = 'nvidia_rs inventory 000a00 140000a1\n'
+                    output = log
             elif command[0] == 'insmod':
                 state['loaded'] = True
             elif command == ['rmmod', 'nvidia_rs']:
