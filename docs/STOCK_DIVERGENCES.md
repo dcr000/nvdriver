@@ -280,7 +280,7 @@ a new entry starts at SD-26.
   `Session::unreadable`).
 - **Status:** open. `gp100_signed_gr=1` starts it (`src/nvidia/kernel/gp100_signed_gr.rs`; default 0). After a mark of
   the session no GP100 (a voltage word changed) or this one (any other mark, or a register that could not be put back)
-  opens until the module is loaded again.
+  opens until the module is loaded again. That FECS saves no golden context after the start is such a mark too.
 
 ## GSP-RM events and RC
 
