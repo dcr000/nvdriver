@@ -203,6 +203,8 @@ fn legacy_device_capability_tables_match_the_inline_controls() {
     use super::{channel::NoEngine, ctrl_ext3};
 
     let mut node = Box::new(Node::new());
+    // A chipset without I/O coherence: the host capabilities are not all 0.
+    node.gpus.props.chipset.io_coherent = false;
     node.gpus.add(v100(0)).unwrap();
     node.gpu_open(0).unwrap();
     let who = caller(0, false, 1);
@@ -236,6 +238,7 @@ fn legacy_device_capability_tables_match_the_inline_controls() {
             super::ctrl_ext5::CMD_DEV_FIFO17_1713,
             &[0x06, 0x20],
         ),
+        (ctrl_ext3::CMD_DEV_HOST_1401, CMD_HOST_CAPS, &[0, 0, 0x40]),
     ] {
         let mut inline = std::vec![0; expected.len()];
         assert_eq!(control(v2, &mut inline, &mut []), 0);
@@ -246,6 +249,12 @@ fn legacy_device_capability_tables_match_the_inline_controls() {
         let mut table = std::vec![0xa5; expected.len()];
         assert_eq!(control(legacy, &mut params, &mut table), 0);
         assert_eq!(table, inline);
+        params[0] += 1;
+        table.push(0);
+        assert_eq!(
+            control(legacy, &mut params, &mut table),
+            status::INVALID_ARGUMENT.0
+        );
     }
 }
 
