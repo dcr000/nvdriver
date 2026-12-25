@@ -101,6 +101,9 @@ impl LiveEngine {
         panic!("fixture has no PFIFO interrupt");
     }
 
+    // Reads nothing on an engine without a GP100's signed FECS.
+    fn acknowledge_cilp_save(&mut self, _: u32) {}
+
     /* ENGINE_METHODS */
 }
 
