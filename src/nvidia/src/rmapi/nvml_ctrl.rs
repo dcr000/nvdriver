@@ -4792,7 +4792,8 @@ pub fn pmgr_pwr_policy_info(params: &mut [u8]) -> NvStatus {
     status::OK
 }
 
-/// 0x2080a612 `_nv058589rm` (`NV2080_CTRL_CMD_PMGR_PWR_MONITOR_GET_INFO`, 11680 bytes).
+/// 0x2080a612 `_nv058589rm` (`NV2080_CTRL_CMD_PMGR_PWR_MONITOR_GET_INFO`, 11680 bytes): the channels of a GV100, also
+/// on a Tesla P100 (stock divergence SD-268).
 #[inline(never)]
 pub fn pmgr_pwr_monitor_info(params: &mut [u8]) -> NvStatus {
     if params.len() < 11680 {
@@ -5034,6 +5035,7 @@ const GP100_PCIE_BOARD_POLICY: usize = 2;
 
 /// `0x2080a618` on a Tesla P100 PCIe 16 GB: stock's policy table with the board limits of this GPU. A table to read:
 /// nothing here acts on a policy.
+/// stock divergence SD-268: `0x2080a612` does not have the power channels that go with this table.
 #[inline(never)]
 pub fn gp100_pcie_pwr_policy_info(limits: PwrLimits, params: &mut [u8]) -> NvStatus {
     // The words outside the limits. The low byte of 0x28 is the index of the board policy.
@@ -5098,9 +5100,21 @@ pub fn gp100_pcie_pwr_policy_info(limits: PwrLimits, params: &mut [u8]) -> NvSta
 }
 
 /// `0x2080a61a` on a Tesla P100 PCIe 16 GB: the limit in force is the one of the board policy, as in
-/// [`gp100_pcie_pwr_policy_info`]. Its type is 0 [O], which a GV100 has as 3 in its policy 4.
+/// [`gp100_pcie_pwr_policy_info`]. Its type is 0 [O], which a GV100 has as 3 in its policy 4. Stock was
+/// observed with the mask of that policy only.
 #[inline(never)]
 pub fn gp100_pcie_pwr_policy_control(
+    limits: PwrLimits,
+    limit_mw: u32,
+    params: &mut [u8],
+) -> NvStatus {
+    pwr_policy_control((GP100_PCIE_BOARD_POLICY, 0), limits, limit_mw, params)
+}
+
+/// The reply to `0x2080a61a`: the limit in force of one policy, given as (index, type word). A request
+/// without a mask gets the mask of that policy. With any other mask the other policies stay 0.
+fn pwr_policy_control(
+    (index, kind): (usize, u32),
     limits: PwrLimits,
     limit_mw: u32,
     params: &mut [u8],
@@ -5111,11 +5125,12 @@ pub fn gp100_pcie_pwr_policy_control(
     let mask = get(params, 0x10);
     zero_slice(params);
     put(params, 0x0c, 0xff);
-    let board = 1 << GP100_PCIE_BOARD_POLICY;
-    put(params, 0x10, if mask != 0 { mask } else { board });
+    put(params, 0x10, if mask != 0 { mask } else { 1 << index });
+    let at = 0x14 + index * 0x7c;
+    put(params, at, kind);
     put(
         params,
-        0x18 + GP100_PCIE_BOARD_POLICY * 0x7c,
+        at + 4,
         resolved_limit_mw(limit_mw, limits.default_mw),
     );
     status::OK
@@ -5398,20 +5413,7 @@ pub fn pmgr_pwr_policy_control_for_limits(
     limit_mw: u32,
     params: &mut [u8],
 ) -> NvStatus {
-    if params.len() < 4432 {
-        return status::INVALID_PARAM_STRUCT;
-    }
-    let mask = get(params, 0x10);
-    zero_slice(params);
-    put(params, 0x0c, 0xff);
-    put(params, 0x10, if mask != 0 { mask } else { 0x10 });
-    put(params, 0x204, 0x3);
-    put(
-        params,
-        0x208,
-        resolved_limit_mw(limit_mw, limits.default_mw),
-    );
-    status::OK
+    pwr_policy_control((4, 0x3), limits, limit_mw, params)
 }
 
 /// 0x2080a61a `_nv058592rm` (`NV2080_CTRL_CMD_PMGR_PWR_POLICY_GET_CONTROL`, 4432 bytes).

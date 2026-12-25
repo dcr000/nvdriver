@@ -15923,7 +15923,6 @@ fn gp100_power_policies_match_stock() {
     // NVML asks for the policy that the table names, by its bit.
     let reply = [(0x0c, 0xff), (0x10, 0x4), (0x110, 250_000)];
     assert_eq!(control(&mut p100, 0x4), reply);
-    assert_eq!(control(&mut p100, 0), reply);
 
     // The limits of the board's own VBIOS, when it was read.
     let limits = crate::rmapi::nvml_ctrl::PwrLimits {
@@ -15945,6 +15944,24 @@ fn gp100_power_policies_match_stock() {
         assert_eq!((word(&table, 0x04), table[0x28]), (0x8013, 4));
         let reply = [(0x0c, 0xff), (0x10, 0x10), (0x204, 3), (0x208, 300_000)];
         assert_eq!(control(&mut other, 0x10), reply);
+    }
+}
+
+/// `0x2080a61a` on a Tesla P100 with a mask that was not observed: this is nvdriver's own answer, not stock's. No mask
+/// means the board policy, and with every policy of the table only the board policy has a limit.
+#[test]
+fn gp100_power_policy_control_of_an_unobserved_mask_has_the_board_limit_only() {
+    let mut p100 = Gp100Subdevice::new();
+    for (mask, answered) in [(0u32, 0x4u32), (0xc49f, 0xc49f)] {
+        let mut params = std::vec![0u8; 4432];
+        params[0x10..0x14].copy_from_slice(&mask.to_le_bytes());
+        assert_eq!(
+            p100.control(CMD_PMGR_PWR_POLICY_GET_CONTROL, &mut params),
+            0
+        );
+        let words = (0..4432).step_by(4).map(|at| (at, word(&params, at)));
+        let set: Vec<_> = words.filter(|&(_, value)| value != 0).collect();
+        assert_eq!(set, [(0x0c, 0xff), (0x10, answered), (0x110, 250_000)]);
     }
 }
 
