@@ -65,33 +65,30 @@ pub fn hardware_entries(io: &mut impl RegisterIo) -> Result<u32, NvStatus> {
     Ok(entries)
 }
 
-/// Turns the ring on at `bar2_va`, where the caller has mapped `ring_entries` zeroed entries.
-///
-/// No channel may run yet: entries from before this call are skipped (`GET` is set to `PUT`),
-/// since their memory is not this ring. Returns the index that `GET` and `PUT` share. After an
-/// error the ring is off again, as far as the hardware still answers; the caller unmaps it from
-/// BAR2 before it frees the memory.
-pub fn enable(
-    io: &mut impl RegisterIo,
-    bar2_va: u64,
-    ring_entries: u32,
-    enable_intr: bool,
-) -> Result<u32, NvStatus> {
+/// Refuses a ring that [`start`] cannot use. Writes nothing.
+pub fn check(io: &mut impl RegisterIo, bar2_va: u64, ring_entries: u32) -> Result<(), NvStatus> {
     let bytes = u64::from(ring_entries) * super::fault_packet::ENTRY_BYTES as u64;
-    if bar2_va & 0xfff != 0 || bar2_va >= BASE_LIMIT || bytes > BASE_LIMIT - bar2_va {
+    // A base of `0xbad.....` would read back like a PRI error, so nobody could tell whether it is on.
+    if bar2_va & 0xfff != 0
+        || bar2_va >= BASE_LIMIT
+        || bytes > BASE_LIMIT - bar2_va
+        || is_pri_error(bar2_va as u32)
+    {
         return Err(INVALID_ARGUMENT);
     }
     if hardware_entries(io)? != ring_entries {
         return Err(INVALID_ARGUMENT);
     }
-    let started = start(io, bar2_va, ring_entries, enable_intr);
-    if started.is_err() {
-        let _ = disable(io);
-    }
-    started
+    Ok(())
 }
 
-fn start(
+/// Turns the ring on at `bar2_va`, where the caller has mapped `entries` zeroed entries, after
+/// [`check`] has accepted them.
+///
+/// No channel may run yet: entries from before this call are skipped (`GET` is set to `PUT`),
+/// since their memory is not this ring. Returns the index that `GET` and `PUT` share. After an
+/// error the ring may be on, and the caller has to [`disable`] it.
+pub fn start(
     io: &mut impl RegisterIo,
     bar2_va: u64,
     entries: u32,

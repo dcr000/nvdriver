@@ -126,7 +126,8 @@ fn enable_writes_the_base_then_the_enable_bit_then_clears_old_flags() {
 
     // Without the interrupt PMC stays untouched.
     let mut gpu = Pascal::new();
-    assert_eq!(enable(&mut gpu, VA, ENTRIES, false), Ok(0));
+    let mut ring = ReplayableFaultRing::new();
+    assert_eq!(ring.enable_gp100(&mut gpu, VA, ENTRIES, false), Ok(()));
     assert_eq!(gpu.writes.len(), 4);
 }
 
@@ -154,8 +155,15 @@ fn a_wrong_size_or_address_is_refused_before_any_write() {
             Err(INVALID_ARGUMENT)
         );
     }
-    // Not on a page, beyond 40 bits, and a ring that ends beyond them.
-    for va in [VA + 0x20, 1 << 40, (1 << 40) - 0x2_3000] {
+    // Not on a page, beyond 40 bits, a ring that ends beyond them, and a base that reads back like a
+    // PRI error.
+    for va in [
+        VA + 0x20,
+        1 << 40,
+        (1 << 40) - 0x2_3000,
+        0x12_badf_1000,
+        0xbad0_0000,
+    ] {
         assert_eq!(
             ring.enable_gp100(&mut gpu, va, ENTRIES, true),
             Err(INVALID_ARGUMENT)
@@ -171,13 +179,13 @@ fn a_wrong_size_or_address_is_refused_before_any_write() {
         );
     }
     assert!(gpu.writes.is_empty());
-    assert!(!ring.enabled);
+    assert_eq!(ring, ReplayableFaultRing::new());
 
     // The last address that fits.
     gpu.size = ENTRIES;
     assert_eq!(
-        enable(&mut gpu, (1 << 40) - 0x2_4000, ENTRIES, false),
-        Ok(0)
+        ring.enable_gp100(&mut gpu, (1 << 40) - 0x2_4000, ENTRIES, false),
+        Ok(())
     );
 }
 
@@ -204,6 +212,23 @@ fn a_ring_that_does_not_come_on_is_turned_off_again() {
         Err(INVALID_STATE)
     );
     assert_eq!(gpu.lo & LO_ENABLE, 0);
+    assert!(!ring.off_unconfirmed());
+
+    // When it does stay on, the caller can see that, and nothing starts it again until it is off.
+    gpu.stuck = true;
+    let start = |ring: &mut ReplayableFaultRing, gpu: &mut Pascal| {
+        gpu.writes.clear();
+        ring.enable_gp100(gpu, VA, ENTRIES, true)
+    };
+    assert_eq!(start(&mut ring, &mut gpu), Err(INVALID_STATE));
+    assert!(!ring.enabled && ring.off_unconfirmed());
+    gpu.put = 0;
+    assert_eq!(start(&mut ring, &mut gpu), Err(INVALID_STATE));
+    assert!(gpu.writes.is_empty());
+    gpu.stuck = false;
+    assert_eq!(ring.disable(&mut gpu), Ok(()));
+    assert_eq!(gpu.lo, 0x3456_7000);
+    assert_eq!(start(&mut ring, &mut gpu), Ok(()));
 }
 
 #[test]
@@ -218,7 +243,10 @@ fn disable_masks_the_interrupt_first_and_reports_a_ring_that_stays_on() {
     let (mut ring, _) = running(&mut gpu);
     gpu.stuck = true;
     assert_eq!(ring.disable(&mut gpu), Err(INVALID_STATE));
-    assert!(!ring.enabled);
+    assert!(!ring.enabled && ring.off_unconfirmed());
+    gpu.stuck = false;
+    assert_eq!(ring.disable(&mut gpu), Ok(()));
+    assert!(!ring.off_unconfirmed());
 }
 
 #[test]
@@ -313,7 +341,7 @@ fn a_put_beyond_the_ring_or_a_pri_error_is_an_error() {
 fn a_serviced_batch_replays_for_all_page_directories() {
     let mut gpu = Pascal::new();
     let (mut ring, mut entries) = running(&mut gpu);
-    entries[0] = packet(0x5000, 0x7f00_0000_1000);
+    entries[0] = packet(0x5000, 0x7f00_0000_1abc);
     gpu.put = 1;
     // A page directory in video memory: the GV100's request would name it as system memory.
     let pdb_phys = 0x3_4000_0000;
@@ -373,7 +401,8 @@ fn a_packet_is_decoded_from_the_bits_that_its_class_defines() {
     let fault = FaultPacket::decode_b069(&words);
     assert_eq!(fault.inst_aperture, InstAperture::SystemCoherent);
     assert_eq!(fault.inst_ptr, 0x3_2000_5000);
-    assert_eq!(fault.fault_addr, 0x7f12_3456_7000);
+    // `ADDR_LO` has all 32 bits, and no aperture below them.
+    assert_eq!(fault.fault_addr, 0x7f12_3456_7abc);
     assert_eq!(
         (fault.fault_type, fault.client_id, fault.gpc_id),
         (2, 0x15, 3)
