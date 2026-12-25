@@ -163,9 +163,10 @@ open for Pascal, with a register model where the GPU would be. The model answers
 from public sources (named beside each rule) and records every write. Checked are
 the flush page (set before the start, kept while the GPU may still write to it,
 cleared only after bus mastering is off, freed only after that), the start steps
-in their order, an open without a memory size, a second open and removal. The PCI
-command register, the DMA memory and the IOMMU mapping are real. EDU is not a
-PCIe device, so the wait for pending PCIe transactions is not covered.
+in their order, an open without a memory size, a second open, the runtime PM
+references of the open files and removal. The PCI command register, the DMA
+memory and the IOMMU mapping are real. EDU is not a PCIe device, so the wait for
+pending PCIe transactions is not covered.
 
 A write to a register without a rule fails the run and names the register. If the
 start of GP100 gets a new step, add a rule with its public source. A read without

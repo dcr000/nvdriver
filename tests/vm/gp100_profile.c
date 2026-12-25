@@ -70,6 +70,7 @@ struct step {
 static struct step steps[32];
 static unsigned int step_count, checks;
 static u32 flush_page, wpr_query, memory_size;
+static phys_addr_t flush_target; /* where flush_page led when the driver set it */
 static bool bus_master_stuck, page_lost;
 static int quiesce_error;
 static struct iommu_domain *domain; /* NULL when device addresses are not translated */
@@ -85,11 +86,18 @@ static void __noreturn fail(int line)
 }
 #define CHECK(x) do { if (!(x)) fail(__LINE__); checks++; } while (0)
 
-/* Whether the IOMMU lets the device reach the page. Without one there is nothing to
- * look at, so every answer is the expected one. */
-static bool mapped_is(u32 page, bool expected)
+/* The memory that the IOMMU lets the device reach at the page, 0 for none. Without an
+ * IOMMU there is nothing to look at: 0. */
+static phys_addr_t page_target(u32 page)
 {
-    return !domain || !!iommu_iova_to_phys(domain, (u64)page << 8) == expected;
+    return domain ? iommu_iova_to_phys(domain, (u64)page << 8) : 0;
+}
+
+/* The page in the register still leads to the memory it led to when it was set. */
+static bool page_kept(void)
+{
+    return !flush_page || !domain ||
+           (flush_target && page_target(flush_page) == flush_target);
 }
 
 static void record(struct nv_rs_pci *pci, u32 reg, u32 value)
@@ -99,7 +107,7 @@ static void record(struct nv_rs_pci *pci, u32 reg, u32 value)
     if (step_count == ARRAY_SIZE(steps))
         fail(__LINE__);
     pci_read_config_word(to_pci_dev(nv_rs_pci_device(pci)), PCI_COMMAND, &command);
-    if (flush_page && !mapped_is(flush_page, true))
+    if (!page_kept())
         page_lost = true;
     steps[step_count++] = (struct step){reg, value, flush_page, command & PCI_COMMAND_MASTER};
 }
@@ -154,7 +162,11 @@ int nv_rs_pci_write32(struct nv_rs_pci *pci, u64 reg, u32 value)
         return error;
     switch (reg) {
     case FLUSH_PAGE:
+        /* The GPU can use the old page up to this write, and record() sees the new one. */
+        if (!page_kept())
+            page_lost = true;
         flush_page = value;
+        flush_target = page_target(value);
         break;
     case WPR_QUERY:
         wpr_query = value;
@@ -232,7 +244,7 @@ static void expect_retired(unsigned int from, u32 page)
     CHECK(!steps[from].bus_master);
     from = expect_step(from, DMA_CLOSED, 1);
     CHECK(!steps[from].flush_page);
-    CHECK(mapped_is(page, false));
+    CHECK(!page_target(page));
 }
 
 /* A complete start and the retirement of its page. `from` is the step that sets the page. */
@@ -260,6 +272,7 @@ void vm_gp100_profile(struct pci_dev *pdev)
     struct nv_rs_pci *pci;
     char node[64];
     u32 page, value;
+    int power_usage;
 
     if (found && (found->type == IOMMU_DOMAIN_DMA || found->type == IOMMU_DOMAIN_DMA_FQ))
         domain = found;
@@ -269,6 +282,7 @@ void vm_gp100_profile(struct pci_dev *pdev)
     CHECK(nv_rs_pci_get(pci));
     CHECK(!nv_rs_gpu_owner_create(pci, &info, &owner));
     CHECK(!nv_rs_gpu_owner_register_open(owner));
+    power_usage = vm_pci_power_usage(pci);
     snprintf(node, sizeof(node), "/dev/nvidia-rs-%s", dev_name(&pdev->dev));
 
     /* No memory size, as on a card that nobody initialized: the open fails before the
@@ -292,12 +306,12 @@ void vm_gp100_profile(struct pci_dev *pdev)
     CHECK(open_gp100(node) == -EIO);
     page = expect_page(0);
     CHECK(steps[step_count - 1].reg == FECS_METHOD);
-    CHECK(flush_page == page && mapped_is(page, true));
+    CHECK(flush_page == page && page_kept());
     bus_master_stuck = false;
     quiesce_error = -ETIMEDOUT;
     CHECK(open_gp100(node) == -ETIMEDOUT);
     CHECK(!step_count);
-    CHECK(flush_page == page && mapped_is(page, true));
+    CHECK(flush_page == page && page_kept());
 
     /* Once the GPU is quiet, the next open gives the old page back before it starts. */
     quiesce_error = 0;
@@ -307,8 +321,12 @@ void vm_gp100_profile(struct pci_dev *pdev)
     expect_start(2);
     CHECK(!page_lost);
 
-    /* Removal: no node, no register access, no owner. The unload shows that no page or
-     * reference is left, because each of them would hold the module. */
+    /* Removal, in the order of the driver's unbind: first the runtime PM references of
+     * the open files. The kernel releases the files of this task only after the probe, and
+     * such a reference does not keep `pci`. Then no node, no register access, no owner. The
+     * unload shows that no page or reference is left, because each would hold the module. */
+    nv_rs_pci_pm_holds_retire_all(pci);
+    CHECK(vm_pci_power_usage(pci) == power_usage);
     nv_rs_gpu_owner_remove(owner);
     CHECK(open_gp100(node) == -ENOENT);
     CHECK(nv_rs_pci_read32(pci, FLUSH_PAGE, &value) == -ENODEV);
