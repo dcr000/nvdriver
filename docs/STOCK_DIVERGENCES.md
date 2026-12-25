@@ -279,7 +279,8 @@ a new entry starts at SD-26.
   (`check`), `src/nvidia/src/gpu/gp100_secure_boot.rs` (`stop`, `Session::distrusted`, `Session::voltage_changed`,
   `Session::unreadable`).
 - **Status:** open. `gp100_signed_gr=1` starts it (`src/nvidia/kernel/gp100_signed_gr.rs`; default 0). After a mark of
-  the session no GP100 (a voltage word changed) or this one (any other mark) opens until the module is loaded again.
+  the session no GP100 (a voltage word changed) or this one (any other mark) opens until the module is loaded again. That
+  FECS saves no golden context after the start is such a mark too.
 
 ## GSP-RM events and RC
 

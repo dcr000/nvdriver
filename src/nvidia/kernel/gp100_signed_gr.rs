@@ -27,7 +27,8 @@ use nv_rs_core::gpu::{
     firmware_pack::Pack,
     firmware_unpack::{self, Workspace},
     gp100_acr::{AcrFirmware, LoadRecords},
-    gp100_gr_init, gp100_inforom,
+    gp100_gr_init::{self, Topology},
+    gp100_inforom,
     gp100_secure_boot::{
         self as secure_boot,
         firmware::{boot_vector, PmuFirmware},
@@ -36,6 +37,7 @@ use nv_rs_core::gpu::{
         pmu::debug_mode,
         Error, Host, Session,
     },
+    gr_golden::GoldenRegions,
     gr_netlist::{self, Netlist},
     pmu_fbq::Transport,
     vbios_devinit::{parse_inforom_pbl_entries_with_checksum, PblEntries},
@@ -107,8 +109,11 @@ const ACR_RECORDS: [(u32, usize); 6] = [
 const ACR_BYTES: usize = 0x304c;
 /// Room for the decoded netlist.
 const NETLIST_BYTES: usize = 0x2_0000;
-/// The netlist region `sw_non_ctx_load`.
+/// Netlist regions: `sw_bundle_init`, `sw_ctx_load`, `sw_non_ctx_load` and `sw_method_init`.
+const REGION_BUNDLE_INIT: u32 = 4;
+const REGION_CTX: u32 = 5;
 const REGION_NONCTX: u32 = 6;
+const REGION_METHOD_INIT: u32 = 7;
 const PMU_HWCFG: u32 = 0x10_a108;
 
 impl Host for LockedGpuRegisters {
@@ -465,6 +470,8 @@ pub(super) struct SignedGr {
     /// Bytes of FECS's main context image.
     pub ctx_size: u32,
     sizes: ContextSizes,
+    /// The active GPCs, TPCs, PPCs and ROP units, read from the live registers.
+    pub topology: Topology,
     firmware: Firmware,
     unload_image: HeapBuf,
     session: Heap<Session>,
@@ -476,6 +483,17 @@ impl SignedGr {
         let ContextSizes { main, zcull, pm } = self.sizes;
         // SAFETY: the caller passes the token of the adapter it holds; the rest are numbers.
         unsafe { nv_rs_gp100_signed_gr_log(pci, main, zcull, pm) };
+    }
+
+    /// The input of `gr_golden::gp100`: the geometry with `sw_ctx`, `sw_bundle_init` and
+    /// `sw_method_init`.
+    pub(super) fn golden_regions(&self) -> GoldenRegions<'_> {
+        let mut regions = self.topology.regions();
+        let records = &self.firmware.records;
+        regions.sw_ctx_load = records.list(REGION_CTX);
+        regions.sw_bundle_init = records.list(REGION_BUNDLE_INIT);
+        regions.sw_method_init = records.list(REGION_METHOD_INIT);
+        regions
     }
 }
 
@@ -670,15 +688,16 @@ pub(super) fn start(
             firmware: &unload,
         },
     };
+    let mut topology = Topology::default();
     let started = secure_boot::start(guard, session.get(), layout, &images, pmu, |guard| {
-        // The topology it read is for the golden context, which nothing makes yet.
-        gp100_gr_init::init(&mut RegsGoldenIo(guard), firmware.sw_nonctx())?;
+        topology = gp100_gr_init::init(&mut RegsGoldenIo(guard), firmware.sw_nonctx())?;
         Ok(())
     });
     let sizes = started.map_err(|error| start_failed(pci, session.as_ref(), error))?;
     Ok(SignedGr {
         ctx_size: sizes.main,
         sizes,
+        topology,
         firmware,
         unload_image: buffers.unload,
         session,
@@ -739,9 +758,14 @@ pub(super) unsafe fn check_in_use(lease: &GpuLease, gr: &mut SignedGr) {
 }
 
 /// Stops the falcons and releases the region. The caller has stopped every channel. No error
-/// returns before the falcons are stopped.
+/// returns before the falcons are stopped. After `graphics_failed`, FECS and GPCCS did not do their
+/// work though they had started, and the PMU's firmware is not started again.
 #[inline(never)]
-pub(super) fn retire(guard: &mut LockedGpuRegisters, gr: SignedGr) -> Result<(), i32> {
+pub(super) fn retire(
+    guard: &mut LockedGpuRegisters,
+    gr: SignedGr,
+    graphics_failed: bool,
+) -> Result<(), i32> {
     #[cfg(test)]
     tests::retired();
     let pci = guard.pci_token();
@@ -762,7 +786,11 @@ pub(super) fn retire(guard: &mut LockedGpuRegisters, gr: SignedGr) -> Result<(),
         bytes: unload_image.as_slice(),
         firmware,
     });
-    let result = secure_boot::stop(guard, session, unload);
+    let result = if graphics_failed {
+        secure_boot::stop_after_failure(guard, session, unload)
+    } else {
+        secure_boot::stop(guard, session, unload)
+    };
     if let Err(error) = result {
         let what = match error {
             Error::Voltage => {
