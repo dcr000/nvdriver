@@ -260,17 +260,24 @@ a new entry starts at SD-26.
   this with `gp100_signed_gr=1` (default 0) and calls `check_in_use` every 200 ms while the card is open. After a
   voltage change every later open of a GP100 fails with `-EIO` until the module is loaded again. After the other marks,
   or when FECS then saves no golden context, only the later opens of that card do.
+  With `gp100_gr_recovery=1` as well (default 0, not tested on a card) the requests for FECS and GPCCS come again after
+  a program error that PGRAPH does not get over: GR goes through its reset, PGRAPH is set up as at the start and both
+  falcons start again. If a step fails, there is no second try: the PMU and GR are reset, runlist 0 stays paused, its
+  other programs end with Xid 45, new ones get `GPU_IS_LOST`, and later opens of that card fail with `-EIO`. How stock
+  recovers was not examined; on a Tesla P100 a new program runs right after an error (Xid 13, 31, 43).
 - **Why:** nothing here can check yet what this firmware does with a clock or voltage request, and a wrong voltage can
   damage the card. No unload image for GP100 is known in 580.178.04.
 - **Stock's likely reason:** Guess: the firmware is there for power management, and loading the falcons is one more task.
 - **Suspect it when:** a P100 is slower than with the stock driver or stays at one clock; `NV_PMC_ENABLE` bit 13 is off
   while graphics still runs; the bring-up notes have `4c47037c` (a voltage word changed), `4c47037d` (one did not
   read) or a nonzero `4c470360` (a step of the teardown failed; bit 3 means that the region is still protected and the
-  stock driver cannot start the card); the log says `a voltage register CHANGED`, `STOPPED` or `open REFUSED`.
+  stock driver cannot start the card); the log says `a voltage register CHANGED`, `STOPPED` or `open REFUSED`, or
+  `gp100_gr_recovery: step x`.
 - **Code:** `src/nvidia/src/gpu/gp100_secure_boot/firmware.rs` (`REQUESTS`), `src/nvidia/src/gpu/gp100_secure_boot/voltage.rs`
   (`check`), `src/nvidia/src/gpu/gp100_secure_boot.rs` (`stop`, `Session::distrusted`, `Session::voltage_changed`,
-  `Session::unreadable`), `src/nvidia/kernel/gp100_signed_gr.rs` (`FILES`, `Stops`), `kernel-open/nvidia/gpu_owner.c`
-  (`nv_rs_gp100_check_stopped`).
+  `Session::unreadable`), `src/nvidia/src/gpu/gp100_secure_boot/recovery.rs` (`recover`),
+  `src/nvidia/kernel/rmapi_engine.rs` (`reset_gp100_graphics`), `src/nvidia/kernel/gp100_signed_gr.rs` (`FILES`,
+  `Stops`), `kernel-open/nvidia/gpu_owner.c` (`nv_rs_gp100_check_stopped`).
 - **Status:** open.
 
 ## GSP-RM events and RC
