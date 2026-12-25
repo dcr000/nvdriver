@@ -766,7 +766,6 @@ u64 nv_rs_rmapi_os_file_owner(void *filp) { (void)filp; return 0; }
 u32 nv_rs_rmapi_os_ns_pid(u32 pid) { return pid; }
 void nv_rs_rmapi_os_sleep_us(u32) {}
 bool nv_rs_rmapi_userd_block_available(u32, u32, u64) { return false; }
-void nv_rs_uvm_fault_poll_start(void) {}
 void nv_rs_uvm_fault_poll_r620(bool on) { (void)on; }
 static _Thread_local bool fail_next_uvm_procfs_add;
 static _Thread_local bool skip_uvm_procfs_add;

@@ -551,7 +551,7 @@ fn pramin_write<I: Io>(
     let offset = pramin_offset(io, window, address)?;
     io.write32(offset, value).map_err(Error::Register)
 }
-fn pramin_write64<I: Io>(
+pub(super) fn pramin_write64<I: Io>(
     io: &mut I,
     window: &mut pramin::Window,
     address: u64,
@@ -929,6 +929,12 @@ pub fn init_locked<I: Io>(
     setup_gpu_va_space(io, window, plan)?;
     commit(io, window, plan)?;
     verify(io, window, plan)
+}
+
+/// Whether the block register says that BAR2 addresses go through page tables (bit 31). A read that
+/// the PRI hub refused is an error.
+pub fn is_bound<I: Io>(io: &mut I) -> Result<bool, Error> {
+    Ok(read_bind_register(io, BAR2_BLOCK, true)? & 0x8000_0000 != 0)
 }
 
 /// Return BAR2 to physical mode: the register tail of 039604 (read the block
