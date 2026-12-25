@@ -1480,6 +1480,20 @@ a new entry starts at SD-26.
   `wait_earlier_preempt`).
 - **Status:** open.
 
+### SD-266: graphics preemption (GfxP) is refused where the driver writes the preemption mode itself
+
+- **Stock:** `NV2080_CTRL_CMD_GR_SET_CTXSW_PREEMPTION_MODE` (`0x20801210`) also takes a graphics mode, flag bit 1: WFI,
+  GFXP or GFXP_POOL (open-gpu-kernel-modules 580.178.04, `ctrl2080gr.h:779-846`).
+- **nvdriver:** where `Engine::sets_compute_preemption` is true, a request with that bit gets `NOT_SUPPORTED`, which is
+  the control's documented answer for a channel that cannot change its mode. Nothing changes, the compute mode of the
+  same request included.
+- **Why:** GfxP saves into buffers of its own (nvgpu `common/gr/ctx.c`, MIT), which nothing here allocates.
+- **Stock's likely reason:** with GfxP a graphics program can be interrupted inside a triangle.
+- **Suspect it when:** a program that asks for GfxP gets status `0x56`, or a CUDA program next to a graphics program
+  waits for the end of a draw call.
+- **Code:** `src/nvidia/src/rmapi/channel.rs` (`set_compute_preemption`, comment `stock divergence SD-266`).
+- **Status:** open.
+
 ## Timer
 
 ### SD-71: a GPU time that cannot be read is an error, except in the time correlation
