@@ -7993,11 +7993,12 @@ impl VbiosBoardPower {
 /// each entry names a channel and its weight. A type 1 channel is one input: byte 14 is the
 /// Power Sensors entry, byte 15 the input. `gv100_pmu_tables` reads the same fields. The dword at
 /// +10 of a sum is taken as its fixed current in mA: on the Tesla P100 it holds 400, and
-/// NVIDIA's channel 0 is 400 mA above its two inputs.
+/// NVIDIA's channel 0 is 400 mA above its two inputs. The dword at +2 has to be the same in the
+/// sum and its inputs: the P100 has 12,000,000 in every channel, which fits 12 V in microvolts.
 ///
 /// `None` means "not known". That is the answer for every table with something this function
 /// does not read: another version, a sum inside the sum, a weight or scale other than 1, another
-/// sensor. It never falls back to the sum of all inputs.
+/// sensor or voltage. It never falls back to the sum of all inputs.
 #[inline(never)]
 pub fn read_prom_vbios_board_power(mut rd32: impl FnMut(u64) -> u32) -> Option<VbiosBoardPower> {
     const PWR_TOPOLOGY_SLOT: u32 = 0x3c;
@@ -8030,6 +8031,7 @@ pub fn read_prom_vbios_board_power(mut rd32: impl FnMut(u64) -> u32) -> Option<V
     }
 
     let board = channels;
+    let voltage = prom_u32(rd32, board + 2);
     let offset_ma = prom_u32(rd32, board + 10);
     if prom_u8(rd32, board) != CHANNEL_SUM
         || prom_u32(rd32, board + 6) != ONE
@@ -8054,6 +8056,7 @@ pub fn read_prom_vbios_board_power(mut rd32: impl FnMut(u64) -> u32) -> Option<V
         }
         let channel = channels + member * table.entry_size;
         if prom_u8(rd32, channel) != CHANNEL_INPUT
+            || prom_u32(rd32, channel + 2) != voltage
             || prom_u32(rd32, channel + 6) != ONE
             || prom_u32(rd32, channel + 10) != 0
             || u32::from(prom_u8(rd32, channel + 14)) != sensor
@@ -12824,8 +12827,9 @@ mod tests {
         TOPOLOGY + 6 + index * 22
     }
 
-    /// A made-up image in the shape of a Tesla P100: a monitor with three shunts of 2 mOhm, and
-    /// a board channel that adds inputs 1 and 3 and 400 mA. Channel 5 is input 2.
+    /// A made-up image with the values of a Tesla P100 in the fields that count: a monitor with
+    /// three shunts of 2 mOhm, and a board channel that adds inputs 1 and 3 and 400 mA. Channel 5
+    /// is input 2; its relationship is made up.
     fn board_power_prom() -> [u8; 0x600] {
         let mut prom = gm200_power_prom();
         prom[0x1be] = 0x40; // 'P' token up to the topology pointer
@@ -12833,7 +12837,7 @@ mod tests {
         prom[0x40d..0x413].copy_from_slice(&[0x00, 0x02, 0x00, 0x02, 0x00, 0x02]);
         prom[0x33c..0x340].copy_from_slice(&(TOPOLOGY as u32).to_le_bytes());
         // Version, header, channel size and count, relationship size and count.
-        prom[TOPOLOGY..TOPOLOGY + 6].copy_from_slice(&[0x20, 6, 22, 6, 6, 3]);
+        prom[TOPOLOGY..TOPOLOGY + 6].copy_from_slice(&[0x20, 6, 22, 6, 27, 3]);
         for (index, kind, offset_ma, a, b) in [
             (0, 2u8, 400u32, 0u8, 1u8),
             (3, 1, 0, 0, 0),
@@ -12842,13 +12846,14 @@ mod tests {
         ] {
             let at = power_channel(index);
             prom[at] = kind;
+            prom[at + 2..at + 6].copy_from_slice(&12_000_000u32.to_le_bytes());
             prom[at + 6..at + 10].copy_from_slice(&0x1000u32.to_le_bytes());
             prom[at + 10..at + 14].copy_from_slice(&offset_ma.to_le_bytes());
             prom[at + 14] = a;
             prom[at + 15] = b;
         }
         for (n, channel) in [3u8, 4, 5].into_iter().enumerate() {
-            let at = RELATIONSHIPS + n * 6;
+            let at = RELATIONSHIPS + n * 27;
             prom[at..at + 6].copy_from_slice(&[1, channel, 0x00, 0x10, 0, 0]);
         }
         prom
@@ -12915,16 +12920,22 @@ mod tests {
             ("board scaled", board + 6, &[0x00, 0x18]),
             ("board scaled by more than 16 bits", board + 8, &[1]),
             ("fixed current above 2 A", board + 10, &[0xd1, 0x07]),
-            ("negative fixed current", board + 10, &[0x70, 0xfe, 0xff, 0xff]),
+            ("board at another voltage", board + 4, &[0]),
+            (
+                "negative fixed current",
+                board + 10,
+                &[0x70, 0xfe, 0xff, 0xff],
+            ),
             ("fixed current of more than 16 bits", board + 12, &[1]),
             ("range reversed", board + 14, &[2]),
             ("unknown relationship", RELATIONSHIPS, &[2]),
-            ("empty relationship", RELATIONSHIPS + 6, &[0]),
+            ("empty relationship", RELATIONSHIPS + 27, &[0]),
             ("member past the channels", RELATIONSHIPS + 1, &[6]),
             ("half weight", RELATIONSHIPS + 2, &[0x00, 0x08]),
             ("subtracted", RELATIONSHIPS + 2, &[0x00, 0xf0, 0xff, 0xff]),
             ("sum inside the sum", member, &[2]),
             ("empty member", member, &[0]),
+            ("member at another voltage", member + 2, &[0xa0, 0x5a, 0x32]),
             ("member scaled", member + 6, &[0x00, 0x18]),
             ("member scaled by more than 16 bits", member + 8, &[1]),
             ("member with a fixed current", member + 10, &[1]),
@@ -12954,11 +12965,10 @@ mod tests {
 
     #[test]
     fn board_power_reads_a_topology_table_up_to_the_end_of_the_prom() {
-        const TABLE_BYTES: u32 = 6 + 6 * 22 + 3 * 6;
-        for (start, known) in [
-            (PROM_BYTES - TABLE_BYTES, true),
-            (PROM_BYTES - TABLE_BYTES + 4, false),
-        ] {
+        const TABLE_BYTES: u32 = 6 + 6 * 22 + 3 * 27;
+        // The PROM is read in whole words, so the table that fits ends one byte before the end.
+        let last_start = PROM_BYTES - TABLE_BYTES.next_multiple_of(4);
+        for (start, known) in [(last_start, true), (last_start + 4, false)] {
             let mut prom = board_power_prom();
             prom[0x33c..0x340].copy_from_slice(&start.to_le_bytes());
             let read = |addr: u64| {
