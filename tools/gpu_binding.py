@@ -10,14 +10,18 @@
 `release` refuses a GPU that has compute processes or allocated memory, and
 refuses when nvidia_rs is already loaded. `restore` checks that unloading
 would not remove another GPU, then verifies the target through nvidia-smi. `restore`
-and `cycle` refuse a GPU that dual_gpu_parity.py marked as dirty in this boot. Nothing
-here loads the replacement driver. Run with sudo.
+and `cycle` refuse a GPU that dual_gpu_parity.py marked as dirty in this boot. All
+three refuse while dual_gpu_parity.py or dev_reload.sh runs on this host. Nothing here
+loads the replacement driver. Run with sudo.
 """
 import argparse
+import contextlib
+import fcntl
 import json
 import os
 from pathlib import Path
 import re
+import signal
 import subprocess
 import sys
 import time
@@ -29,6 +33,9 @@ REPLACEMENT = Path("/sys/module/nvidia_rs")
 # reboot clears them. Older versions of that tool kept a mark in the checkout, with the boot id in it.
 RUN_DIR = Path("/run")
 OLD_MARK_DIR = Path(__file__).resolve().parents[1] / "target/stage8b"
+# The lock of dev_reload.sh, one for the whole host, because nvidia_rs loads only once.
+HOST_LOCK = Path("/run/nv-rs-dev-reload.lock")
+STOP_SIGNALS = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
 
 
 def functions():
@@ -69,6 +76,35 @@ def dirty_marks(bdf):
     if old.exists() and old.read_text().strip() == Path("/proc/sys/kernel/random/boot_id").read_text().strip():
         marks.append(old)
     return marks
+
+
+def refuse_dirty(bdf):
+    if marks := dirty_marks(bdf):
+        raise SystemExit(f"{bdf} had an unclean GR unload in this boot ({marks[0]}); "
+                         "reboot before rebinding stock nvidia")
+
+
+def lock_host():
+    """Take HOST_LOCK until this process and the rmmod that inherits it are over, or refuse."""
+    lock = os.open(HOST_LOCK, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        os.close(lock)
+        raise SystemExit(f"dual_gpu_parity.py, dev_reload.sh or this tool is already running ({HOST_LOCK}); "
+                         "nothing was changed") from None
+    os.set_inheritable(lock, True)
+    return lock
+
+
+@contextlib.contextmanager
+def no_interrupt():
+    """Ctrl-C, SIGTERM and SIGHUP wait until the block is over."""
+    before = signal.pthread_sigmask(signal.SIG_BLOCK, STOP_SIGNALS)
+    try:
+        yield
+    finally:
+        signal.pthread_sigmask(signal.SIG_SETMASK, before)  # One that waited arrives here.
 
 
 def blocked_nvidia_task():
@@ -241,7 +277,9 @@ def restore(bdf, report):
                 except OSError as error:
                     raise SystemExit(f"could not unbind {bdf} from nvidia_rs: {error}") from error
                 steps.append("unbound from nvidia_rs")
-            result = subprocess.run(["rmmod", "nvidia_rs"], capture_output=True, text=True, timeout=120)
+            with no_interrupt():  # Else rmmod could go on after this process and its lock.
+                result = subprocess.run(["rmmod", "nvidia_rs"], capture_output=True, text=True, timeout=120,
+                                        close_fds=False)
             steps.append({"rmmod_nvidia_rs": result.returncode, "stderr": result.stderr.strip()})
             if result.returncode != 0:
                 # After the unbind above the GPU is no longer with nvidia_rs: say where it is now.
@@ -256,6 +294,7 @@ def restore(bdf, report):
         write(override, "\n")
         steps.append("cleared driver_override")
     if current_bindings[bdf] is None:
+        refuse_dirty(bdf)
         write(ORIGINAL / "bind", bdf)
         steps.append("bound to nvidia")
     row = None
@@ -278,6 +317,8 @@ def main(argv=None):
     parser.add_argument("bdf", nargs="*",
                         help="one GPU; restore also takes several that share nvidia_rs")
     parser.add_argument("--report")
+    parser.add_argument("--lock-held", action="store_true",
+                        help="only for dual_gpu_parity.py, which holds the lock of this host already")
     arguments = parser.parse_args(argv)
     report = {"action": arguments.action, "kernel": os.uname().release,
               "replacement_loaded_before": REPLACEMENT.exists()}
@@ -297,11 +338,12 @@ def main(argv=None):
         bdf = arguments.bdf[0]
         report["bdf"] = bdf if len(arguments.bdf) == 1 else arguments.bdf
         failure = None
+        lock = None
         try:
+            if not arguments.lock_held:
+                lock = lock_host()
             for name in arguments.bdf if arguments.action != "release" else ():
-                if marks := dirty_marks(name):
-                    raise SystemExit(f"{name} had an unclean GR unload in this boot ({marks[0]}); "
-                                     "reboot before rebinding stock nvidia")
+                refuse_dirty(name)
             if arguments.action in ("release", "cycle"):
                 release(bdf, report)
             if len(arguments.bdf) > 1:
@@ -313,6 +355,8 @@ def main(argv=None):
         report["error"] = failure
         report["passed"] = failure is None
         report["bindings_final"] = functions()
+        if lock is not None:
+            os.close(lock)
     text = json.dumps(report, indent=2) + "\n"
     if arguments.report:
         Path(arguments.report).write_text(text)

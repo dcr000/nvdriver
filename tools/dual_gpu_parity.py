@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import re
 import signal
 import subprocess
@@ -30,9 +31,11 @@ from pathlib import Path
 from typing import NamedTuple
 
 if __package__:
-    from .gpu_binding import blocked_nvidia_task, dirty_marks, dirty_sentinel, normalize_bdf
+    from .gpu_binding import (HOST_LOCK, STOP_SIGNALS, blocked_nvidia_task, dirty_marks, dirty_sentinel,
+                              no_interrupt, normalize_bdf)
 else:
-    from gpu_binding import blocked_nvidia_task, dirty_marks, dirty_sentinel, normalize_bdf
+    from gpu_binding import (HOST_LOCK, STOP_SIGNALS, blocked_nvidia_task, dirty_marks, dirty_sentinel,
+                             no_interrupt, normalize_bdf)
 
 ROOT = Path(__file__).resolve().parents[1]
 SUITE_SRC = ROOT / "tools/cuda_parity_suite.c"
@@ -42,8 +45,7 @@ STOCK_BDF = "0000:1a:00.0"
 RUST_BDF = "0000:b3:00.0"
 REPORT_OUT = ROOT / "reports/dual-gpu-parity.json"
 OUT_DIR = ROOT / "target/stage8b"
-# The lock of dev_reload.sh, held for the whole run: one at a time per host, because nvidia_rs loads only once.
-HOST_LOCK = Path("/run/nv-rs-dev-reload.lock")
+MODULE = ROOT / "kernel-open/nvidia_rs.ko"
 
 
 class Profile(NamedTuple):
@@ -66,10 +68,13 @@ PROFILES = {
 def host_lock() -> subprocess.Popen:
     """Start a root process that says "locked" once it has HOST_LOCK, and holds it until its stdin is closed.
 
-    The file is only for root, so that no other user can hold it. Ctrl-C must not end the lock before the teardown."""
-    return subprocess.Popen(
-        ["sudo", "sh", "-c", 'trap "" INT; umask 077; exec flock -n "$0" sh -c "echo locked; cat"', str(HOST_LOCK)],
+    The file is only for root, so that no other user can hold it. Ctrl-C must not end the lock before the teardown.
+    Each command of sh_to_end() inherits our end of that stdin: killing this tool does not free the lock meanwhile."""
+    holder = subprocess.Popen(
+        ["sudo", "sh", "-c", 'trap "" INT TERM HUP; umask 077; exec flock -n "$0" sh -c "echo locked; cat"', str(HOST_LOCK)],
         stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+    os.set_inheritable(holder.stdin.fileno(), True)
+    return holder
 
 
 def pci_device_id(bdf: str) -> str | None:
@@ -83,16 +88,24 @@ def sh(cmd: str, check: bool = True, timeout: int = 45) -> subprocess.CompletedP
     return subprocess.run(cmd, shell=True, text=True, capture_output=True, check=check, timeout=timeout)
 
 
-def sh_to_end(cmd: str, check: bool = True) -> subprocess.CompletedProcess:
-    """sh() for a command that changes the driver of a GPU: Ctrl-C waits until the command is over.
+def sh_to_end(cmd: str, check: bool = True, note_after: float = 60) -> subprocess.CompletedProcess:
+    """sh() for a command that changes or uses the GPU of nvidia_rs: it returns only when the command is over.
 
-    subprocess.run() waits only 0.25 s after Ctrl-C and then kills just the shell. A probe or an unbind that the
-    kernel is still working on would go on, while this tool cleans up and gives the lock back."""
-    before = signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGINT})
-    try:
-        return sh(cmd, check=check)
-    finally:
-        signal.pthread_sigmask(signal.SIG_SETMASK, before)  # A Ctrl-C that waited is raised here.
+    There is no timeout, and Ctrl-C waits too. A probe or an unbind that the kernel is working on would go on
+    after a kill, while this tool cleans up and gives the lock back."""
+    with no_interrupt():
+        # "exit" makes the shell stay until the command is over, because sudo does not pass the lock on.
+        with subprocess.Popen(f"{cmd}; exit $?", shell=True, text=True, stdout=subprocess.PIPE,
+                              stderr=subprocess.PIPE, close_fds=False) as proc:
+            try:
+                out, err = proc.communicate(timeout=note_after)
+            except subprocess.TimeoutExpired:
+                print(f"NOTE: still working after {note_after:g} s. This run waits until it is over: {cmd}", flush=True)
+                out, err = proc.communicate()
+    result = subprocess.CompletedProcess(cmd, proc.returncode, out, err)
+    if check:
+        result.check_returncode()
+    return result
 
 
 def check_health() -> tuple[int, bool]:
@@ -120,6 +133,13 @@ def filter_dmesg_since(dmesg_text: str, since_ts: float, bdf: str) -> str:
         if m and float(m.group(1)) > since_ts and ("nvidia_rs" in line or bdf in line):
             kept.append(line)
     return ("\n".join(kept) + "\n") if kept else ""
+
+
+def new_log_lines(before: str, after: str) -> list[str] | None:
+    """The lines of `after` that are newer than `before`. None: unknown, because the log dropped older lines."""
+    last = before.rstrip("\n").rpartition("\n")[2]
+    _, found, new = after.partition(last) if last else ("", "", "")
+    return new.splitlines() if found else None
 
 
 def unload_confirmed(dmesg_text: str, bdf: str, note: str) -> bool:
@@ -183,20 +203,12 @@ def teardown_nvidia_rs(
     run_cmd=sh_to_end,
     path_exists=lambda p: Path(p).exists(),
 ) -> list[str]:
-    """Attempt every nvidia_rs teardown step and return any failure descriptions.
-
-    Ctrl-C does not skip the steps that are left. It is raised again after the last one."""
+    """Attempt every nvidia_rs teardown step and return any failure descriptions."""
     errors: list[str] = []
-    interrupt: KeyboardInterrupt | None = None
 
     def _run_step(label: str, cmd: str) -> bool:
-        nonlocal interrupt
         try:
             proc = run_cmd(cmd, check=False)
-        except KeyboardInterrupt as exc:
-            interrupt = exc
-            errors.append(f"{label} was interrupted")
-            return False
         except (subprocess.SubprocessError, OSError) as exc:
             errors.append(f"{label} raised {type(exc).__name__}: {exc}")
             return False
@@ -215,9 +227,6 @@ def teardown_nvidia_rs(
     if insmod_done and path_exists("/sys/module/nvidia_rs"):
         if _run_step("rmmod nvidia_rs", "sudo rmmod nvidia_rs") and path_exists("/sys/module/nvidia_rs"):
             errors.append("rmmod nvidia_rs left /sys/module/nvidia_rs loaded")
-    if interrupt:
-        print(f"ERROR: nvidia_rs teardown failed: {'; '.join(errors)}")
-        raise interrupt
     return errors
 
 
@@ -253,6 +262,10 @@ def main() -> int:
         if stock_id != rust_id:
             print(f"ABORT: {stock_bdf} ({stock_id}) and {rust_bdf} ({rust_id}) are not two GPUs of the same model!")
             return 1
+    for stop in STOP_SIGNALS:
+        # SIGTERM and a closed terminal end the run like Ctrl-C does, with the teardown. nohup stays in force.
+        if signal.getsignal(stop) == signal.SIG_DFL:
+            signal.signal(stop, signal.default_int_handler)
     with host_lock() as lock:
         if lock.stdout.readline() != "locked\n":
             print(f"ABORT: cannot lock {HOST_LOCK}: another dual_gpu_parity.py or dev_reload.sh is running, "
@@ -281,6 +294,12 @@ def run_parity(args: argparse.Namespace, profile: Profile, stock_bdf: str, rust_
     if already_dirty and not args.no_rebind:
         print(f"ABORT: {rust_bdf} had an unclean GR unload in this boot ({already_dirty[0]}); reboot before rebinding stock nvidia!")
         return 2
+    if not MODULE.exists():
+        print(f"ABORT: {MODULE} is missing, build it first!")
+        return 1
+    if Path("/sys/module/nvidia_rs").exists():
+        print("ABORT: nvidia_rs is already loaded, or something is still unloading it!")
+        return 1
 
     # 1. Run on stock NVIDIA driver
     print(f"=== Running parity suite on STOCK nvidia ({stock_bdf}) ===")
@@ -301,45 +320,61 @@ def run_parity(args: argparse.Namespace, profile: Profile, stock_bdf: str, rust_
         return 1
 
     # 2. Bind the other GPU to nvidia_rs and run the EXACT same binary in private mount namespace
-    print(f"=== Running parity suite on RUST nvidia_rs ({rust_bdf}) ===")
-    dmesg_ts = last_dmesg_timestamp(sh("sudo dmesg").stdout)
+    print(f"=== Running parity suite on RUST nvidia_rs ({rust_bdf}); Ctrl-C waits for the teardown ===", flush=True)
+    dmesg_before = sh("sudo dmesg").stdout
+    dmesg_ts = last_dmesg_timestamp(dmesg_before)
     # The GPU counts as dirty from here until the kernel log confirms a clean unload. So a run that raises or
     # is killed on the way leaves the mark, also when insmod fails: that can happen after the probe.
-    if sentinel not in already_dirty:
-        sh(f"sudo touch {sentinel}")
-    if Path(f"/sys/bus/pci/devices/{rust_bdf}/driver").exists():
-        try:
-            sh_to_end(f"sudo python3 {ROOT}/tools/gpu_binding.py release {rust_bdf}")
-        except BaseException:
-            if not already_dirty:  # nvidia_rs was not loaded
-                sh(f"sudo rm {sentinel}", check=False)
-            raise
+    try:
+        if sentinel not in already_dirty:
+            sh_to_end(f"sudo touch {sentinel}")
+        if Path(f"/sys/bus/pci/devices/{rust_bdf}/driver").exists():
+            sh_to_end(f"sudo python3 {ROOT}/tools/gpu_binding.py release {rust_bdf} --lock-held")
+    except BaseException:
+        if not already_dirty:  # nvidia_rs was not loaded
+            sh_to_end(f"sudo rm -f {sentinel}", check=False)
+        raise
     strace_out = OUT_DIR / "dual-gpu-parity.strace"
     dmesg_out = OUT_DIR / "dual-gpu-parity.dmesg"
     # Known before insmod, because that can load the module and still fail or be interrupted. The teardown
     # must not remove a module that was there before.
     module_is_ours = not Path("/sys/module/nvidia_rs").exists()
+    never_probed = False
     rust_proc = None
     rust_ms = 0.0
     cleanup_errors: list[str] = []
     try:
-        sh_to_end(f"sudo insmod {ROOT}/kernel-open/nvidia_rs.ko pci_target={rust_bdf} runtime_engines=1")
+        try:
+            sh_to_end(f"sudo insmod {MODULE} pci_target={rust_bdf} runtime_engines=1")
+        except subprocess.CalledProcessError as exc:
+            print(f"ERROR: insmod failed: {(exc.stderr or '').strip()}")
+            # Not loaded at all, as with a module for another kernel? A probe leaves a line that names the GPU.
+            new_lines = new_log_lines(dmesg_before, sh("sudo dmesg").stdout)
+            never_probed = (exc.returncode == 1 and module_is_ours and not Path("/sys/module/nvidia_rs").exists()
+                            and new_lines is not None
+                            and not any("nvidia_rs" in line and rust_bdf in line for line in new_lines))
+            raise
         if not Path(f"/sys/bus/pci/devices/{rust_bdf}/driver").exists():
-            sh(f"echo nvidia_rs | sudo tee /sys/bus/pci/devices/{rust_bdf}/driver_override >/dev/null")
+            sh_to_end(f"echo nvidia_rs | sudo tee /sys/bus/pci/devices/{rust_bdf}/driver_override >/dev/null")
             sh_to_end(f"echo {rust_bdf} | sudo tee /sys/bus/pci/drivers/nvidia_rs/bind >/dev/null")
 
         t1 = time.monotonic()
-        rust_proc = sh(
+        # To its end as well: "timeout" ends it. After Ctrl-C it could go on and use the GPU during the teardown.
+        rust_proc = sh_to_end(
             f"sudo timeout -k 5 45 python3 {ROOT}/tools/rmapi_namespace_launcher.py "
             f"--gpu-node 0=/dev/nvidia-rs-rmapi-gpu0 --bdf 0={rust_bdf} "
             f"--strace-out {strace_out} -- {SUITE_BIN} {cubin} {rust_bdf}",
             check=False,
-            timeout=60,
         )
         rust_ms = round((time.monotonic() - t1) * 1000.0, 1)
     finally:
         # Always attempt every cleanup step even if bind or the workload raised, and record any failures.
-        cleanup_errors = teardown_nvidia_rs(rust_bdf, module_is_ours)
+        with no_interrupt():
+            cleanup_errors = teardown_nvidia_rs(rust_bdf, module_is_ours)
+            if cleanup_errors:
+                print(f"ERROR: nvidia_rs teardown failed: {'; '.join(cleanup_errors)}")
+            elif never_probed and not already_dirty and sh_to_end(f"sudo rm {sentinel}", check=False).returncode == 0:
+                print(f"nvidia_rs never had {rust_bdf}: no mark is left, gpu_binding.py can restore it.")
 
     cleanup_ok = len(cleanup_errors) == 0
     dmesg_text = filter_dmesg_since(sh("sudo dmesg").stdout, dmesg_ts, rust_bdf)
@@ -347,22 +382,20 @@ def run_parity(args: argparse.Namespace, profile: Profile, stock_bdf: str, rust_
 
     clean_unload = unload_confirmed(dmesg_text, rust_bdf, profile.unload_note) if profile.unload_note else None
     if clean_unload and cleanup_ok and not already_dirty:
-        sh(f"sudo rm {sentinel}")
+        sh_to_end(f"sudo rm {sentinel}")
     post_base_out = "skipped (--no-rebind)"
     if args.no_rebind:
         if not clean_unload:
             print(f"NOTE: clean GR unload marker not seen (marked {sentinel}); keeping {rust_bdf} unbound from stock nvidia.")
-        if not cleanup_ok:
-            print(f"ERROR: nvidia_rs teardown failed: {'; '.join(cleanup_errors)}")
     else:
         if not clean_unload or not cleanup_ok:
             if not clean_unload:
                 print(f"UNSAFE TO REBIND STOCK NVIDIA: clean GR unload ({profile.unload_note}) NOT observed!")
             if not cleanup_ok:
-                print(f"UNSAFE TO REBIND STOCK NVIDIA: teardown failed: {'; '.join(cleanup_errors)}")
+                print("UNSAFE TO REBIND STOCK NVIDIA: teardown failed!")
             print(f"Marked {sentinel}; reboot before rebinding stock nvidia. See {dmesg_out}")
             return 2
-        sh_to_end(f"sudo python3 {ROOT}/tools/gpu_binding.py restore {rust_bdf}")
+        sh_to_end(f"sudo python3 {ROOT}/tools/gpu_binding.py restore {rust_bdf} --lock-held")
         post_base_out = sh(f"timeout 20 {ROOT}/target/hardware-hello/native-hello {cubin} {rust_bdf} 317866785").stdout.strip()
     taint_after, healthy_after = check_health()
     no_new_oops = not has_new_oops_taint(taint_before, taint_after)

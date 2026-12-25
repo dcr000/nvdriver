@@ -2,9 +2,12 @@
 """Offline checks for restoring one GPU without unloading a peer."""
 
 import contextlib
+import fcntl
 import io
 import json
+import os
 from pathlib import Path
+import signal
 import subprocess
 import sys
 import tempfile
@@ -24,14 +27,17 @@ class RestoreTargetTests(unittest.TestCase):
 
     def run_restore(self, target_driver, peer_driver, peer_class="0x030200", module_loaded=True,
                     dma_pinned=False, pin_survives_unbind=False, bdfs=None, extra=None, fail=(),
-                    rmmod_timeout=False, dirty=None, action="restore"):
+                    rmmod_timeout=False, dirty=None, action="restore", options=(), lock_busy=False,
+                    in_rmmod=None):
         """dma_pinned: rmmod fails while a GPU is still bound to nvidia_rs, as when the driver
         has enabled DMA ("DMA ownership pins nvidia_rs; unbind this GPU before unloading").
         pin_survives_unbind: rmmod fails even after the unbind (retained DMA keeps the pin).
         bdfs: the GPUs named on the command line (default: only the target).
         fail: (driver, "bind" or "unbind", GPU) writes that raise OSError.
         rmmod_timeout: rmmod does not return in time and the module stays loaded.
-        dirty: the GPU that a run of dual_gpu_parity.py in this boot has marked."""
+        dirty: the GPU that a run of dual_gpu_parity.py in this boot has marked.
+        lock_busy: another tool holds the lock of the host. self.lock_free tells if it is free afterwards.
+        in_rmmod: called with the directory of the marks and the arguments of subprocess.run()."""
         bdfs = bdfs or [self.target]
         self.unbinds = 0
         with tempfile.TemporaryDirectory() as td:
@@ -81,6 +87,8 @@ class RestoreTargetTests(unittest.TestCase):
 
             def unload(cmd, **_kwargs):
                 self.assertEqual(cmd, ["rmmod", "nvidia_rs"])
+                if in_rmmod:
+                    in_rmmod(root, _kwargs)
                 if rmmod_timeout:
                     raise subprocess.TimeoutExpired(cmd, 120)
                 if pin_survives_unbind or (dma_pinned and any(replacement.iterdir())):
@@ -92,7 +100,19 @@ class RestoreTargetTests(unittest.TestCase):
                 module.rmdir()  # a successful rmmod removes /sys/module/nvidia_rs
                 return subprocess.CompletedProcess(cmd, 0, "", "")
 
-            with (mock.patch.multiple(gpu_binding, DEVICES=devices, ORIGINAL=stock,
+            def lock_is_free():
+                with open(root / "lock", "a") as lock:
+                    try:
+                        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    except BlockingIOError:
+                        return False
+                    return True
+
+            other_tool = open(root / "lock", "a")
+            self.addCleanup(other_tool.close)
+            if lock_busy:
+                fcntl.flock(other_tool, fcntl.LOCK_EX)
+            with (mock.patch.multiple(gpu_binding, DEVICES=devices, ORIGINAL=stock, HOST_LOCK=root / "lock",
                                       REPLACEMENT=module, RUN_DIR=root, OLD_MARK_DIR=root),
                   mock.patch.object(gpu_binding.os, "geteuid", return_value=0),
                   mock.patch.object(gpu_binding, "blocked_nvidia_task", return_value=None),
@@ -100,7 +120,8 @@ class RestoreTargetTests(unittest.TestCase):
                   mock.patch.object(gpu_binding.subprocess, "run", side_effect=unload) as rmmod,
                   mock.patch.object(gpu_binding, "write", side_effect=bind) as write,
                   contextlib.redirect_stdout(io.StringIO()) as out):
-                code = gpu_binding.main([action, *bdfs])
+                code = gpu_binding.main([action, *bdfs, *options])
+            self.lock_free = lock_is_free()
             binds = sum(1 for call in write.call_args_list if call.args[0] == stock / "bind")
             return code, json.loads(out.getvalue()), rmmod.call_count, binds
 
@@ -258,6 +279,61 @@ class RestoreTargetTests(unittest.TestCase):
                 self.assertEqual(report["bindings_final"][self.target], driver)
         # The mark of another GPU does not count.
         self.assertEqual(self.run_restore(None, "nvidia_rs", dirty=self.peer)[0], 0)
+
+    def test_refuses_while_another_tool_holds_the_lock(self):
+        for action, driver, bdfs in (("restore", "nvidia_rs", None), ("release", "nvidia", None), ("cycle", "nvidia", None),
+                                     ("restore", "nvidia_rs", [self.peer, self.target])):
+            with self.subTest(action=action, bdfs=bdfs):
+                code, report, unloads, binds = self.run_restore(driver, "nvidia_rs", bdfs=bdfs, action=action, lock_busy=True)
+                self.assertEqual((code, unloads, binds, self.unbinds), (1, 0, 0, 0))
+                self.assertIn("is already running", report["error"])
+                self.assertEqual(report["bindings_final"][self.target], driver)
+        # dual_gpu_parity.py restores the GPU while it holds the lock itself.
+        self.assertEqual(self.run_restore("nvidia_rs", None, lock_busy=True, options=["--lock-held"])[0], 0)
+
+    def test_lock_is_held_for_the_whole_change_and_only_so_long(self):
+        busy = []
+
+        def in_rmmod(root, _kwargs):
+            with open(root / "lock") as lock:
+                try:
+                    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    busy.append(True)
+
+        self.assertEqual(self.run_restore("nvidia_rs", None, in_rmmod=in_rmmod)[0], 0)
+        self.assertEqual((busy, self.lock_free), ([True], True))
+
+    def test_mark_that_appears_meanwhile_stops_the_bind(self):
+        def in_rmmod(root, _kwargs):
+            (root / f"nv-rs-dirty-{self.target}").touch()
+
+        code, report, unloads, binds = self.run_restore("nvidia_rs", None, in_rmmod=in_rmmod)
+        self.assertEqual((code, unloads, binds), (1, 1, 0))
+        self.assertIn("had an unclean GR unload", report["error"])
+        self.assertIsNone(report["bindings_final"][self.target])
+
+    def test_ctrl_c_waits_for_rmmod(self):
+        over = []
+
+        def in_rmmod(_root, _kwargs):
+            os.kill(os.getpid(), signal.SIGINT)
+            over.append(True)
+
+        before = signal.signal(signal.SIGINT, signal.default_int_handler)
+        self.addCleanup(signal.signal, signal.SIGINT, before)
+        with self.assertRaises(KeyboardInterrupt):
+            self.run_restore("nvidia_rs", None, in_rmmod=in_rmmod)
+        self.assertEqual(over, [True])
+
+    def test_rmmod_that_outlives_the_tool_keeps_the_lock(self):
+        def in_rmmod(_root, kwargs):
+            child = subprocess.Popen(["sleep", "60"], close_fds=kwargs.get("close_fds", True))
+            self.addCleanup(child.wait)
+            self.addCleanup(child.kill)
+
+        self.run_restore("nvidia_rs", None, in_rmmod=in_rmmod)
+        self.assertFalse(self.lock_free)
 
     def test_only_restore_takes_several_gpus(self):
         with (mock.patch.object(gpu_binding.os, "geteuid", return_value=0),

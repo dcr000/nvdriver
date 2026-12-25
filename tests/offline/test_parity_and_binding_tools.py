@@ -8,6 +8,7 @@ import inspect
 import io
 import json
 import os
+import shlex
 import shutil
 import signal
 import subprocess
@@ -26,6 +27,10 @@ import gpu_binding  # noqa: E402
 
 
 class DualGpuParityTests(unittest.TestCase):
+    def setUp(self) -> None:
+        for stop in gpu_binding.STOP_SIGNALS:  # main() changes them
+            self.addCleanup(signal.signal, stop, signal.getsignal(stop))
+
     def test_health_requires_a_successful_process_listing(self) -> None:
         failed = subprocess.CompletedProcess(["ps"], 1, "", "process list unavailable")
         with (mock.patch.object(dual_gpu_parity.Path, "read_text", return_value="0"),
@@ -98,7 +103,7 @@ class DualGpuParityTests(unittest.TestCase):
             def fake_exists(path):
                 if path == Path(f"/sys/bus/pci/devices/{dual_gpu_parity.RUST_BDF}/driver"):
                     return True
-                return path == suite
+                return path in (suite, dual_gpu_parity.MODULE)
 
             def fake_run(cmd, **_kwargs):
                 return subprocess.CompletedProcess(cmd, 0, next(stdout), "")
@@ -110,6 +115,7 @@ class DualGpuParityTests(unittest.TestCase):
                   mock.patch.multiple(gpu_binding, RUN_DIR=base, OLD_MARK_DIR=base),
                   mock.patch.object(dual_gpu_parity, "check_health", return_value=(0, True)),
                   mock.patch.object(dual_gpu_parity, "sh", side_effect=fake_run),
+                  mock.patch.object(dual_gpu_parity, "sh_to_end", side_effect=fake_run),
                   mock.patch.object(dual_gpu_parity, "teardown_nvidia_rs", return_value=[]),
                   contextlib.redirect_stdout(io.StringIO())):
                 self.assertEqual(dual_gpu_parity.main(), 0)
@@ -125,13 +131,14 @@ class DualGpuParityTests(unittest.TestCase):
         return subprocess.Popen(["sh", "-c", "echo locked; cat"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
 
     def run_pair(self, argv, unload_lines="", device_ids=None, marks=(), bound=(), fail=None, host_lock=None,
-                 teardown_errors=(), old_marks=None, loaded=False):
+                 teardown_errors=(), old_marks=None, loaded=None, module_file=True):
         """Run main() with every command recorded. Returns exit status, commands, files written and output.
 
         `marks` are the files in /run before the run, `old_marks` those in the checkout with their text. `bound`
-        are the GPUs with a driver, `loaded` says that nvidia_rs was there before the run, `fail` is (part of a
-        command, exception it raises). An exception that leaves main() is returned as the status. Nothing here
-        reads the PCI devices or /run of the host. `self.to_end` gets the commands that Ctrl-C cannot cut short."""
+        are the GPUs with a driver, `loaded` is (part of) the command with which nvidia_rs appears, "" for before
+        the run, `fail` is (part of a command, exception it raises, or a function to call). An exception that leaves
+        main() is returned as the status. Nothing here reads the PCI devices or /run of the host. `self.to_end` gets
+        the commands that are waited for without a timeout, a teardown shows if Ctrl-C can reach it."""
         stock = {"passed": True, "uuid": "a" * 32, "kernel_digests": ["0x1234"]}
         commands: list[str] = []
         logs = iter(["[   1.0] nvidia_rs: previous run", unload_lines])
@@ -141,15 +148,15 @@ class DualGpuParityTests(unittest.TestCase):
 
         def fake_run(cmd, **_kwargs):
             commands.append(cmd)
-            if signal.SIGINT in signal.pthread_sigmask(signal.SIG_BLOCK, ()):
-                self.to_end.append(cmd)
             if fail and fail[0] in cmd and (fail[0] != "sudo dmesg" or commands.count(cmd) == 2):
-                raise fail[1]
+                if isinstance(fail[1], BaseException):
+                    raise fail[1]
+                fail[1]()
             out = ""
             if cmd.startswith("sudo touch "):
                 Path(cmd.split()[2]).touch()
             elif cmd.startswith("sudo rm "):
-                Path(cmd.split()[2]).unlink()
+                Path(cmd.split()[-1]).unlink(missing_ok="-f" in cmd)
             elif cmd == "sudo dmesg":
                 out = next(logs)
             elif "rmapi_namespace_launcher" in cmd:
@@ -158,9 +165,14 @@ class DualGpuParityTests(unittest.TestCase):
                 out = json.dumps(stock)
             return subprocess.CompletedProcess(cmd, 0, out, "")
 
-        def fake_teardown(*_args):
-            if isinstance(teardown_errors, BaseException):
-                raise teardown_errors
+        def fake_run_to_end(cmd, **_kwargs):
+            self.to_end.append(cmd)
+            return fake_run(cmd)
+
+        def fake_teardown(bdf, module_is_ours):
+            blocked = signal.pthread_sigmask(signal.SIG_BLOCK, ()) >= set(gpu_binding.STOP_SIGNALS)
+            commands.append(f"teardown {bdf}" + ("" if module_is_ours else ", module stays")
+                            + ("" if blocked else ", can be interrupted"))
             return list(teardown_errors)
 
         def fake_read(path, *args, **kwargs):
@@ -176,7 +188,9 @@ class DualGpuParityTests(unittest.TestCase):
             if path.is_relative_to("/sys/bus/pci/devices"):
                 return path.name == "driver" and path.parent.name in bound
             if path == Path("/sys/module/nvidia_rs"):
-                return loaded
+                return loaded is not None and (not loaded or any(loaded in cmd for cmd in commands))
+            if path == dual_gpu_parity.MODULE:
+                return module_file
             return real_exists(path, *args, **kwargs)
 
         with tempfile.TemporaryDirectory() as td:
@@ -199,7 +213,8 @@ class DualGpuParityTests(unittest.TestCase):
                   mock.patch.multiple(gpu_binding, RUN_DIR=run, OLD_MARK_DIR=base),
                   mock.patch.object(dual_gpu_parity, "check_health", return_value=(0, True)),
                   mock.patch.object(dual_gpu_parity, "sh", side_effect=fake_run),
-                  mock.patch.object(dual_gpu_parity, "teardown_nvidia_rs", side_effect=fake_teardown) as teardown,
+                  mock.patch.object(dual_gpu_parity, "sh_to_end", side_effect=fake_run_to_end),
+                  mock.patch.object(dual_gpu_parity, "teardown_nvidia_rs", side_effect=fake_teardown),
                   contextlib.redirect_stdout(output), contextlib.redirect_stderr(output)):
                 try:
                     status = dual_gpu_parity.main()
@@ -208,8 +223,8 @@ class DualGpuParityTests(unittest.TestCase):
                 except (subprocess.SubprocessError, KeyboardInterrupt) as exc:
                     status = exc
             files = {f.name: f.read_text() for f in (*base.iterdir(), *run.iterdir()) if f not in (suite, run)}
-        commands = [c.replace(str(suite), "SUITE").replace(str(run), "/run").replace(td, "OUT").replace(str(ROOT), "ROOT") for c in commands]
-        commands += [f"teardown {call.args[0]}{'' if call.args[1] else ', module stays'}" for call in teardown.call_args_list]
+        for told in (commands, self.to_end):
+            told[:] = [c.replace(str(suite), "SUITE").replace(str(run), "/run").replace(td, "OUT").replace(str(ROOT), "ROOT") for c in told]
         return status, commands, files, output.getvalue()
 
     MARK = "nv-rs-dirty-0000:b3:00.0"
@@ -230,12 +245,16 @@ class DualGpuParityTests(unittest.TestCase):
             "echo 0000:b3:00.0 | sudo tee /sys/bus/pci/drivers/nvidia_rs/bind >/dev/null",
             "sudo timeout -k 5 45 python3 ROOT/tools/rmapi_namespace_launcher.py --gpu-node 0=/dev/nvidia-rs-rmapi-gpu0 "
             f"--bdf 0=0000:b3:00.0 --strace-out OUT/dual-gpu-parity.strace -- SUITE {cubin} 0000:b3:00.0",
+            "teardown 0000:b3:00.0",
             "sudo dmesg",
             "sudo rm /run/nv-rs-dirty-0000:b3:00.0",
-            "sudo python3 ROOT/tools/gpu_binding.py restore 0000:b3:00.0",
+            "sudo python3 ROOT/tools/gpu_binding.py restore 0000:b3:00.0 --lock-held",
             f"timeout 20 ROOT/target/hardware-hello/native-hello {cubin} 0000:b3:00.0 317866785",
-            "teardown 0000:b3:00.0",
         ])
+        # No kill and no timeout for whatever changes or uses the GPU of nvidia_rs.
+        self.assertEqual([c for c in commands if c not in self.to_end and not c.startswith("teardown")], [
+            f"timeout 45 SUITE {cubin} 0000:1a:00.0", "sudo dmesg", "sudo dmesg",
+            f"timeout 20 ROOT/target/hardware-hello/native-hello {cubin} 0000:b3:00.0 317866785"])
         self.assertIs(json.loads(files["tracked.json"])["clean_unload"], True)
         self.assertNotIn(self.MARK, files)
 
@@ -243,7 +262,8 @@ class DualGpuParityTests(unittest.TestCase):
         _, commands, _, _ = self.run_pair(["--no-rebind"], self.V100_NOTE, bound=("0000:1a:00.0", "0000:b3:00.0"))
         # The mark comes first: if it cannot be set, the GPU still has its driver.
         self.assertEqual(commands[2:4], ["sudo touch /run/nv-rs-dirty-0000:b3:00.0",
-                                         "sudo python3 ROOT/tools/gpu_binding.py release 0000:b3:00.0"])
+                                         "sudo python3 ROOT/tools/gpu_binding.py release 0000:b3:00.0 --lock-held"])
+        self.assertEqual(self.to_end[:2], commands[2:4])
         self.assertFalse([c for c in commands if "driver_override" in c or "/bind" in c])
 
     def test_default_pair_still_needs_the_unload_note(self) -> None:
@@ -272,38 +292,98 @@ class DualGpuParityTests(unittest.TestCase):
     def test_teardown_removes_only_a_module_that_was_not_there_before(self) -> None:
         # insmod can load the module and still not return, so a failed insmod does not mean "not loaded".
         for exc in (KeyboardInterrupt(), subprocess.CalledProcessError(1, "insmod")):
-            for loaded, teardown in ((False, "teardown 0000:b3:00.0"), (True, "teardown 0000:b3:00.0, module stays")):
+            # Somebody else can load it after the first look, while this run takes the GPU from its driver.
+            for loaded, teardown in (("insmod", "teardown 0000:b3:00.0"), ("release", "teardown 0000:b3:00.0, module stays")):
                 with self.subTest(exc=type(exc).__name__, loaded=loaded):
-                    status, commands, files, _ = self.run_pair([], self.V100_NOTE, fail=("insmod", exc), loaded=loaded)
+                    status, commands, files, _ = self.run_pair([], self.NEW_LINE, fail=("insmod", exc), loaded=loaded,
+                                                               bound=("0000:b3:00.0",))
                     self.assertIs(status, exc)
                     self.assertEqual(commands[-1], teardown)
                     self.assertIn(self.MARK, files)
 
-    def test_ctrl_c_waits_for_a_command_that_the_kernel_works_on(self) -> None:
-        with tempfile.TemporaryDirectory() as td:
-            started, done = Path(td, "started"), Path(td, "done")
-            # Ctrl-C does not end this one, like an unbind that is still in the kernel.
-            cmd = f"echo x | sh -c 'trap \"\" INT; touch {started}; sleep 1; touch {done}'"
-            code = ("import signal, sys\nfrom pathlib import Path\nimport dual_gpu_parity\n"
-                    "signal.signal(signal.SIGINT, signal.default_int_handler)\n"
-                    "try:\n    dual_gpu_parity.sh_to_end(sys.argv[1])\n"
-                    "except KeyboardInterrupt:\n    raise SystemExit(10 if Path(sys.argv[2]).exists() else 11)\n")
-            # A process group of its own, as in a terminal, so that the signal does not reach this test.
-            tool = subprocess.Popen([sys.executable, "-c", code, cmd, str(done)], cwd=ROOT / "tools", start_new_session=True)
-            while not started.exists() and tool.poll() is None:
-                time.sleep(0.01)
-            os.killpg(tool.pid, signal.SIGINT)
-            self.assertEqual(tool.wait(30), 10)
+    def test_module_file_missing_or_loaded_stops_before_any_command(self) -> None:
+        for options, said in (({"module_file": False}, "nvidia_rs.ko is missing"), ({"loaded": ""}, "already loaded")):
+            with self.subTest(said=said):
+                status, commands, files, output = self.run_pair([], self.V100_NOTE, bound=("0000:b3:00.0",), **options)
+                self.assertEqual((status, commands, files), (1, [], {}))
+                self.assertIn(said, output)
 
-    def test_every_change_of_a_driver_runs_to_its_end(self) -> None:
-        self.run_pair([], self.V100_NOTE)
-        unbound = self.to_end
-        self.run_pair([], self.V100_NOTE, bound=("0000:b3:00.0",))
-        for commands, parts in ((unbound, ("insmod", "nvidia_rs/bind", "gpu_binding.py restore")),
-                                (self.to_end, ("gpu_binding.py release", "insmod", "gpu_binding.py restore"))):
-            self.assertEqual([part in cmd for part, cmd in zip(parts, commands, strict=True)], [True] * 3)
+    # The kernel log after a failed insmod: the last line from before the run is still there.
+    NEW_LINE = "[   1.0] nvidia_rs: previous run\n[   2.0] nvidia_rs: version magic '6.1' should be '6.2'"
+
+    def test_insmod_that_loads_nothing_leaves_no_new_mark(self) -> None:
+        refused = subprocess.CalledProcessError(1, "insmod", stderr="Invalid module format")
+        probed = self.NEW_LINE + "\n[   2.1] nvidia_rs 0000:b3:00.0: Rust PCI/DMA preparation complete"
+        for name, log, options, marked in (
+            ("nothing loaded", self.NEW_LINE, {}, False),
+            ("stock driver released first", self.NEW_LINE, {"bound": ("0000:b3:00.0",)}, False),
+            ("another GPU was probed", probed.replace("b3", "1b"), {}, False),
+            ("mark of an earlier run", self.NEW_LINE, {"marks": [self.MARK]}, True),
+            ("the GPU was probed", probed, {}, True),
+            ("the log lost older lines", self.NEW_LINE.splitlines()[1], {}, True),
+            ("no log", "", {}, True),
+            ("a module is loaded", self.NEW_LINE, {"loaded": "insmod"}, True),
+            ("insmod was killed", self.NEW_LINE, {"fail": ("insmod", subprocess.CalledProcessError(137, "insmod"))}, True),
+            ("Ctrl-C", self.NEW_LINE, {"fail": ("insmod", KeyboardInterrupt())}, True),
+            ("teardown failed", self.NEW_LINE, {"teardown_errors": ["clearing driver_override failed (rc=1)"]}, True),
+        ):
+            with self.subTest(name=name):
+                options = {"fail": ("insmod", refused), **options}
+                status, commands, files, output = self.run_pair(["--no-rebind"], log, **options)
+                self.assertIs(status, options["fail"][1])
+                self.assertEqual(self.MARK in files, marked)
+                self.assertEqual("no mark is left" in output, not marked)
+                self.assertIn("teardown 0000:b3:00.0", commands)
+                if status is refused:
+                    self.assertIn("insmod failed: Invalid module format", output)
+
+    def start_tool(self, code: str, *args: str, **kwargs) -> subprocess.Popen:
+        """Run code with dual_gpu_parity in a session of its own, so that a signal to it does not reach this test."""
+        code = ("import signal, sys\nfrom pathlib import Path\nimport dual_gpu_parity\n"
+                "signal.signal(signal.SIGINT, signal.default_int_handler)\n" + code)
+        return subprocess.Popen([sys.executable, "-c", code, *args], cwd=ROOT / "tools", start_new_session=True, **kwargs)
+
+    def wait_for(self, path: Path, tool: subprocess.Popen) -> None:
+        while not path.exists():
+            self.assertIsNone(tool.poll())
+            time.sleep(0.01)
+
+    # Signals do not end this command, like an unbind that is still in the kernel. $1 and $2 are files.
+    STUCK = "echo x | sh -c 'trap \"\" INT TERM HUP; touch \"$1\"; sleep 1; touch \"$2\"' sh "
+
+    def test_ctrl_c_waits_for_a_command_that_the_kernel_works_on(self) -> None:
+        for stop in gpu_binding.STOP_SIGNALS:
+            with self.subTest(stop=stop.name), tempfile.TemporaryDirectory(prefix="with space ") as td:
+                started, done = Path(td, "started"), Path(td, "done")
+                tool = self.start_tool("for stop in dual_gpu_parity.STOP_SIGNALS:\n"
+                                       "    signal.signal(stop, signal.default_int_handler)\n"
+                                       "try:\n    dual_gpu_parity.sh_to_end(sys.argv[1])\n"
+                                       "except KeyboardInterrupt:\n    raise SystemExit(10 if Path(sys.argv[2]).exists() else 11)\n",
+                                       self.STUCK + shlex.join([str(started), str(done)]), str(done))
+                self.wait_for(started, tool)
+                os.killpg(tool.pid, stop)
+                self.assertEqual(tool.wait(30), 10)
+
+    def test_slow_command_is_waited_for_and_named_once(self) -> None:
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            result = dual_gpu_parity.sh_to_end("echo a; sleep 0.5; echo b; echo c >&2; exit 3", check=False, note_after=0.1)
+        self.assertEqual((result.returncode, result.stdout, result.stderr), (3, "a\nb\n", "c\n"))
+        self.assertEqual(output.getvalue().count("still working after 0.1 s"), 1)
+        with self.assertRaises(subprocess.CalledProcessError) as caught:
+            dual_gpu_parity.sh_to_end("echo no >&2; false")
+        self.assertEqual((caught.exception.returncode, caught.exception.stderr), (1, "no\n"))
+
+    def test_teardown_steps_run_to_their_end(self) -> None:
         run_cmd = inspect.signature(dual_gpu_parity.teardown_nvidia_rs).parameters["run_cmd"].default
         self.assertIs(run_cmd, dual_gpu_parity.sh_to_end)
+
+    def test_sigterm_and_hangup_end_a_run_like_ctrl_c(self) -> None:
+        signal.signal(signal.SIGTERM, signal.SIG_DFL)
+        signal.signal(signal.SIGHUP, signal.SIG_IGN)  # as under nohup
+        self.run_pair([], self.V100_NOTE)
+        self.assertIs(signal.getsignal(signal.SIGTERM), signal.default_int_handler)
+        self.assertEqual(signal.getsignal(signal.SIGHUP), signal.SIG_IGN)
 
     def test_mark_is_where_every_checkout_sees_it(self) -> None:
         self.assertEqual(dual_gpu_parity.dirty_sentinel("0000:b3:00.0"), Path("/run") / self.MARK)
@@ -335,6 +415,12 @@ class DualGpuParityTests(unittest.TestCase):
                 self.assertFalse([c for c in commands if "restore" in c])
                 self.assertIn(self.MARK, files)
                 self.assertEqual(self.run_pair([], self.V100_NOTE, marks=files)[:2], (2, []))
+        # Ctrl-C during the workload is one of them. It has to wait for the teardown as well.
+        for step in ("rmapi_namespace_launcher", "insmod"):
+            status, commands, files, _ = self.run_pair([], self.V100_NOTE, fail=(step, KeyboardInterrupt()))
+            self.assertIsInstance(status, KeyboardInterrupt)
+            self.assertEqual(commands[-1], "teardown 0000:b3:00.0")
+            self.assertIn(self.MARK, files)
 
     def test_failure_before_insmod_leaves_no_new_mark(self) -> None:
         for step in ("sudo touch", "gpu_binding.py release"):
@@ -351,8 +437,9 @@ class DualGpuParityTests(unittest.TestCase):
                     self.assertEqual([c for c in commands if "release" in c] != [], step != "sudo touch")
 
     def test_failed_teardown_blocks_a_rebind_despite_the_unload_note(self) -> None:
-        status, commands, files, _ = self.run_pair([], self.V100_NOTE, teardown_errors=["rmmod nvidia_rs failed (rc=1)"])
+        status, commands, files, output = self.run_pair([], self.V100_NOTE, teardown_errors=["rmmod nvidia_rs failed (rc=1)"])
         self.assertEqual(status, 2)
+        self.assertIn("teardown failed: rmmod nvidia_rs failed (rc=1)", output)
         self.assertFalse([c for c in commands if "restore" in c])
         self.assertIn(self.MARK, files)
 
@@ -370,13 +457,44 @@ class DualGpuParityTests(unittest.TestCase):
                 self.assertFalse([c for c in commands if "restore" in c])
                 self.assertIn(self.MARK, files)
 
+    @staticmethod
+    def fake_sudo(directory: str) -> None:
+        # It starts a process group, so that a signal to it does not reach this test. Like sudo it closes descriptors.
+        sudo = Path(directory, "sudo")
+        sudo.write_text(f"#!{sys.executable}\nimport os, sys\nos.closerange(3, 64)\nos.setsid()\n"
+                        "os.execvp(sys.argv[1], sys.argv[1:])\n")
+        sudo.chmod(0o755)
+
+    @unittest.skipUnless(shutil.which("flock"), "needs flock")
+    def test_killed_tool_leaves_the_lock_until_its_command_is_over(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            self.fake_sudo(td)
+            started, done, lock = Path(td, "started"), Path(td, "done"), Path(td, "lock")
+            tool = self.start_tool("dual_gpu_parity.HOST_LOCK = sys.argv[2]\n"
+                                   "with dual_gpu_parity.host_lock() as lock:\n"
+                                   "    lock.stdout.readline()\n    dual_gpu_parity.sh_to_end(sys.argv[1])\n",
+                                   # The last command of the shell, so that the shell could leave its place to it.
+                                   "sudo " + self.STUCK.removeprefix("echo x | ") + shlex.join([str(started), str(done)]), str(lock),
+                                   env={**os.environ, "PATH": f"{td}:{os.environ['PATH']}"})
+            self.wait_for(started, tool)
+            tool.kill()
+            tool.wait()
+            with mock.patch.object(gpu_binding, "HOST_LOCK", lock):
+                with self.assertRaisesRegex(SystemExit, "already running"):
+                    gpu_binding.lock_host()
+                self.assertFalse(done.exists())
+                for _ in range(1000):
+                    with contextlib.suppress(SystemExit):
+                        os.close(gpu_binding.lock_host())
+                        break
+                    time.sleep(0.01)
+                self.assertTrue(done.exists())
+
     @unittest.skipUnless(shutil.which("flock"), "needs flock")
     def test_second_run_on_the_host_stops_before_any_command(self) -> None:
         with tempfile.TemporaryDirectory() as td:
-            sudo, lock = Path(td, "sudo"), Path(td, "lock")
-            # It starts a process group, so that the signal below does not reach this test.
-            sudo.write_text(f"#!{sys.executable}\nimport os, sys\nos.setsid()\nos.execvp(sys.argv[1], sys.argv[1:])\n")
-            sudo.chmod(0o755)
+            self.fake_sudo(td)
+            lock = Path(td, "lock")
             real = dual_gpu_parity.host_lock
             with (mock.patch.dict(os.environ, PATH=f"{td}:{os.environ['PATH']}"),
                   mock.patch.object(dual_gpu_parity, "HOST_LOCK", lock)):
@@ -384,7 +502,8 @@ class DualGpuParityTests(unittest.TestCase):
                     self.assertEqual(first.stdout.readline(), "locked\n")
                     self.assertEqual(lock.stat().st_mode & 0o777, 0o600)
                     # Ctrl-C reaches the holder too. The lock has to last until the teardown is done.
-                    os.killpg(first.pid, signal.SIGINT)
+                    for stop in gpu_binding.STOP_SIGNALS:
+                        os.killpg(first.pid, stop)
                     with self.assertRaises(subprocess.TimeoutExpired):
                         first.wait(0.5)
                     status, commands, files, output = self.run_pair([], self.V100_NOTE, host_lock=real)
@@ -396,6 +515,7 @@ class DualGpuParityTests(unittest.TestCase):
     def test_reload_and_parity_run_share_one_lock(self) -> None:
         reload = (ROOT / "tools/dev_reload.sh").read_text()
         self.assertIn(f"\nLOCK_FILE={dual_gpu_parity.HOST_LOCK}\n", reload)
+        self.assertEqual(dual_gpu_parity.HOST_LOCK, gpu_binding.HOST_LOCK)
 
     def test_only_the_default_pair_writes_the_tracked_report(self) -> None:
         ids = {bdf: "0x1db5" for bdf in ("0000:1a:00.0", "0000:1b:00.0", "0000:b3:00.0")}
@@ -418,7 +538,7 @@ class DualGpuParityTests(unittest.TestCase):
         self.assertIn("SUITE ROOT/target/hardware-hello/native_hello.sm60.cubin 0000:41:00.0", text)
         self.assertIn("SUITE ROOT/target/hardware-hello/native_hello.sm60.cubin 0000:42:00.0", text)
         self.assertIn("pci_target=0000:42:00.0 ", text)
-        self.assertEqual(commands[-1], "teardown 0000:42:00.0")
+        self.assertIn("teardown 0000:42:00.0", commands)
         for other in ("0000:1a:00.0", "0000:b3:00.0", "sm70", "restore"):
             self.assertNotIn(other, text)
         self.assertNotIn("tracked.json", files)
@@ -513,29 +633,6 @@ class DualGpuParityTests(unittest.TestCase):
         )
         self.assertEqual(len(calls), 3)
         self.assertTrue(any("TimeoutExpired" in e for e in errors))
-
-    def test_ctrl_c_in_a_teardown_step_waits_for_the_others(self) -> None:
-        for step in ("unbind", "driver_override", "rmmod"):
-            with self.subTest(step=step):
-                calls: list[str] = []
-
-                def fake_run(cmd: str, check: bool = True):
-                    calls.append(cmd)
-                    if step in cmd:
-                        raise KeyboardInterrupt
-                    return subprocess.CompletedProcess(cmd, 0, "", "")
-
-                output = io.StringIO()
-                with self.assertRaises(KeyboardInterrupt), contextlib.redirect_stdout(output):
-                    dual_gpu_parity.teardown_nvidia_rs("0000:b3:00.0", True, fake_run, lambda _p: True)
-                self.assertEqual(len(calls), 3)
-                self.assertIn("was interrupted", output.getvalue())
-        # The run ends there and the mark stays, also when the kernel log has the unload note.
-        interrupt = KeyboardInterrupt()
-        status, commands, files, _ = self.run_pair([], self.V100_NOTE, teardown_errors=interrupt)
-        self.assertIs(status, interrupt)
-        self.assertIn(self.MARK, files)
-        self.assertFalse([c for c in commands if "restore" in c])
 
 
 class GpuBindingTests(unittest.TestCase):
