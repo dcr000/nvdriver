@@ -74,6 +74,8 @@ class FirstOpenVerdict(unittest.TestCase):
                 rc = int(restore_error and command[2] == 'restore')
                 output = '{}'
                 if command[2] == 'release' and failed_release is not None:
+                    if isinstance(failed_release, Exception):
+                        raise failed_release
                     rc, output = 1, failed_release
             else:
                 raise AssertionError(f'unexpected command: {command}')

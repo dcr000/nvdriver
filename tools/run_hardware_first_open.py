@@ -4,9 +4,11 @@
 This is replacement-driver hardware execution. It releases the GPU from the
 original driver, loads nvidia_rs for that one function with the read-only
 register inventory enabled, opens its device node once, unloads the module and
-rebinds the GPU to the original driver. The restore step always runs, unless the
-release was refused before it changed anything: then the GPU stays as it was,
-with its driver_override.
+rebinds the GPU to the original driver. The restore step always runs, with two
+exceptions. If the release was refused before it changed anything, the GPU stays
+as it was, with its driver_override. If the release failed without a readable
+report, nobody knows whether it changed anything: the tool then leaves the GPU
+alone and says how to restore it by hand.
 
 Settings made on that GPU with nvidia-smi under the original driver (persistence
 mode, compute mode, application clocks, power limit) are neither saved nor put back.
@@ -117,19 +119,22 @@ device = Path("/sys/bus/pci/devices") / bdf
 node = Path("/dev") / f"nvidia-rs-{bdf}"
 
 
-def run(*command, timeout=300):
+def run(*command, json_report=False, timeout=300):
     result = subprocess.run(command, capture_output=True, text=True, timeout=timeout)
-    return {"command": list(command), "exit_code": result.returncode,
+    step = {"command": list(command), "exit_code": result.returncode,
             "stdout": result.stdout[-4000:], "stderr": result.stderr[-4000:]}
+    if json_report:
+        try:
+            # All of it: the tail of a long report is not JSON any more.
+            step["report"] = json.loads(result.stdout)
+            del step["stdout"]
+        except ValueError:
+            pass
+    return step
 
 
 def binding(action):
-    step = run(sys.executable, str(BINDING), action, bdf)
-    try:
-        step["report"] = json.loads(step.pop("stdout"))
-    except ValueError:
-        pass
-    return step
+    return run(sys.executable, str(BINDING), action, bdf, json_report=True)
 
 
 def driver():
@@ -188,16 +193,19 @@ except OSError as error:
     report["kernel_log_anchor"] = f"line count: /dev/kmsg not writable ({error})"
 failure = None
 loaded = False
-refused = False
+released = None  # not known yet
 try:
     step = binding("release")
     report["steps"].append(step)
-    if step["exit_code"] != 0:
-        # gpu_binding.py puts `released` into its report right before its first write. No report
-        # at all (it was killed, or crashed) says nothing, so that is not a refusal.
-        refused = "report" in step and "released" not in step["report"]
-        raise RuntimeError(f"release refused, nothing was changed: {step['report'].get('error')}"
-                           if refused else "release failed")
+    if step["exit_code"] == 0:
+        released = True
+    elif "report" not in step:
+        raise RuntimeError("release failed without a readable report")
+    else:
+        # gpu_binding.py puts `released` into its report right before its first write.
+        released = "released" in step["report"]
+        raise RuntimeError("release failed" if released else
+                           f"release refused, nothing was changed: {step['report'].get('error')}")
     step = run("insmod", str(MODULE), f"pci_target={bdf}", "hardware_inventory=1",
                f"bringup={arguments.bringup}",
                *(["runtime_engines=0"] if "runtime_engines" not in extra else []),
@@ -247,11 +255,18 @@ except Exception as error:  # the restore below must still run
 finally:
     if loaded:
         report["steps"].append(run("rmmod", "nvidia_rs"))
-    if not refused:
+    if released:
         step = binding("restore")
         report["steps"].append(step)
         if step["exit_code"] != 0 and failure is None:
             failure = "restore failed"
+    elif released is None:
+        # The release was killed, crashed or timed out. A restore clears a driver_override, also
+        # on a GPU that was never released, so that is left to the operator.
+        message = (f"NOT RESTORED: it is not known whether the release changed anything. {bdf} is "
+                   f"bound to {driver()} now. If it was released, run tools/gpu_binding.py restore {bdf}")
+        print("=" * 78 + "\n" + message + "\n" + "=" * 78, file=sys.stderr)
+        failure = f"{failure}; {message}"
 dmesg_status, dmesg_error, lines = kernel_log()
 if dmesg_status != 0:
     lines = []

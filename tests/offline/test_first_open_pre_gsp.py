@@ -11,6 +11,7 @@ import importlib.util
 import json
 from pathlib import Path
 import re
+import subprocess
 import unittest
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -93,6 +94,9 @@ class PreGspFirstOpen(unittest.TestCase):
 
 
 class FailedRelease(unittest.TestCase):
+    # Far more than the 4000 characters of a step's output that the report keeps.
+    MANY = "in use: " + ", ".join(f"{pid}, /opt/worker/bin/python3" for pid in range(1000, 1300))
+
     def run_with(self, output):
         """The report and the actions of gpu_binding.py when its release fails with `output`."""
         report = RUNNER.FirstOpenVerdict().exercise(failed_release=output)
@@ -101,16 +105,40 @@ class FailedRelease(unittest.TestCase):
 
     def test_a_refusal_is_not_followed_by_a_restore(self):
         # The restore clears a driver_override, also on a GPU that never left the original driver.
-        report, actions = self.run_with(json.dumps({"error": "held open by nvtop (pid 7)", "passed": False}))
-        self.assertEqual(actions, ["release"])
-        self.assertEqual(report["error"], "release refused, nothing was changed: held open by nvtop (pid 7)")
+        for reason in ("held open by nvtop (pid 7)", self.MANY):
+            with self.subTest(length=len(reason)):
+                report, actions = self.run_with(json.dumps({"error": reason, "passed": False}))
+                self.assertEqual(actions, ["release"])
+                self.assertEqual(report["error"], f"release refused, nothing was changed: {reason}")
+                self.assertNotIn("stdout", report["steps"][0])  # the report has all of it
 
-    def test_a_release_that_may_have_changed_something_is_followed_by_a_restore(self):
-        for output in (json.dumps({"released": {}, "error": "unexpected bindings"}), "Traceback"):
-            with self.subTest(output=output):
-                report, actions = self.run_with(output)
+    def test_a_release_that_failed_after_its_first_write_is_followed_by_a_restore(self):
+        for reason in ("unexpected bindings", self.MANY):
+            with self.subTest(length=len(reason)):
+                report, actions = self.run_with(json.dumps({"released": {}, "error": reason}))
                 self.assertEqual(actions, ["release", "restore"])
                 self.assertEqual(report["error"], "release failed")
+
+    def assert_left_to_the_operator(self, report):
+        self.assertIn("NOT RESTORED", report["error"])
+        self.assertIn("0000:ee:00.0 is bound to nvidia now", report["error"])
+        self.assertIn("run tools/gpu_binding.py restore 0000:ee:00.0", report["error"])
+        self.assertNotIn("nothing was changed", report["error"])
+
+    def test_a_release_without_a_readable_report_is_left_to_the_operator(self):
+        for output in ("", "Traceback", json.dumps({"error": self.MANY})[:-1]):
+            with self.subTest(output=output[:20]):
+                report, actions = self.run_with(output)
+                self.assertEqual(actions, ["release"])
+                self.assertEqual(report["steps"][0]["stdout"], output[-4000:])
+                self.assertTrue(report["error"].startswith("release failed without a readable report; "))
+                self.assert_left_to_the_operator(report)
+
+    def test_a_release_that_timed_out_is_left_to_the_operator(self):
+        report, actions = self.run_with(subprocess.TimeoutExpired("gpu_binding.py", 300))
+        self.assertEqual(actions, [])
+        self.assertIn("timed out", report["error"])
+        self.assert_left_to_the_operator(report)
 
 
 if __name__ == "__main__":
