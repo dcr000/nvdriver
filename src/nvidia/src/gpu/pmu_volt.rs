@@ -1202,24 +1202,25 @@ impl ThermChannelCalibration {
     }
 }
 
+/// A temperature channel of a device. GV100 and Pascal have the same row, with other ranges.
 #[derive(Default)]
-struct ThermChannelDeviceRow {
-    scaling_enabled: bool,
-    scaling: i16,
-    offset_sw: i16,
-    range_valid: bool,
-    min_temp: i32,
-    max_temp: i32,
-    channel_type: u8,
-    device: u8,
-    provider: u8,
+pub(super) struct ThermChannelDeviceRow {
+    pub(super) scaling_enabled: bool,
+    pub(super) scaling: i16,
+    pub(super) offset_sw: i16,
+    pub(super) range_valid: bool,
+    pub(super) min_temp: i32,
+    pub(super) max_temp: i32,
+    pub(super) channel_type: u8,
+    pub(super) device: u8,
+    pub(super) provider: u8,
 }
 
 impl ThermChannelDeviceRow {
     // _nv018080rm writes the class. _nv058885rm writes the common state and
     // _nv016153rm writes the device/provider pair. The auxiliary state at
     // +0x14/+0x15/+0x18 is zero for these default-state GV100 rows.
-    fn write(self, buf: &mut [u8; THERM_CHANNEL_ENTRY_BYTES]) {
+    pub(super) fn write(self, buf: &mut [u8; THERM_CHANNEL_ENTRY_BYTES]) {
         le::idx::zero(buf);
         buf[0x00] = 0x01; // NV2080_CTRL_THERMAL_THERM_CHANNEL_CLASS_DEVICE
         buf[0x04] = u8::from(self.scaling_enabled);
@@ -1333,6 +1334,55 @@ pub fn write_volt_device_grp_hdr(buf: &mut [u8; VOLT_DEVICE_HDR_BYTES], obj_mask
     write_volt_e32_grp_hdr(buf, CLASS_VOLT_DEVICE, obj_mask);
 }
 
+/// `RM_PMU_PMGR_PWM_SOURCE` of the first voltage PWM. `fan_cooler` has 5 for the second one.
+pub const PWM_SOURCE_THERM_VID_0: u32 = 4;
+
+/// What the row of every regulator starts with (`VOLT_DEVICE_SUPER`). GV100 and Pascal have the same
+/// row; the values belong to the board.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VoltDeviceRow {
+    pub switch_delay_us: u32,
+    pub min_uv: u32,
+    pub max_uv: u32,
+    pub step_uv: u32,
+}
+
+impl VoltDeviceRow {
+    /// Clears the row and writes the type and these fields.
+    pub fn write(&self, buf: &mut [u8; VOLT_DEVICE_ENTRY_BYTES], kind: u8) {
+        le::idx::zero(buf);
+        buf[0x00] = kind; // super.type (_nv018080rm)
+                          // VOLT_DEVICE_SUPER (_nv060674rm): +0x08 switchDelayus, +0x0c voltageMinuV,
+                          // +0x10 voltageMaxuV, +0x14 voltStepuV, +0x18/+0x1a u16 overrides (0).
+        le::set::u32(buf, 0x08, self.switch_delay_us);
+        le::set::u32(buf, 0x0c, self.min_uv);
+        le::set::u32(buf, 0x10, self.max_uv);
+        le::set::u32(buf, 0x14, self.step_uv);
+    }
+
+    /// Writes the row of a PWM regulator, `base + scale * duty / raw_period`.
+    pub fn write_pwm(
+        &self,
+        buf: &mut [u8; VOLT_DEVICE_ENTRY_BYTES],
+        source: u32,
+        raw_period: u32,
+        base_uv: i32,
+        scale_uv: i32,
+    ) {
+        self.write(buf, 0x03); // VOLT_DEVICE_TYPE_PWM
+
+        // VOLT_DEVICE_PWM (_nv016576rm): +0x1c rawPeriod, +0x20 voltageBaseuV,
+        // +0x24 voltageOffsetScaleuV, +0x28 source, +0x2c gpioPin, +0x30 hiOffset,
+        // +0x34 sourceLo (0), +0x38 bTrigger (false), +0x3c reserved.
+        le::set::u32(buf, 0x1c, raw_period);
+        le::set::u32(buf, 0x20, base_uv as u32);
+        le::set::u32(buf, 0x24, scale_uv as u32);
+        le::set::u32(buf, 0x28, source);
+        buf[0x2c] = 0xff; // gpioPin = INVALID
+        le::set::u32(buf, 0x30, 0xffff_ffff); // hiOffset = INVALID (non-IPC)
+    }
+}
+
 /// Serializes GV100 `RM_PMU_VOLT_VOLT_DEVICE_PWM_BOARDOBJ_SET` (`0x40` bytes,
 /// `_nv018080rm` + `_nv060674rm` + `_nv016576rm` `pmuDataInit`, cross-checked
 /// byte-for-byte against GV100 PMU ucode `0x25d8a` / `0x25e4f`).
@@ -1348,25 +1398,19 @@ pub fn write_volt_device_pwm_entry(
     volt_base_uv: i32,
     volt_offset_scale_uv: i32,
 ) {
-    le::idx::zero(buf);
-    buf[0x00] = 0x03; // super.type = VOLT_DEVICE_TYPE_PWM (_nv018080rm)
-                      // VOLT_DEVICE_SUPER (_nv060674rm): +0x08 switchDelayus, +0x0c voltageMinuV,
-                      // +0x10 voltageMaxuV, +0x14 voltStepuV, +0x18/+0x1a u16 overrides (0).
-    le::set::u32(buf, 0x08, 128);
-    le::set::u32(buf, 0x0c, MIN_SAFE_VOLT_UV);
-    le::set::u32(buf, 0x10, MAX_SAFE_VOLT_UV);
-    le::set::u32(buf, 0x14, VOLT_STEP_UV);
-    // VOLT_DEVICE_PWM (_nv016576rm): +0x1c rawPeriod, +0x20 voltageBaseuV,
-    // +0x24 voltageOffsetScaleuV, +0x28 source (THERM_VID_PWM_0 = 4), +0x2c gpioPin,
-    // +0x30 hiOffset, +0x34 sourceLo, +0x38 bTrigger, +0x3c reserved.
-    le::set::u32(buf, 0x1c, raw_period);
-    le::set::u32(buf, 0x20, volt_base_uv as u32);
-    le::set::u32(buf, 0x24, volt_offset_scale_uv as u32);
-    le::set::u32(buf, 0x28, 0x04);
-    buf[0x2c] = 0xff; // gpioPin = INVALID
-    le::set::u32(buf, 0x30, 0xffff_ffff); // hiOffset = INVALID (non-IPC)
-    le::set::u32(buf, 0x34, 0x0000_0000); // sourceLo
-    buf[0x38] = 0x00; // bTrigger = false
+    VoltDeviceRow {
+        switch_delay_us: 128,
+        min_uv: MIN_SAFE_VOLT_UV,
+        max_uv: MAX_SAFE_VOLT_UV,
+        step_uv: VOLT_STEP_UV,
+    }
+    .write_pwm(
+        buf,
+        PWM_SOURCE_THERM_VID_0,
+        raw_period,
+        volt_base_uv,
+        volt_offset_scale_uv,
+    );
 }
 
 /// Serializes the GV100 `VOLT_RAIL` BOARDOBJGRP header (`0x20` bytes, `_nv060777rm` `0x6b3c750`).
@@ -1386,27 +1430,57 @@ pub fn write_volt_rail_status_grp_hdr(buf: &mut [u8; VOLT_RAIL_STATUS_HDR_BYTES]
     write_volt_e32_grp_hdr(buf, CLASS_VOLT_RAIL, obj_mask);
 }
 
+/// The first part of a rail row, which GV100 and Pascal have in common. What follows it differs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VoltRailRow {
+    /// VFE equations of the reliability, alternate reliability, over-voltage, Vmin and margin limits
+    /// (0xffff: none).
+    pub limit_equations: [u16; 5],
+    /// The equation of the leakage power.
+    pub power_equation: u8,
+    /// The regulator that sets the rail, and the mask of all regulators on it.
+    pub device: u8,
+    pub device_mask: u32,
+    /// The clock domains that depend on the rail.
+    pub clock_domains: u32,
+}
+
+impl VoltRailRow {
+    /// Clears the row and writes the type and these fields.
+    pub fn write(&self, buf: &mut [u8; VOLT_RAIL_ENTRY_BYTES]) {
+        le::idx::zero(buf);
+        buf[0x00] = 0x02; // super.type = VOLT_RAIL (0x02 accepted by PMU 0x25c82)
+
+        // relLimit, altRelLimit, ovLimit, vminLimit and voltMarginLimit VfeEquIdx, +0x06..+0x0f.
+        // PMU ucode 0x25ba0..0x25c16 halts if any of these is > 0xff and != 0xffff.
+        for (index, equation) in self.limit_equations.into_iter().enumerate() {
+            le::set::u16(buf, 0x06 + 2 * index, equation);
+        }
+        buf[0x10] = self.power_equation; // leakagePwrEquIdx ([obj + 0x09])
+        buf[0x11] = self.device; // voltDevIdxDefault ([obj + 0x0b], looked up by VOLT_LOAD 0x24d34)
+        buf[0x12] = 0xff; // voltDevIdxIpcVmin = INVALID ([obj + 0x0c])
+        buf[0x13] = 0xff; // dynamicPwrEquIdx = 0xff sentinel ([obj + 0x0a])
+
+        // _nv060754rm (`0x9cebf4..0x9cec40`) + PMU `voltRailConstruct_0x25b92` (`0x25c1d`):
+        // +0x14 clkDomainsProgMask = 0, +0x18 voltDevMask (imported into [pRail+0x10]),
+        // +0x1c clkDomainsMask, +0x20..+0x38 voltDeltauV[6] = 0.
+        le::set::u32(buf, 0x18, self.device_mask);
+        le::set::u32(buf, 0x1c, self.clock_domains);
+    }
+}
+
 /// Serializes GV100 `RM_PMU_VOLT_VOLT_RAIL_BOARDOBJ_SET` (`0x50` bytes,
 /// `_nv018080rm` + `_nv060754rm` + `_nv060752rm` `pmuDataInit`, cross-checked
 /// byte-for-byte against GV100 PMU ucode `0x25b92`) for rail 0 (`LOGIC`).
 pub fn write_volt_rail_logic_entry(buf: &mut [u8; VOLT_RAIL_ENTRY_BYTES], boot_uv: u32) {
-    le::idx::zero(buf);
-    buf[0x00] = 0x02; // super.type = VOLT_RAIL (0x02 accepted by PMU 0x25c82)
-                      // Five u16 VFE equation indices (+0x06..+0x0f): INVALID (0xffff).
-                      // PMU ucode 0x25ba0..0x25c16 halts if any of these is > 0xff and != 0xffff.
-    le::set::u16(buf, 0x06, 0xffff); // relLimitVfeEquIdx
-    le::set::u16(buf, 0x08, 0xffff); // altRelLimitVfeEquIdx
-    le::set::u16(buf, 0x0a, 0xffff); // ovLimitVfeEquIdx
-    le::set::u16(buf, 0x0c, 0xffff); // vminLimitVfeEquIdx
-    le::set::u16(buf, 0x0e, 0xffff); // voltMarginLimitVfeEquIdx
-    buf[0x10] = 0x00; // leakagePwrEquIdx = 0 ([obj + 0x09])
-    buf[0x11] = 0x00; // voltDevIdxDefault = 0 ([obj + 0x0b], looked up by VOLT_LOAD 0x24d34)
-    buf[0x12] = 0xff; // voltDevIdxIpcVmin = INVALID ([obj + 0x0c])
-    buf[0x13] = 0xff; // dynamicPwrEquIdx = 0xff sentinel ([obj + 0x0a])
-                      // _nv060754rm (`0x9cebf4..0x9cec40`) + PMU `voltRailConstruct_0x25b92` (`0x25c1d`):
-                      // +0x14 clkDomainsProgMask = 0, +0x18 voltDevMask = bit 0 (imported into [pRail+0x10]),
-                      // +0x1c clkDomainsMask = 0, +0x20..+0x38 voltDeltauV[6] = 0.
-    le::set::u32(buf, 0x18, 0x0000_0001); // voltDevMask = bit 0
+    VoltRailRow {
+        limit_equations: [0xffff; 5],
+        power_equation: 0,
+        device: 0,
+        device_mask: 1,
+        clock_domains: 0,
+    }
+    .write(buf);
     le::set::u32(buf, 0x38, boot_uv); // bootVoltageuV
     buf[0x3c] = 0x01; // voltDomain = LOGIC
     buf[0x3d] = 0x00; // voltDevIdx = 0
@@ -2488,7 +2562,8 @@ mod tests {
         assert_eq!(le::u32(&dev, 0x28), 0x04);
         assert_eq!(dev[0x2c], 0xff);
         assert_eq!(le::u32(&dev, 0x30), 0xffff_ffff);
-        assert_eq!(dev[0x38], 0x00);
+        // The fields above have 23 bytes that are not zero. No other byte is set.
+        assert_eq!(dev.iter().filter(|&&byte| byte != 0).count(), 23);
 
         // VOLT_RAIL_3X: _nv060754rm + _nv060752rm (PMU 0x25b92 / 0x25c82).
         let mut rail = [0u8; VOLT_RAIL_ENTRY_BYTES];
@@ -2507,6 +2582,7 @@ mod tests {
         assert_eq!(le::u32(&rail, 0x38), 718_750);
         assert_eq!(rail[0x3c], 0x01);
         assert_eq!(rail[0x3d], 0x00);
+        assert_eq!(rail.iter().filter(|&&byte| byte != 0).count(), 20);
 
         // VOLT_POLICY_SINGLE_RAIL: _nv060723rm + _nv060721rm (PMU 0x25f37).
         let mut pol = [0u8; VOLT_POLICY_ENTRY_BYTES];
