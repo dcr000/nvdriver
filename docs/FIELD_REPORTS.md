@@ -2,6 +2,50 @@
 
 Summaries of independent installs on real hardware. Each heading links the full report. Moved from the README.
 
+## Contributing a report
+
+Add your report as `docs/FIELD-REPORT-<gpu>-<environment>.md`.
+Under [Reports](#reports), add a heading, a short summary and a link to the report.
+Use the [RTX 500 Ada Laptop VFIO report](FIELD-REPORT-rtx-500-ada-laptop-ad107-vfio.md)
+as an example of how to record an installation and its observed results.
+
+- Record the date, GPU model, PCI vendor/device ID, VRAM, bare-metal or VFIO
+  setup, distro, kernel, driver and userspace versions, and nvdriver commit.
+- Describe the steps needed to reproduce the setup and what works. Include
+  workload results and relevant log excerpts.
+- Document rough edges and untested paths. Identify which results were
+  observed on physical hardware and which came from source analysis.
+- List the verification performed and the hygiene scan results. Review logs,
+  commands, and attachments for hostnames, user names, local paths, GPU
+  UUIDs, serials, and network addresses before posting.
+
+### Benchmark results
+
+Use the [driver benchmark guide](DRIVER_BENCHMARK.md) to record a benchmark
+with your field report. A single-driver capture is sufficient when you have
+no stock baseline.
+
+```sh
+python3 tools/driver_bench.py run --llm --out nvdriver.json
+python3 tools/driver_bench.py report nvdriver.json --field-report --out-dir share
+```
+
+For a paired run, capture both drivers on the same GPU:
+
+```sh
+python3 tools/driver_bench.py report stock.json nvdriver.json --field-report --out-dir share
+```
+
+Drop `--llm` to skip the roughly 2 GB download and several minutes of extra runtime.
+Review the files and paste `field-report-benchmark.md` into the report. Add
+the scrubbed `result.json` at the printed path under
+`benchmarks/results/<arch>/` so the Benchmark section link resolves. The file
+name includes a short digest of the scrubbed result, so keep the printed name.
+Regenerate the index with `python3 tools/benchmark_results_table.py`.
+[Contribution and privacy details](../benchmarks/results/README.md)
+
+## Reports
+
 Independent installs on real hardware: environment, measurements, and the rough edges hit
 along the way. Host identifiers redacted.
 
@@ -60,6 +104,14 @@ Stock driver only, for comparison with nvdriver. At idle with GPC 1290 MHz, stoc
 four clocks together. Stock also preempts a compute kernel in the middle: 59 of 59 small kernels of a second process ran
 while all 640 blocks of a 3 s kernel were paused, with a median latency of 0.62 ms. The rail is the commanded value, not a
 sensor reading. One card, one session.
+
+## Tesla P100 PCIe 16 GB, stock driver baseline (580.178.04), kernel 6.8.0-149 — [full report](FIELD-REPORT-tesla-p100-stock-baseline.md)
+
+Stock driver only, for comparison with nvdriver. The report lists the digests that eleven CUDA programs of this repository give
+on a P100, CUDA's results and the log lines for nine deliberate errors, and how the ring for replayable page faults behaves:
+4608 entries, both pointers wrap there. Stock also preempts a compute kernel in the middle: 56 of 56 small kernels of a second
+process ran while all 56 SMs stood still, with a median latency of 0.25 ms. Copy speeds, clocks and power are an orientation
+only, because the card sits in a PCIe 3.0 x4 slot. One card, one session.
 
 ## V100-SXM2-32GB, Ubuntu 26.04, kernel 7.0.0-44 — [full report](FIELD-REPORT-v100-sxm2.md)
 

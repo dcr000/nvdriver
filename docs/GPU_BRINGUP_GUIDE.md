@@ -117,7 +117,8 @@ sudo python3 tools/vm/run_vfio_guest.py \
   --cmd 'timeout 15 nvidia-smi -q > /tmp/smi.txt; s=$?; head -n 60 /tmp/smi.txt; [ "$s" -eq 0 ]'
 
 # Example: Turing card in an isolated single-device IOMMU group (sm_70 cubin is valid on Volta/Turing;
-# for Ampere/Ada/Blackwell, compile and pass a cubin targeting your GPU's compute capability, e.g. sm_86/sm_89)
+# for Pascal/Ampere/Ada/Blackwell, compile and pass a cubin targeting your GPU's compute capability, e.g. sm_60/sm_86/sm_89:
+# `make native-hello NATIVE_HELLO_ARCH=sm_86` writes native_hello.sm86.cubin)
 sudo python3 tools/vm/run_vfio_guest.py \
   --bdf 0000:01:00.0 \
   --modparams 'ga10x_gsp=1 driver_version=580.178.04 uvm_sysfs_compat=1' \
@@ -165,7 +166,10 @@ When testing directly on bare metal (or inside a VM to isolate which boot stage 
 > does not confirm ACR execution (the sequence continues without ACR when the firmware pack
 > is missing, when the HS Falcon ACR run fails, and on GM107/GM108). `runtime_engines=1`
 > (Stage 3b) adds the persistent runtime engines only when `bringup` is unset or `0`; any
-> nonzero `bringup` disables runtime mode even with `runtime_engines=1`.
+> nonzero `bringup` disables runtime mode even with `runtime_engines=1`. On these chips
+> `tools/run_hardware_first_open.py` passes only when the notes name the card's own chip. Without
+> runtime mode the last stage must also be 1 (`--bringup 0`) or 2 (`--bringup 1`), and a higher
+> level is reported as failed; with it no stage is required.
 
 ### Stage 3a — Staged Bring-Up (`bringup=0..9`, one stage at a time)
 
@@ -447,10 +451,14 @@ the driver proved the head was handed off.
 
 ### Decoding Common `bringup note` & RM Control Logs
 - `4c470001`..`4c470004`: Legacy Maxwell/Pascal pre-GSP bring-up stage milestones (firmware pack, ACR, FECS golden context size, runtime active).
+- `4c47000b`: GM107's FECS/GPCCS may still be running. After a failed netlist start, the reset or the cleanup could not confirm a quiet GR (value: the errno of the start). After a warm stop or a failed activation, the unload failed (value: its errno), or was skipped because the engines are not known to have stopped (`fffffff0`, `-EBUSY`).
+- `4c470024`: First read of the board power sensor (INA3221) on a Maxwell or Pascal GPU. `ff000000`: the VBIOS names no sensor. Otherwise `PPAACCRR`: I2C port, 7-bit address, result (`00` = the sensor answered) and a detail byte. Result `04` means no acknowledge; the detail is what the port's line register read after the driver set its enable bit (bit 2). Result `09` means that the CPU may not write this port; the detail is the port's access mask. The driver then does not touch the port, and board power stays `N/A` unless the PMU firmware reads it. This result can also come once from a later read, when the mask could not be read at first. A P100 is expected to show `024009cf`.
 - `47520001`..`4752001a`: Volta GV100 GR/engine milestones (`4752001a 00000000` confirms clean teardown).
 - `47530001`..`47530003`: GSP-RM boot milestones.
 - `fb_size=0x...` in bring-up logs: **BAR1 aperture size, not total VRAM** (mapped from `gpu.bar1_size` in `rmapi_node.rs`); total VRAM is reported on the `FB length` line in the same `dmesg` output.
 - `4c470020`: A Maxwell or Pascal GPU was not started, because no memory size could be measured. The value is register `0x100ce0`. On Pascal the size comes from this register, and 0 means that nothing initialized the card. On Maxwell the size comes from the FBPA registers and `0x100ce0` is only the second source: a healthy GTX 850M gives a PRI error (`0xbad.....`) there.
+- `4c470350`..`4c47035f`: Start of a Tesla P100 that no firmware initialized (`gp100_cold_post=1`). `4c47035d` is the result, `4c470351` the reason of a refusal; see [the tables](INSTALL.md#starting-a-tesla-p100-that-no-firmware-initialized).
+- `4c470440`..`4c470448`: The memory-controller words after such a start (`gp100_cold_fb`). `4c470440` is the result: the groups that were written (`7` = all), `80` when `gp100_cold_fb=128` only logged the words, or `0x1000` plus a code. `1001`, `1002`, `1003` and `1005`: a check refused, and nothing was written. `1004`: a register access failed, before, during or after the writes, so nothing, a part or everything was written. `4c470441` then names the register, and `4c470442` its value (the errno for `1004`).
 - `RM_CONTROL 0x2080xxxx status 0x56` (`NV_ERR_NOT_SUPPORTED`), `0x57` (`NV_ERR_OBJECT_NOT_FOUND`), or `0x1f` (`NV_ERR_INVALID_ARGUMENT`): Identifies the exact RM control command that `nvidia-smi` or `libcuda.so` expected for your architecture. `0x56` has two distinct causes: the command can be genuinely unimplemented for the addressed class on this chip generation, or the command can simply have been sent to an object whose class does not own it — see below before diagnosing an architecture gap.
 
 To tell the two `0x56` cases apart, resolve who owns the command before blaming silicon. Dispatch looks up the command id against the addressed object's class and then its ancestor classes (the `resControlLookup` walk in `src/nvidia/src/rmapi/server.rs`; legacy v1 converter commands are synthesized separately) and returns `NOT_SUPPORTED` when neither owns it, before any handler executes — leaving the parameter buffer exactly as the caller passed it. Each exported method's owning class is the first field of its row in `src/nvidia/src/rmapi/control_table.rs`; the target object's client-facing class and the internal class those rows key on are both in `src/nvidia/src/resources.rs` (for example: client `0x0080` → internal `0xe0ac20` device, `0x2080` → `0x4b01b3` subdevice, `0x2081` → `0xb7a47c` binary API). Compare through the internal class — including ancestors — and a mismatch localizes the `0x56` to addressing, not to missing hardware support.

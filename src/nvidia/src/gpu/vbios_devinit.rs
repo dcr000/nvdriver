@@ -40,14 +40,45 @@ impl PascalDevinitChip {
         }
     }
 
+    /// Map a legacy [`ChipId`](crate::gpu::legacy_hal::chip::ChipId) that uses the Pascal PMU
+    /// Devinit cold-POST path (`GP102`–`GP108`).
+    pub const fn from_chip_id(chip: crate::gpu::legacy_hal::chip::ChipId) -> Option<Self> {
+        use crate::gpu::legacy_hal::chip::ChipId;
+        match chip {
+            ChipId::Gp102 => Some(Self::Gp102),
+            ChipId::Gp104 => Some(Self::Gp104),
+            ChipId::Gp106 => Some(Self::Gp106),
+            ChipId::Gp107 => Some(Self::Gp107),
+            ChipId::Gp108 => Some(Self::Gp108),
+            _ => None,
+        }
+    }
+
     pub const fn uses_gp107_sequence(self) -> bool {
         matches!(self, Self::Gp107 | Self::Gp108)
     }
 
+    /// Single mapping from bare-metal-verified PCI device IDs to their expected Pascal
+    /// `PMC_BOOT_0` architecture for default PMU cold POST:
+    /// GTX 1080 Ti (`0x1b06`, GP102), GTX 1070 (`0x1b81`, GP104), Tesla P4 (`0x1bb3`, GP104),
+    /// and Quadro P400 (`0x1cb3`, GP107).
+    pub const fn verified_chip_for_device(device: u16) -> Option<Self> {
+        match device {
+            0x1b06 => Some(Self::Gp102),
+            0x1b81 | 0x1bb3 => Some(Self::Gp104),
+            0x1cb3 => Some(Self::Gp107),
+            _ => None,
+        }
+    }
+
+    pub const fn is_verified_device(device: u16) -> bool {
+        Self::verified_chip_for_device(device).is_some()
+    }
+
     pub const fn matches_verified_device(self, device: u16) -> bool {
         matches!(
-            (device, self),
-            (0x1b81 | 0x1bb3, Self::Gp104) | (0x1cb3, Self::Gp107)
+            Self::verified_chip_for_device(device),
+            Some(expected) if expected as u8 == self as u8
         )
     }
 }
@@ -56,16 +87,22 @@ impl PascalDevinitChip {
 /// index in stock's device-name table). #545 reports a cold GTX 1080 failing on the legacy path.
 pub const GTX_1080_DEVICES: [u16; 3] = [0x1b80, 0x1ba0, 0x1be0];
 
-/// Whether the selected unverified Pascal cold-POST path admits this device and identity.
+/// Whether the Pascal PMU cold-POST path admits this device and live `PMC_BOOT_0` identity.
+/// Verified boards run by default; unverified GP102/GP104/GP106/GP107/GP108 boards (including
+/// Tesla P40 `0x1b38`) require `pascal_cold_post_unverified=1`; GTX 1080 stays refused.
 pub const fn cold_post_admitted(
     device: u16,
     chip: PascalDevinitChip,
     allow_unverified: bool,
 ) -> bool {
-    if is_gtx_1080(device) || matches!(chip, PascalDevinitChip::Gp102) {
+    if is_gtx_1080(device) {
         return false;
     }
-    chip.matches_verified_device(device) || allow_unverified
+    if PascalDevinitChip::is_verified_device(device) {
+        chip.matches_verified_device(device)
+    } else {
+        allow_unverified
+    }
 }
 
 pub const fn is_gtx_1080(device: u16) -> bool {
@@ -854,7 +891,7 @@ pub struct InfoRomOem {
     pub payload_len: u16,
 }
 
-/// Decoded InfoROM `ECC` object (v3 / v5 / v6 aggregate SBE/DBE counts).
+/// Decoded InfoROM `ECC` object (v3 / v4.1 / v5 / v6 aggregate SBE/DBE counts).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct InfoRomEcc {
     pub header: InfoRomObjectHeader,
@@ -1274,16 +1311,35 @@ pub fn parse_inforom_oem(raw: &[u8]) -> Result<InfoRomOem, NvStatus> {
     })
 }
 
-/// Parses an InfoROM `ECC` object (v3 / v5 / v6 aggregate SBE/DBE counts).
+/// Parses an InfoROM `ECC` object (v3 / v4.1 / v5 / v6 aggregate SBE/DBE counts).
+///
+/// For `v4.1` (`_nv037406rm` `"3s2bwb2d..."`, `_nv037265rm`), each of the 16 FB
+/// partitions at packed `raw[0x10 + p*20..]` holds 4 `(u32 sbe, u8 dbe)` pairs
+/// (`ltc[0], ltc[1], subp[0], subp[1]`).
 pub fn parse_inforom_ecc(raw: &[u8]) -> Result<InfoRomEcc, NvStatus> {
     let header = parse_inforom_header(raw)?;
-    if &header.object_type != b"ECC" || header.size < 24 {
+    if !crate::le::idx::eq(&header.object_type, b"ECC") || header.size < 24 {
         return Err(NvStatus(0x25));
     }
     let (sbe_total, dbe_total) = match header.version {
         3 => {
             let sbe = u32::from_le_bytes([raw[8], raw[9], raw[10], raw[11]]) as u64;
             let dbe = u32::from_le_bytes([raw[12], raw[13], raw[14], raw[15]]) as u64;
+            (sbe, dbe)
+        }
+        4 if header.subversion == 1 => {
+            let mut sbe = 0u64;
+            let mut dbe = 0u64;
+            if !for_each_inforom_ecc_v41_partition(&header, raw, |_, entry| {
+                sbe = sbe
+                    .saturating_add(u64::from(entry[4]))
+                    .saturating_add(u64::from(entry[6]));
+                dbe = dbe
+                    .saturating_add(u64::from(entry[5]))
+                    .saturating_add(u64::from(entry[7]));
+            }) {
+                return Err(NvStatus(0x25));
+            }
             (sbe, dbe)
         }
         5 | 6 => {
@@ -1302,6 +1358,71 @@ pub fn parse_inforom_ecc(raw: &[u8]) -> Result<InfoRomEcc, NvStatus> {
         sbe_total,
         dbe_total,
     })
+}
+
+#[inline]
+fn decode_inforom_ecc_v41_partition(raw: &[u8], b: usize) -> [u32; 8] {
+    [
+        crate::le::idx::u32(raw, b),
+        u32::from(raw[b + 4]),
+        crate::le::idx::u32(raw, b + 5),
+        u32::from(raw[b + 9]),
+        crate::le::idx::u32(raw, b + 10),
+        u32::from(raw[b + 14]),
+        crate::le::idx::u32(raw, b + 15),
+        u32::from(raw[b + 19]),
+    ]
+}
+
+#[inline]
+fn for_each_inforom_ecc_v41_partition(
+    header: &InfoRomObjectHeader,
+    raw: &[u8],
+    mut visit: impl FnMut(usize, [u32; 8]),
+) -> bool {
+    const NEEDED: usize = 0x10 + 16 * 20;
+    if !crate::le::idx::eq(&header.object_type, b"ECC")
+        || header.version != 4
+        || header.subversion != 1
+        || header.size < NEEDED as u16
+        || raw.len() < NEEDED
+    {
+        return false;
+    }
+    let mut p = 0usize;
+    while p < 16 {
+        visit(p, decode_inforom_ecc_v41_partition(raw, 0x10 + p * 20));
+        p += 1;
+    }
+    true
+}
+
+/// Decodes InfoROM `ECC` v4.1 per-partition counters into `out` in place (`0` kernel stack,
+/// no `memcpy`/`memset`), matching `_nv037406rm` + `_nv037265rm`.
+/// Each `[u32; 8]` partition holds `[ltc0_sbe, ltc0_dbe, ltc1_sbe, ltc1_dbe, fb0_sbe, fb0_dbe, fb1_sbe, fb1_dbe]`.
+/// Set `verify_checksum = false` when decoding an object already verified at the JFFS block level.
+#[inline(never)]
+pub fn parse_inforom_ecc_v41_into_with_checksum(
+    raw: &[u8],
+    verify_checksum: bool,
+    out: &mut [[u32; 8]; 16],
+) -> bool {
+    let Ok(header) = parse_inforom_header_with_checksum(raw, verify_checksum) else {
+        return false;
+    };
+    for_each_inforom_ecc_v41_partition(&header, raw, |p, entry| {
+        let mut k = 0usize;
+        while k < 8 {
+            out[p][k] = entry[k];
+            k += 1;
+        }
+    })
+}
+
+/// Decodes InfoROM `ECC` v4.1 per-partition counters into `out` in place, verifying the
+/// inner object checksum (`inforom_verify_checksum`).
+pub fn parse_inforom_ecc_v41_into(raw: &[u8], out: &mut [[u32; 8]; 16]) -> bool {
+    parse_inforom_ecc_v41_into_with_checksum(raw, true, out)
 }
 
 /// Parses an InfoROM `RRL` row-remapper log object (`_nv037182rm` / `_nv037183rm`).
@@ -1651,21 +1772,51 @@ mod tests {
 
     #[test]
     fn verified_pascal_devices_keep_their_architecture_cross_checks() {
+        use crate::gpu::legacy_hal::chip::ChipId;
+
+        assert_eq!(
+            PascalDevinitChip::from_chip_id(ChipId::Gp102),
+            Some(PascalDevinitChip::Gp102)
+        );
+        assert_eq!(PascalDevinitChip::from_chip_id(ChipId::Gp100), None);
+        assert_eq!(PascalDevinitChip::from_chip_id(ChipId::Gm204), None);
+
+        assert!(PascalDevinitChip::is_verified_device(0x1b06));
+        assert!(PascalDevinitChip::is_verified_device(0x1b81));
+        assert!(PascalDevinitChip::is_verified_device(0x1bb3));
+        assert!(PascalDevinitChip::is_verified_device(0x1cb3));
+        assert!(!PascalDevinitChip::is_verified_device(0x1b38));
+
+        assert!(PascalDevinitChip::Gp102.matches_verified_device(0x1b06));
         assert!(PascalDevinitChip::Gp104.matches_verified_device(0x1b81));
         assert!(PascalDevinitChip::Gp104.matches_verified_device(0x1bb3));
         assert!(PascalDevinitChip::Gp107.matches_verified_device(0x1cb3));
+        assert!(!PascalDevinitChip::Gp102.matches_verified_device(0x1b38));
         assert!(!PascalDevinitChip::Gp102.matches_verified_device(0x1b81));
+        assert!(!PascalDevinitChip::Gp104.matches_verified_device(0x1b06));
         assert!(!PascalDevinitChip::Gp104.matches_verified_device(0x1cb3));
     }
 
     #[test]
-    fn unverified_cold_post_excludes_gp102_and_gtx_1080() {
-        for device in [0x1b06, 0x1b38, 0x1b07] {
-            assert!(!cold_post_admitted(device, PascalDevinitChip::Gp102, true));
+    fn cold_post_admission_gates_unverified_gp102_and_refuses_gtx_1080() {
+        // Verified GTX 1080 Ti (10de:1b06) runs by default on GP102.
+        assert!(cold_post_admitted(0x1b06, PascalDevinitChip::Gp102, false));
+        assert!(cold_post_admitted(0x1b06, PascalDevinitChip::Gp102, true));
+        // Unverified GP102 boards (e.g. Tesla P40 0x1b38, P102-100 0x1b07) stay opt-in.
+        for device in [0x1b38, 0x1b07] {
+            assert!(!cold_post_admitted(device, PascalDevinitChip::Gp102, false));
+            assert!(cold_post_admitted(device, PascalDevinitChip::Gp102, true));
         }
+        // GTX 1080 stays refused even with pascal_cold_post_unverified=1.
         for device in GTX_1080_DEVICES {
             assert!(!cold_post_admitted(device, PascalDevinitChip::Gp104, true));
         }
+        // Verified devices with a mismatched live PMC_BOOT_0 architecture stay refused even with opt-in.
+        assert!(!cold_post_admitted(0x1b81, PascalDevinitChip::Gp102, true));
+        assert!(!cold_post_admitted(0x1b81, PascalDevinitChip::Gp102, false));
+        assert!(!cold_post_admitted(0x1b06, PascalDevinitChip::Gp104, true));
+        assert!(!cold_post_admitted(0x1b06, PascalDevinitChip::Gp104, false));
+        assert!(!cold_post_admitted(0x1cb3, PascalDevinitChip::Gp104, true));
         assert!(cold_post_admitted(0x1b82, PascalDevinitChip::Gp104, true));
         assert!(!cold_post_admitted(0x1b82, PascalDevinitChip::Gp104, false));
         assert!(cold_post_admitted(0x1b81, PascalDevinitChip::Gp104, false));
@@ -2358,5 +2509,27 @@ mod tests {
             assert_eq!(is_gpu_posted(&mut io), Ok(posted));
             assert_eq!(io.trace, [std::format!("r:2240c:{word:x}")]);
         }
+    }
+
+    #[test]
+    fn inforom_ecc_v41_parses_4032b_object_and_partitions() {
+        let mut ecc = std::vec![0u8; 4032];
+        // Partition 1 (`0x10 + 1*20`): ltc0=(5,1), ltc1=(0,0), fb0=(12,2), fb1=(3,0)
+        let p1 = 0x10 + 20;
+        ecc[p1..p1 + 4].copy_from_slice(&5u32.to_le_bytes());
+        ecc[p1 + 4] = 1;
+        ecc[p1 + 10..p1 + 14].copy_from_slice(&12u32.to_le_bytes());
+        ecc[p1 + 14] = 2;
+        ecc[p1 + 15..p1 + 19].copy_from_slice(&3u32.to_le_bytes());
+        finalize_inforom(&mut ecc, b"ECC", 4, 1);
+
+        let parsed = parse_inforom_ecc(&ecc).expect("v4.1 ECC object parses");
+        assert_eq!((parsed.header.version, parsed.header.subversion), (4, 1));
+        assert_eq!((parsed.sbe_total, parsed.dbe_total), (15, 2));
+
+        let mut parts = [[0u32; 8]; 16];
+        assert!(parse_inforom_ecc_v41_into(&ecc, &mut parts));
+        assert_eq!(parts[1], [5, 1, 0, 0, 12, 2, 3, 0]);
+        assert_eq!(parts[0], [0; 8]);
     }
 }

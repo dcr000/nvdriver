@@ -5,6 +5,7 @@
 //! All handlers are `#[inline(never)]` to keep the main `gpu.rs` dispatch frame well
 //! below the 1,024-byte kernel stack limit.
 use crate::rmapi::ctrl_common::zero_slice;
+use crate::rmapi::maxwell_therm::EVENT_USE;
 use crate::rmapi::status;
 use nv_rs_abi::NvStatus;
 
@@ -191,6 +192,42 @@ fn prom_bit_token_pointer(rd32: &mut impl FnMut(u64) -> u32, p: u32, tok_sz: u32
         tok_sz as usize,
     )
     .unwrap_or(0)
+}
+
+/// The flags dword of the PROM's BIT `'B'` version 2 token (data offset 12) as stock takes NVENC
+/// capability bits 1, 3 and 14 from it (`_nv037435rm`): 0 unless bits 8..10 and bits 4..7 are both
+/// non-zero. `None`: a read failed or gave the word of a failed read, so a later call can give more.
+/// `Some(None)`: the PROM has no such token.
+#[inline(never)]
+pub fn read_prom_nvenc_flags(mut rd32: impl FnMut(u64) -> Option<u32>) -> Option<Option<u32>> {
+    let mut status = PromReadStatus::default();
+    // Each word is tested before its bytes are joined with those of another one.
+    let failed = crate::gpu::bar0_poll::is_pri_fault_word;
+    let mut rd32 = status.reader(|addr| rd32(addr).filter(|&word| !failed(word)));
+    let mut flags = None;
+    if let Some((bit_off, hdr_sz, tok_sz, tok_cnt)) = prom_bit_header(&mut rd32) {
+        for i in 0..tok_cnt {
+            let p = bit_off + hdr_sz + i * tok_sz;
+            if prom_u8(&mut rd32, p) != b'B'
+                || prom_u8(&mut rd32, p + 1) != 2
+                || prom_u16(&mut rd32, p + 2) < 16
+            {
+                continue;
+            }
+            let dptr = prom_bit_token_pointer(&mut rd32, p, tok_sz);
+            if dptr == 0 || dptr > PROM_BYTES - 16 {
+                continue;
+            }
+            let word = prom_u32(&mut rd32, dptr + 12);
+            if failed(word) {
+                return None;
+            }
+            let used = word & 0x700 != 0 && word & 0xf0 != 0;
+            flags = Some(if used { word } else { flags.unwrap_or(0) });
+        }
+    }
+    drop(rd32);
+    status.finish(Some(flags))
 }
 
 /// Reads `(bios_version, oem_version)` from the GPU's PROM BIT `'B'` (`BIOSDATA`) token
@@ -1810,19 +1847,24 @@ pub fn gpu_query_ecc_configuration(modes: EccModes, params: &mut [u8]) -> NvStat
 /// - `+0x20`: `uncorrectedUniqueCounts` (`u64`)
 #[inline(never)]
 pub fn ecc_aggregate_error_counts(ecc_enabled: bool, params: &mut [u8]) -> NvStatus {
-    ecc_aggregate_error_counts_with_dram(ecc_enabled, 0, 0, params)
+    ecc_aggregate_error_counts_with_dram(ecc_enabled, !ecc_enabled, 0, 0, params)
 }
 
 /// 0x2080b400 with live BAR0 FBPA DRAM SBE/DBE counts at `NV2080_ECC_UNITS_DRAM` (unit 9, `0x168`).
+/// Returns `NV_ERR_NOT_SUPPORTED` (`0x56`) when `ecc_enabled` is true without a complete live sample.
 #[inline(never)]
 pub fn ecc_aggregate_error_counts_with_dram(
     ecc_enabled: bool,
+    live_ecc_valid: bool,
     dram_sbe: u64,
     dram_dbe: u64,
     params: &mut [u8],
 ) -> NvStatus {
     if params.len() < 1440 {
         return status::INVALID_PARAM_STRUCT;
+    }
+    if ecc_enabled && !live_ecc_valid {
+        return status::NOT_SUPPORTED;
     }
     zero_slice(params);
     if ecc_enabled {
@@ -1849,10 +1891,11 @@ pub fn ecc_aggregate_error_counts_with_dram(
 /// 0x2080b402 (`NV2080_CTRL_CMD_ECC_GET_DETAILED_ERROR_COUNTS`, 56 bytes).
 #[inline(never)]
 pub fn ecc_detailed_error_counts(ecc_enabled: bool, params: &mut [u8]) -> NvStatus {
-    ecc_detailed_error_counts_with_dram(ecc_enabled, 0, &[0; 16], &[0; 16], params)
+    ecc_detailed_error_counts_with_dram(ecc_enabled, !ecc_enabled, 0, &[0; 16], &[0; 16], params)
 }
 
 /// 0x2080b402 with live per-partition BAR0 FBPA DRAM SBE/DBE counts.
+/// Returns `NV_ERR_NOT_SUPPORTED` (`0x56`) when `ecc_enabled` is true without a complete live sample.
 ///
 /// Verified against `libnvidia-ml.so.580.178.04` (`0xd8e1e..0xd8ea7`):
 /// - `+0x00`: `unit` (`9` = `NV2080_ECC_UNITS_DRAM`)
@@ -1868,6 +1911,7 @@ pub fn ecc_detailed_error_counts(ecc_enabled: bool, params: &mut [u8]) -> NvStat
 #[inline(never)]
 pub fn ecc_detailed_error_counts_with_dram(
     ecc_enabled: bool,
+    live_ecc_valid: bool,
     partitions: u32,
     per_fbpa_sbe: &[u64; 16],
     per_fbpa_dbe: &[u64; 16],
@@ -1879,6 +1923,12 @@ pub fn ecc_detailed_error_counts_with_dram(
     let unit = get(params, 0);
     let loc = get(params, 4);
     let subloc = get(params, 8);
+    let partition = crate::gpu::gr_init::nth_set_bit(partitions, loc)
+        .map(|bit| bit as usize)
+        .filter(|&bit| bit < per_fbpa_sbe.len());
+    if ecc_enabled && unit == 9 && subloc == 0 && partition.is_some() && !live_ecc_valid {
+        return status::NOT_SUPPORTED;
+    }
     zero_slice(params);
     put(params, 0, unit);
     put(params, 4, loc);
@@ -1886,9 +1936,6 @@ pub fn ecc_detailed_error_counts_with_dram(
     if ecc_enabled {
         let flags = if unit == 8 || unit == 9 { 0x1 } else { 0x3 };
         put(params, 0x10, flags);
-        let partition = crate::gpu::gr_init::nth_set_bit(partitions, loc)
-            .map(|bit| bit as usize)
-            .filter(|&bit| bit < per_fbpa_sbe.len());
         if let (9, 0, Some(partition)) = (unit, subloc, partition) {
             crate::le::idx::put_u64(params, 0x18, per_fbpa_sbe[partition]);
             crate::le::idx::put_u64(params, 0x28, per_fbpa_dbe[partition]);
@@ -1902,15 +1949,20 @@ pub fn ecc_detailed_error_counts_with_dram(
 /// zeroes all 1552 bytes, sets header `sliceCount=4`, `subPartitionCount=2`,
 /// `partitionCount=16`, and populates DRAM entries at
 /// `(5 + partition * 6 + subpartition) * 16` (`{ u64 uncorrected_dbe, u64 corrected_sbe }`).
+/// Returns `NV_ERR_NOT_SUPPORTED` (`0x56`) when `ecc_enabled` is true without a complete live sample.
 #[inline(never)]
 pub fn fb_ecc_get_errors_with_dram(
     ecc_enabled: bool,
+    live_ecc_valid: bool,
     per_fbpa_sbe: &[u64; 16],
     per_fbpa_dbe: &[u64; 16],
     params: &mut [u8],
 ) -> NvStatus {
     if params.len() < 0x610 {
         return status::INVALID_PARAM_STRUCT;
+    }
+    if ecc_enabled && !live_ecc_valid {
+        return status::NOT_SUPPORTED;
     }
     zero_slice(params);
     put(params, 0x00, 4); // sliceCount
@@ -1942,6 +1994,362 @@ pub fn thermal_system_execute_v2_clear_executed(params: &mut [u8]) {
     for i in 0..(get(params, 20) as usize).min(32) {
         put(params, 24 + 44 * i + 4, 0);
     }
+}
+
+/// Hardware geometry and ECC enablement inputs shared by Pascal `0xc0e1` (`GP100_SUBDEVICE_FB`)
+/// controls (`_nv044860rm`, `_nv045111rm`, `_nv044836rm`, `_nv037265rm`, `_nv029290rm`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct C0e1EccGeometry {
+    pub partition_count: u32,
+    pub subpartition_count: u32,
+    pub ltc_slice_count: u32,
+    pub dram_ecc_enabled: bool,
+    pub ltc_ecc_enabled: bool,
+    pub is_gp100: bool,
+    pub geometry_valid: bool,
+}
+
+#[inline]
+const fn is_subp_active(active_subp_mask: u32, phys: usize, subp: usize) -> bool {
+    active_subp_mask == 0 || (active_subp_mask & (1u32 << (phys * 2 + subp))) != 0
+}
+
+fn nth_active_phys_fbpa(active_subp_mask: u32, logical_p: usize) -> usize {
+    if active_subp_mask == 0 {
+        return logical_p.min(15);
+    }
+    let fbpa_mask = u32::from(super::gpu::GpuFacts::subp_mask_to_fbpa_mask(
+        active_subp_mask,
+    ));
+    crate::gpu::gr_init::nth_set_bit(fbpa_mask, logical_p as u32)
+        .map_or_else(|| logical_p.min(15), |bit| (bit as usize).min(15))
+}
+
+/// 0xc0e10101 `_nv029276rm` -> `_nv044860rm` (`NVC0E1_CTRL_CMD_FB_GET_ECC_COUNTS`, 1040 = 0x410 B).
+/// Verified in `nv-kernel.o_binary` (`0x4908d0`) and `libnvidia-ml.so.580.178.04` (`0xd7580`):
+/// clamps `[ltcSliceCount, subPartitionCount, partitionCount]`, zeroes `params[0x10..0x410]`,
+/// and writes 16 × 64-byte partition blocks where subpartitions `0..subPartitionCount` sit at
+/// `+0x20` and `+0x30` with `{ u64 corrected_sbe (+0x00), u64 uncorrected_dbe (+0x08) }`.
+/// Maps logical partition index `p` to its physical FBPA slot via `active_subp_mask` so
+/// floorswept holes never drop higher active partitions.
+/// Returns `NV_ERR_NOT_SUPPORTED` (`0x56`) when hardware FB geometry is unavailable, when
+/// `dram_ecc_enabled` is true without a valid live FBPA sample, or when `ltc_ecc_enabled` is true
+/// (stock divergence SD-148: volatile GP100 LTC ECC counters are not wired yet, so fail closed).
+#[inline(never)]
+pub fn fb_c0e1_get_ecc_counts(
+    geo: C0e1EccGeometry,
+    active_subp_mask: u32,
+    live_ecc_valid: bool,
+    per_subp_sbe: &[[u64; 2]; 16],
+    per_subp_dbe: &[[u64; 2]; 16],
+    params: &mut [u8],
+) -> NvStatus {
+    if params.len() < 0x410 {
+        return status::INVALID_PARAM_STRUCT;
+    }
+    // stock divergence SD-148: fail closed instead of returning fabricated zero volatile LTC counts on GP100.
+    if !geo.geometry_valid || geo.ltc_ecc_enabled || (geo.dram_ecc_enabled && !live_ecc_valid) {
+        return status::NOT_SUPPORTED;
+    }
+    let in_slices = get(params, 0x00);
+    let in_subp = get(params, 0x04);
+    let in_part = get(params, 0x08);
+    let parts = in_part.min(geo.partition_count.min(16));
+    let subp = in_subp.min(geo.subpartition_count.min(2));
+    let slices = if parts == 0 {
+        0
+    } else {
+        in_slices.min(geo.ltc_slice_count.min(2))
+    };
+    zero_slice(&mut params[0x10..0x410]);
+    if geo.dram_ecc_enabled && subp > 0 {
+        let mut p = 0usize;
+        while p < parts as usize {
+            let phys = nth_active_phys_fbpa(active_subp_mask, p);
+            let entry = 0x10 + p * 0x40;
+            if is_subp_active(active_subp_mask, phys, 0) {
+                crate::le::idx::put_u64(params, entry + 0x20, per_subp_sbe[phys][0]);
+                crate::le::idx::put_u64(params, entry + 0x28, per_subp_dbe[phys][0]);
+            }
+            if subp >= 2 && is_subp_active(active_subp_mask, phys, 1) {
+                crate::le::idx::put_u64(params, entry + 0x30, per_subp_sbe[phys][1]);
+                crate::le::idx::put_u64(params, entry + 0x38, per_subp_dbe[phys][1]);
+            }
+            p += 1;
+        }
+    }
+    put(params, 0x00, slices);
+    put(params, 0x04, subp);
+    put(params, 0x08, parts);
+    status::OK
+}
+
+/// 0xc0e10103 `_nv029287rm` -> `_nv045111rm` (`SBE`) and 0xc0e10104 `_nv029271rm` -> `_nv044836rm` (`DBE`),
+/// 76 = 0x4c bytes. Validates `partition < partition_count && subpartition < subpartition_count`,
+/// else `NV_ERR_INVALID_ARGUMENT` (`0x1f`); returns empty `status::OK` (writing `addressCount = 0`
+/// at `params[8..12]` without overwriting `params[12..76]`, matching `_nv045111rm`/`_nv044836rm`)
+/// only when live ECC counts are valid and the mapped physical `(partition, subpartition)` count
+/// is known `0`, else `NV_ERR_NOT_SUPPORTED` (`0x56`).
+#[inline(never)]
+pub fn fb_c0e1_get_ecc_addresses(
+    geo: C0e1EccGeometry,
+    active_subp_mask: u32,
+    live_ecc_valid: bool,
+    per_subp_counts: &[[u64; 2]; 16],
+    params: &mut [u8],
+) -> NvStatus {
+    if params.len() < 76 {
+        return status::INVALID_PARAM_STRUCT;
+    }
+    if !geo.geometry_valid {
+        return status::NOT_SUPPORTED;
+    }
+    let partition = get(params, 0x00);
+    let subpartition = get(params, 0x04);
+    if partition >= geo.partition_count.min(16) || subpartition >= geo.subpartition_count.min(2) {
+        return status::INVALID_ARGUMENT;
+    }
+    let phys = nth_active_phys_fbpa(active_subp_mask, partition as usize);
+    if !is_subp_active(active_subp_mask, phys, subpartition as usize) {
+        return status::INVALID_ARGUMENT;
+    }
+    // stock divergence SD-148: fault-address entries are not tracked; fail closed when nonzero ECC errors exist.
+    if !live_ecc_valid || per_subp_counts[phys][subpartition as usize] != 0 {
+        return status::NOT_SUPPORTED;
+    }
+    put(params, 0x08, 0);
+    status::OK
+}
+
+/// 0xc0e10105 `_nv029267rm` -> `_nv037265rm` (`NVC0E1_CTRL_CMD_FB_GET_AGGREGATE_ECC_COUNTS`,
+/// 2112 = 0x840 B). Returns `NV_ERR_NOT_SUPPORTED` (`0x56`) unless a valid InfoROM `ECC` v4.1
+/// object was decoded; otherwise writes `geo.partition_count` × 96-byte entries linearly from
+/// `inforom_ecc_v41[0..parts]` matching stock `_nv037265rm` (`0x785a43..0x785aa8`, logical
+/// partition indexing without physical FBPA remapping).
+#[inline(never)]
+pub fn fb_c0e1_get_aggregate_ecc_counts(
+    geo: C0e1EccGeometry,
+    _active_subp_mask: u32,
+    inforom_ecc_v41_valid: bool,
+    inforom_ecc_v41: &[[u32; 8]; 16],
+    params: &mut [u8],
+) -> NvStatus {
+    if params.len() < 2112 {
+        return status::INVALID_PARAM_STRUCT;
+    }
+    if !geo.geometry_valid || !inforom_ecc_v41_valid {
+        return status::NOT_SUPPORTED;
+    }
+    zero_slice(&mut params[..2112]);
+    let parts = geo.partition_count.min(16) as usize;
+    let slices = geo.ltc_slice_count.min(2);
+    let subps = geo.subpartition_count.min(2);
+    let mut p = 0usize;
+    while p < parts {
+        let base = p * 0x60;
+        if slices >= 1 {
+            crate::le::idx::put_u64(params, base, u64::from(inforom_ecc_v41[p][0]));
+            crate::le::idx::put_u64(params, base + 0x08, u64::from(inforom_ecc_v41[p][1]));
+        }
+        if slices >= 2 {
+            crate::le::idx::put_u64(params, base + 0x10, u64::from(inforom_ecc_v41[p][2]));
+            crate::le::idx::put_u64(params, base + 0x18, u64::from(inforom_ecc_v41[p][3]));
+        }
+        if subps >= 1 {
+            crate::le::idx::put_u64(params, base + 0x40, u64::from(inforom_ecc_v41[p][4]));
+            crate::le::idx::put_u64(params, base + 0x48, u64::from(inforom_ecc_v41[p][5]));
+        }
+        if subps >= 2 {
+            crate::le::idx::put_u64(params, base + 0x50, u64::from(inforom_ecc_v41[p][6]));
+            crate::le::idx::put_u64(params, base + 0x58, u64::from(inforom_ecc_v41[p][7]));
+        }
+        p += 1;
+    }
+    status::OK
+}
+
+/// 0xc0e10106 `_nv029283rm` -> `_nv044983rm` (`GET_LATEST_ECC_ADDRESSES`, 1544 = 0x608 B).
+/// Zeroes `[..1544]` and returns empty `status::OK` only when live ECC counts are valid and all
+/// active subpartitions have `0` SBE/DBE counts, else `NV_ERR_NOT_SUPPORTED` (`0x56`).
+#[inline(never)]
+pub fn fb_c0e1_get_latest_ecc_addresses(
+    geo: C0e1EccGeometry,
+    active_subp_mask: u32,
+    live_ecc_valid: bool,
+    per_subp_sbe: &[[u64; 2]; 16],
+    per_subp_dbe: &[[u64; 2]; 16],
+    params: &mut [u8],
+) -> NvStatus {
+    if params.len() < 1544 {
+        return status::INVALID_PARAM_STRUCT;
+    }
+    if !geo.geometry_valid || !live_ecc_valid {
+        return status::NOT_SUPPORTED;
+    }
+    let parts = geo.partition_count.min(16) as usize;
+    let subps = geo.subpartition_count.min(2) as usize;
+    let mut p = 0usize;
+    while p < parts {
+        let phys = nth_active_phys_fbpa(active_subp_mask, p);
+        let mut s = 0usize;
+        while s < subps {
+            if is_subp_active(active_subp_mask, phys, s) {
+                // stock divergence SD-148: latest fault-address entries are not tracked; fail closed on nonzero errors.
+                if per_subp_sbe[phys][s] != 0 || per_subp_dbe[phys][s] != 0 {
+                    return status::NOT_SUPPORTED;
+                }
+            }
+            s += 1;
+        }
+        p += 1;
+    }
+    zero_slice(&mut params[..1544]);
+    status::OK
+}
+
+/// 0xc0e10108 `_nv029290rm` (`GET_ECC_GEOMETRY` / enabled mask, 4 B):
+/// bit 0 = DRAM ECC enabled (`OBJFB+0x1330`), bit 1 = LTC ECC enabled (`OBJFB+0x1332`).
+#[inline(never)]
+pub fn fb_c0e1_get_ecc_enabled_mask(geo: C0e1EccGeometry, params: &mut [u8]) -> NvStatus {
+    if params.len() < 4 {
+        return status::INVALID_PARAM_STRUCT;
+    }
+    let mask = u32::from(geo.dram_ecc_enabled) | (u32::from(geo.ltc_ecc_enabled) << 1);
+    put(params, 0, mask);
+    status::OK
+}
+
+/// 0xc0e10109 (`_nv044840rm`, volatile) and 0xc0e1010b (`_nv037261rm`, aggregate InfoROM v4.1)
+/// FBPA nonzero-entry ECC list (784 = 0x310 B).
+#[inline(never)]
+pub fn fb_c0e1_get_fbpa_ecc_counts(
+    geo: C0e1EccGeometry,
+    active_subp_mask: u32,
+    aggregate: bool,
+    inforom_ecc_v41_valid: bool,
+    inforom_ecc_v41: &[[u32; 8]; 16],
+    live_ecc_valid: bool,
+    per_subp_sbe: &[[u64; 2]; 16],
+    per_subp_dbe: &[[u64; 2]; 16],
+    params: &mut [u8],
+) -> NvStatus {
+    if params.len() < 784 {
+        return status::INVALID_PARAM_STRUCT;
+    }
+    if !geo.geometry_valid
+        || (aggregate && !inforom_ecc_v41_valid)
+        || (!aggregate && geo.dram_ecc_enabled && !live_ecc_valid)
+    {
+        return status::NOT_SUPPORTED;
+    }
+    zero_slice(&mut params[..784]);
+    let parts = geo.partition_count.min(16) as usize;
+    let subps = geo.subpartition_count.min(2) as usize;
+    let mut count = 0usize;
+    let mut overflow = 0u32;
+    let mut p = 0usize;
+    while p < parts {
+        let phys = nth_active_phys_fbpa(active_subp_mask, p);
+        let mut s = 0usize;
+        while s < subps {
+            if !aggregate && !is_subp_active(active_subp_mask, phys, s) {
+                s += 1;
+                continue;
+            }
+            let (sbe, dbe) = if aggregate {
+                if s == 0 {
+                    (
+                        u64::from(inforom_ecc_v41[p][4]),
+                        u64::from(inforom_ecc_v41[p][5]),
+                    )
+                } else {
+                    (
+                        u64::from(inforom_ecc_v41[p][6]),
+                        u64::from(inforom_ecc_v41[p][7]),
+                    )
+                }
+            } else if geo.dram_ecc_enabled {
+                (per_subp_sbe[phys][s], per_subp_dbe[phys][s])
+            } else {
+                (0, 0)
+            };
+            if sbe != 0 || dbe != 0 {
+                if count < 32 {
+                    let off = 0x08 + count * 24;
+                    put(params, off, p as u32);
+                    put(params, off + 4, s as u32);
+                    crate::le::idx::put_u64(params, off + 8, sbe);
+                    crate::le::idx::put_u64(params, off + 16, dbe);
+                    count += 1;
+                } else {
+                    overflow = 2;
+                }
+            }
+            s += 1;
+        }
+        p += 1;
+    }
+    put(params, 0x00, overflow);
+    put(params, 0x308, count as u32);
+    status::OK
+}
+
+/// 0xc0e1010a (`_nv029285rm` -> `_nv045005rm`/`_nv045004rm`, volatile) and 0xc0e1010c
+/// (`_nv029269rm` -> `_nv037268rm`, aggregate InfoROM v4.1)
+/// LTC slice nonzero-entry ECC list (520 = 0x208 B).
+///
+/// Stock `_nv005938rm` wires `0xc0e1010a` to `_nv045004rm` (`NV_ERR_NOT_SUPPORTED`) on
+/// non-GP100 Pascal (`GP102..GP108`, which lack LTC ECC) and to `_nv045005rm` on GP100
+/// (`status::OK` with zero nonzero entries until an LTC ECC interrupt increments counts).
+#[inline(never)]
+pub fn fb_c0e1_get_ltc_ecc_counts(
+    geo: C0e1EccGeometry,
+    aggregate: bool,
+    inforom_ecc_v41_valid: bool,
+    inforom_ecc_v41: &[[u32; 8]; 16],
+    params: &mut [u8],
+) -> NvStatus {
+    if params.len() < 520 {
+        return status::INVALID_PARAM_STRUCT;
+    }
+    // stock divergence SD-148: volatile GP100 LTC ECC counters are not wired yet, so fail closed
+    // (`NV_ERR_NOT_SUPPORTED`) on both non-GP100 and volatile GP100 `0xc0e1010a` queries.
+    if !geo.geometry_valid || !aggregate || !inforom_ecc_v41_valid {
+        return status::NOT_SUPPORTED;
+    }
+    zero_slice(&mut params[..520]);
+    let parts = geo.partition_count.min(16) as usize;
+    let slices = geo.ltc_slice_count.min(2) as usize;
+    let mut count = 0usize;
+    let mut overflow = 0u32;
+    let mut p = 0usize;
+    while p < parts {
+        let mut sl = 0usize;
+        while sl < slices {
+            let (sbe, dbe) = if sl == 0 {
+                (inforom_ecc_v41[p][0], inforom_ecc_v41[p][1])
+            } else {
+                (inforom_ecc_v41[p][2], inforom_ecc_v41[p][3])
+            };
+            if sbe != 0 || dbe != 0 {
+                if count < 32 {
+                    let off = 0x04 + count * 16;
+                    put(params, off, p as u32);
+                    put(params, off + 4, sl as u32);
+                    put(params, off + 8, sbe);
+                    put(params, off + 12, dbe);
+                    count += 1;
+                } else {
+                    overflow = 2;
+                }
+            }
+            sl += 1;
+        }
+        p += 1;
+    }
+    put(params, 0x00, overflow);
+    put(params, 0x204, count as u32);
+    status::OK
 }
 
 /// 0x20800513 `_nv058657rm` (`NV2080_CTRL_CMD_THERMAL_SYSTEM_EXECUTE_V2`, 1432 bytes).
@@ -3351,6 +3759,21 @@ pub fn thermal_device_info(params: &mut [u8]) -> NvStatus {
     status::OK
 }
 
+/// 0x20808536 on GP100: one device, the GPU's own sensor. Stock 580.178.04 gave this on a Tesla P100 PCIe [O].
+#[inline(never)]
+pub fn thermal_device_info_gp100(params: &mut [u8]) -> NvStatus {
+    const DEVICE: VbiosThermalDevice = {
+        let mut table = VbiosThermalDevice::EMPTY;
+        table.device_mask = 0x1;
+        table.entries[0] = VbiosThermalDeviceEntry {
+            dev_type: 1,
+            param0: 1,
+        };
+        table
+    };
+    thermal_device_info_with_vbios(Some(&DEVICE), params)
+}
+
 /// Maximum number of thermal device entries in `NV2080_CTRL_BOARDOBJGRP_E32`.
 pub const MAX_VBIOS_THERMAL_DEVICES: usize = 32;
 
@@ -4009,28 +4432,58 @@ pub fn thermal_channel_info_for_gpu(
 /// [O]. This driver has no memory temperature source on GP100 either: the channel status
 /// copies the GPU temperature into every channel, so a memory channel would show the GPU
 /// temperature as "Memory Current Temp".
+///
+/// Both channels belong to the one device of [`thermal_device_info_gp100`], by its providers 0 and 1, with the
+/// limits of [`raw_provider_temp_bounds`]. The offset of GPU_MAX is the live register of provider 1, or 0 when it
+/// was not read. All words are those of the stock answer [O].
 #[inline(never)]
-pub fn thermal_channel_info_gp100(params: &mut [u8]) -> NvStatus {
+pub fn thermal_channel_info_gp100(regs: Option<&ThermalEventRegs>, params: &mut [u8]) -> NvStatus {
     let rc = thermal_channel_info(params);
     if rc != status::OK {
         return rc;
     }
     put(params, 0x004, 0x0000_0003); // channels 0, 1
     put(params, 0x024, 0xffff_0100); // priChIdx: GPU_AVG=0, GPU_MAX=1, BOARD/MEMORY=0xff
+    let offset = |provider| regs.and_then(|regs| regs.channel_offset_sw_fxp(provider));
+    for (base, provider) in [(0x030, 0), (0x05c, 1)] {
+        let (min, max) = raw_provider_temp_bounds(provider);
+        put(params, base + 0x08, min as u32);
+        put(params, base + 0x0c, max as u32);
+        put(params, base + 0x1c, offset(provider).unwrap_or(0) as u32);
+        put(params, base + 0x24, u32::from(provider) << 8);
+    }
     for offset in (0x500..0x528).step_by(4) {
         put(params, offset, 0);
     }
     status::OK
 }
 
-/// 0x20808542 `_nv058650rm` (`NV2080_CTRL_CMD_THERMAL_GENERIC_CTRL` / event stats, 504 bytes).
+/// The `0x20808542` event mask of a GM107 board (`chip` as for [`read_prom_max_clocks`]) from
+/// `NV_THERM_USE_A` (0x20798), which the VBIOS scripts set. Stock 580.178.04 (`_nv059319rm`, `_nv059384rm`, `_nv016236rm`) reports the
+/// events 0 to 8 whose bit is set there; its PMU flag removes event 9. `None` for another chip and
+/// for a failed or bad (`0xbad.....`) register read.
+pub fn gm107_thermal_events(chip: [u32; 2], rd32: impl Fn(u64) -> Option<u32>) -> Option<u32> {
+    if chip != GM107 {
+        return None;
+    }
+    rd32(EVENT_USE)
+        .filter(|&value| !crate::gpu::bar0_poll::is_pri_fault_word(value))
+        .map(|value| value & 0x1ff)
+}
+
+/// The `0x20808542` event mask of GP100: the answer of stock 580.178.04 on a Tesla P100 PCIe [O].
+pub const GP100_THERMAL_EVENTS: u32 = 0x004c_3406;
+
+/// 0x20808542 `_nv058650rm` (504 bytes): the mask of the supported thermal events. `events` is
+/// [`gm107_thermal_events`] or [`GP100_THERMAL_EVENTS`]; without it the GV100 mask. No event record is
+/// filled: stock divergence SD-188.
 #[inline(never)]
-pub fn thermal_event_stats(params: &mut [u8]) -> NvStatus {
+pub fn thermal_event_stats(events: Option<u32>, params: &mut [u8]) -> NvStatus {
     if params.len() < 504 {
         return status::INVALID_PARAM_STRUCT;
     }
     zero_slice(params);
-    put(params, 0, 0x00cc_3404);
+    put(params, 0, events.unwrap_or(0x00cc_3404));
     status::OK
 }
 
@@ -4046,8 +4499,9 @@ pub fn perf_video_engine_sample(gpu: &crate::rmapi::gpu::GpuFacts, params: &mut 
     let (busy, period_us) = match get(params, 0) {
         1 | 2 if !gpu.is_gv100() => {
             // `channel::Table::object_alloc` creates no video engine object on these GPUs, so
-            // nothing can use the engines.
-            (Some(0), 166_667)
+            // nothing can use the engines. The period is stock's: 167 ms on a Tesla P100 PCIe [O], as in
+            // the tail of `0x2080a097` there.
+            (Some(0), if gpu.is_gp100() { 167_000 } else { 166_667 })
         }
         engine @ (1 | 2) => {
             let video = gpu.live_video_util;
@@ -4216,7 +4670,7 @@ pub fn thermal_channel_status_for_gpu(
 /// 0x2080a080 `_nv058498rm` (`NV2080_CTRL_CMD_PERF_GET_CURRENT_CLOCKS_THROTTLE_REASONS`,
 /// 52 bytes): GV100 supported mask with zero active throttle reasons.
 #[inline(never)]
-pub fn perf_current_clocks_throttle_reasons(params: &mut [u8]) -> NvStatus {
+pub fn perf_current_clocks_throttle_reasons(points: Option<u32>, params: &mut [u8]) -> NvStatus {
     if params.len() < 52 {
         return status::INVALID_PARAM_STRUCT;
     }
@@ -4229,6 +4683,11 @@ pub fn perf_current_clocks_throttle_reasons(params: &mut [u8]) -> NvStatus {
         (0x10, 0x3f),
     ];
     apply_words(params, &WORDS);
+    // +0xc: the supported reference points, from the board's VBIOS where it is read
+    // ([`read_prom_perf_points`]).
+    if let Some(points) = points {
+        put(params, 0x0c, points);
+    }
     status::OK
 }
 
@@ -6346,25 +6805,68 @@ pub fn read_prom_no_customer_boost(
 }
 
 fn prom_no_customer_boost(rd32: &mut impl FnMut(u64) -> u32) -> Option<bool> {
+    let table = prom_vpstate_v10(rd32)?;
+    Some(!table.names_pstate(rd32, 23))
+}
+
+/// A Virtual P-state Table 1.0 with a header of a known size.
+struct VpstateV10 {
+    at: u32,
+    header: u32,
+    rows: u8,
+}
+
+impl VpstateV10 {
+    /// Whether header byte `byte` names a row with a P-state. `false` past the header's end.
+    fn names_pstate(&self, rd32: &mut impl FnMut(u64) -> u32, byte: u32) -> bool {
+        if byte >= self.header {
+            return false;
+        }
+        let row = prom_u8(rd32, self.at + byte);
+        let at = self.at + self.header + 7 * u32::from(row);
+        row < self.rows && at < PROM_BYTES && (1..=0x0f).contains(&prom_u8(rd32, at))
+    }
+}
+
+fn prom_vpstate_v10(rd32: &mut impl FnMut(u64) -> u32) -> Option<VpstateV10> {
     let tables = prom_perf_tables(rd32, 0x3c)?;
-    let table = adjust_prom_ptr(
+    let at = adjust_prom_ptr(
         tables.vpstate_raw,
         tables.image0_end,
         tables.expansion_delta,
     )?;
-    if table > PROM_BYTES - 0x17 {
+    if at > PROM_BYTES - 0x17 {
         return None;
     }
-    let header = [0, 1, 2, 3, 4, 5].map(|i| prom_u8(rd32, table + i));
-    let rows = match header {
-        // This header ends before byte 23.
-        [0x10, 0x17, 5, 2, 1, _] => return Some(true),
-        [0x10, 0x18, 5, 2, 1, rows] if table <= PROM_BYTES - 0x18 => rows,
-        _ => return None,
-    };
-    let row = prom_u8(rd32, table + 23);
-    let at = table + 0x18 + 7 * u32::from(row);
-    Some(row >= rows || at >= PROM_BYTES || !(1..=0x0f).contains(&prom_u8(rd32, at)))
+    let [version, header, a, b, c, rows] = [0, 1, 2, 3, 4, 5].map(|i| prom_u8(rd32, at + i));
+    let header = u32::from(header);
+    ([version, a, b, c] == [0x10, 5, 2, 1]
+        && matches!(header, 0x17 | 0x18)
+        && at <= PROM_BYTES - header)
+        .then_some(VpstateV10 { at, header, rows })
+}
+
+/// The supported reference points of a GM107 board (`chip` as for [`read_prom_max_clocks`]), the
+/// word `+0x0c` of `0x2080a080`, from the header of the VBIOS Virtual P-state Table 1.0. Stock
+/// 580.178.04 (`_nv000272rm`, `_nv050849rm`) sets bit 0 always and one bit for each header byte
+/// that names a row with a P-state: byte 16 bit 1, byte 15 bit 2, byte 17 bit 3, byte 23 bit 4.
+/// Stock does not set bit 5 on a GTX 750 Ti; its rule was not derived. `None` for another chip,
+/// another table or a failed read.
+#[inline(never)]
+pub fn read_prom_perf_points(chip: [u32; 2], prom: impl FnMut(u64) -> Option<u32>) -> Option<u32> {
+    if chip != GM107 {
+        return None;
+    }
+    let mut status = PromReadStatus::default();
+    let mut rd32 = status.reader(prom);
+    let points = prom_vpstate_v10(&mut rd32).map(|table| {
+        [(16, 2), (15, 4), (17, 8), (23, 0x10)]
+            .into_iter()
+            .filter(|&(byte, _)| table.names_pstate(&mut rd32, byte))
+            .fold(1, |points, (_, bit)| points | bit)
+    });
+    drop(rd32);
+    status.finish(points)
 }
 
 /// `0x2080a0a4` without a virtual P-state for "Max Customer Boost": byte 0x3f, its entry number, is
@@ -9745,6 +10247,53 @@ mod tests {
         assert_eq!(read(&header, GM107), None);
         assert_eq!(read(&VPSTATE_V10_HEADER, [0x110, 8]), None);
         assert_eq!(read_prom_no_customer_boost(GM107, |_| None), None);
+    }
+
+    /// `0x2080a080` `+0x0c` and `0x20808542` of a GTX 750 Ti: 0x0f and 0x68 in the recording of
+    /// stock 580.178.04 [O], and in its handlers executed offline [E]. The header bytes are those of
+    /// that card (row 2 rated, row 0 boost, row 1, a `0x17` header), and `NV_THERM_USE_A` is its
+    /// 0x268.
+    #[test]
+    fn gm107_perf_points_and_thermal_events_follow_the_board() {
+        let row = [0x0f, 0, 0, 0, 0, 0xf7, 0x07];
+        let mut header = VPSTATE_V10_HEADER;
+        (header[15], header[16], header[17]) = (2, 0, 1);
+        let points = |header: &[u8]| {
+            let prom = prom_with_vpstate_v10(header, &[row, row, row, row]);
+            let mut rd = prom_reader(&prom);
+            read_prom_perf_points(GM107, |at| Some(rd(at)))
+        };
+        assert_eq!(points(&header), Some(0x0f));
+        header[16] = 0xff;
+        assert_eq!(points(&header), Some(0x0d));
+        let mut long = vpstate_v10_header_0x18(4);
+        (long[15], long[16], long[17], long[23]) = (2, 0, 1, 3);
+        assert_eq!(points(&long), Some(0x1f));
+
+        let events = |chip, value| {
+            gm107_thermal_events(chip, |at| (at == EVENT_USE).then_some(value).flatten())
+        };
+        assert_eq!(events(GM107, Some(0x268)), Some(0x68));
+        for bad in [None, Some(u32::MAX), Some(0xbadf_1100)] {
+            assert_eq!(events(GM107, bad), None);
+        }
+        assert_eq!(events([0x140, 0], Some(0x186c)), None);
+
+        let mut params = [0xa5u8; 504];
+        assert_eq!(thermal_event_stats(Some(0x68), &mut params), status::OK);
+        assert_eq!(get(&params, 0), 0x68);
+        assert!(params[4..].iter().all(|&byte| byte == 0));
+        assert_eq!(thermal_event_stats(None, &mut params), status::OK);
+        assert_eq!(get(&params, 0), 0x00cc_3404);
+        for (points, want) in [(Some(0x0f), 0x0f), (None, 0x3f)] {
+            let mut params = [0xa5u8; 52];
+            assert_eq!(
+                perf_current_clocks_throttle_reasons(points, &mut params),
+                status::OK
+            );
+            let words = [0, 4, 8, 12, 16].map(|at| get(&params, at));
+            assert_eq!(words, [0xff, 0x3f, 0x20, want, 0x3f]);
+        }
     }
 
     /// Maxwell's Virtual P-state Table 1.0 supplies the 0x200 and 0x400 clocks on its own; the
@@ -13728,5 +14277,153 @@ mod tests {
             },
             &mut bad_ch
         ));
+    }
+
+    #[test]
+    fn ecc_detailed_error_counts_preserves_lrf_when_dram_poll_unavailable() {
+        let mut lrf = [0u8; 56];
+        put(&mut lrf, 0, 0); // LRF
+        assert_eq!(
+            ecc_detailed_error_counts_with_dram(true, false, 0xffff, &[0; 16], &[0; 16], &mut lrf),
+            status::OK
+        );
+        assert_eq!(get(&lrf, 0x10), 0x3);
+
+        let mut dram = [0u8; 56];
+        put(&mut dram, 0, 9); // DRAM FBPA (location 0 in-range)
+        assert_eq!(
+            ecc_detailed_error_counts_with_dram(true, false, 0xffff, &[0; 16], &[0; 16], &mut dram),
+            status::NOT_SUPPORTED
+        );
+
+        // Past the last enabled FBPA (location 16 on 16-FBPA GV100): stock returns empty OK
+        // even when no live DRAM ECC sample is present.
+        let mut dram_past_end = [0u8; 56];
+        put(&mut dram_past_end, 0, 9);
+        put(&mut dram_past_end, 4, 16);
+        assert_eq!(
+            ecc_detailed_error_counts_with_dram(
+                true,
+                false,
+                0xffff,
+                &[0; 16],
+                &[0; 16],
+                &mut dram_past_end,
+            ),
+            status::OK
+        );
+        assert_eq!(get(&dram_past_end, 0x10), 0x1);
+        assert_eq!(crate::le::idx::u64(&dram_past_end, 0x18), 0);
+        assert_eq!(crate::le::idx::u64(&dram_past_end, 0x28), 0);
+
+        // Nonzero sublocation (`subloc = 1`) does not consume live DRAM counters and must still
+        // return an empty `OK` response even when `live_ecc_valid` is false.
+        let mut dram_subloc1 = [0u8; 56];
+        put(&mut dram_subloc1, 0, 9);
+        put(&mut dram_subloc1, 4, 0);
+        put(&mut dram_subloc1, 8, 1);
+        assert_eq!(
+            ecc_detailed_error_counts_with_dram(
+                true,
+                false,
+                0xffff,
+                &[0; 16],
+                &[0; 16],
+                &mut dram_subloc1,
+            ),
+            status::OK
+        );
+        assert_eq!(get(&dram_subloc1, 0x10), 0x1);
+        assert_eq!(crate::le::idx::u64(&dram_subloc1, 0x18), 0);
+        assert_eq!(crate::le::idx::u64(&dram_subloc1, 0x28), 0);
+    }
+
+    #[test]
+    fn c0e1_aggregate_ecc_uses_logical_inforom_index_on_sparse_floorswept_mask() {
+        // Sparse mask 0xf3 (physical FBPAs 0, 2, 3 active -> 3 logical partitions):
+        // stock `_nv037265rm` (0xc0e10105) and `_nv037261rm` (0xc0e1010b) index InfoROM
+        // ECC v4.1 linearly by logical partition `0..3`, not physical FBPA index.
+        let geo = C0e1EccGeometry {
+            partition_count: 3,
+            subpartition_count: 2,
+            ltc_slice_count: 2,
+            dram_ecc_enabled: true,
+            ltc_ecc_enabled: false,
+            is_gp100: false,
+            geometry_valid: true,
+        };
+        let mut v41 = [[0u32; 8]; 16];
+        v41[0][4] = 10; // logical 0, subp 0 SBE
+        v41[1][4] = 20; // logical 1, subp 0 SBE
+        v41[1][6] = 21; // logical 1, subp 1 SBE
+        v41[2][4] = 30; // logical 2, subp 0 SBE
+        v41[3][4] = 99; // out of 3-partition range (must not be read)
+
+        let mut agg = [0u8; 2112];
+        assert_eq!(
+            fb_c0e1_get_aggregate_ecc_counts(geo, 0xf3, true, &v41, &mut agg),
+            status::OK
+        );
+        assert_eq!(get(&agg, 0x40), 10);
+        assert_eq!(get(&agg, 0x60 + 0x40), 20);
+        assert_eq!(get(&agg, 0x60 + 0x50), 21);
+        assert_eq!(get(&agg, 0xc0 + 0x40), 30);
+        assert_eq!(get(&agg, 0x120 + 0x40), 0);
+
+        let mut fbpa = [0u8; 784];
+        assert_eq!(
+            fb_c0e1_get_fbpa_ecc_counts(
+                geo,
+                0xf3,
+                true,
+                true,
+                &v41,
+                false,
+                &[[0; 2]; 16],
+                &[[0; 2]; 16],
+                &mut fbpa,
+            ),
+            status::OK
+        );
+        assert_eq!(get(&fbpa, 0x308), 4);
+        assert_eq!(get(&fbpa, 0x08 + 8), 10);
+        assert_eq!(get(&fbpa, 0x08 + 24 + 8), 20);
+        assert_eq!(get(&fbpa, 0x08 + 2 * 24 + 8), 21);
+        assert_eq!(get(&fbpa, 0x08 + 3 * 24 + 8), 30);
+    }
+
+    #[test]
+    fn c0e1_latest_ecc_addresses_preserves_caller_buffer_on_not_supported() {
+        let geo = C0e1EccGeometry {
+            partition_count: 1,
+            subpartition_count: 2,
+            ltc_slice_count: 2,
+            dram_ecc_enabled: true,
+            ltc_ecc_enabled: false,
+            is_gp100: false,
+            geometry_valid: true,
+        };
+        let zero = [[0u64; 2]; 16];
+        let mut sbe = [[0u64; 2]; 16];
+        sbe[0][0] = 1;
+
+        let mut buf = [0xa5u8; 1544];
+        assert_eq!(
+            fb_c0e1_get_latest_ecc_addresses(geo, 0x3, false, &zero, &zero, &mut buf),
+            status::NOT_SUPPORTED
+        );
+        assert!(buf.iter().all(|&b| b == 0xa5));
+
+        assert_eq!(
+            fb_c0e1_get_latest_ecc_addresses(geo, 0x3, true, &sbe, &zero, &mut buf),
+            status::NOT_SUPPORTED
+        );
+        assert!(buf.iter().all(|&b| b == 0xa5));
+
+        assert_eq!(
+            fb_c0e1_get_latest_ecc_addresses(geo, 0x3, true, &zero, &zero, &mut buf),
+            status::OK
+        );
+        assert!(buf.iter().all(|&b| b == 0));
     }
 }

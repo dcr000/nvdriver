@@ -1177,6 +1177,101 @@ fn every_unavailable_command_is_exported_and_has_no_body() {
     }
 }
 
+/// Client-object system queries stock CPU-RM answers without GPU state (620.85.02 `client_resource.c`):
+/// PLATFORM_TYPE DESKTOP, the GPS stubs leave the buffer, NVLINK_BW_MODE 0/0, no gsync board, boost enabled,
+/// INIT_STATUS of an unknown id refused, and the system class list.
+#[test]
+fn client_system_queries_answer_like_stock_cpu_rm() {
+    let mut node = Box::new(Node::new());
+    node.gpus.add(v100(0)).unwrap();
+    node.gpu_open(0).unwrap();
+    let who = caller(0, false, 1);
+    let client = root(&mut node, &who);
+    let call = Call {
+        caller: who,
+        escape: escape::RM_CONTROL,
+        control_node: true,
+    };
+    let fill = 0xa5u8;
+    for (cmd, size, expected, reply) in [
+        (0x111u32, 4usize, status::OK, Some(&[0u8; 4][..])),
+        (0x12c, 148, status::OK, None),
+        (0x12e, 148, status::OK, None),
+        (0x12f, 514, status::OK, None),
+        (0x287, 2, status::OK, Some(&[0u8; 2][..])),
+        (0x302, 12, status::INVALID_ARGUMENT, None),
+        (0xa01, 1, status::OK, Some(&[1u8][..])),
+        (0x203, 8, status::INVALID_ARGUMENT, None),
+    ] {
+        let mut req = [0u8; 0x20];
+        req[0..4].copy_from_slice(&client.to_le_bytes());
+        req[4..8].copy_from_slice(&client.to_le_bytes());
+        req[8..12].copy_from_slice(&cmd.to_le_bytes());
+        req[16..24].copy_from_slice(&0x1000u64.to_le_bytes());
+        req[24..28].copy_from_slice(&(size as u32).to_le_bytes());
+        let mut params = std::vec![fill; size];
+        let (rc, top) = escape_call(&mut node, &call, &req, &mut params);
+        assert_eq!(rc, 0);
+        assert_eq!(word(&top, 28), expected.0, "{cmd:#x}");
+        match reply {
+            Some(reply) => assert_eq!(&params[..], reply, "{cmd:#x}"),
+            None => assert!(
+                params.iter().all(|byte| *byte == fill),
+                "{cmd:#x} untouched"
+            ),
+        }
+    }
+    let mut req = [0u8; 0x20];
+    req[0..4].copy_from_slice(&client.to_le_bytes());
+    req[4..8].copy_from_slice(&client.to_le_bytes());
+    req[8..12].copy_from_slice(&0x108u32.to_le_bytes());
+    req[16..24].copy_from_slice(&0x1000u64.to_le_bytes());
+    req[24..28].copy_from_slice(&132u32.to_le_bytes());
+    let mut params = std::vec![fill; 132];
+    let (rc, top) = escape_call(&mut node, &call, &req, &mut params);
+    assert_eq!(rc, 0);
+    assert_eq!(word(&top, 28), 0);
+    assert_eq!(word(&params, 0), 17);
+    assert_eq!(word(&params, 4), 0x0f);
+    assert_eq!(word(&params, 4 + 16 * 4), 0xcb33);
+}
+
+/// GPU_GET_INIT_STATUS (0x203) through the control node: `gpumgrGetGpuInitStatus` (620.85.02
+/// `gpu_mgr.c:2765-2800`) answers INVALID_STATE before the first open runs the init and the init status (OK)
+/// from then on, after the last close detaches the GPU too (the probed slot keeps `bInitAttempted`).
+#[test]
+fn gpu_init_status_survives_the_last_close() {
+    let mut node = Box::new(Node::new());
+    node.gpus.add(v100(0)).unwrap();
+    let who = caller(0, false, 1);
+    let client = root(&mut node, &who);
+    let call = Call {
+        caller: who,
+        escape: escape::RM_CONTROL,
+        control_node: true,
+    };
+    let query = |node: &mut Node| {
+        let mut req = [0u8; 0x20];
+        req[0..4].copy_from_slice(&client.to_le_bytes());
+        req[4..8].copy_from_slice(&client.to_le_bytes());
+        req[8..12].copy_from_slice(&0x203u32.to_le_bytes());
+        req[16..24].copy_from_slice(&0x1000u64.to_le_bytes());
+        req[24..28].copy_from_slice(&8u32.to_le_bytes());
+        let mut params = std::vec![0xa5u8; 8];
+        params[..4].copy_from_slice(&0xb300u32.to_le_bytes());
+        let (rc, top) = escape_call(node, &call, &req, &mut params);
+        assert_eq!(rc, 0);
+        (word(&top, 28), word(&params, 4))
+    };
+    assert_eq!(query(&mut node), (status::INVALID_STATE.0, 0xa5a5_a5a5));
+    node.gpu_open(0).unwrap();
+    assert_eq!(query(&mut node), (status::OK.0, 0));
+    node.gpu_release(0);
+    assert_eq!(node.gpus.last_open_gpu(0), None);
+    assert_eq!(node.gpus.attached_instance(0), None);
+    assert_eq!(query(&mut node), (status::OK.0, 0));
+}
+
 #[test]
 fn register_fd_rules() {
     let fresh = FileRole::default();
@@ -1856,6 +1951,66 @@ fn gp10x_class_lists_match_stock_attach() {
         }
     }
     assert_eq!(lines, 4 * 21);
+}
+
+/// Why a GP100 lists `0xc3e0`/`0xc3e1` and not stock's ECC classes (SD-117): NVML would take
+/// `0xc0e0`/`0xc0e1`, but `0xc0e0` cannot be made here, and with ECC on `0xc0e10101` is refused
+/// (SD-148). The listed pair gives the live DRAM counts.
+#[test]
+fn gp100_ecc_counts_come_from_the_listed_pair_only() {
+    use super::{channel::NoEngine, ctrl_ext10};
+    let mut node = Box::new(Node::new());
+    let mut gpu = v100(0);
+    gpu.card.pci_info.device_id = 0x15f8;
+    let mut facts = GpuFacts::new(0x1300_00a1, 0x15f8_10de, 0x118f_10de, 0xa1);
+    facts.ecc_enabled = true;
+    facts.live_ecc.per_fbpa_sbe[3] = 7;
+    facts.live_ecc.per_subp_sbe[3][0] = 7;
+    facts.live_ecc.valid = true;
+    gpu.facts = Some(facts);
+    node.gpus.add(gpu).unwrap();
+    node.gpu_open(0).unwrap();
+    let who = caller(0, false, 1);
+    let client = root(&mut node, &who);
+    let (rc, device) = alloc(&mut node, &who, client, CLASS_DEVICE, &device_block(client));
+    assert_eq!(rc, 0);
+    let (rc, subdevice) = alloc(&mut node, &who, device, CLASS_SUBDEVICE, &[0; 4]);
+    assert_eq!(rc, 0);
+    for class in [0xa0e0, 0xa0e1, 0xc0e0] {
+        let status = alloc(&mut node, &who, subdevice, class, &[]).0;
+        assert_eq!(status, status::NOT_SUPPORTED.0, "{class:#x}");
+    }
+    let call = Call {
+        caller: who,
+        escape: escape::RM_CONTROL,
+        control_node: true,
+    };
+    let mut counts = |class: u32, cmd: u32, size: usize| {
+        let (rc, object) = alloc(&mut node, &who, subdevice, class, &[]);
+        assert_eq!(rc, 0, "{class:#x}");
+        let mut params = std::vec![0; size];
+        // Slices, subpartitions and partitions: input of `0xc0e10101`, output of `0xc3e10101`.
+        for (index, count) in [2u32, 2, 16].into_iter().enumerate() {
+            params[4 * index..4 * index + 4].copy_from_slice(&count.to_le_bytes());
+        }
+        let handles = [client, object];
+        let status = capability_control(
+            &mut node,
+            &mut NoEngine,
+            &call,
+            handles,
+            cmd,
+            &mut params,
+            &mut [],
+        );
+        (status, params)
+    };
+    let (status, _) = counts(0xc0e1, ctrl_ext10::CMD_CLS_C0E1_0101, 0x410);
+    assert_eq!(status, status::NOT_SUPPORTED.0);
+    let (status, params) = counts(0xc3e1, CMD_FB_ECC_GET_ERRORS, 0x610);
+    assert_eq!(status, 0);
+    // Partition 3, corrected errors.
+    assert_eq!(word(&params, (5 + 3 * 6) * 16 + 8), 7);
 }
 
 /// `cliresCtrlCmdGpuGetUuidFromGpuId_IMPL` (620.85.02 `client_resource.c:5213-5229`): an unknown GPU is
@@ -3122,9 +3277,137 @@ fn nv50_p2p_alloc_and_free_matches_nv049876rm() {
     }
 }
 
+/// 0x12b answers with the peer ids of the link that a P2P object made, and with none before and after it. NVIDIA's
+/// driver 580.178.04 with two Tesla P100 and no P2P object was observed to answer `INVALID_PEER` for every pair, 0 in
+/// the second table, and to leave the rest of the block alone.
+#[test]
+fn p2p_caps_name_the_peer_ids_while_the_p2p_object_lives() {
+    use super::{channel_tests::RecordingEngine, client, memory::NoOs};
+    const IDS: [u32; 2] = [0x0500, 0x0600];
+    const NO: u32 = client::INVALID_ID;
+    let mut node = Box::new(Node::new());
+    for (i, id) in IDS.into_iter().enumerate() {
+        let mut gpu = v100(i as u32);
+        gpu.card.gpu_id = id;
+        gpu.facts = Some(GpuFacts::new(0x1300_00a1, 0x15f8_10de, 0x118f_10de, 0xa1));
+        node.gpus.add(gpu).unwrap();
+        node.gpu_open(i as u32).unwrap();
+    }
+    let who = caller(0, false, 0b11);
+    let owner = root(&mut node, &who);
+    let mut subdevices = [0u32; 2];
+    for (i, subdevice) in subdevices.iter_mut().enumerate() {
+        let mut block = [0u8; 56];
+        block[0..4].copy_from_slice(&(i as u32).to_le_bytes());
+        let (rc, device) = alloc(&mut node, &who, owner, CLASS_DEVICE, &block);
+        assert_eq!(rc, 0);
+        let (rc, handle) = alloc(&mut node, &who, device, CLASS_SUBDEVICE, &[0; 4]);
+        assert_eq!(rc, 0);
+        *subdevice = handle;
+    }
+    let call = |escape: u32| Call {
+        caller: who,
+        escape,
+        control_node: true,
+    };
+    let mut engine = RecordingEngine::default();
+    engine.peer_ids = Some((2, 6));
+    // The words of both tables that belong to the two GPUs; the rest has to come back as sent.
+    let tables = |node: &mut Node, engine: &mut RecordingEngine, cmd: u32, len: usize| {
+        let mut params = std::vec![0xa5u8; len];
+        params[0..4].copy_from_slice(&IDS[0].to_le_bytes());
+        params[4..8].copy_from_slice(&IDS[1].to_le_bytes());
+        params[0x80..0x84].copy_from_slice(&2u32.to_le_bytes());
+        assert_eq!(
+            capability_control(
+                node,
+                engine,
+                &call(escape::RM_CONTROL),
+                [owner, owner],
+                cmd,
+                &mut params,
+                &mut [],
+            ),
+            0
+        );
+        assert_eq!(word(&params, 0x84), 0x47);
+        if len < 8348 {
+            assert!(params[0x9c..].iter().all(|&byte| byte == 0xa5));
+            return [0; 8];
+        }
+        assert!(params[0x9c + 16..0x109c].iter().all(|&byte| byte == 0xa5));
+        assert!(params[0x109c + 16..].iter().all(|&byte| byte == 0xa5));
+        core::array::from_fn(|i| word(&params, [0x9c, 0x109c][i / 4] + 4 * (i % 4)))
+    };
+    const NO_LINK: [u32; 8] = [NO, NO, NO, NO, 0, 0, 0, 0];
+    let ext = client::CMD_P2P_GET_CAPS_V2_EXT;
+    assert_eq!(tables(&mut node, &mut engine, ext, 8348), NO_LINK);
+    tables(&mut node, &mut engine, client::CMD_P2P_GET_CAPS_V2, 176);
+
+    const P2P: u32 = 0x5001;
+    let mut top = [0u8; 0x30];
+    for (at, value) in [
+        (0, owner),
+        (4, owner),
+        (8, P2P),
+        (12, CLASS_P2P),
+        (16, 0x1000),
+    ] {
+        top[at..at + 4].copy_from_slice(&value.to_le_bytes());
+    }
+    let mut params = [0u8; 72];
+    params[0..4].copy_from_slice(&subdevices[0].to_le_bytes());
+    params[4..8].copy_from_slice(&subdevices[1].to_le_bytes());
+    let mut writes = UserWrites::default();
+    assert_eq!(
+        node.execute_full(
+            &mut NoOs,
+            &mut engine,
+            &call(escape::RM_ALLOC),
+            &mut top,
+            &mut params,
+            &mut [],
+            &mut writes,
+        ),
+        0
+    );
+    assert_eq!(word(&top, 40), 0);
+    // The object's peer id masks and the table name the same ids.
+    assert_eq!([word(&params, 8), word(&params, 12)], [1 << 2, 1 << 6]);
+    assert_eq!(
+        tables(&mut node, &mut engine, ext, 8348),
+        [NO, 2, 6, NO, 0, 0, 0, 0]
+    );
+
+    let mut top = [0u8; 0x10];
+    for (at, value) in [(0, owner), (4, owner), (8, P2P)] {
+        top[at..at + 4].copy_from_slice(&value.to_le_bytes());
+    }
+    assert_eq!(
+        node.execute_full(
+            &mut NoOs,
+            &mut engine,
+            &call(escape::RM_FREE),
+            &mut top,
+            &mut [],
+            &mut [],
+            &mut writes,
+        ),
+        0
+    );
+    assert_eq!(word(&top, 12), 0);
+    assert_eq!(tables(&mut node, &mut engine, ext, 8348), NO_LINK);
+
+    // GH100 looks the second table up, and nvdriver has no link in it.
+    for id in IDS {
+        node.gpus.facts_mut(id).unwrap().boot0 = 0x1800_00a1;
+    }
+    assert_eq!(tables(&mut node, &mut engine, ext, 8348), [NO; 8]);
+}
+
 #[test]
 fn pcie_p2p_is_refused_on_chips_without_a_mailbox() {
-    use crate::rmapi::client::{p2p_caps_matrix, p2p_get_caps_v2, INVALID_ID};
+    use crate::rmapi::client::{p2p_caps_matrix, p2p_get_caps_v2};
     const IDS: [u32; 2] = [0x0500, 0x0600];
     const GM107: u32 = 0x1170_00a2;
     const GM108: u32 = 0x1180_00a2;
@@ -3133,7 +3416,7 @@ fn pcie_p2p_is_refused_on_chips_without_a_mailbox() {
     const GP107: u32 = 0x1370_00a1;
     const GP108: u32 = 0x1380_00a1;
     const GV100: u32 = 0x1400_00a1;
-    // (caps, first peer id) from 0x127, and the pair's caps from the matrix control.
+    // The pair's caps from 0x127 and from the matrix control.
     let answers = |boots: [u32; 2], nvlink: bool| {
         let mut node = Box::new(Node::new());
         for (i, boot0) in boots.into_iter().enumerate() {
@@ -3146,7 +3429,7 @@ fn pcie_p2p_is_refused_on_chips_without_a_mailbox() {
             node.gpus.add(gpu).unwrap();
             node.gpu_open(i as u32).unwrap();
         }
-        let mut caps = [0u8; 8348];
+        let mut caps = [0u8; 176];
         caps[0..4].copy_from_slice(&IDS[0].to_le_bytes());
         caps[4..8].copy_from_slice(&IDS[1].to_le_bytes());
         caps[0x80..0x84].copy_from_slice(&2u32.to_le_bytes());
@@ -3156,16 +3439,22 @@ fn pcie_p2p_is_refused_on_chips_without_a_mailbox() {
         matrix[8..12].copy_from_slice(&IDS[0].to_le_bytes());
         matrix[12..16].copy_from_slice(&IDS[1].to_le_bytes());
         assert_eq!(p2p_caps_matrix(&node.gpus, &mut matrix), status::OK);
-        (
-            word(&caps, 0x84),
-            word(&caps, 0x9c + 4),
-            word(&matrix, 72 + 4),
-        )
+        // Each GPU with itself follows its own chip. The recorded GM107 has no caps and the recorded
+        // GV100 has 0x67. GM108, GP107 and GP108 are inferred from the stock code.
+        for (boot0, entry) in boots.into_iter().zip([72, 72 + 4 * 9]) {
+            let expected = if [GM107, GM108, GP107, GP108].contains(&boot0) {
+                0
+            } else {
+                0x67
+            };
+            assert_eq!(word(&matrix, entry), expected, "{boots:x?}");
+        }
+        (word(&caps, 0x84), word(&matrix, 72 + 4))
     };
     // One chip without a mailbox is enough to refuse the pair, on either side.
     for chip in [GM107, GM108, GP107, GP108] {
         for boots in [[chip, chip], [chip, GV100], [GV100, chip], [chip, GM200]] {
-            assert_eq!(answers(boots, false), (0, INVALID_ID, 0), "{boots:x?}");
+            assert_eq!(answers(boots, false), (0, 0), "{boots:x?}");
         }
     }
     // Chips that have one are answered as before, and so is an NVLink pair.
@@ -3175,9 +3464,9 @@ fn pcie_p2p_is_refused_on_chips_without_a_mailbox() {
         [GV100, GV100],
         [GM200, GP104],
     ] {
-        assert_eq!(answers(boots, false), (0x47, 0, 0x47), "{boots:x?}");
+        assert_eq!(answers(boots, false), (0x47, 0x47), "{boots:x?}");
     }
-    assert_eq!(answers([GV100, GV100], true), (0x1b, 0, 0x1b));
+    assert_eq!(answers([GV100, GV100], true), (0x1b, 0x1b));
 }
 
 #[test]
@@ -3203,8 +3492,8 @@ fn attach_temperature_comes_from_the_chips_die_sensor() {
             .map(|index| node.gpu_attach_register(0, index))
             .collect();
         for (index, &register) in read.iter().enumerate() {
-            // Only GV100 has the Titan fuse.
-            if index == ATTACH_REGISTERS.len() - 1 && boot != 0x1400_00a1 {
+            // Only GV100 has the Titan fuse and the NVENC words.
+            if index >= ATTACH_REGISTERS.len() - 3 && boot != 0x1400_00a1 {
                 assert_eq!(register, None);
                 continue;
             }
@@ -3230,24 +3519,27 @@ fn attach_temperature_comes_from_the_chips_die_sensor() {
         assert_eq!(node.gpu_attach_register(0, ATTACH_REGISTERS.len()), None);
         assert_eq!(node.gpu_attach_register(1, 0), None);
     }
-    let attach = |boot: u32, word: u32| {
+    let attach_after = |earlier: i32, boot: u32, word: u32| {
         let mut node = open(boot);
-        node.gpus.facts_mut(0xb300).unwrap().temp_celsius = 40;
+        node.gpus.facts_mut(0xb300).unwrap().temp_celsius = earlier;
         let mut values = [0xbadf_5040; ATTACH_REGISTERS.len()];
         values[ATTACH_TEMPERATURE] = word;
         node.gpu_attach_registers(0, &values).unwrap();
         node.gpus.facts(0xb300).unwrap().temp_celsius
     };
+    let attach = |boot, word| attach_after(40, boot, word);
     // [O] GTX 750 Ti: stock read 0x200f8 = 0x20001bf0 (27.94 C); rounded down.
     assert_eq!(attach(0x1170_00a2, 0x2000_1bf0), 27, "GM107: 0x200f8");
     assert_eq!(attach(0x1340_00a1, 0x2000_1f08), 31, "GP104: 0x20460");
     assert_eq!(attach(0x1400_00a1, 0x1d), 29, "GV100: 0x20400");
     // No reading (a failed read is all ones, [O] GM107 0x20460 is 0xbadf5040, bits 30:29
-    // clear) is unknown (0), not the earlier value and not a low temperature.
-    assert_eq!(attach(0x1170_00a2, u32::MAX), 0);
-    assert_eq!(attach(0x1170_00a2, 0xbadf_5040), 0);
-    assert_eq!(attach(0x1170_00a2, 0x0000_1f08), 0);
-    assert_eq!(attach(0x1400_00a1, 0), 0);
+    // clear) is no low temperature: the earlier value stays, and without one it is unknown (0).
+    for earlier in [0, 40] {
+        assert_eq!(attach_after(earlier, 0x1170_00a2, u32::MAX), earlier);
+        assert_eq!(attach_after(earlier, 0x1170_00a2, 0xbadf_5040), earlier);
+        assert_eq!(attach_after(earlier, 0x1170_00a2, 0x0000_1f08), earlier);
+        assert_eq!(attach_after(earlier, 0x1400_00a1, 0), earlier);
+    }
     // Only a failed read of the temperature or of a branding register leaves the rest of the snapshot publishable.
     for index in 0..ATTACH_REGISTERS.len() {
         assert_eq!(
@@ -3316,7 +3608,9 @@ fn p100_pcie_gr_topology_uses_fuse_status() {
 /// A failed read (`0xbadxxxxx` or all ones) of an attach word gives no GPC, TPC, copy-engine or ECC state.
 /// The controls refuse, the next open reads again, and what a good read gave stays.
 mod failed_attach_reads {
-    use super::super::node::ATTACH_REGISTERS;
+    use super::super::node::{
+        ATTACH_FB, ATTACH_NVENC, ATTACH_REGISTERS, ATTACH_TEMPERATURE, ATTACH_VGX_FUSE,
+    };
     use super::*;
 
     type Words = [u32; ATTACH_REGISTERS.len()];
@@ -3465,6 +3759,7 @@ mod failed_attach_reads {
             let (mut node, ..) = open(chip);
             let mut words = [0xbadf_1100; ATTACH_REGISTERS.len()];
             words[..13].copy_from_slice(&v100_words()[..13]);
+            words[ECC..].fill(0);
             words[GPCS..TPC_FUSE].copy_from_slice(&[count, tpcs, off]);
             let used = |gpc: &u32| off >> gpc & 1 == 0;
             for gpc in (0..count).filter(used) {
@@ -3474,6 +3769,10 @@ mod failed_attach_reads {
             let (first, last) = ((0..count).find(used), (0..count).rfind(used));
             let (first, last) = (first.unwrap(), last.unwrap());
             words[TPC_FUSE + last as usize] = (1 << tpcs) - 1;
+            words[ATTACH_VGX_FUSE] = 0;
+            if chip == V100 {
+                words[ATTACH_NVENC..].fill(0);
+            }
             node.gpu_attach_registers(0, &words).unwrap();
             let fs = facts(&node).gr_fs.expect("no used word failed");
             assert_eq!(fs.gpc_mask, ((1 << count) - 1) & !off, "{chip:x?}");
@@ -3501,6 +3800,417 @@ mod failed_attach_reads {
         node.gpus.facts_mut(0xb300).unwrap().ce = CeState::Invalidated;
         node.gpu_attach_registers(0, &v100_words()).unwrap();
         assert_eq!(facts(&node).ce, CeState::Invalidated);
+    }
+
+    /// The other facts are published, and the next open reads the VGX fuse and the NVENC words again.
+    #[test]
+    fn of_the_vgx_fuse_and_the_nvenc_words_are_read_again() {
+        for word in [ATTACH_VGX_FUSE, ATTACH_NVENC, ATTACH_NVENC + 1] {
+            for bad in BAD {
+                let (mut node, ..) = open(V100);
+                let mut words = v100_words();
+                words[word] = bad;
+                node.gpu_attach_registers(0, &words).unwrap();
+                assert_eq!(facts(&node).gr_fs.unwrap().tpc_masks, V100_TPCS);
+                assert!(node.gpu_needs_attach_registers(0), "{word} = {bad:#x}");
+                // Only the missing registers, and what the first open has read stays.
+                let read = |node: &Node| {
+                    (0..ATTACH_REGISTERS.len())
+                        .filter(|&index| node.gpu_attach_register(0, index).is_some())
+                        .collect::<std::vec::Vec<_>>()
+                };
+                let missing = if word == ATTACH_VGX_FUSE {
+                    ATTACH_VGX_FUSE..ATTACH_NVENC
+                } else {
+                    ATTACH_NVENC..ATTACH_REGISTERS.len()
+                };
+                let missing = missing.collect::<std::vec::Vec<_>>();
+                assert_eq!(read(&node), missing, "{word} = {bad:#x}");
+                node.gpus.facts_mut(0xb300).unwrap().temp_celsius = 45;
+                let before = facts(&node);
+                let mut again = [u32::MAX; ATTACH_REGISTERS.len()];
+                for index in missing {
+                    again[index] = v100_words()[index];
+                }
+                node.gpu_attach_registers(0, &again).unwrap();
+                let after = facts(&node);
+                assert_eq!(after.nvenc_caps_words, Some([0; 2]));
+                assert_eq!(after.temp_celsius, 45);
+                assert_eq!((after.ce, after.gr_fs), (before.ce, before.gr_fs));
+                assert_eq!(
+                    (after.fb_geo, after.gpc_mask),
+                    (before.fb_geo, before.gpc_mask)
+                );
+                assert_eq!(after.active_nvlink_mask, before.active_nvlink_mask);
+                assert!(!node.gpu_needs_attach_registers(0));
+                assert_eq!(read(&node), []);
+            }
+        }
+    }
+
+    /// A retry reads the branding words only. Each other fact stays as the first open left it.
+    #[test]
+    fn of_the_vgx_fuse_leave_the_other_facts() {
+        const GP104: (u32, u32) = (0x1340_00a1, 0x1bb3_10de);
+        const P100_PCIE: (u32, u32) = (0x1300_00a1, 0x15f8_10de);
+        for chip in [P100_PCIE, GP104, V100] {
+            let (mut node, ..) = open(chip);
+            let mut words = v100_words();
+            // A copy-engine map that no default of these chips gives.
+            words[2..8].copy_from_slice(&[2, 2, 3, 3, 1, 1]);
+            words[11..13].fill(1 << 30);
+            words[ATTACH_TEMPERATURE] = if chip == V100 { 45 << 5 } else { 45 << 8 };
+            // FBPs, FBPAs, floorsweeping, LTCs, slice size and DRAM type.
+            words[30..41].copy_from_slice(&[4, 8, 0, 0, 0, 2, 0, 0x0002_0080, 0, 7, 7]);
+            words[ATTACH_VGX_FUSE] = u32::MAX;
+            node.gpu_attach_registers(0, &words).unwrap();
+            let before = facts(&node);
+            let CeState::Loaded(map) = before.ce else {
+                panic!("no map");
+            };
+            assert_ne!(Some(map), CeMapping::default_for_arch(before.arch()));
+            assert_ne!(map, CeMapping::from_present_mask(0x07, 0));
+            assert!(before.gr_fs.is_some() && before.fb_geo.is_some());
+            // What the adapter passes on the next open: all ones for a register that it does not read.
+            let mut again = [u32::MAX; ATTACH_REGISTERS.len()];
+            for (index, word) in again.iter_mut().enumerate() {
+                if node.gpu_attach_register(0, index).is_some() {
+                    assert!(index >= ATTACH_VGX_FUSE, "{index}");
+                    *word = 1;
+                }
+            }
+            node.gpu_attach_registers(0, &again).unwrap();
+            let after = facts(&node);
+            assert!(after.is_vgx && after.vgx_fuse_read);
+            let expected = GpuFacts {
+                is_vgx: after.is_vgx,
+                vgx_fuse_read: after.vgx_fuse_read,
+                brand_caps: after.brand_caps,
+                attach_unread: after.attach_unread,
+                ..before
+            };
+            assert_eq!(after.ce, before.ce, "{chip:x?}");
+            assert_eq!(after, expected, "{chip:x?}");
+        }
+    }
+
+    /// A PROM with the BIT 'B' data at an unaligned address, as GV100 VBIOS images have it.
+    fn nvenc_prom(flags: u32) -> std::vec::Vec<u8> {
+        let mut rom = std::vec![0u8; 0x1000];
+        rom[0x100..0x10b].copy_from_slice(b"\xff\xb8BIT\0\0\0\x0c\x06\x01");
+        rom[0x10c..0x112].copy_from_slice(&[b'B', 2, 0x25, 0, 0x3e, 2]);
+        rom[0x24a..0x24e].copy_from_slice(&flags.to_le_bytes());
+        rom
+    }
+
+    fn prom_word(rom: &[u8], addr: u64) -> Option<u32> {
+        let at = addr.checked_sub(0x30_0000)? as usize;
+        Some(u32::from_le_bytes(rom.get(at..at + 4)?.try_into().unwrap()))
+    }
+
+    /// Each aligned PROM word that the flags read uses (the header scan, the token and both words under the
+    /// unaligned data pointer): unread, it takes no good flags away, and missing flags are read again.
+    #[test]
+    fn of_each_prom_word_are_read_again() {
+        let good = nvenc_prom(0x4112);
+        let mut used = std::vec::Vec::new();
+        assert_eq!(
+            crate::rmapi::nvml_ctrl::read_prom_nvenc_flags(|addr| {
+                used.push(addr);
+                prom_word(&good, addr)
+            }),
+            Some(Some(0x4112))
+        );
+        used.sort_unstable();
+        used.dedup();
+        for word in [0x30_0100, 0x30_010c, 0x30_0248, 0x30_024c] {
+            assert!(used.contains(&word), "{word:#x}");
+        }
+        let (mut node, ..) = open(V100);
+        node.gpu_attach_registers(0, &v100_words()).unwrap();
+        for (word, bad) in used.into_iter().flat_map(|word| BAD.map(|bad| (word, bad))) {
+            let unread = |addr| {
+                if addr == word {
+                    Some(bad)
+                } else {
+                    prom_word(&good, addr)
+                }
+            };
+            let case = std::format!("{word:#x} = {bad:#x}");
+            // Good flags stay.
+            let gpu = node.gpus.facts_mut(0xb300).unwrap();
+            gpu.vbios_nvenc_flags = Some(0x4112);
+            gpu.read_vbios_nvenc_flags(unread);
+            assert_eq!(facts(&node).vbios_nvenc_flags, Some(0x4112), "{case}");
+            assert!(!node.gpu_needs_attach_registers(0), "{case}");
+            // Unread at the first read, then at the next open too, then good.
+            let gpu = node.gpus.facts_mut(0xb300).unwrap();
+            gpu.vbios_nvenc_flags = None;
+            gpu.read_vbios_nvenc_flags(unread);
+            assert!(node.gpu_needs_attach_registers(0), "{case}");
+            node.gpu_attach_prom(0, unread);
+            assert_eq!(facts(&node).vbios_nvenc_flags, None, "{case}");
+            assert!(node.gpu_needs_attach_registers(0), "{case}");
+            node.gpu_attach_prom(0, |addr| prom_word(&good, addr));
+            assert_eq!(facts(&node).vbios_nvenc_flags, Some(0x4112), "{case}");
+            assert!(!node.gpu_needs_attach_registers(0), "{case}");
+            node.gpu_attach_prom(0, |_| panic!("nothing is missing"));
+        }
+    }
+
+    /// Registers are not read for missing flags, and a good PROM without the token is not read at each open.
+    #[test]
+    fn of_the_vbios_flags_need_the_prom_only() {
+        let (mut node, ..) = open(V100);
+        node.gpu_attach_registers(0, &v100_words()).unwrap();
+        let gpu = node.gpus.facts_mut(0xb300).unwrap();
+        gpu.read_vbios_nvenc_flags(|_| None);
+        assert!(node.gpu_needs_attach_registers(0));
+        assert!((0..ATTACH_REGISTERS.len()).all(|i| node.gpu_attach_register(0, i).is_none()));
+        let mut without = nvenc_prom(0x4112);
+        without[0x10c] = b'Z';
+        node.gpu_attach_prom(0, |addr| prom_word(&without, addr));
+        assert_eq!(facts(&node).vbios_nvenc_flags, None);
+        assert!(!node.gpu_needs_attach_registers(0));
+        node.gpu_attach_prom(0, |_| panic!("nothing is missing"));
+    }
+
+    const GM107: (u32, u32) = (0x1170_00a2, 0x1391_10de);
+    const GP104: (u32, u32) = (0x1340_00a1, 0x1bb0_10de);
+    const P100_PCIE: (u32, u32) = (0x1300_00a1, 0x15f8_10de);
+
+    /// Words that give every value of the chip, none of them a default.
+    fn good_words(chip: (u32, u32)) -> Words {
+        let mut words = v100_words();
+        // A copy-engine map that no default gives, and a JTAG word.
+        words[2..8].copy_from_slice(&[2, 2, 3, 3, 1, 1]);
+        words[11..13].fill(1 << 30);
+        // As the sensor of the chip gives it (`attach_temperature_comes_from_the_chips_die_sensor`).
+        words[ATTACH_TEMPERATURE] = match chip {
+            V100 => 0x1d,
+            GM107 => 0x2000_1bf0,
+            _ => 0x2000_1f08,
+        };
+        // FBPs, FBPAs, floorsweeping, half FBPAs, LTCs, slices and DRAM type.
+        words[30..41].copy_from_slice(&[
+            4,
+            8,
+            0,
+            0,
+            0,
+            2,
+            0x2000_0000,
+            0x0002_0080,
+            0x0002_0080,
+            7,
+            4,
+        ]);
+        // VGX, and the brand words of a Quadro.
+        words[ATTACH_VGX_FUSE..ATTACH_NVENC].copy_from_slice(&[1, 0, 1 << 16, 1]);
+        words[ATTACH_NVENC..].copy_from_slice(&[1, 0x2000_0000]);
+        words
+    }
+
+    /// The registers that are by design not read again when they alone came unread, with the reason.
+    fn not_read_again(chip: (u32, u32), index: usize) -> Option<&'static str> {
+        let maxwell = chip == GM107;
+        match index {
+            0 => Some("the JTAG word: nothing reads it"),
+            2..13 if maxwell => Some("the chip fixes the copy-engine map"),
+            6..11 if chip == GP104 => Some("GP104 has 4 PCE words"),
+            8..11 if chip == P100_PCIE => Some("GP100 has 6 PCE words"),
+            23..29 if maxwell || chip == GP104 => Some("the chip has no NVLink"),
+            36 | 40 => (!maxwell).then_some("a Maxwell geometry word"),
+            37..40 => maxwell.then_some("a Pascal and Volta geometry word"),
+            _ => None,
+        }
+    }
+
+    /// The registers that the next open reads.
+    fn asked(node: &Node) -> std::vec::Vec<usize> {
+        (0..ATTACH_REGISTERS.len())
+            .filter(|&index| node.gpu_attach_register(0, index).is_some())
+            .collect()
+    }
+
+    /// One open as the adapter makes it: the words that it is asked for, all ones for the others.
+    fn attach_again(node: &mut Node, from: &Words) {
+        let mut words = [u32::MAX; ATTACH_REGISTERS.len()];
+        for index in asked(node) {
+            words[index] = from[index];
+        }
+        node.gpu_attach_registers(0, &words).unwrap();
+    }
+
+    /// The facts without the record of what came unread.
+    fn values(node: &Node) -> GpuFacts {
+        GpuFacts {
+            attach_unread: 0,
+            ..facts(node)
+        }
+    }
+
+    /// Every attach register, one at a time. A good value is not replaced by an unread one, and an unread one is
+    /// read again until it is there.
+    #[test]
+    fn of_each_register_take_nothing_away_and_are_read_again() {
+        for chip in [V100, P100_PCIE, GP104, GM107] {
+            let good = good_words(chip);
+            let (mut node, ..) = open(chip);
+            attach_again(&mut node, &good);
+            let reference = values(&node);
+            assert!(!node.gpu_needs_attach_registers(0), "{chip:x?}");
+            assert!(reference.gr_fs.is_some() && reference.fb_geo.is_some());
+            assert!(reference.temp_celsius > 0, "{chip:x?}");
+            for index in 0..ATTACH_REGISTERS.len() {
+                let present = facts(&node).has_attach_register(index);
+                for bad in BAD {
+                    let case = std::format!("{chip:x?} register {index} = {bad:#x}");
+                    let mut unread = good;
+                    unread[index] = bad;
+                    // Good first, unread later: alone, and with all the others unread too.
+                    for later in [unread, [bad; ATTACH_REGISTERS.len()]] {
+                        let (mut node, ..) = open(chip);
+                        attach_again(&mut node, &good);
+                        node.gpu_attach_registers(0, &later).unwrap();
+                        assert_eq!(values(&node), reference, "{case}");
+                    }
+                    if !present {
+                        continue;
+                    }
+                    // Unread at the first open.
+                    let (mut node, ..) = open(chip);
+                    attach_again(&mut node, &unread);
+                    if not_read_again(chip, index).is_some() {
+                        assert!(!asked(&node).contains(&index), "{case}");
+                        continue;
+                    }
+                    // Asked for at the second open, and at the third when it is still unread.
+                    for _ in 0..2 {
+                        assert!(node.gpu_needs_attach_registers(0), "{case}");
+                        assert!(asked(&node).contains(&index), "{case}");
+                        attach_again(&mut node, &unread);
+                    }
+                    assert!(asked(&node).contains(&index), "{case}");
+                    attach_again(&mut node, &good);
+                    assert_eq!(values(&node), reference, "{case}");
+                    assert!(!node.gpu_needs_attach_registers(0), "{case}");
+                }
+            }
+        }
+    }
+
+    const GP100: (u32, u32) = (0x1300_00a1, 0x15f9_10de);
+    const GP102: (u32, u32) = (0x1320_00a1, 0x1b06_10de);
+    const GP107: (u32, u32) = (0x1370_00a1, 0x1c82_10de);
+
+    /// The attach registers of each chip's copy-engine window: `PCE2LCE_CONFIG` words, then `GRCE_CONFIG`.
+    fn ce_window(chip: (u32, u32)) -> std::vec::Vec<usize> {
+        let pce = match chip {
+            GP100 | P100_PCIE => 6,
+            GP102 => 4,
+            GP107 => 3,
+            _ => 9,
+        };
+        (2..2 + pce).chain(11..13).collect()
+    }
+
+    /// Words of a copy-engine map that no default gives, with `unread` failed.
+    fn ce_words(unread: &[usize]) -> Words {
+        let mut words = v100_words();
+        words[2..8].copy_from_slice(&[2, 2, 3, 3, 1, 1]);
+        words[11..13].fill(1 << 30);
+        for &index in unread {
+            words[index] = BAD[1];
+        }
+        words
+    }
+
+    fn decoded(chip: (u32, u32), words: &Words) -> CeState {
+        let ce: [u32; 11] = core::array::from_fn(|i| words[2 + i]);
+        let arch = GpuFacts::new(chip.0, chip.1, 0, 0xa1).arch();
+        CeState::Loaded(CeMapping::from_registers_for_arch(arch, &ce).unwrap())
+    }
+
+    /// The first open publishes a default or a partial map. A retry that reads more of the window replaces it,
+    /// though one word still fails. A retry that reads less does not.
+    #[test]
+    fn of_copy_engines_publish_what_a_retry_reads_more() {
+        for chip in [GP100, P100_PCIE, GP102, GP107] {
+            let window = ce_window(chip);
+            for &missing in &window {
+                let case = std::format!("{chip:x?} register {missing}");
+                let (mut node, ..) = open(chip);
+                attach_again(&mut node, &ce_words(&window));
+                let none_read = facts(&node).ce;
+                attach_again(&mut node, &ce_words(&[missing]));
+                let better = decoded(chip, &ce_words(&[missing]));
+                assert_ne!(none_read, better, "{case}");
+                assert_eq!(facts(&node).ce, better, "{case}");
+                for &other in window.iter().filter(|&&other| other != missing) {
+                    attach_again(&mut node, &ce_words(&[other]));
+                    assert_eq!(facts(&node).ce, better, "{case}, then {other}");
+                }
+                attach_again(&mut node, &ce_words(&window));
+                assert_eq!(facts(&node).ce, better, "{case}, then none");
+                attach_again(&mut node, &ce_words(&[]));
+                assert_eq!(facts(&node).ce, decoded(chip, &ce_words(&[])), "{case}");
+            }
+        }
+        // GV100 has no partial map.
+        for missing in ce_window(V100) {
+            let (mut node, ..) = open(V100);
+            attach_again(&mut node, &ce_words(&[missing]));
+            assert_eq!(facts(&node).ce, CeState::Unknown, "{missing}");
+            attach_again(&mut node, &ce_words(&[]));
+            assert_eq!(facts(&node).ce, decoded(V100, &ce_words(&[])));
+        }
+    }
+
+    /// The L2 slice word: the unicast one (37) comes before the broadcast one (38).
+    #[test]
+    fn of_geometry_publish_the_preferred_word_that_a_retry_reads() {
+        const UNICAST: usize = ATTACH_FB + 7;
+        const BROADCAST: usize = ATTACH_FB + 8;
+        for chip in [GP100, P100_PCIE, GP102, GP107, V100] {
+            let mut good = good_words(chip);
+            good[BROADCAST] = 0x0001_0080;
+            let without = |index: usize| {
+                let mut words = good;
+                words[index] = BAD[1];
+                words
+            };
+            let slices = |node: &Node| facts(node).fb_geo.unwrap().lts_count;
+            let case = std::format!("{chip:x?}");
+            let (mut node, ..) = open(chip);
+            attach_again(&mut node, &without(UNICAST));
+            assert_eq!(slices(&node), 2, "{case}");
+            attach_again(&mut node, &without(UNICAST));
+            assert_eq!(slices(&node), 2, "{case}");
+            attach_again(&mut node, &without(BROADCAST));
+            assert_eq!(slices(&node), 4, "{case}");
+            let preferred = facts(&node);
+            assert_eq!(preferred.props.l2_cache.total_l2_bytes, 4 * 128 * 1024);
+            // The other way: the fallback does not replace it.
+            attach_again(&mut node, &without(UNICAST));
+            assert_eq!(slices(&node), 4, "{case}");
+            // Nor does it when the unicast word answers, but with 0.
+            let mut zero = good;
+            zero[UNICAST] = 0;
+            attach_again(&mut node, &zero);
+            assert_eq!(slices(&node), 4, "{case}");
+            // Each geometry word failing with the retry: the unicast geometry is published when the decoder
+            // still has it, which is without the broadcast word and the two Maxwell words.
+            for word in 0..11 {
+                let (mut node, ..) = open(chip);
+                attach_again(&mut node, &without(UNICAST));
+                let mut words = good;
+                words[ATTACH_FB + word] = BAD[1];
+                attach_again(&mut node, &words);
+                let expected = if [6, 8, 10].contains(&word) { 4 } else { 2 };
+                assert_eq!(slices(&node), expected, "{case} word {word}");
+            }
+        }
     }
 
     #[test]
@@ -4585,7 +5295,8 @@ fn ecc_configuration_follows_the_flash_and_not_the_stored_bit() {
 
 /// `0x20800157` has no parameters. Stock `_nv057879rm` refuses with a closed VBIOS gate, then asks `_nv037256rm` for a
 /// valid `EEN` object, as `0x20800133` does [D]. Here it is OK when the stored InfoROM answer is valid. Without a
-/// stored answer a closed gate still refuses.
+/// stored answer a closed gate still refuses. On a Tesla P40 with ECC on, stock 580.178.04 answered OK in five captures,
+/// and `0x20800133` gave 1 and 1 (greg-a-atkinson, #2748).
 #[test]
 fn inforom_ecc_support_follows_the_inforom_and_the_vbios_gate() {
     use crate::{gpu::gp100_inforom::Gp100InfoRom, rmapi::nvml_ctrl::read_ecc_modes};
@@ -4613,6 +5324,11 @@ fn inforom_ecc_support_follows_the_inforom_and_the_vbios_gate() {
             let set = |f: &mut GpuFacts| (f.ecc_modes, f.vbios_ecc_capable) = (modes, gate);
             let (st, _) = subdevice_control_with(boot0, device, set, CMD, std::vec![]);
             assert_eq!(st, want, "{boot0:#x} {modes:?} {gate:?}");
+            if modes == Some(Ok((true, Some(true)))) {
+                let (cmd, params) = (CMD_GPU_QUERY_ECC_CONFIGURATION, std::vec![0; 8]);
+                let (st, reply) = subdevice_control_with(boot0, device, set, cmd, params);
+                assert_eq!((st, word(&reply, 0), word(&reply, 4)), (0, 1, 1));
+            }
             if modes == default_unread {
                 let (cmd, params) = (CMD_GPU_QUERY_ECC_CONFIGURATION, std::vec![0; 8]);
                 assert_eq!(
@@ -4731,6 +5447,7 @@ fn gv100_ecc_detailed_counts_exist_where_stock_has_them() {
     ] {
         let set = |f: &mut GpuFacts| {
             f.ecc_enabled = ecc_on;
+            f.live_ecc.valid = true;
             f.gr_fs = Some(gpcs_with_tpcs(&tpcs));
         };
         for (unit, loc) in (0..37).flat_map(|unit| (0..21).map(move |loc| (unit, loc))) {
@@ -4752,6 +5469,7 @@ fn gv100_ecc_detailed_counts_exist_where_stock_has_them() {
     // A board with 12 FBPAs, 10 LTCs of two slices and 5 GPCs, and one whose GPCs were not read [D].
     let fused = |f: &mut GpuFacts| {
         f.ecc_enabled = true;
+        f.live_ecc.valid = true;
         f.gr_fs = Some(gpcs_with_tpcs(&[7, 5, 4, 3, 7]));
         f.fb_geo = Some(FbGeometry {
             partition_mask: 0xfff0,
@@ -4782,7 +5500,7 @@ fn gv100_ecc_detailed_counts_exist_where_stock_has_them() {
         (params[0], params[4]) = (9, loc);
         let counted = |f: &mut GpuFacts| {
             fused(f);
-            f.live_ecc_per_fbpa_sbe = core::array::from_fn(|fbpa| 100 + fbpa as u64);
+            f.live_ecc.per_fbpa_sbe = core::array::from_fn(|fbpa| 100 + fbpa as u64);
         };
         let (st, reply) = subdevice_control_with(0x1400_00a1, 0x1db5, counted, CMD, params);
         assert_eq!((st, word(&reply, 0x18)), (0, want), "{loc}");
@@ -4851,8 +5569,9 @@ fn gv100_ecc_detailed_counts_follow_the_unit_states() {
             f.gp100_inforom = een.then_some(&EEN);
             f.ecc_enabled = bit0;
             f.vbios_ecc_capable = Some(gate);
-            f.live_ecc_per_fbpa_sbe[15] = 7;
-            f.live_ecc_per_fbpa_dbe[15] = 3;
+            f.live_ecc.valid = true;
+            f.live_ecc.per_fbpa_sbe[15] = 7;
+            f.live_ecc.per_fbpa_dbe[15] = 3;
             f.gr_fs = Some(gpcs_with_tpcs(&[7; 6]));
         };
         // Units off with an `EEN` are an answer too. Every other row without ECC gets NOT_SUPPORTED.
@@ -4884,6 +5603,7 @@ fn gv100_ecc_detailed_counts_follow_the_unit_states() {
                 f.gv100_ecc_units = off;
                 f.gp100_inforom = Some(&EEN);
                 f.ecc_enabled = bit0;
+                f.live_ecc.valid = true;
             });
             assert_eq!(reply, (0, u32::from(bit0)), "{special}");
         }
@@ -5213,6 +5933,67 @@ fn the_pcie_throughput_control_answers_from_the_counters_before_gsp() {
         let rc = capability_control(&mut node, &mut engine, &call, at, CMD, &mut params, &mut []);
         assert_eq!(rc, 0, "{boot0:#x}");
         assert_eq!(words(&params), [3, 0, 0, 0, 0, 0, 0, 0]);
+    }
+}
+
+/// Flags and layout: `NV2080_CTRL_FB_FLUSH_GPU_CACHE_PARAMS` of `ctrl2080fb.h`. `0x1d` is the request for which stock
+/// evicts on GM107 and GV100 (#2454): system memory, write back, invalidate, the full cache.
+#[test]
+fn flush_gpu_cache_evicts_system_memory_before_it_answers() {
+    use super::channel_tests::RecordingEngine;
+
+    const CMD: u32 = 0x2080_130e;
+    let ask_with = |chip: (u32, u32), engine: &mut RecordingEngine, flags: u32, addresses: u32| {
+        let (mut node, call, owner, _, subdevice) = pre_gsp_caps_node(chip.0, chip.1);
+        let mut params = std::vec![0u8; 4024];
+        params[4000..4004].copy_from_slice(&addresses.to_le_bytes());
+        params[4016..4020].copy_from_slice(&flags.to_le_bytes());
+        let sent = params.clone();
+        let at = [owner, subdevice];
+        let rc = capability_control(&mut node, engine, &call, at, CMD, &mut params, &mut []);
+        assert_eq!(params, sent, "the control writes nothing back");
+        (rc, engine.take())
+    };
+    let evicted = || (0, std::vec![String::from("evict-sysmem-l2 0xb300")]);
+    let nothing = |rc| (rc, std::vec![]);
+    for chip in [
+        (0x1170_00a2, 0x1391_10de),
+        (0x1300_00a1, 0x15f8_10de),
+        (0x1320_00a1, 0x1b38_10de),
+        (0x1400_00a1, 0x1db5_10de),
+    ] {
+        let mut engine = RecordingEngine::default();
+        let mut ask = |flags, addresses| ask_with(chip, &mut engine, flags, addresses);
+        // write back and invalidate, each alone, the FB flush alone, and a list of addresses
+        for (flags, addresses) in [
+            (0x1d, 0),
+            (0x15, 0),
+            (0x19, 0),
+            (0x30, 0),
+            (0x0d, 1),
+            (0x0d, 500),
+        ] {
+            assert_eq!(ask(flags, addresses), evicted(), "{chip:x?} {flags:#x}");
+        }
+        // the full cache has no list, so the length is not looked at
+        assert_eq!(ask(0x1d, 501), evicted());
+        // no operation, and those on video and peer memory
+        for flags in [0, 0x11, 0x1c, 0x1e] {
+            assert_eq!(ask(flags, 0), nothing(0), "{chip:x?} {flags:#x}");
+        }
+        // an aperture that does not exist, and a list longer than its room
+        assert_eq!(ask(0x1f, 0), nothing(0x1f));
+        assert_eq!(ask(0x0d, 501), nothing(0x1f));
+        // a flush that did not complete is not reported as done
+        let mut stuck = RecordingEngine::default();
+        stuck.fail = Some(("evict", status::TIMEOUT));
+        let answer = ask_with(chip, &mut stuck, 0x1d, 0);
+        assert_eq!(answer, (status::TIMEOUT.0, evicted().1));
+    }
+    // Kepler and a GPU with GSP-RM keep the reply they had
+    for chip in [(0x0e40_00a2, 0x1180_10de), (0x1720_00a1, 0x2204_10de)] {
+        let mut engine = RecordingEngine::default();
+        assert_eq!(ask_with(chip, &mut engine, 0x1d, 0), nothing(0));
     }
 }
 
@@ -7436,7 +8217,11 @@ fn wave6_live_fbpa_ecc_controls_and_truthful_telemetry() {
     //    leaving unit 0 (LRF / Register File at 0x000) cleanly at zero (#289).
     let mut agg = [0xffu8; 1440];
     assert_eq!(
-        nvml_ctrl::ecc_aggregate_error_counts_with_dram(true, 11, 2, &mut agg),
+        nvml_ctrl::ecc_aggregate_error_counts_with_dram(true, false, 11, 2, &mut agg),
+        status::NOT_SUPPORTED
+    );
+    assert_eq!(
+        nvml_ctrl::ecc_aggregate_error_counts_with_dram(true, true, 11, 2, &mut agg),
         status::OK
     );
     assert_eq!(word(&agg, 0x000), 0x3); // LRF valid
@@ -7458,7 +8243,15 @@ fn wave6_live_fbpa_ecc_controls_and_truthful_telemetry() {
     det[4..8].copy_from_slice(&3u32.to_le_bytes()); // location = partition 3
     det[8..12].copy_from_slice(&0u32.to_le_bytes()); // sublocation = 0
     assert_eq!(
-        nvml_ctrl::ecc_detailed_error_counts_with_dram(true, 0xffff, &per_sbe, &per_dbe, &mut det),
+        nvml_ctrl::ecc_detailed_error_counts_with_dram(
+            true, false, 0xffff, &per_sbe, &per_dbe, &mut det
+        ),
+        status::NOT_SUPPORTED
+    );
+    assert_eq!(
+        nvml_ctrl::ecc_detailed_error_counts_with_dram(
+            true, true, 0xffff, &per_sbe, &per_dbe, &mut det
+        ),
         status::OK
     );
     assert_eq!(word(&det, 0x10), 0x1);
@@ -7477,6 +8270,7 @@ fn wave6_live_fbpa_ecc_controls_and_truthful_telemetry() {
     assert_eq!(
         nvml_ctrl::ecc_detailed_error_counts_with_dram(
             true,
+            true,
             0xffff,
             &per_sbe,
             &per_dbe,
@@ -7491,6 +8285,7 @@ fn wave6_live_fbpa_ecc_controls_and_truthful_telemetry() {
     assert_eq!(
         nvml_ctrl::ecc_detailed_error_counts_with_dram(
             true,
+            true,
             0xffff,
             &per_sbe,
             &per_dbe,
@@ -7504,14 +8299,19 @@ fn wave6_live_fbpa_ecc_controls_and_truthful_telemetry() {
     let mut past = [0u8; 56];
     past[0] = 9;
     let (sbe, dbe) = (&[7; 16], &[7; 16]);
-    let st = nvml_ctrl::ecc_detailed_error_counts_with_dram(true, 0x1_0000, sbe, dbe, &mut past);
+    let st =
+        nvml_ctrl::ecc_detailed_error_counts_with_dram(true, true, 0x1_0000, sbe, dbe, &mut past);
     let counts = (word(&past, 0x18), word(&past, 0x28));
     assert_eq!((st, word(&past, 0x10), counts), (status::OK, 1, (0, 0)));
 
     // 3. 0xc3e10101 `_nv029277rm` exact 1552-byte layout: { u64 dbe (+0), u64 sbe (+8) } (#289)
     let mut fb = [0xAAu8; 0x610];
     assert_eq!(
-        nvml_ctrl::fb_ecc_get_errors_with_dram(true, &per_sbe, &per_dbe, &mut fb),
+        nvml_ctrl::fb_ecc_get_errors_with_dram(true, false, &per_sbe, &per_dbe, &mut fb),
+        status::NOT_SUPPORTED
+    );
+    assert_eq!(
+        nvml_ctrl::fb_ecc_get_errors_with_dram(true, true, &per_sbe, &per_dbe, &mut fb),
         status::OK
     );
     assert_eq!(word(&fb, 0x00), 4);
@@ -7527,70 +8327,77 @@ fn wave6_live_fbpa_ecc_controls_and_truthful_telemetry() {
 
     // 3b. Session-volatile baseline: sticky FBPA latches from prior loads start at 0,
     //     only new errors increment volatile counts, and external hardware clears reset baseline.
-    //     Each row is one poll of partition 9: subpartitions read, raw sums, and the counts published afterwards.
+    //     Each row is one poll of partition 9: subpartitions read, raw counts (placed on subp 0
+    //     when subp 0 is readable, or split across subp 0/1 when testing unread-at-start), and
+    //     the published counts afterwards.
     const WRAP: u64 = 1 << 32;
-    let both_read_at_start: &[(u32, [u64; 2], (u64, u64))] = &[
-        (3, [2305, 1830], (0, 0)),
-        (3, [2308, 1831], (3, 1)),
-        // A poll that cannot read the partition, or one subpartition of it, changes nothing.
-        (0, [0, 0], (3, 1)),
-        (1, [2304, 3], (3, 1)),
-        (3, [2309, 1831], (4, 1)),
+    let both_read_at_start: &[(u32, [[u64; 2]; 2], (u64, u64))] = &[
+        (3, [[2305, 0], [1830, 0]], (0, 0)),
+        (3, [[2308, 0], [1831, 0]], (3, 1)),
+        // A poll that cannot read the partition, or one subpartition of it, keeps last counts.
+        (0, [[0, 0], [0, 0]], (3, 1)),
+        (1, [[2308, 0], [1831, 0]], (3, 1)),
+        (3, [[2309, 0], [1831, 0]], (4, 1)),
         // Hardware latch cleared externally -> subsequent counts report directly from 0.
-        (3, [2, 0], (2, 0)),
+        (3, [[2, 0], [0, 0]], (2, 0)),
     ];
-    // Single-bit: 100 old errors and no overflow bit. Double-bit: one subpartition starts with its overflow bit set and
-    // the word 0xffff_fff0, the other one with 500,000 old errors.
-    let overflow: &[(u32, [u64; 2], (u64, u64))] = &[
-        (3, [100, 2 * WRAP - 16 + 500_000], (0, 0)),
-        (3, [100 + 0x1_0002, 2 * WRAP - 6 + 500_000], (0x1_0002, 10)),
-        // First overflow of the single-bit count: exact, also around a failed read.
-        (3, [WRAP + 3, 2 * WRAP - 6 + 500_000], (WRAP - 97, 10)),
-        (0, [0, 0], (WRAP - 97, 10)),
+    let overflow: &[(u32, [[u64; 2]; 2], (u64, u64))] = &[
+        (3, [[100, 0], [2 * WRAP - 16, 500_000]], (0, 0)),
         (
             3,
-            [2 * WRAP - 2, 2 * WRAP - 6 + 500_000],
+            [[100 + 0x1_0002, 0], [2 * WRAP - 6, 500_000]],
+            (0x1_0002, 10),
+        ),
+        // First overflow of the single-bit count: exact, also around a failed read.
+        (3, [[WRAP + 3, 0], [2 * WRAP - 6, 500_000]], (WRAP - 97, 10)),
+        (0, [[0, 0], [0, 0]], (WRAP - 97, 10)),
+        (
+            3,
+            [[2 * WRAP - 2, 0], [2 * WRAP - 6, 500_000]],
             (2 * WRAP - 102, 10),
         ),
         // Second overflow of both: too low from here on, but no old error is published.
-        (3, [WRAP + 3, WRAP + 4 + 500_000], (WRAP + 3, 10)),
-        (3, [WRAP + 4, WRAP + 5 + 500_000], (WRAP + 4, 11)),
-        // The largest sum a poll can give.
-        (3, [4 * WRAP - 4; 2], (4 * WRAP - 4, 3 * WRAP - 499_998)),
+        (3, [[WRAP + 3, 0], [WRAP + 4, 500_000]], (WRAP + 3, 10)),
+        (3, [[WRAP + 4, 0], [WRAP + 5, 500_000]], (WRAP + 4, 11)),
+        // Largest sum a poll can give.
+        (
+            3,
+            [[2 * WRAP - 2, 2 * WRAP - 2], [2 * WRAP - 2, 2 * WRAP - 2]],
+            (4 * WRAP - 4, 3 * WRAP - 499_998),
+        ),
     ];
-    let unread_at_start: &[(u32, [u64; 2], (u64, u64))] = &[
-        (0, [0, 0], (0, 0)),
-        (1, [500, 60], (0, 0)),
-        (1, [501, 62], (1, 2)),
-        // The other subpartition is read for the first time: alone it changes nothing, and with both read its old
-        // counts are left out and the counts of the first one stay.
-        (2, [300, 30], (1, 2)),
-        (3, [900, 100], (1, 2)),
-        (3, [901, 101], (2, 3)),
+    let unread_at_start: &[(u32, [[u64; 2]; 2], (u64, u64))] = &[
+        (0, [[0, 0], [0, 0]], (0, 0)),
+        (1, [[500, 0], [60, 0]], (0, 0)),
+        (1, [[501, 0], [62, 0]], (1, 2)),
+        // Subpartition 1 is read for the first time: its pre-start counts are baselined at 0
+        // while subpartition 0 keeps its last published counts.
+        (2, [[0, 300], [0, 30]], (1, 2)),
+        (3, [[501, 300], [62, 30]], (1, 2)),
+        (3, [[502, 300], [63, 30]], (2, 3)),
     ];
-    let fall_at_first_read: &[(u32, [u64; 2], (u64, u64))] = &[
-        (1, [500, 60], (0, 0)),
-        // A poll without a new error changes nothing.
-        (1, [500, 60], (0, 0)),
-        (1, [510, 62], (10, 2)),
-        // Cleared, and the other subpartition is first read in the same poll: a sum below the published count starts
-        // again from the sum, a sum above it keeps the published count.
-        (3, [4, 5], (4, 2)),
-        (3, [6, 5], (6, 2)),
+    // Per-subpartition baselines preserve subpartition 0's full runtime delta (`+99` -> `100`)
+    // even on the same poll where previously unreadable subpartition 1 first reports (`300`),
+    // while excluding subpartition 1's pre-start errors (`SD-120`).
+    let simultaneous_advance_and_first_obs: &[(u32, [[u64; 2]; 2], (u64, u64))] = &[
+        (1, [[500, 0], [60, 0]], (0, 0)),
+        (1, [[501, 0], [62, 0]], (1, 2)),
+        (3, [[600, 300], [62, 30]], (100, 2)),
+        (3, [[600, 305], [62, 31]], (105, 3)),
     ];
-    let falls: &[(u32, [u64; 2], (u64, u64))] = &[
-        (3, [900, 100], (0, 0)),
-        (3, [910, 104], (10, 4)),
-        // A fall that stays above the start value.
-        (3, [905, 101], (10, 4)),
-        // One subpartition cleared alone: the old errors of the other one are not published.
-        (3, [400, 40], (10, 4)),
-        (3, [401, 42], (11, 6)),
+    let falls: &[(u32, [[u64; 2]; 2], (u64, u64))] = &[
+        (3, [[900, 0], [100, 0]], (0, 0)),
+        (3, [[910, 0], [104, 0]], (10, 4)),
+        // A fall that stays above the start value keeps the published count.
+        (3, [[905, 0], [101, 0]], (10, 4)),
+        // One subpartition cleared alone: old errors are not published.
+        (3, [[400, 0], [40, 0]], (10, 4)),
+        (3, [[401, 0], [42, 0]], (11, 6)),
     ];
     for polls in [
         both_read_at_start,
         unread_at_start,
-        fall_at_first_read,
+        simultaneous_advance_and_first_obs,
         falls,
         overflow,
     ] {
@@ -7598,14 +8405,39 @@ fn wave6_live_fbpa_ecc_controls_and_truthful_telemetry() {
         for &(subps, [sbe, dbe], published) in polls {
             let mut snap = crate::gpu::hbm_clock::FbpaEccSnapshot::zero();
             snap.valid_subp_mask = !(3 << 18) | subps << 18;
-            (snap.per_fbpa_sbe[9], snap.per_fbpa_dbe[9]) = (sbe, dbe);
-            facts.update_live_ecc_snapshot(&snap);
-            let total = (facts.live_ecc_dram_sbe, facts.live_ecc_dram_dbe);
-            assert_eq!(total, published, "{subps} {sbe} {dbe}");
-            assert_eq!(facts.live_ecc_per_fbpa_sbe[9], published.0);
-            assert_eq!(facts.live_ecc_per_fbpa_dbe[9], published.1);
+            (snap.per_subp_sbe[9], snap.per_subp_dbe[9]) = (sbe, dbe);
+            facts.update_live_ecc_from_snapshot(&snap);
+            let total = (facts.live_ecc.dram_sbe, facts.live_ecc.dram_dbe);
+            assert_eq!(total, published, "{subps} {sbe:?} {dbe:?}");
+            assert_eq!(facts.live_ecc.per_fbpa_sbe[9], published.0);
+            assert_eq!(facts.live_ecc.per_fbpa_dbe[9], published.1);
         }
     }
+
+    // Per-FBPA totals retain full subpartition sums above u16::MAX (40,000 + 40,000 = 80,000).
+    let mut two_subp = crate::gpu::hbm_clock::FbpaEccSnapshot::zero();
+    two_subp.valid_subp_mask = 0b11;
+    let mut wide_ecc = LiveEccState::new();
+    wide_ecc.update_from_snapshot(&two_subp, 0b11);
+    two_subp.per_subp_sbe[0][0] = 40_000;
+    two_subp.per_subp_sbe[0][1] = 40_000;
+    wide_ecc.update_from_snapshot(&two_subp, 0b11);
+    assert_eq!(wide_ecc.dram_sbe, 80_000);
+    assert_eq!(wide_ecc.per_fbpa_sbe[0], 80_000);
+    let mut det_wide = [0u8; 56];
+    det_wide[0..4].copy_from_slice(&9u32.to_le_bytes());
+    assert_eq!(
+        nvml_ctrl::ecc_detailed_error_counts_with_dram(
+            true,
+            true,
+            0xffff,
+            &wide_ecc.per_fbpa_sbe,
+            &wide_ecc.per_fbpa_dbe,
+            &mut det_wide,
+        ),
+        status::OK
+    );
+    assert_eq!(word(&det_wide, 0x18), 80_000);
 
     // 4. Truthful telemetry: live_power_mw == 0 -> NOT_SUPPORTED; absent InfoROM -> NOT_SUPPORTED
     let mut pwr = std::vec![0u8; 16916];
@@ -11103,7 +11935,7 @@ fn kernel_event_callbacks_0x78_and_0x7e_require_kernel_caller_and_allow_disp_com
         fn reserve_page_tables(&mut self, a: u32, b: u64, c: u64) -> NvStatus {
             NoOs.reserve_page_tables(a, b, c)
         }
-        fn flush_gpu_cache(&mut self, a: u32) {
+        fn flush_gpu_cache(&mut self, a: u32) -> Result<(), nv_rs_abi::NvStatus> {
             NoOs.flush_gpu_cache(a)
         }
         fn map_video(&mut self, a: u32, b: u64, c: u64, d: i32) -> Result<u64, NvStatus> {
@@ -11423,7 +12255,7 @@ fn cpu_reservation_takes_no_children() {
         fn reserve_page_tables(&mut self, a: u32, b: u64, c: u64) -> NvStatus {
             NoOs.reserve_page_tables(a, b, c)
         }
-        fn flush_gpu_cache(&mut self, a: u32) {
+        fn flush_gpu_cache(&mut self, a: u32) -> Result<(), nv_rs_abi::NvStatus> {
             NoOs.flush_gpu_cache(a)
         }
         fn map_video(&mut self, a: u32, b: u64, c: u64, d: i32) -> Result<u64, NvStatus> {
@@ -11626,7 +12458,9 @@ fn semsurf_ref_memory_dup_and_kernel_bar1_phys_map() {
         fn reserve_page_tables(&mut self, _: u32, _: u64, _: u64) -> NvStatus {
             status::OK
         }
-        fn flush_gpu_cache(&mut self, _: u32) {}
+        fn flush_gpu_cache(&mut self, _: u32) -> Result<(), nv_rs_abi::NvStatus> {
+            Ok(())
+        }
         fn map_video(&mut self, _: u32, _: u64, _: u64, _: i32) -> Result<u64, NvStatus> {
             Err(status::NOT_SUPPORTED)
         }
@@ -12697,7 +13531,9 @@ fn semsurf_32bit_max_submitted_stride() {
         fn reserve_page_tables(&mut self, _: u32, _: u64, _: u64) -> NvStatus {
             status::OK
         }
-        fn flush_gpu_cache(&mut self, _: u32) {}
+        fn flush_gpu_cache(&mut self, _: u32) -> Result<(), nv_rs_abi::NvStatus> {
+            Ok(())
+        }
         fn map_video(&mut self, _: u32, _: u64, _: u64, _: i32) -> Result<u64, NvStatus> {
             Err(status::NOT_SUPPORTED)
         }
@@ -12986,7 +13822,9 @@ fn os_memory_defaults_and_semsurf_busy_retry_preservation() {
         fn reserve_page_tables(&mut self, _: u32, _: u64, _: u64) -> NvStatus {
             status::NOT_SUPPORTED
         }
-        fn flush_gpu_cache(&mut self, _: u32) {}
+        fn flush_gpu_cache(&mut self, _: u32) -> Result<(), nv_rs_abi::NvStatus> {
+            Ok(())
+        }
         fn map_video(&mut self, _: u32, _: u64, _: u64, _: i32) -> Result<u64, NvStatus> {
             Err(status::NOT_SUPPORTED)
         }
@@ -13092,7 +13930,9 @@ fn check_semsurf_busy_retry(monitored: bool) {
         fn reserve_page_tables(&mut self, _: u32, _: u64, _: u64) -> NvStatus {
             status::OK
         }
-        fn flush_gpu_cache(&mut self, _: u32) {}
+        fn flush_gpu_cache(&mut self, _: u32) -> Result<(), nv_rs_abi::NvStatus> {
+            Ok(())
+        }
         fn map_video(&mut self, _: u32, _: u64, _: u64, _: i32) -> Result<u64, NvStatus> {
             Err(status::NOT_SUPPORTED)
         }
@@ -13373,6 +14213,14 @@ fn check_semsurf_busy_retry(monitored: bool) {
             assert!(!monitored || now == thresholds, "{now:?}");
         }
 
+        // The advances 6 to 7 and 8 to 9 have no callback and stay. The poll does not perform them again.
+        let lowered = node.classes.write_semsurf_value(&rec, 0, 6, os);
+        assert_eq!(lowered, Ok(()));
+        let mut fired = [FiredSemWaiter::default(); 4];
+        node.classes
+            .poll_semsurf_waiters(Some(ended), os, &mut fired);
+        assert_eq!(node.classes.read_semsurf_value(&rec, 0, os), Ok(6));
+
         // A slot that cannot be read, or not written for an advance: what depends on it stays for the normal poll.
         for (wait_val, new_val) in [(20, 0), (7, 20), (6, 0)] {
             register(node, os, (rec.id, 1, ended, wait_val, new_val, true));
@@ -13564,7 +14412,9 @@ fn map_memory_dma_dynamic_unaligned_and_turing_ctxdma_flags() {
         fn reserve_page_tables(&mut self, _: u32, _: u64, _: u64) -> NvStatus {
             status::OK
         }
-        fn flush_gpu_cache(&mut self, _: u32) {}
+        fn flush_gpu_cache(&mut self, _: u32) -> Result<(), nv_rs_abi::NvStatus> {
+            Ok(())
+        }
         fn map_video(&mut self, _: u32, _: u64, _: u64, _: i32) -> Result<u64, NvStatus> {
             Err(status::NOT_SUPPORTED)
         }
@@ -16931,11 +17781,13 @@ fn gv100_clock_steps_match_stock() {
     v100.facts().vbios_clocks = None;
     assert_eq!(ask(&mut v100, 0, 2052).0, 0x56);
 
-    // `nvidia-smi -ac` (0x2080e0a6) is refused as not supported on GV100. Others do not change.
+    // `nvidia-smi -ac` (0x2080e0a6) is refused as not supported on GV100. Others do not change; the
+    // Tesla P100 PCIe 16 GB has its own test below.
     assert_eq!(v100.control(0x2080_e0a6, &mut std::vec![0u8; 34720]), 0x56);
     for (boot0, pci) in [
         (0x1170_00a2u32, 0x1380_10deu32), // GTX 750 Ti
-        (0x1300_00a1, 0x15f8_10de),       // Tesla P100
+        (0x1300_00a1, 0x15f7_10de),       // Tesla P100 PCIe 12 GB
+        (0x1300_00a1, 0x15f9_10de),       // Tesla P100 SXM2
         (0x1320_00a1, 0x1b38_10de),       // Tesla P40
         (0x15b0_00a2, 0x15b0_10de),       // Xavier
     ] {
@@ -16945,6 +17797,77 @@ fn gv100_clock_steps_match_stock() {
             assert_eq!(ask(&mut other, position, 2052).0, 0x56, "boot0 {boot0:#x}");
         }
         assert_eq!(other.control(0x2080_e0a6, &mut std::vec![0u8; 34720]), 0x40);
+    }
+}
+
+/// The steps that stock 580.178.04 answered to `0x2080901a` for GPC2CLK on two Tesla P100 PCIe
+/// 16 GB: twice the GPC clock, in MHz.
+#[rustfmt::skip]
+const P100_STOCK_STEPS: [u32; 150] = [
+    50, 75, 101, 126, 151, 177, 202, 227, 253, 278, 303, 329, 354, 379, 405, 430, 455, 480, 506,
+    531, 556, 582, 607, 632, 658, 683, 708, 734, 759, 784, 810, 835, 860, 885, 911, 936, 961, 987,
+    1012, 1037, 1063, 1088, 1113, 1139, 1164, 1189, 1215, 1240, 1265, 1290, 1316, 1341, 1366,
+    1392, 1417, 1442, 1468, 1493, 1518, 1544, 1569, 1594, 1620, 1645, 1670, 1695, 1721, 1746,
+    1771, 1797, 1822, 1847, 1873, 1898, 1923, 1949, 1974, 1999, 2025, 2050, 2075, 2100, 2126,
+    2151, 2176, 2202, 2227, 2252, 2278, 2303, 2328, 2354, 2379, 2404, 2430, 2455, 2480, 2505,
+    2531, 2556, 2581, 2607, 2632, 2657, 2683, 2708, 2733, 2759, 2784, 2809, 2835, 2860, 2885,
+    2910, 2936, 2961, 2986, 3012, 3037, 3062, 3088, 3113, 3138, 3164, 3189, 3214, 3240, 3265,
+    3290, 3315, 3341, 3366, 3391, 3417, 3442, 3467, 3493, 3518, 3543, 3569, 3594, 3619, 3645,
+    3670, 3695, 3720, 3746, 3771, 3796, 3822,
+];
+
+/// A Tesla P100 PCIe 16 GB gives stock's clock steps, and refuses to set an application clock.
+#[test]
+fn p100_clock_steps_match_stock() {
+    const STEPS: u32 = 0x2080_901a;
+    let mut p100 = Gp100Subdevice::with_chip(0x1300_00a1, 0x15f8_10de);
+    let mut stock = std::vec![0, 0, 150, 0];
+    stock.extend(P100_STOCK_STEPS.iter().flat_map(|mhz| mhz.to_le_bytes()));
+    stock.resize(2052, 0);
+    let mut params = std::vec![0u8; 2052];
+    assert_eq!(p100.control(STEPS, &mut params), 0);
+    assert_eq!(params, stock);
+
+    // A domain that nobody recorded, and a short block. Both leave the block as it is.
+    for (position, bytes) in [(1u8, 2052), (3, 2052), (0xff, 2052), (0, 2051)] {
+        let mut params = std::vec![0u8; bytes];
+        params[0] = position;
+        let sent = params.clone();
+        assert_ne!(p100.control(STEPS, &mut params), 0, "position {position}");
+        assert_eq!(params, sent);
+    }
+    assert_eq!(p100.control(0x2080_e0a6, &mut std::vec![0u8; 34720]), 0x56);
+}
+
+/// CUDA reads its memory clock rate from `0x2080a026`. Stock 580.178.04 gave 877000 kHz on a
+/// Tesla V100 (`reports/stock-uvm-parity-suite-b3.json`) and 715000 kHz on a Tesla P100 (#631),
+/// while the HBM PLL of these boards runs half a MHz higher.
+#[test]
+fn virtual_pstate_memory_clock_of_a_stock_hbm_pll_is_the_stock_rating() {
+    for (boot0, pci, rating_khz, pll_khz) in [
+        (0x1400_00a1u32, 0x1db5_10deu32, 877_000u32, 877_500u32),
+        (0x1300_00a1, 0x15f8_10de, 715_000, 715_500),
+    ] {
+        let mut sub = Gp100Subdevice::with_chip(boot0, pci);
+        let f = sub.facts();
+        f.vbios_clocks = Some(super::nvml_ctrl::VbiosP0Clocks {
+            base_gpc_khz: 0,
+            boost_gpc_khz: 0,
+            cuda_max_gpc_khz: 0,
+            p0_gpc_max_khz: 0,
+            p0_mclk_khz: rating_khz,
+        });
+        f.live_mclk_khz = pll_khz;
+        f.live_mclk_observed = true;
+        let mut params = std::vec![0u8; 532];
+        params[1] = 0x04; // virtual P-state 0x400
+        params[16] = 1; // one domain
+        params[20] = 0x10; // MCLK
+        assert_eq!(
+            sub.control(CMD_PERF_GET_VIRTUAL_PSTATE_INFO, &mut params),
+            0
+        );
+        assert_eq!(params[28..32], rating_khz.to_le_bytes(), "boot0 {boot0:#x}");
     }
 }
 
@@ -17038,6 +17961,56 @@ fn shared_dir_node(gpus: u32, gsp: bool) -> Box<Node> {
         node.gpu_open(minor).unwrap();
     }
     node
+}
+
+/// 0x137 `NV0000_CTRL_CMD_VGPU_GET_VGPU_VERSION` on the client object: the host range of the release the node serves,
+/// twice (`cliresCtrlCmdVgpuGetVgpuVersion_IMPL`, 620.85.02 `client_resource.c:5509-5528`), over the 0xa5 input of the
+/// control sweep; a release whose range was not read stays NOT_SUPPORTED (SD-244).
+#[test]
+fn vgpu_version_reports_the_host_range_of_the_served_release() {
+    for (release, reply) in [
+        (&b"580.178.04"[..], Some([0x0012_0001u32, 0x001a_0001])),
+        (b"620.85.02", Some([0x001a_0001, 0x001f_0001])),
+        (b"621.73.03", None),
+    ] {
+        let mut node = Box::new(Node::new());
+        node.configure_version_for_test(false, false, release);
+        let who = caller(0, false, 0);
+        let client = root(&mut node, &who);
+        let call = Call {
+            caller: who,
+            escape: escape::RM_CONTROL,
+            control_node: true,
+        };
+        let mut params = std::vec![0xa5u8; 16];
+        let result = capability_control(
+            &mut node,
+            &mut super::channel::NoEngine,
+            &call,
+            [client, client],
+            0x137,
+            &mut params,
+            &mut [],
+        );
+        match reply {
+            Some([min, max]) => {
+                assert_eq!(result, 0);
+                assert_eq!(
+                    [
+                        word(&params, 0),
+                        word(&params, 4),
+                        word(&params, 8),
+                        word(&params, 12)
+                    ],
+                    [min, max, min, max]
+                );
+            }
+            None => {
+                assert_eq!(result, 0x56);
+                assert!(params.iter().all(|b| *b == 0xa5));
+            }
+        }
+    }
 }
 
 /// A new user (`file`) allocates a device on `device`, a `0x70` DMA handle and 64 KiB of video memory, then
@@ -17692,8 +18665,9 @@ impl Gp100Subdevice {
     }
 }
 
-/// Two public stock 580 captures of `0x20809040` (#1834): time, graphics clock in stock's doubled
-/// domain, memory clock. Only the flags and the source of each clock are not compared (SD-168), and
+/// Three public stock 580 captures of `0x20809040`: time, graphics clock in stock's doubled domain,
+/// memory clock. The two of Maxwell boards are from #1834. The Tesla P40 one is greg-a-atkinson's (#2751);
+/// its times count from the first record. Only the flags and the source of each clock are not compared (SD-168), and
 /// stock's records without a change are left out.
 #[test]
 fn clock_samples_answer_like_the_stock_captures() {
@@ -17708,10 +18682,32 @@ fn clock_samples_answer_like_the_stock_captures() {
         (0x18f2_9fd4_6eeb_3060, 0x1d_1d20, 0x26_3928),
         (0x18f2_9fd6_ff63_5e00, 0xc_5c10, 0x6_2e08),
     ];
-    // A Tesla P40 has stock's doubled domain. GM107 answers GPCCLK as domain 1 (`0x20809064`).
+    const TESLA_P40: &[(u64, u32, u32)] = &[
+        (0, 1_088_000, 405_000),
+        (7_000_000, 2_607_000, 405_000),
+        (9_000_000, 2_607_000, 3_615_000),
+        (42_000_000, 1_088_000, 3_615_300),
+        (232_000_000, 1_771_000, 3_615_300),
+        (233_000_000, 1_771_000, 3_615_000),
+        (359_000_000, 2_607_000, 3_615_300),
+        (360_000_000, 2_607_000, 3_615_000),
+        (11_007_000_000, 2_607_000, 405_000),
+        (11_015_000_000, 1_088_000, 405_000),
+    ];
+    // Stock 580.178.04 on a Tesla P100, 2026-12-25: the first changes after the start, times from the first one.
+    const TESLA_P100: &[(u64, u32, u32)] = &[
+        (0, 810_000, 715_500),
+        (4_000_000, 2_379_000, 715_500),
+        (114_000_000, 810_000, 715_500),
+        (461_000_000, 835_000, 715_500),
+        (481_000_000, 885_000, 715_500),
+        (501_000_000, 936_000, 715_500),
+    ];
+    // A Tesla P40 and a Tesla P100 have stock's doubled domain. GM107 answers GPCCLK as domain 1 (`0x20809064`).
     let p40 = tesla_subdevice(P40_IDS.0, P40_IDS.1, &P40_ROM.prom());
+    let p100 = Gp100Subdevice::new();
     let gm107 = Gp100Subdevice::with_chip(0x1170_00a2, 0x1380_10de);
-    for (mut sub, domain, scale) in [(p40, 0x1000, 2), (gm107, 1, 1)] {
+    for (mut sub, domain, scale) in [(p40, 0x1000, 2), (p100, 0x1000, 2), (gm107, 1, 1)] {
         let mut ask = |samples: &[(u64, u32, u32)]| {
             let log = sub.node.gpus.clock_log_mut(sub.gpu_id).unwrap();
             log.clear();
@@ -17727,7 +18723,7 @@ fn clock_samples_answer_like_the_stock_captures() {
             assert_eq!(words[0], 0xa5a5_a5a5);
             words[1..].to_vec()
         };
-        for capture in [TESLA_M10, QUADRO_K1200] {
+        for capture in [TESLA_M10, QUADRO_K1200, TESLA_P40, TESLA_P100] {
             // An odd doubled rate loses its last kHz.
             let samples: Vec<_> = capture.iter().map(|&(t, g, m)| (t, g / 2, m)).collect();
             let mut expected = std::vec![0; 1201];
@@ -17748,10 +18744,82 @@ fn clock_samples_answer_like_the_stock_captures() {
         );
         assert_eq!(ask(&[]), [0; 1201]);
     }
-    for boot0 in [0x1400_00a1, 0x15b0_00a2, 0x1300_00a1] {
+    for boot0 in [0x1400_00a1, 0x15b0_00a2] {
         let mut sub = Gp100Subdevice::with_chip(boot0, 0x15f8_10de);
         let mut params = std::vec![0; 4808];
         assert_eq!(sub.control(0x2080_9040, &mut params), 0x40, "{boot0:#x}");
+    }
+}
+
+/// The utilisation samples of Maxwell and Pascal, by the layout and the ring rules of `ctrl2080perf.h` and
+/// `ctrl2080gpumon.h`. Stock 580.178.04 on a Tesla P100 (2026-12-25, busy and idle) has a full ring of 72 samples: count
+/// 0, the tracker as a byte offset at the oldest sample, scale 1 in each block, and an engine without a process as
+/// `[0, 1, -1, -1]`. A ring that is not full was not observed there.
+#[test]
+fn utilisation_samples_come_from_the_log_of_the_live_telemetry() {
+    use crate::le::idx;
+
+    const CMD: u32 = 0x2080_2096;
+    const TICK: u64 = 200_000_000;
+    for (boot0, pci) in [
+        (0x1170_00a2, 0x1380_10de),
+        (0x1300_00a1, 0x15f8_10de),
+        (0x1320_00a1, 0x1b38_10de),
+    ] {
+        let mut sub = Gp100Subdevice::with_chip(boot0, pci);
+        let ask = |sub: &mut Gp100Subdevice| {
+            let mut params = std::vec![0xa5u8; 55888];
+            assert_eq!(sub.control(CMD, &mut params), 0, "{pci:#x}");
+            // type, bytes in the ring, count
+            let head = [0, 4, 8].map(|at| word(&params, at));
+            assert_eq!(head, [2, 55872, 0]);
+            params
+        };
+        let log = |sub: &mut Gp100Subdevice, fb, gr, time| {
+            let log = sub.node.gpus.util_log_mut(sub.gpu_id).unwrap();
+            log.note(fb, gr, time);
+        };
+        // nothing was read yet
+        assert!(ask(&mut sub)[12..].iter().all(|&byte| byte == 0));
+        // two samples; one too close to the last is left out, and a share is never above 100 %
+        log(&mut sub, 7, 42, TICK);
+        log(&mut sub, 8, 43, TICK + 1);
+        log(&mut sub, 0, 250, 2 * TICK);
+        let params = ask(&mut sub);
+        assert_eq!(word(&params, 12), 2 * 776);
+        for (i, fb, gr) in [(0, 700, 4200), (1, 0, 10_000)] {
+            let sample = &params[16 + i * 776..][..776];
+            assert_eq!(idx::u64(sample, 0), (i as u64 + 1) * TICK);
+            for (engine, block) in sample[8..].chunks(128).enumerate() {
+                let share = [fb, gr, 0, 0, 0, 0][engine];
+                // share, vGPU scale, process and process in a vGPU, then its name and the kernel's pointer
+                let words = [0, 4, 8, 12].map(|at| word(block, at));
+                assert_eq!(words, [share, 1, u32::MAX, u32::MAX], "engine {engine}");
+                assert!(block[16..].iter().all(|&byte| byte == 0));
+            }
+        }
+        // the tracker is at a zeroed sample
+        assert!(params[16 + 2 * 776..].iter().all(|&byte| byte == 0));
+        // a full ring: the tracker is at the oldest sample, the one before it is the newest
+        for i in 3..=75 {
+            log(&mut sub, 0, i as u32, i * TICK);
+        }
+        let params = ask(&mut sub);
+        assert_eq!(word(&params, 12), 3 * 776);
+        let time = |place: usize| idx::u64(&params, 16 + place * 776) / TICK;
+        assert_eq!((time(3), time(71), time(0), time(2)), (4, 72, 73, 75));
+        // PTIMER was set back: the samples before that are dropped
+        log(&mut sub, 0, 1, TICK);
+        let params = ask(&mut sub);
+        assert_eq!((word(&params, 12), idx::u64(&params, 16)), (776, TICK));
+        assert!(params[16 + 776..].iter().all(|&byte| byte == 0));
+        assert_ne!(sub.control(CMD, &mut std::vec![0; 55880]), 0);
+    }
+    // stock's answer on GV100, and that of a GPU with GSP-RM here
+    for (boot0, pci) in [(0x1400_00a1, 0x1db5_10de), (0x1720_00a1, 0x2204_10de)] {
+        let mut sub = Gp100Subdevice::with_chip(boot0, pci);
+        let rc = sub.control(CMD, &mut std::vec![0; 55888]);
+        assert_eq!(rc, 0x56, "{pci:#x}");
     }
 }
 
@@ -18552,13 +19620,18 @@ fn video_engine_utilisation_is_measured_or_refused() {
     // Nothing can use the video engines of these GPUs under nvdriver.
     assert_eq!(ask(&mut p40, 1), (0, 0, 166_667));
     assert_eq!(ask(&mut gm107, 2), (0, 0, 166_667));
+    // GP100 has the period that stock 580.178.04 gave on a Tesla P100 PCIe [O].
+    let mut p100 = Gp100Subdevice::new();
+    assert_eq!(ask(&mut p100, 1), (0, 0, 167_000));
+    assert_eq!(ask(&mut p100, 2), (0, 0, 167_000));
 }
 
 /// GP100's doubled clock domains: stock 580.178.04 maps a Tesla P100's graphics clock to
 /// GPC2CLK (`0x1000`) at 50 %, memory to MCLK, video to SYS2CLK (`0x8000`) at 50 % with flags
 /// 0, lists the 2x domains in `0x20809001`, and answers GPC2CLK at twice the clock nvidia-smi
-/// shows [O]. The node answers twice its live 1x clocks there, and twice its GPCCLK rating in
-/// `0x2080a026`. GV100 and GP102 keep their answers.
+/// shows [O]. The node answers twice its live 1x clocks there; on the recorded PCIe 16 GB
+/// board `0x2080a026` answers NVIDIA's recorded vpstate index, 715000 memory clock and GPC2CLK
+/// rating. GV100 and GP102 keep their answers.
 #[test]
 fn gp100_answers_the_doubled_clock_domains() {
     let public_map = |sub: &mut Gp100Subdevice| {
@@ -18616,8 +19689,9 @@ fn gp100_answers_the_doubled_clock_domains() {
     );
     assert_eq!(domains(&mut p100), [0x002d_f030, 0x0029_f000]);
     assert_eq!(clock_info(&mut p100), [2_379_000, 715_000, 2_150_000]);
-    // Arch rating (no VBIOS table in the fixture): boost 1328 MHz.
-    assert_eq!(vpstate_boost(&mut p100), (2_656_000, 1_328_000));
+    // The recorded GP100 board answers NVIDIA's arch rating for every virtual pstate: boost
+    // 1328 MHz and its GPC2CLK 2657 MHz (not twice GPCCLK: 2656).
+    assert_eq!(vpstate_boost(&mut p100), (2_657_000, 1_328_000));
 
     for (boot0, pci) in [(0x1400_00a1, 0x1db5_10de), (0x1320_00a1, 0x1b06_10de)] {
         let mut other = Gp100Subdevice::with_chip(boot0, pci);
@@ -18635,6 +19709,255 @@ fn gp100_answers_the_doubled_clock_domains() {
         assert_eq!(clock_info(&mut other), [0, 715_000, 0], "{boot0:#x}");
         let boost = GpuFacts::arch_clock_defaults(boot0).1;
         assert_eq!(vpstate_boost(&mut other), (0, boost), "{boot0:#x}");
+    }
+}
+
+/// Sets entry `i` of a `0x20809064` public-domain request.
+fn public_entry(params: &mut [u8], i: usize, public: u32) {
+    let at = 8 + 16 * i;
+    params[at..at + 4].copy_from_slice(&public.to_le_bytes());
+}
+
+/// FNV-1a of a reply, for the recorded whole-answer checks below.
+fn fnv1a(bytes: &[u8]) -> u64 {
+    bytes.iter().fold(0xcbf2_9ce4_8422_2325, |hash, &byte| {
+        (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3)
+    })
+}
+
+/// `0x2080a060` and `0x208090b0` on the recorded GP100 board (Tesla P100 PCIe 16 GB, 10de:15f8)
+/// are NVIDIA's whole answers (`gp100_clock_domains`: parity5 and parity3 recordings, zero
+/// input); GV100 and the other GP100 boards (10de:15f7, 10de:15f9) keep theirs.
+#[test]
+fn gp100_a060_and_clock_units_are_nvidia_s_answers() {
+    let mut p100 = Gp100Subdevice::new();
+    let mut a060 = std::vec![0u8; 28];
+    assert_eq!(p100.control(CMD_PERF_GET_PSTATES20_BOOST, &mut a060), 0);
+    assert_eq!(fnv1a(&a060), 0x5d69_e6a4_8e23_9792);
+    let mut units = std::vec![0u8; 928];
+    assert_eq!(p100.control(super::ctrl_ext4::CMD_CLK_90B0, &mut units), 0);
+    assert_eq!(fnv1a(&units), 0x1ec4_57b1_e7af_be53);
+    let mut v100 = Gp100Subdevice::with_chip(0x1400_00a1, 0x1db5_10de);
+    let mut a060 = std::vec![0u8; 28];
+    assert_eq!(v100.control(CMD_PERF_GET_PSTATES20_BOOST, &mut a060), 0);
+    assert_eq!(word(&a060, 0x10), 0x0038_0037);
+    let mut units = std::vec![0u8; 928];
+    assert_eq!(v100.control(super::ctrl_ext4::CMD_CLK_90B0, &mut units), 0);
+    assert!(units.iter().all(|&b| b == 0));
+    for pci in [0x15f7_10de, 0x15f9_10de] {
+        let mut other = Gp100Subdevice::with_chip(0x1300_00a1, pci);
+        let mut a060 = std::vec![0u8; 28];
+        assert_eq!(other.control(CMD_PERF_GET_PSTATES20_BOOST, &mut a060), 0);
+        assert_eq!(word(&a060, 0x10), 0x0038_0037, "{pci:#x}");
+        let mut units = std::vec![0u8; 928];
+        assert_eq!(other.control(super::ctrl_ext4::CMD_CLK_90B0, &mut units), 0);
+        assert!(units.iter().all(|&b| b == 0), "{pci:#x}");
+    }
+}
+
+/// GP100's doubled clock domains and vpstate answers as NVIDIA's driver gives them on the
+/// recorded Tesla P100 PCIe 16 GB board: the domain masks, the public map, the boost virtual
+/// pstate (index 2, GPC2CLK 2657000, MCLK 715000) and the domains info carry the same masks.
+/// A single query of an unmeasured domain is N/A; on that board XBAR2CLK follows GPC2CLK and
+/// SYS2CLK. GV100 keeps its 1x answers.
+#[test]
+fn gp100_clock_domains_are_the_doubled_ones_nvidia_answers() {
+    let hex = |text: &str| -> std::vec::Vec<u8> {
+        (0..text.len())
+            .step_by(2)
+            .map(|at| u8::from_str_radix(&text[at..at + 2], 16).unwrap())
+            .collect()
+    };
+    let ask = |p100: &mut Gp100Subdevice, cmd: u32, bytes: usize, input: &str| {
+        let mut params = std::vec![0u8; bytes];
+        let input = hex(input);
+        params[..input.len()].copy_from_slice(&input);
+        let rc = p100.control(cmd, &mut params);
+        (rc, params)
+    };
+    let mut p100 = Gp100Subdevice::new();
+    // Domains, type 0.
+    let (rc, out) = ask(&mut p100, CMD_CLK_GET_DOMAINS, 8, "0000000000000000");
+    assert_eq!((rc, out), (0, hex("30f02d0000000000")));
+    // Public domains: graphics and memory, then video.
+    let input = "000000000200000001000000000000000000000000000000040000";
+    let (rc, out) = ask(&mut p100, CMD_CLK_GET_PUBLIC_DOMAIN_INFO, 520, input);
+    assert_eq!(rc, 0);
+    let recorded = "00000000020000000100000000100000010000003200000004000000100000000100000064";
+    assert_eq!(out[..recorded.len() / 2], hex(recorded)[..]);
+    let (_, out) = ask(
+        &mut p100,
+        CMD_CLK_GET_PUBLIC_DOMAIN_INFO,
+        520,
+        "000000000100000008",
+    );
+    let recorded = hex("000000000100000008000000008000000000000032000000");
+    assert_eq!(out[..24], recorded[..]);
+    // The boost virtual pstate for GPC2CLK and MCLK: NVIDIA's recorded whole answer.
+    let input = "0004000000000000000000000000000002000000001000000000000000000000000000001000";
+    let (rc, out) = ask(&mut p100, CMD_PERF_GET_VIRTUAL_PSTATE_INFO, 532, input);
+    assert_eq!(rc, 0);
+    let recorded = hex(concat!(
+        "00040000020000000400000001000000020000000010000000000000e88a2800",
+        "000000001000000000000000f8e80a0000000000"
+    ));
+    assert_eq!(out[..recorded.len()], recorded[..]);
+    // CUDA_MAX (0x10000) keeps its index 1 and answers the boost GPC2CLK; BASE (0x800) is
+    // index 2 with the base GPC2CLK; both carry NVIDIA's 715000 memory clock.
+    for (vpstate, index, gpc2) in [
+        (0x0001_0000u32, 1u32, 2_657_000u32),
+        (0x0000_0800, 2, 2_379_000),
+    ] {
+        let mut vp = std::vec![0u8; 532];
+        vp[0..4].copy_from_slice(&vpstate.to_le_bytes());
+        vp[16] = 2;
+        vp[20..24].copy_from_slice(&0x1000u32.to_le_bytes());
+        vp[36..40].copy_from_slice(&0x10u32.to_le_bytes());
+        assert_eq!(p100.control(CMD_PERF_GET_VIRTUAL_PSTATE_INFO, &mut vp), 0);
+        assert_eq!(
+            (vp[4] as u32, word(&vp, 28), word(&vp, 44)),
+            (index, gpc2, 715_000),
+            "vpstate {vpstate:#x}"
+        );
+    }
+    // The domains info and the domain mask are the same.
+    let (rc, out) = ask(&mut p100, CMD_CLK_DOMAINS_GET_INFO, 10800, "");
+    let masks = (word(&out, 0x10), word(&out, 0x14));
+    assert_eq!((rc, masks), (0, (0x002d_f030, 0x0029_f000)));
+
+    // GPC2CLK: twice the graphics clock; N/A when no 1x clock is known (0).
+    let ask1 = |p100: &mut Gp100Subdevice, domain: u32| {
+        let mut params = std::vec![0u8; 1544];
+        params[4..8].copy_from_slice(&1u32.to_le_bytes());
+        params[12..16].copy_from_slice(&domain.to_le_bytes());
+        let rc = p100.control(CMD_CLK_GET_INFO_V2, &mut params);
+        (rc, word(&params, 16), word(&params, 20))
+    };
+    p100.facts().live_gpc_khz = 0;
+    assert_eq!(ask1(&mut p100, 0x1000), (status::NOT_SUPPORTED.0, 0, 0));
+    p100.facts().live_gpc_khz = 405_000;
+    assert_eq!(ask1(&mut p100, 0x1000), (0, 810_000, 810_000));
+    // LTC2CLK and HUB2CLK are not measured: N/A as a single query.
+    for domain in [0x2000u32, 0x1_0000] {
+        assert_eq!(
+            ask1(&mut p100, domain),
+            (status::NOT_SUPPORTED.0, 0, 0),
+            "domain {domain:#x}"
+        );
+    }
+    // XBAR2CLK, SYS2CLK and NVDCLK unknown are N/A too.
+    p100.facts().live_xbar_khz = 0;
+    p100.facts().live_sys_khz = 0;
+    p100.facts().live_nvd_khz = 0;
+    for domain in [0x2u32, 0x4000, 0x8000, 0x10_0000] {
+        assert_eq!(
+            ask1(&mut p100, domain),
+            (status::NOT_SUPPORTED.0, 0, 0),
+            "domain {domain:#x}"
+        );
+    }
+    let facts = p100.facts();
+    facts.live_gpc_khz = 1_189_500;
+    facts.live_xbar_khz = 1_189_500;
+    facts.live_sys_khz = 1_075_500;
+    facts.live_nvd_khz = 540_000;
+    assert_eq!(ask1(&mut p100, 0x4000), (0, 2_379_000, 2_379_000));
+    assert_eq!(ask1(&mut p100, 0x8000), (0, 2_151_000, 2_151_000));
+    assert_eq!(ask1(&mut p100, 0x4), (0, 1_075_500, 1_075_500));
+
+    // GV100 keeps its 1x domains.
+    let mut v100 = Gp100Subdevice::with_chip(0x1400_00a1, 0x1db5_10de);
+    let mut out = std::vec![0u8; 8];
+    assert_eq!(v100.control(CMD_CLK_GET_DOMAINS, &mut out), 0);
+    assert_eq!(word(&out, 0), 0x003c_0037);
+}
+
+/// GP100 boards other than the recorded PCIe 16 GB board (the 12 GB PCIe board, 10de:15f7, and
+/// the SXM2 module, 10de:15f9) keep their merge-base answers: the doubled clock domains (the
+/// 2x masks, the public map GPC2CLK 50 % / MCLK / SYS2CLK 50 %, twice a populated live clock,
+/// the GP100 domain-info table and GP100 utilization), the shared `0x2080a060` without clock
+/// units and the shared vpstate index and live memory clock. None of the recorded overrides
+/// is given on them: `0x2080a060`/`0x208090b0` words, vpstate index 2 / 715000 / GPC2 rating,
+/// XBAR2CLK doubling and the N/A of a single unmeasured clock (OK with 0 instead).
+#[test]
+fn other_gp100_boards_keep_their_previous_clock_answers() {
+    use crate::gpu::gp100_clock_domains as dom2;
+    for pci in [0x15f7_10deu32, 0x15f9_10de] {
+        let mut p100 = Gp100Subdevice::with_chip(0x1300_00a1, pci);
+        assert!(p100.facts().is_gp100());
+        let mut domains = std::vec![0u8; 8];
+        assert_eq!(p100.control(CMD_CLK_GET_DOMAINS, &mut domains), 0);
+        assert_eq!(word(&domains, 0), 0x002d_f030, "{pci:#x}");
+        let mut public = std::vec![0u8; 520];
+        public[4] = 2;
+        for (i, public_dom) in [1u32, 4].into_iter().enumerate() {
+            public_entry(&mut public, i, public_dom);
+        }
+        assert_eq!(p100.control(CMD_CLK_GET_PUBLIC_DOMAIN_INFO, &mut public), 0);
+        assert_eq!(
+            (
+                (word(&public, 12), word(&public, 16), word(&public, 20)),
+                (word(&public, 28), word(&public, 32), word(&public, 36))
+            ),
+            ((0x1000, 1, 50), (0x10, 1, 100)),
+            "{pci:#x}"
+        );
+        // The domain-info reply keeps the GP100 table (merge-base guard), the same layout
+        // the P-state replies use on these boards.
+        let mut info = std::vec![0u8; 10800];
+        assert_eq!(p100.control(CMD_CLK_DOMAINS_GET_INFO, &mut info), 0);
+        let mut gp100_info = std::vec![0u8; 10800];
+        assert_eq!(
+            crate::rmapi::nvml_ctrl::clk_domains_info_gp100(&mut gp100_info),
+            status::OK
+        );
+        assert!(info == gp100_info, "{pci:#x}");
+        // 0x2080a060 and the clock units are the shared ones (no clock units).
+        let mut a060 = std::vec![0u8; 28];
+        assert_eq!(p100.control(CMD_PERF_GET_PSTATES20_BOOST, &mut a060), 0);
+        let mut shared_a060 = std::vec![0u8; 28];
+        assert_eq!(
+            crate::rmapi::nvml_ctrl::perf_pstates20_boost(&mut shared_a060),
+            status::OK
+        );
+        assert!(a060 == shared_a060, "{pci:#x}");
+        let mut units = std::vec![0u8; 928];
+        assert_eq!(p100.control(super::ctrl_ext4::CMD_CLK_90B0, &mut units), 0);
+        assert!(units.iter().all(|&b| b == 0), "{pci:#x}");
+        // Twice a populated live clock; an unmeasured single clock is OK with 0 (no N/A).
+        let facts = p100.facts();
+        facts.live_gpc_khz = 1_328_500;
+        facts.live_sys_khz = 1_075_000;
+        facts.live_xbar_khz = 1_075_000;
+        let ask1 = |p100: &mut Gp100Subdevice, domain: u32| {
+            let mut params = std::vec![0u8; 1544];
+            params[4..8].copy_from_slice(&1u32.to_le_bytes());
+            params[12..16].copy_from_slice(&domain.to_le_bytes());
+            let rc = p100.control(CMD_CLK_GET_INFO_V2, &mut params);
+            (rc, word(&params, 16))
+        };
+        assert_eq!(ask1(&mut p100, dom2::GPC2CLK), (0, 2_657_000), "{pci:#x}");
+        assert_eq!(ask1(&mut p100, dom2::SYS2CLK), (0, 2_150_000), "{pci:#x}");
+        // XBAR2CLK is not doubled on these boards (recorded override absent).
+        assert_eq!(ask1(&mut p100, dom2::XBAR2CLK), (0, 0), "{pci:#x}");
+        p100.facts().live_gpc_khz = 0;
+        assert_eq!(ask1(&mut p100, 0x1), (0, 0), "{pci:#x}");
+        // The boost virtual pstate: the live memory clock, nothing for GPC2CLK, the shared index.
+        p100.facts().live_mclk_khz = 729_000;
+        p100.facts().mclk_state = crate::gpu::telemetry_validity::State::Valid;
+        let mut vp = std::vec![0u8; 532];
+        vp[0..4].copy_from_slice(&0x400u32.to_le_bytes());
+        vp[16..20].copy_from_slice(&2u32.to_le_bytes());
+        vp[20..24].copy_from_slice(&dom2::GPC2CLK.to_le_bytes());
+        vp[36..40].copy_from_slice(&dom2::MCLK.to_le_bytes());
+        assert_eq!(p100.control(CMD_PERF_GET_VIRTUAL_PSTATE_INFO, &mut vp), 0);
+        // Index 3 (the 0x400 selector, the shared rule), GPC2CLK twice the boost GPCCLK
+        // rating (2 * 1_328_000, the merge-base answer), live MCLK 729000.
+        assert_eq!(
+            (word(&vp, 4), word(&vp, 28), word(&vp, 44)),
+            (3, 2_656_000, 729_000),
+            "{pci:#x}"
+        );
     }
 }
 
@@ -19379,6 +20702,25 @@ fn no_customer_boost_changes_one_byte() {
     assert!(read(true) == want);
 }
 
+/// The words that a GM107 board gives for `0x2080a080` and `0x20808542` reach their replies; the
+/// values are those of stock on a GTX 750 Ti [O].
+#[test]
+fn gm107_throttle_reason_words_come_from_the_board() {
+    let mut gpu = Gp100Subdevice::with_chip(0x1170_00a2, 0x1380_10de);
+    gpu.facts().vbios_perf_points = Some(0x0f);
+    gpu.facts().thermal_events = Some(0x68);
+    let mut params = std::vec![0u8; 52];
+    let cmd = CMD_PERF_GET_CURRENT_CLOCKS_THROTTLE_REASONS;
+    assert_eq!(gpu.control(cmd, &mut params), status::OK.0);
+    assert_eq!(params[0x0c..0x10], [0x0f, 0, 0, 0]);
+    let mut params = std::vec![0u8; 504];
+    assert_eq!(
+        gpu.control(CMD_THERMAL_EVENT_STATS, &mut params),
+        status::OK.0
+    );
+    assert_eq!(params[..4], [0x68, 0, 0, 0]);
+}
+
 /// `0x20800102` index `0x11` (TESLA_GRID_VWS_CAPABILITY) is 0 on GeForce products and 1 on
 /// Tesla products, which is what makes unmodified `libnvidia-ml` report the board's Product
 /// Brand instead of branding every GPU as Tesla.
@@ -19408,6 +20750,73 @@ fn gpu_info_v2_tesla_capability_follows_product_brand() {
             status::OK
         );
         assert_eq!(word(&query, 8), expected);
+    }
+}
+
+/// The thermal answers of GP100 are those of stock 580.178.04 on a Tesla P100 PCIe [O]: one device, two channels
+/// and the event mask. All words that are not named here are 0.
+#[test]
+fn gp100_thermal_tables_match_stock() {
+    type Words<'a> = &'a [(usize, u32)];
+    const DEVICES: Words = &[(0x000, 0x1), (0x004, 0x1), (0x014, 0x1), (0x018, 0x100)];
+    const EVENTS: Words = &[(0x000, 0x004c_3406)];
+    // 0x078 is the offset of GPU_MAX, from register 0x204a0.
+    let channels = |offset: u32| {
+        [
+            (0x000, 0x1),
+            (0x004, 0x3),
+            (0x024, 0xffff_0100),
+            (0x028, 0xff),
+            // GPU_AVG: -40 to 135 C, device 0, provider 0.
+            (0x030, 0x1),
+            (0x034, 0x1),
+            (0x038, 0xffff_d800),
+            (0x03c, 0x8700),
+            (0x040, 0x1),
+            (0x044, 0x100),
+            (0x050, 0x00c1_0000),
+            // GPU_MAX: device 0, provider 1.
+            (0x05c, 0x101),
+            (0x060, 0x1),
+            (0x064, 0xffff_0000),
+            (0x068, 0xfff8),
+            (0x06c, 0x1),
+            (0x070, 0x100),
+            (0x078, offset),
+            (0x07c, 0x1_0000),
+            (0x080, 0x100),
+        ]
+    };
+    let mut p100 = Gp100Subdevice::new();
+    let mut check = |cmd: u32, size: usize, stock: Words| {
+        let mut params = std::vec![0u8; size];
+        assert_eq!(p100.control(cmd, &mut params), status::OK.0, "{cmd:#x}");
+        for at in (0..size).step_by(4) {
+            let want = stock.iter().find(|(offset, _)| *offset == at);
+            let want = want.map_or(0, |(_, value)| *value);
+            assert_eq!(word(&params, at), want, "{cmd:#x} +{at:#x}");
+        }
+    };
+    check(0x2080_8536, 1812, DEVICES);
+    check(0x2080_8542, 504, EVENTS);
+    // The register was not read, a read that the bus refused, and +20 C as on the recorded card.
+    check(0x2080_853a, 1456, &channels(0));
+    for (value, offset) in [(0xbadf_5040, 0), (0x1400, 0x1400)] {
+        p100.facts().thermal_event_regs =
+            crate::rmapi::nvml_ctrl::ThermalEventRegs::read_with(|at| {
+                Some(match at {
+                    0x2_0054 => 0x5500,
+                    0x2_04a0 => value,
+                    _ => 0,
+                })
+            });
+        let mut params = std::vec![0u8; 1456];
+        assert_eq!(p100.control(0x2080_853a, &mut params), status::OK.0);
+        assert_eq!(word(&params, 0x078), offset);
+        params[0x078..0x07c].fill(0);
+        for (at, want) in channels(0) {
+            assert_eq!(word(&params, at), want, "+{at:#x}");
+        }
     }
 }
 
@@ -19460,7 +20869,7 @@ fn gp100_thermal_has_no_policy_and_no_memory_channel_gv100_unchanged() {
     assert_eq!(word(&params, 0x004), 0x1000_0003);
     assert_eq!(params[0x027], 0x1c);
 
-    // GV100 and GP100 keep the 13-device fallback on 0x20808536, while Tesla P4 (GP104) with
+    // GV100 keeps the 13-device fallback on 0x20808536, while Tesla P4 (GP104) with
     // a decoded VBIOS thermal device table reports device_mask = 0x1 (GPU_SCI).
     static P4_DEVICE: crate::rmapi::nvml_ctrl::VbiosThermalDevice = {
         let mut dev = crate::rmapi::nvml_ctrl::VbiosThermalDevice::EMPTY;
@@ -19523,8 +20932,6 @@ fn gp100_thermal_has_no_policy_and_no_memory_channel_gv100_unchanged() {
     }
     let mut dev_params = std::vec![0u8; 1812];
     assert_eq!(v100.control(0x2080_8536, &mut dev_params), status::OK.0);
-    assert_eq!(word(&dev_params, 0x004), 0xfa7f);
-    assert_eq!(p100.control(0x2080_8536, &mut dev_params), status::OK.0);
     assert_eq!(word(&dev_params, 0x004), 0xfa7f);
     assert_eq!(p4.control(0x2080_8536, &mut dev_params), status::OK.0);
     assert_eq!(word(&dev_params, 0x000), 1);
@@ -19830,6 +21237,7 @@ fn gp104_vbios_thermal_policy_reports_no_max_operating_while_gv100_and_gp100_unc
 mod pr10_tests {
     extern crate alloc;
     use super::*;
+    use crate::gpu::gv100_ce_scrub::{CopyPath, ScrubCeOutcome};
     use crate::rmapi::channel::{
         ContextBuffer, Engine, Instance, KernelIds, NoEngine, PageDir, Phase, RamfcPolicy,
         RunlistOwner, CONTEXT_BUFFERS, RUNQUEUES,
@@ -19888,6 +21296,8 @@ mod pr10_tests {
         Unlock(OsToken),
         /// `Engine::evict_sysmem_from_l2`: the hardware eviction on a pre-GSP GPU.
         Evict(u32),
+        /// `EvictionEngine::copy_eviction`.
+        Copy,
     }
 
     type DmaCleanupLog = std::rc::Rc<std::cell::RefCell<Vec<DmaCleanupEvent>>>;
@@ -19895,6 +21305,9 @@ mod pr10_tests {
     #[derive(Default)]
     struct TestOs {
         gtt: bool,
+        fail_dma_at: Option<u64>,
+        needs_sync: bool,
+        l2_stuck: bool,
         dma_cleanup_log: Option<DmaCleanupLog>,
         next_token: u64,
         freed_pages: Vec<OsToken>,
@@ -19914,6 +21327,16 @@ mod pr10_tests {
     }
 
     impl OsMemory for TestOs {
+        fn page_dma(&mut self, _: u32, _: OsToken, index: u64) -> Result<u64, nv_rs_abi::NvStatus> {
+            if self.fail_dma_at == Some(index) || !self.gtt {
+                return Err(status::NOT_SUPPORTED);
+            }
+            Ok(0x1_0000_0000 + index * 8192)
+        }
+
+        fn gtt_coherent(&self, _: u32, _: OsToken) -> bool {
+            !self.needs_sync
+        }
         fn alloc_gtt_pages(
             &mut self,
             gpu: u32,
@@ -20008,10 +21431,14 @@ mod pr10_tests {
         fn reserve_page_tables(&mut self, _: u32, _: u64, _: u64) -> nv_rs_abi::NvStatus {
             status::OK
         }
-        fn flush_gpu_cache(&mut self, gpu: u32) {
+        fn flush_gpu_cache(&mut self, gpu: u32) -> Result<(), nv_rs_abi::NvStatus> {
             if let Some(log) = &self.dma_cleanup_log {
                 log.borrow_mut().push(DmaCleanupEvent::Flush(gpu));
             }
+            if self.l2_stuck {
+                return Err(status::TIMEOUT);
+            }
+            Ok(())
         }
         fn map_video(
             &mut self,
@@ -20067,6 +21494,17 @@ mod pr10_tests {
 
     #[derive(Default)]
     struct TestEngine {
+        uvm_pin: Option<u64>,
+        eviction: Option<ScrubCeOutcome>,
+        copy_endpoints: Vec<(u64, u64)>,
+        /// Each stop (`false`) and start of a VA space's channels, with the copies made before it.
+        space_runs: Vec<(u64, bool, usize)>,
+        refuse_stop: bool,
+        refuse_start: bool,
+        retired: bool,
+        no_copies: bool,
+        /// The last scrub that has ended.
+        scrub_done: Option<u32>,
         dma_cleanup_log: Option<DmaCleanupLog>,
         vram_maps: Vec<(u32, u64, u64, u64, u8, bool, bool)>,
         sysmem_maps: Vec<(u32, u64, u64, u64, u8, bool, bool)>,
@@ -20111,7 +21549,68 @@ mod pr10_tests {
         }
     }
 
+    impl crate::rmapi::gpu::EvictionEngine for TestEngine {
+        fn hardware_pinned(&self, source: &memory::Object) -> bool {
+            // As the live engine: what is not in video memory cannot move out of it.
+            let Backing::Video { offset, bytes, .. } = source.backing else {
+                return true;
+            };
+            self.uvm_pin
+                .is_some_and(|p| (offset..offset + bytes).contains(&p))
+        }
+        fn copy_eviction(
+            &mut self,
+            _: u32,
+            path: CopyPath<'_>,
+            _: &dyn RunlistOwner,
+        ) -> ScrubCeOutcome {
+            let (src, dst, pages) = match path {
+                CopyPath::Evict { vram, pages } => (vram, pages[0], pages),
+                CopyPath::Promote { vram, pages } => (pages[0], vram, pages),
+                CopyPath::Local { .. } => panic!("expected a host transfer"),
+            };
+            self.copy_endpoints.push((src, dst));
+            if let Some(log) = &self.dma_cleanup_log {
+                log.borrow_mut().push(DmaCleanupEvent::Copy);
+            }
+            assert_eq!(pages.len(), 32);
+            assert_eq!(pages[31], 0x1_0003_e000);
+            self.eviction.take().unwrap()
+        }
+        fn eviction_retired(&mut self, _: u32, _: &dyn RunlistOwner) -> bool {
+            self.retired
+        }
+        fn copy_ready(&self, _: u32) -> bool {
+            !self.no_copies
+        }
+        fn set_space_running(
+            &mut self,
+            _: u32,
+            space: u64,
+            run: bool,
+            _: &dyn Fn(u32, u32, u32) -> u64,
+        ) -> bool {
+            self.space_runs
+                .push((space, run, self.copy_endpoints.len()));
+            !(if run {
+                self.refuse_start
+            } else {
+                self.refuse_stop
+            })
+        }
+    }
+
     impl Engine for TestEngine {
+        fn video_scrub_sample(&mut self, _: u32) -> Option<u32> {
+            self.scrub_done
+        }
+        fn eviction_engine(
+            &mut self,
+            _: u32,
+        ) -> Option<&mut dyn crate::rmapi::gpu::EvictionEngine> {
+            self.eviction.as_ref()?;
+            Some(self)
+        }
         fn present(&self, _: u32) -> bool {
             self.space_active
         }
@@ -22399,6 +23898,783 @@ mod pr10_tests {
     }
 
     #[test]
+    fn eviction_releases_partial_dma_mapping() {
+        let mut os = TestOs {
+            gtt: true,
+            fail_dma_at: Some(31),
+            ..Default::default()
+        };
+        let result = memory::System::prepare_eviction::<crate::rmapi::slab::HostAlloc>(
+            &mut os,
+            7,
+            32 * 4096,
+            0,
+        );
+        assert_eq!(result.err(), Some(status::NOT_SUPPORTED));
+        assert_eq!(os.freed_pages, [0x1000_0001]);
+    }
+
+    #[test]
+    fn eviction_rejects_incomplete_pin_snapshot() {
+        use crate::rmapi::slab::{EmptyVec, RmAlloc};
+        struct NoScratch;
+        impl RmAlloc for NoScratch {
+            type Slots<T> = std::vec::Vec<Option<T>>;
+            type Vec<T> = EmptyVec<T>;
+        }
+        let mut classes = crate::rmapi::gpu::GpuClasses::<1, NoScratch>::new();
+        classes
+            .reserve_dma_map(1, 3, 0x4102, 1, 0, 0, 0x40000, 4096)
+            .unwrap();
+        assert_eq!(
+            classes.eviction_candidate(&TestEngine::active(), 1, |_| false),
+            Err(crate::rmapi::status::INSUFFICIENT_RESOURCES)
+        );
+    }
+
+    fn eviction_fixture(mut g: Gpu) -> (Box<Node>, TestOs, TestEngine, memory::Object, u32) {
+        let mut node = Box::new(Node::new());
+        let gpu = g.card.gpu_id;
+        g.facts.as_mut().unwrap().video = Some(VideoRegion {
+            base: 0x1000_0000,
+            last: 0x100f_ffff,
+        });
+        node.gpus.add(g).unwrap();
+        node.gpu_open(0).unwrap();
+        let who = caller(74, false, 1);
+        let cl = root(&mut node, &who);
+        let (st, dev) = alloc(&mut node, &who, cl, CLASS_DEVICE, &device_block(cl));
+        assert_eq!(st, 0);
+        let mut eng = TestEngine::active();
+        let mut os = TestOs::default();
+        eng.eviction = Some(ScrubCeOutcome::Done);
+        for (h, attr) in [(0x4101, 2u32 << 27), (0x4102, 0)] {
+            let mut p = [0u8; memory::PARAMS];
+            p[..4].copy_from_slice(&1u32.to_le_bytes());
+            p[24..28].copy_from_slice(&attr.to_le_bytes());
+            p[64..72].copy_from_slice(&0x20000u64.to_le_bytes());
+            assert_eq!(
+                alloc_with(
+                    &mut node,
+                    &mut os,
+                    &mut eng,
+                    who,
+                    cl,
+                    dev,
+                    h,
+                    memory::CLASS_VIDEO,
+                    &mut p
+                ),
+                0
+            );
+        }
+        let entry = node.classes.memory.find(cl, 0x4102).unwrap();
+        assert_eq!(entry.gpu, gpu);
+        os.gtt = true;
+        (node, os, eng, entry, dev)
+    }
+
+    #[test]
+    fn eviction_reclaims_original_extent_on_first_gpu_map() {
+        let (mut node, mut os, mut eng, source, dev) = eviction_fixture(v100(0));
+        let who = caller(74, false, 1);
+        let cl = source.client;
+        let mut va = [0u8; 24];
+        va[8..16].copy_from_slice(&0x1000_0000u64.to_le_bytes());
+        assert_eq!(
+            alloc_with(&mut node, &mut os, &mut eng, who, cl, dev, 0x70f2, 0x70, &mut va),
+            0
+        );
+        assert_eq!(
+            node.classes.evict_one(&mut os, &mut eng, source.gpu),
+            Ok(true)
+        );
+        let memory = &node.classes.memory;
+        let host_backing = memory.find(cl, source.handle).unwrap().backing;
+        assert!(memory.has_backing_ref(source.gpu, host_backing));
+        assert!(!memory.has_backing_ref(source.gpu, source.backing));
+        eng.eviction = Some(ScrubCeOutcome::Done);
+        let log = DmaCleanupLog::default();
+        os.dma_cleanup_log = Some(log.clone());
+        eng.dma_cleanup_log = Some(log.clone());
+        let mut dma = [0u8; 0x40];
+        dma[..4].copy_from_slice(&cl.to_le_bytes());
+        dma[4..8].copy_from_slice(&dev.to_le_bytes());
+        dma[8..12].copy_from_slice(&0x70f2u32.to_le_bytes());
+        dma[12..16].copy_from_slice(&source.handle.to_le_bytes());
+        dma[24..32].copy_from_slice(&source.size.to_le_bytes());
+        assert_eq!(
+            run_escape(&mut node, &mut os, &mut eng, who, 0x57, &mut dma, &mut []),
+            0
+        );
+        assert_eq!(node.classes.memory.find(cl, source.handle), Some(source));
+        let memory = &node.classes.memory;
+        assert!(memory.has_backing_ref(source.gpu, source.backing));
+        assert!(!memory.has_backing_ref(source.gpu, host_backing));
+        let Backing::Video { offset, .. } = source.backing else {
+            unreachable!()
+        };
+        let host = 0x1_0000_0000;
+        assert_eq!(eng.copy_endpoints, [(offset, host), (host, offset)]);
+        // What the GPU's L2 holds of the pages is written back before they are read.
+        assert_eq!(
+            log.borrow()[..3],
+            [
+                DmaCleanupEvent::Flush(source.gpu),
+                DmaCleanupEvent::Evict(source.gpu),
+                DmaCleanupEvent::Copy
+            ]
+        );
+        assert!(eng.sysmem_maps.is_empty());
+        assert_eq!(os.freed_pages, [0x1000_0001]);
+    }
+
+    #[test]
+    fn eviction_does_not_read_system_memory_that_the_l2_may_still_hold() {
+        let (mut node, mut os, mut eng, source, _) = eviction_fixture(v100(0));
+        let heap = node.gpus.facts(source.gpu).unwrap().video.unwrap();
+        let classes = &mut node.classes;
+        assert_eq!(classes.evict_one(&mut os, &mut eng, source.gpu), Ok(true));
+        let host = classes.memory.find(source.client, source.handle).unwrap();
+        eng.copy_endpoints.clear();
+        eng.eviction = Some(ScrubCeOutcome::Done);
+        os.l2_stuck = true;
+        assert_eq!(
+            classes.promote_before_map(&mut os, &mut eng, host, heap),
+            None
+        );
+        assert!(eng.copy_endpoints.is_empty());
+        assert_eq!(
+            classes.memory.find(source.client, source.handle),
+            Some(host)
+        );
+    }
+
+    #[test]
+    fn eviction_pending_promotion_reserves_vram_until_retirement() {
+        for gpu_stopped in [false, true] {
+            let (mut node, mut os, mut eng, source, _) = eviction_fixture(v100(0));
+            let gpu = source.gpu;
+            let heap = node.gpus.facts(gpu).unwrap().video.unwrap();
+            let classes = &mut node.classes;
+            assert_eq!(classes.evict_one(&mut os, &mut eng, gpu), Ok(true));
+            let displaced = classes.memory.find(source.client, source.handle).unwrap();
+            eng.eviction = Some(ScrubCeOutcome::RetirePending { submitted: true });
+            assert_eq!(
+                classes.promote_before_map(&mut os, &mut eng, displaced, heap),
+                None
+            );
+            assert!(eng.eviction.is_none());
+            assert!(classes.memory.has_backing_ref(gpu, source.backing));
+            assert_eq!(
+                classes.retire_all_evictions(&mut os, &mut eng),
+                Err(status::BUSY_RETRY)
+            );
+            if gpu_stopped {
+                // As for a removed GPU, whose engine is gone.
+                classes.release_stopped_evictions(&mut os, &mut NoEngine, gpu);
+            } else {
+                // The copy channel is still down: no new copy, but the old one's memory goes.
+                (eng.retired, eng.no_copies) = (true, true);
+                assert_eq!(
+                    classes.evict_one(&mut os, &mut eng, gpu),
+                    Err(status::NOT_SUPPORTED)
+                );
+            }
+            assert!(!classes.memory.has_backing_ref(gpu, source.backing));
+            assert_eq!(classes.retire_all_evictions(&mut os, &mut eng), Ok(()));
+            assert_eq!(
+                classes.memory.find(source.client, source.handle),
+                Some(displaced)
+            );
+            assert!(os.freed_pages.is_empty());
+        }
+    }
+
+    #[test]
+    fn eviction_rejects_noncoherent_dma_before_submission() {
+        let (mut node, mut os, mut eng, source, _) = eviction_fixture(v100(0));
+        os.needs_sync = true;
+        assert_eq!(
+            node.classes.evict_one(&mut os, &mut eng, source.gpu),
+            Err(status::NOT_SUPPORTED)
+        );
+        assert!(eng.eviction.is_some());
+        assert_eq!(os.freed_pages, [0x1000_0001]);
+        assert_eq!(
+            node.classes.memory.find(source.client, source.handle),
+            Some(source)
+        );
+    }
+
+    #[test]
+    fn eviction_retries_local_grant_under_pressure() {
+        let (mut node, mut os, mut eng, source, dev) = eviction_fixture(v100(0));
+        let mut p = [0u8; memory::PARAMS];
+        p[..4].copy_from_slice(&1u32.to_le_bytes());
+        p[64..72].copy_from_slice(&0xe0000u64.to_le_bytes());
+        assert_eq!(
+            alloc_with(
+                &mut node,
+                &mut os,
+                &mut eng,
+                caller(74, false, 1),
+                source.client,
+                dev,
+                0x4103,
+                memory::CLASS_VIDEO,
+                &mut p
+            ),
+            0
+        );
+        assert!(eng.eviction.is_none());
+        assert!(matches!(
+            node.classes
+                .memory
+                .find(source.client, source.handle)
+                .unwrap()
+                .backing,
+            Backing::System { .. }
+        ));
+        assert!(matches!(
+            node.classes
+                .memory
+                .find(source.client, 0x4103)
+                .unwrap()
+                .backing,
+            Backing::Video { .. }
+        ));
+        let displaced = node
+            .classes
+            .memory
+            .find(source.client, source.handle)
+            .unwrap();
+        let heap = node.gpus.facts(source.gpu).unwrap().video.unwrap();
+        eng.eviction = Some(ScrubCeOutcome::Done);
+        assert_eq!(
+            node.classes
+                .promote_before_map(&mut os, &mut eng, displaced, heap),
+            None
+        );
+        assert!(eng.eviction.is_some());
+    }
+
+    #[test]
+    fn eviction_publishes_only_completed_copies() {
+        for (card, kind) in [(v100(0), 0), (ga106(0, 0x1073), 6)] {
+            let (mut node, mut os, mut eng, source, dev) = eviction_fixture(card);
+            assert!(matches!(source.backing, Backing::Video { pte_kind, .. } if pte_kind == kind));
+            let classes = &mut node.classes;
+            let gpu = source.gpu;
+            let id = classes
+                .memory
+                .object_id(source.client, source.handle)
+                .unwrap();
+            eng.eviction = Some(ScrubCeOutcome::Unavailable);
+            assert_eq!(
+                classes.evict_one(&mut os, &mut eng, gpu),
+                Err(status::NOT_SUPPORTED)
+            );
+            assert_eq!(
+                classes.memory.find(source.client, source.handle),
+                Some(source)
+            );
+            assert_eq!(os.freed_pages, [0x1000_0001]);
+            assert!(eng.async_scrubs.is_empty());
+            eng.eviction = Some(ScrubCeOutcome::Done);
+            assert_eq!(classes.evict_one(&mut os, &mut eng, gpu), Ok(true));
+            let current = classes.memory.find(source.client, source.handle).unwrap();
+            assert_eq!(
+                classes.memory.object_id(source.client, source.handle),
+                Some(id)
+            );
+            assert_eq!(
+                current,
+                memory::Object {
+                    backing: memory::System::gtt(source.size).backing(0x1000_0002, kind, true),
+                    ..source
+                }
+            );
+            assert_eq!(eng.async_scrubs.len(), 1);
+            assert_eq!(classes.evict_one(&mut os, &mut eng, gpu), Ok(false));
+            check_gtt_access(node, os, eng, dev, current, kind);
+        }
+    }
+
+    const SPACE: u64 = 0x7000;
+
+    #[test]
+    fn mapped_eviction_stops_the_channels_until_the_entries_are_written() {
+        for undo in [false, true] {
+            let (mut node, mut os, mut eng, source, _) = eviction_fixture(ga106(0, 0x1073));
+            let (classes, gpu) = (&mut node.classes, source.gpu);
+            let pin = classes
+                .memory
+                .pin_object(source.client, source.handle)
+                .unwrap();
+            let mut pins = crate::rmapi::slab::DynVec::new();
+            assert_eq!(classes.evict_one(&mut os, &mut eng, gpu), Ok(false));
+            assert!(
+                classes
+                    .move_mapped(&mut os, &mut eng, gpu, &mut pins, &|_, _| None)
+                    .unwrap()
+                    .is_none(),
+                "not in one VA space"
+            );
+            let only = |_: &memory::Object, held: &[u32]| (held == [pin]).then_some(SPACE);
+            let moved = classes
+                .move_mapped(&mut os, &mut eng, gpu, &mut pins, &only)
+                .unwrap()
+                .unwrap();
+            assert_eq!((moved.source, pins.as_slice()), (source, &[pin][..]));
+            assert_eq!(
+                eng.space_runs,
+                [(SPACE, false, 0)],
+                "stopped before the copy"
+            );
+            let backing = |classes: &GpuClasses<_, _>| {
+                let of = |c, h| classes.memory.find(c, h).unwrap().backing;
+                assert_eq!(of(source.client, source.handle), of(0, pin));
+                of(0, pin)
+            };
+            assert_eq!(backing(classes), moved.target);
+            assert!(os.freed_pages.is_empty() && eng.async_scrubs.is_empty());
+            if undo {
+                classes.undo_mapped(&moved, pins.as_slice()).unwrap();
+                assert_eq!(backing(classes), source.backing);
+            }
+            classes.finish_mapped(&mut os, &mut eng, &moved);
+            assert_eq!(eng.space_runs[1..], [(SPACE, true, 1)]);
+            // Only the backing without a holder is free.
+            assert_eq!(os.freed_pages.len(), usize::from(undo));
+            assert_eq!(eng.async_scrubs.len(), usize::from(!undo));
+        }
+    }
+
+    #[test]
+    fn mapped_memory_stays_while_another_client_holds_the_space() {
+        for case in ["handle", "device", "own"] {
+            let (mut node, mut os, mut eng, source, dev) = eviction_fixture(ga106(0, 0x1073));
+            let (who, cl, gpu) = (caller(74, false, 1), source.client, source.gpu);
+            let mut params = [0u8; 56];
+            assert_eq!(
+                alloc_with(
+                    &mut node,
+                    &mut os,
+                    &mut eng,
+                    who,
+                    cl,
+                    dev,
+                    0x90f1,
+                    0x90f1,
+                    &mut params
+                ),
+                0
+            );
+            if case == "device" {
+                let other = root(&mut node, &who);
+                let made = alloc_for_client(
+                    &mut node,
+                    &who,
+                    other,
+                    other,
+                    CLASS_DEVICE,
+                    &device_block(cl),
+                );
+                assert_eq!(made.0, 0);
+            }
+            let classes = &mut node.classes;
+            let space = match case {
+                "device" => classes.device_default_space_id(cl, dev),
+                _ => classes.space_id_of(cl, 0x90f1),
+            };
+            assert_ne!(space, 0);
+            if case == "handle" {
+                assert_eq!(classes.dup_space(cl, 0x90f1, cl + 1, 0x90f2), status::OK);
+            }
+            classes.memory.pin_object(cl, source.handle).unwrap();
+            let mut pins = crate::rmapi::slab::DynVec::new();
+            let moved = classes
+                .move_mapped(&mut os, &mut eng, gpu, &mut pins, &|_, _| Some(space))
+                .unwrap();
+            assert_eq!(moved.is_none(), case != "own");
+            assert_eq!(eng.space_runs.is_empty(), case != "own");
+        }
+    }
+
+    #[test]
+    fn a_map_brings_memory_back_once_its_old_place_is_wiped() {
+        let (mut node, mut os, mut eng, source, _) = eviction_fixture(ga106(0, 0x1073));
+        let gpu = source.gpu;
+        let heap = node.gpus.facts(gpu).unwrap().video.unwrap();
+        let classes = &mut node.classes;
+        assert_eq!(classes.evict_one(&mut os, &mut eng, gpu), Ok(true));
+        let host = classes.memory.find(source.client, source.handle).unwrap();
+        let Backing::Video { offset, bytes, .. } = source.backing else {
+            panic!("the fixture is in video memory")
+        };
+        assert!(classes.memory.arm_scrub(gpu));
+        assert!(classes.memory.mark_scrubbing(gpu, offset, bytes, 5));
+        eng.eviction = Some(ScrubCeOutcome::Done);
+        for (done, back) in [(4, None), (5, Some(source.backing))] {
+            eng.scrub_done = Some(done);
+            assert_eq!(
+                classes.promote_before_map(&mut os, &mut eng, host, heap),
+                back
+            );
+        }
+    }
+
+    #[test]
+    fn moved_memory_returns_to_its_old_place_once_that_is_free() {
+        for case in ["done", "copy failed", "entries failed", "no page address"] {
+            let (mut node, mut os, mut eng, source, _) = eviction_fixture(ga106(0, 0x1073));
+            let gpu = source.gpu;
+            let heap = node.gpus.facts(gpu).unwrap().video.unwrap();
+            let classes = &mut node.classes;
+            let pin = classes
+                .memory
+                .pin_object(source.client, source.handle)
+                .unwrap();
+            let mut pins = crate::rmapi::slab::DynVec::new();
+            let in_space = |_: &memory::Object, held: &[u32]| (held == [pin]).then_some(SPACE);
+            let moved = classes
+                .move_mapped(&mut os, &mut eng, gpu, &mut pins, &in_space)
+                .unwrap()
+                .unwrap();
+            classes.finish_mapped(&mut os, &mut eng, &moved);
+            let host = classes.memory.find(source.client, source.handle).unwrap();
+            assert_eq!(host.backing, moved.target);
+            eng.space_runs.clear();
+            eng.copy_endpoints.clear();
+
+            // Another program has the place.
+            let taken = memory::Object {
+                client: source.client,
+                handle: 0x4999,
+                ..source
+            };
+            classes.memory.insert(taken).unwrap();
+            eng.eviction = Some(ScrubCeOutcome::Done);
+            let mut try_return =
+                |classes: &mut GpuClasses<_, _>,
+                 os: &mut TestOs,
+                 eng: &mut TestEngine,
+                 locate: &dyn Fn(&memory::Object, &[u32]) -> Option<u64>| {
+                    classes.return_mapped(os, eng, gpu, heap, &mut pins, locate)
+                };
+            assert!(try_return(classes, &mut os, &mut eng, &in_space)
+                .unwrap()
+                .is_none());
+            classes.memory.remove(taken.client, taken.handle).unwrap();
+            // Its memory is wiped after the free. No later grant or free looks for the end of that.
+            let Backing::Video { offset, bytes, .. } = source.backing else {
+                panic!("the fixture is in video memory")
+            };
+            assert!(classes.memory.arm_scrub(gpu));
+            assert!(classes.memory.mark_scrubbing(gpu, offset, bytes, 5));
+            eng.scrub_done = Some(4);
+            assert!(try_return(classes, &mut os, &mut eng, &in_space)
+                .unwrap()
+                .is_none());
+            assert_eq!(classes.memory.scrub_pending(gpu), 1);
+            eng.scrub_done = Some(5);
+            // The hardware may still use the place.
+            eng.uvm_pin = Some(offset);
+            assert!(try_return(classes, &mut os, &mut eng, &in_space)
+                .unwrap()
+                .is_none());
+            eng.uvm_pin = None;
+            // The program does not work now.
+            assert!(try_return(classes, &mut os, &mut eng, &|_, _| None)
+                .unwrap()
+                .is_none());
+            assert!(eng.space_runs.is_empty(), "asking stops nothing");
+            // A map by the RM alone would leave UVM's entries on the old pages.
+            assert_eq!(
+                classes.promote_before_map(&mut os, &mut eng, host, heap),
+                None
+            );
+
+            if case == "copy failed" {
+                eng.eviction = Some(ScrubCeOutcome::Unavailable);
+                assert!(try_return(classes, &mut os, &mut eng, &in_space).is_err());
+                assert_eq!(eng.space_runs, [(SPACE, false, 0), (SPACE, true, 1)]);
+            } else if case == "no page address" {
+                os.needs_sync = true;
+                assert!(try_return(classes, &mut os, &mut eng, &in_space).is_err());
+                assert!(eng.space_runs.is_empty());
+                os.needs_sync = false;
+            } else {
+                let back = try_return(classes, &mut os, &mut eng, &in_space)
+                    .unwrap()
+                    .unwrap();
+                assert_eq!((back.source, back.target), (host, source.backing));
+                assert_eq!(eng.space_runs, [(SPACE, false, 0)]);
+                if case == "entries failed" {
+                    classes.undo_mapped(&back, &[pin]).unwrap();
+                }
+                let epoch = classes.memory.video_epoch();
+                classes.finish_mapped(&mut os, &mut eng, &back);
+                assert_ne!(classes.memory.video_epoch(), epoch, "free memory changed");
+                assert_eq!(eng.space_runs[1..], [(SPACE, true, 1)]);
+            }
+            let now = if case == "done" {
+                source.backing
+            } else {
+                host.backing
+            };
+            for (client, handle) in [(source.client, source.handle), (0, pin)] {
+                assert_eq!(
+                    classes.memory.find(client, handle).unwrap().backing,
+                    now,
+                    "{case}"
+                );
+            }
+            // Back in video memory it can move again; after a failure there is no second try.
+            eng.eviction = Some(ScrubCeOutcome::Done);
+            assert!(try_return(classes, &mut os, &mut eng, &in_space)
+                .unwrap()
+                .is_none());
+            let again = classes
+                .move_mapped(&mut os, &mut eng, gpu, &mut pins, &in_space)
+                .unwrap();
+            assert_eq!(again.is_some(), case == "done");
+        }
+    }
+
+    #[test]
+    fn mapped_eviction_starts_the_channels_again_after_any_failure() {
+        let pending = |submitted| ScrubCeOutcome::RetirePending { submitted };
+        for (outcome, refuse_stop) in [
+            (ScrubCeOutcome::Done, true),
+            (ScrubCeOutcome::Unavailable, false),
+            (pending(false), false),
+            (pending(true), false),
+        ] {
+            let parked = matches!(outcome, ScrubCeOutcome::RetirePending { submitted: true });
+            let (mut node, mut os, mut eng, source, _) = eviction_fixture(ga106(0, 0x1073));
+            let (classes, gpu) = (&mut node.classes, source.gpu);
+            let pin = classes
+                .memory
+                .pin_object(source.client, source.handle)
+                .unwrap();
+            let mut pins = crate::rmapi::slab::DynVec::new();
+            eng.eviction = Some(outcome);
+            eng.refuse_stop = refuse_stop;
+            assert!(classes
+                .move_mapped(&mut os, &mut eng, gpu, &mut pins, &|_, _| Some(SPACE))
+                .is_err());
+            let copies = usize::from(!refuse_stop);
+            assert_eq!(eng.copy_endpoints.len(), copies, "no copy while they run");
+            assert_eq!(eng.space_runs, [(SPACE, false, 0), (SPACE, true, copies)]);
+            for (client, handle) in [(source.client, source.handle), (0, pin)] {
+                let object = classes.memory.find(client, handle).unwrap();
+                assert_eq!(object.backing, source.backing);
+            }
+            // The copy engine may still write to the pages of a copy that did not end.
+            assert_eq!(os.freed_pages.is_empty(), parked);
+            eng.retired = true;
+            classes.retire_eviction(&mut os, &mut eng, gpu).unwrap();
+            assert_eq!(os.freed_pages.len(), 1);
+            assert!(eng.async_scrubs.is_empty());
+        }
+    }
+
+    #[test]
+    fn channels_that_did_not_start_are_started_later_and_not_stopped_before() {
+        for copy in [ScrubCeOutcome::Done, ScrubCeOutcome::Unavailable] {
+            let (mut node, mut os, mut eng, source, _) = eviction_fixture(ga106(0, 0x1073));
+            let (classes, gpu) = (&mut node.classes, source.gpu);
+            classes
+                .memory
+                .pin_object(source.client, source.handle)
+                .unwrap();
+            let mut pins = crate::rmapi::slab::DynVec::new();
+            let space = |_: &memory::Object, _: &[u32]| Some(SPACE);
+            (eng.eviction, eng.refuse_start) = (Some(copy), true);
+            let moved = classes.move_mapped(&mut os, &mut eng, gpu, &mut pins, &space);
+            if copy == ScrubCeOutcome::Done {
+                classes.finish_mapped(&mut os, &mut eng, &moved.unwrap().unwrap());
+            } else {
+                assert!(moved.is_err());
+                eng.space_runs.clear();
+                eng.eviction = Some(ScrubCeOutcome::Done);
+                let next = classes.move_mapped(&mut os, &mut eng, gpu, &mut pins, &space);
+                assert!(next.unwrap().is_none(), "another program's memory is next");
+                assert!(eng.space_runs.is_empty(), "a request starts nothing");
+            }
+            let mut starts = |eng: &mut TestEngine, gpu| {
+                eng.space_runs.clear();
+                classes.start_stopped_spaces(eng, gpu);
+                assert!(eng
+                    .space_runs
+                    .iter()
+                    .all(|&(at, run, _)| at == SPACE && run));
+                eng.space_runs.len()
+            };
+            assert_eq!(starts(&mut eng, gpu + 1), 0, "another GPU");
+            // After 1, 2, 4 to 64 s, then every 64 s.
+            let tries: usize = (0..256).map(|_| starts(&mut eng, gpu)).sum();
+            assert_eq!(tries, 7 + 3);
+            if copy == ScrubCeOutcome::Done {
+                for (ended, tries) in [(gpu + 1, 1), (gpu, 0)] {
+                    classes.forget_stopped_spaces(ended);
+                    eng.space_runs.clear();
+                    (0..64).for_each(|_| classes.start_stopped_spaces(&mut eng, gpu));
+                    assert_eq!(eng.space_runs.len(), tries);
+                }
+                continue;
+            }
+            eng.refuse_start = false;
+            let tries: usize = (0..64).map(|_| starts(&mut eng, gpu)).sum();
+            assert_eq!(tries, 1);
+            assert_eq!(starts(&mut eng, gpu), 0, "they run");
+        }
+    }
+
+    #[test]
+    fn a_held_spill_reports_the_shortfall_and_leaves_nothing() {
+        let (mut node, mut os, mut eng, source, dev) = eviction_fixture(ga106(0, 0x1073));
+        eng.eviction = None;
+        let mut request = [0u8; memory::PARAMS];
+        request[..4].copy_from_slice(&1u32.to_le_bytes());
+        request[64..72].copy_from_slice(&0x20000u64.to_le_bytes());
+        // Six more fill the heap.
+        for i in 0..8 {
+            let (hold, full) = (i != 7, i >= 6);
+            node.classes.hold_spill = hold;
+            let mut p = request;
+            let st = alloc_with(
+                &mut node,
+                &mut os,
+                &mut eng,
+                caller(74, false, 1),
+                source.client,
+                dev,
+                0x4103 + i,
+                memory::CLASS_VIDEO,
+                &mut p,
+            );
+            let short = Shortfall {
+                gpu: source.gpu,
+                client: source.client,
+                bytes: 0x20000,
+            };
+            assert_eq!(
+                node.classes.shortfall.take(),
+                (full && hold).then_some(short)
+            );
+            assert_eq!(st, if full && hold { status::NO_MEMORY.0 } else { 0 });
+            let object = node.classes.memory.find(source.client, 0x4103 + i);
+            assert_eq!(object.is_some(), !(full && hold));
+        }
+        // Protected memory is refused whatever is free, so it reports nothing; the ordinary request (0) does.
+        for (at, value) in [(8, memory::FLAG_PROTECTED), (24, 0)] {
+            node.classes.hold_spill = true;
+            let mut p = request;
+            p[at..at + 4].copy_from_slice(&value.to_le_bytes());
+            let st = alloc_with(
+                &mut node,
+                &mut os,
+                &mut eng,
+                caller(74, false, 1),
+                source.client,
+                dev,
+                0x4200,
+                memory::CLASS_VIDEO,
+                &mut p,
+            );
+            assert_eq!(st, status::NO_MEMORY.0);
+            assert_eq!(node.classes.shortfall.take().is_some(), at == 24);
+        }
+    }
+
+    #[test]
+    fn eviction_holds_both_endpoints_across_handle_close_until_retired() {
+        for submitted in [false, true] {
+            let (mut node, mut os, mut eng, source, _) = eviction_fixture(v100(0));
+            let classes = &mut node.classes;
+            let gpu = source.gpu;
+            eng.eviction = Some(ScrubCeOutcome::RetirePending { submitted });
+            assert_eq!(
+                classes.evict_one(&mut os, &mut eng, gpu),
+                Err(status::BUSY_RETRY)
+            );
+            assert_eq!(
+                classes.memory.remove(source.client, source.handle),
+                Some(source)
+            );
+            classes.release_backing_if_unreferenced(
+                &mut os,
+                &mut eng,
+                gpu,
+                source.size,
+                source.backing,
+            );
+            assert_eq!(
+                classes.memory.has_backing_ref(gpu, source.backing),
+                submitted
+            );
+            assert_eq!(os.freed_pages.is_empty(), submitted);
+            assert_eq!(
+                classes.has_client_gpu_backing_ref(source.client, gpu),
+                submitted
+            );
+            assert_eq!(eng.async_scrubs.is_empty(), submitted);
+            if submitted {
+                assert_eq!(
+                    classes.retire_all_evictions(&mut os, &mut eng),
+                    Err(status::BUSY_RETRY)
+                );
+                assert_eq!(
+                    classes.evict_one(&mut os, &mut eng, gpu),
+                    Err(status::BUSY_RETRY)
+                );
+                assert!(os.freed_pages.is_empty());
+                assert!(eng.async_scrubs.is_empty());
+            }
+            eng.retired = true;
+            for _ in 0..2 {
+                assert_eq!(classes.retire_all_evictions(&mut os, &mut eng), Ok(()));
+            }
+            assert_eq!(os.freed_pages, [0x1000_0001]);
+            assert_eq!(eng.async_scrubs.len(), 1);
+            assert!(!classes.memory.has_backing_ref(gpu, source.backing));
+            assert!(!classes.has_client_gpu_backing_ref(source.client, gpu));
+        }
+    }
+
+    #[test]
+    fn eviction_observes_local_grants_and_bar1_quarantine() {
+        let (mut node, mut os, mut eng, entry, _) = eviction_fixture(v100(0));
+        let classes = &mut node.classes;
+        let (cl, gpu) = (entry.client, entry.gpu);
+        classes
+            .reserve_dma_map(cl, 3, 0x4102, gpu, 0, 0, 0x40000, 4096)
+            .unwrap();
+        assert_eq!(classes.eviction_candidate(&eng, gpu, |_| false), Ok(None));
+        classes.cancel_dma_map(cl, 3, 0x40000);
+        assert_eq!(
+            classes.eviction_candidate(&eng, gpu, |obj| (obj.client, obj.handle) == (cl, 0x4102)),
+            Ok(None)
+        );
+        assert_eq!(
+            classes.eviction_candidate(&eng, gpu, |_| false),
+            Ok(Some(entry))
+        );
+        let Backing::Video { offset, .. } = entry.backing else {
+            panic!()
+        };
+        eng.uvm_pin = Some(offset + entry.size - 1);
+        assert_eq!(classes.evict_one(&mut os, &mut eng, gpu), Ok(false));
+        assert_eq!(os.next_token, 0);
+        eng.uvm_pin = None;
+        eng.bar1_quarantined.push((gpu, offset + 4096, 4096));
+        assert_eq!(classes.eviction_candidate(&eng, gpu, |_| false), Ok(None));
+    }
+
+    #[test]
     fn gtt_spills_only_relocatable_local_memory_after_exhaustion() {
         let ampere = ga106(0, 0x1073);
         check_gtt_spill(ampere);
@@ -22477,6 +24753,23 @@ mod pr10_tests {
             }
         ));
         assert_eq!(obj.size, 0x2_0000);
+        check_gtt_access(node, os, eng, dev, obj, 6);
+    }
+
+    fn check_gtt_access(
+        mut node: Box<Node>,
+        mut os: TestOs,
+        mut eng: TestEngine,
+        dev: u32,
+        obj: memory::Object,
+        expected_kind: u8,
+    ) {
+        let who = caller(74, false, 1);
+        let cl = obj.client;
+        let Backing::System { pages, .. } = obj.backing else {
+            panic!()
+        };
+        assert!(!os.freed_pages.contains(&pages));
         // The client sees video memory, so it registers with a ThirdPartyP2P object like
         // video memory (0x503c0104) and unregisters again (0x503c0105).
         let mut sub = [0u8; 4];
@@ -22508,15 +24801,18 @@ mod pr10_tests {
             )
         };
         let mut register = [0u8; 32];
-        register[0..4].copy_from_slice(&0x4101u32.to_le_bytes());
-        register[16..24].copy_from_slice(&0x2_0000u64.to_le_bytes());
+        register[0..4].copy_from_slice(&obj.handle.to_le_bytes());
+        register[16..24].copy_from_slice(&obj.size.to_le_bytes());
         assert_eq!(
             p2p_control(&mut node, memory::CMD_P2P_REGISTER_VIDMEM, &mut register),
             0
         );
-        assert_eq!(node.classes.memory.find(cl, 0x4101).unwrap().p2p, 0x4202);
+        assert_eq!(
+            node.classes.memory.find(cl, obj.handle).unwrap().p2p,
+            0x4202
+        );
         let mut unregister = [0u8; 4];
-        unregister.copy_from_slice(&0x4101u32.to_le_bytes());
+        unregister.copy_from_slice(&obj.handle.to_le_bytes());
         assert_eq!(
             p2p_control(
                 &mut node,
@@ -22525,32 +24821,26 @@ mod pr10_tests {
             ),
             0
         );
-        assert_eq!(node.classes.memory.find(cl, 0x4101).unwrap().p2p, 0);
+        assert_eq!(node.classes.memory.find(cl, obj.handle).unwrap().p2p, 0);
         // Real system memory is not video memory: stock refuses it (`ADDR_FBMEM` check).
-        let spilled = node.classes.memory.find(cl, 0x4101).unwrap().backing;
-        let Backing::System { pages, .. } = spilled else {
+        let entry = node.classes.memory.find_mut(cl, obj.handle).unwrap();
+        let Backing::System { spilled, .. } = &mut entry.backing else {
             unreachable!()
         };
-        node.classes.memory.find_mut(cl, 0x4101).unwrap().backing = Backing::System {
-            pages,
-            contiguous: false,
-            cache: 0,
-            gpu_cacheable: false,
-            kernel_mapped: false,
-            shared: false,
-            pte_kind: 0,
-            spilled: false,
-        };
+        *spilled = false;
         assert_eq!(
             p2p_control(&mut node, memory::CMD_P2P_REGISTER_VIDMEM, &mut register),
             status::NOT_SUPPORTED.0
         );
-        node.classes.memory.find_mut(cl, 0x4101).unwrap().backing = spilled;
-        let obj = node.classes.memory.find(cl, 0x4101).unwrap();
+        node.classes
+            .memory
+            .find_mut(cl, obj.handle)
+            .unwrap()
+            .backing = obj.backing;
         let mut cpu = [0u8; 0x38];
         cpu[..4].copy_from_slice(&cl.to_le_bytes());
         cpu[4..8].copy_from_slice(&dev.to_le_bytes());
-        cpu[8..12].copy_from_slice(&0x4101u32.to_le_bytes());
+        cpu[8..12].copy_from_slice(&obj.handle.to_le_bytes());
         cpu[24..32].copy_from_slice(&obj.size.to_le_bytes());
         assert_eq!(
             run_escape(
@@ -22564,7 +24854,7 @@ mod pr10_tests {
             ),
             0
         );
-        assert_eq!(os.user_maps[0].0, 0x1000_0001);
+        assert_eq!(os.user_maps[0].0, pages);
         // Video memory accepts a REFLECTED mapping (16:15 = 2), so a spilled object does too.
         let mut reflected = cpu;
         reflected[32..40].fill(0);
@@ -22581,7 +24871,7 @@ mod pr10_tests {
             ),
             0
         );
-        assert_eq!(os.user_maps[1].0, 0x1000_0001);
+        assert_eq!(os.user_maps[1].0, pages);
 
         let mut va = [0u8; 24];
         va[8..16].copy_from_slice(&0x1000_0000u64.to_le_bytes());
@@ -22592,7 +24882,7 @@ mod pr10_tests {
         let mut dma = [0u8; 0x40];
         dma[..8].copy_from_slice(&cpu[..8]);
         dma[8..12].copy_from_slice(&0x70f2u32.to_le_bytes());
-        dma[12..16].copy_from_slice(&0x4101u32.to_le_bytes());
+        dma[12..16].copy_from_slice(&obj.handle.to_le_bytes());
         dma[24..32].copy_from_slice(&0x2_0000u64.to_le_bytes());
         assert_eq!(
             run_escape(&mut node, &mut os, &mut eng, who, 0x57, &mut dma, &mut []),
@@ -22601,17 +24891,19 @@ mod pr10_tests {
         let &(_, _, _, token, kind, read_only, volatile) = eng.sysmem_maps.last().unwrap();
         assert_eq!(
             (token, kind, read_only, volatile),
-            (0x1000_0001, 6, false, true)
+            (pages, expected_kind, false, true)
         );
         // Blackwell: coherent system aperture, uncached RW, generic kind, full DMA address.
-        assert_eq!(
-            crate::gpu::ga10x_gsp::v3_range_pte(0x1_2345_6000, true, kind, read_only, volatile),
-            0x1_2345_668d
-        );
+        if expected_kind == 6 {
+            assert_eq!(
+                crate::gpu::ga10x_gsp::v3_range_pte(0x1_2345_6000, true, kind, read_only, volatile),
+                0x1_2345_668d
+            );
+        }
         let mut f = [0u8; 16];
         f[..4].copy_from_slice(&cl.to_le_bytes());
         f[4..8].copy_from_slice(&dev.to_le_bytes());
-        f[8..12].copy_from_slice(&0x4101u32.to_le_bytes());
+        f[8..12].copy_from_slice(&obj.handle.to_le_bytes());
         assert_eq!(
             run_escape(
                 &mut node,
@@ -22624,7 +24916,7 @@ mod pr10_tests {
             ),
             0
         );
-        assert_eq!(os.freed_pages, [0x1000_0001]);
+        assert_eq!(os.freed_pages.iter().filter(|&&p| p == pages).count(), 1);
     }
 
     #[test]
@@ -27258,6 +29550,7 @@ mod pr10_tests {
                     }
                     DmaCleanupEvent::Free(_) => "free",
                     DmaCleanupEvent::Unlock(_) => "unlock",
+                    DmaCleanupEvent::Copy => "copy",
                 })
                 .collect::<Vec<_>>()
         };
@@ -28981,7 +31274,9 @@ mod pr10_tests {
                 Ok(0x1000)
             }
             fn unmap_register(&mut self, _: u32, _: u64) {}
-            fn flush_gpu_cache(&mut self, _: u32) {}
+            fn flush_gpu_cache(&mut self, _: u32) -> Result<(), nv_rs_abi::NvStatus> {
+                Ok(())
+            }
         }
 
         let gpu_id = 0x0000_0400;
@@ -31474,6 +33769,7 @@ mod pr10_tests {
                 6, 7, 0, 0, 0, 0, 0, 1, 1,
             ]));
             facts.ce = CeState::Loaded(CeMapping::from_present_mask(0x1ff, 0));
+            (facts.vgx_fuse_read, facts.nvenc_caps_words) = (true, Some([0; 2]));
         }
         // `gpu_needs_attach_registers` retries when `display_fuse` is None (minor 2) or cached
         // a PRI fault word (minor 4), while valid unfused (minor 0) and fused-off (minor 1) stay
@@ -33154,6 +35450,7 @@ fn pre_gsp_bus_info_uses_live_pcie_link_caps() {
         gpu_ctrl_status: 0x1081_0040,  // Current Gen 1 x8
         root_ctrl_status: 0x1081_0040, // Root Current Gen 1 x8
         irq: 37,
+        gen_regs: None,
     };
     let mut sub = Gp100Subdevice::with_chip(0x1200_80a1, 0x17c8_10de);
     sub.facts().pcie_link_caps = Some(caps);
@@ -33189,6 +35486,99 @@ fn pre_gsp_bus_info_uses_live_pcie_link_caps() {
     assert_eq!(word(&clk, 16), 1);
     assert_eq!(word(&clk, 20), 1);
     assert_eq!(word(&clk, 28), 1);
+}
+
+/// `PCIE_GEN_INFO` against stock 580.178.04. A GTX 750 Ti in a slot that runs at Gen2 x4 answered `0x211000` with
+/// LNKSTA `0x1042` and these three words; the other expected words are stock `_nv017281rm` then `_nv017456rm` run
+/// offline with that value of `0x8c1c0`. `0x222000` is a V100's recorded reply, with the words of another V100.
+#[test]
+fn pcie_gen_info_follows_stocks_strap_words() {
+    use crate::gpu::chip_arch::ArchFamily;
+    use crate::gpu::cpu_rm_info::{LinkCaps, PcieGenRegs};
+    let mut sub = Gp100Subdevice::with_chip(0x1200_80a1, 0x17c8_10de);
+    let mut reply = |lnkcap: u32, lnksta: u32, family, strap, fuse, speed_cap| {
+        sub.facts().pcie_link_caps = Some(LinkCaps {
+            gpu: lnkcap,
+            gpu_ctrl_status: lnksta << 16,
+            gen_regs: PcieGenRegs::read_with(Some(family), |off| match off {
+                0x8_8610 => Some(strap),
+                0x2_1250 => Some(fuse),
+                0x8_c1c0 => Some(speed_cap),
+                _ => None,
+            }),
+            ..LinkCaps::default()
+        });
+        let mut v2 = std::vec![0u8; 420];
+        v2[0..4].copy_from_slice(&1u32.to_le_bytes());
+        v2[4..8].copy_from_slice(&0x2du32.to_le_bytes());
+        assert_eq!(sub.control(CMD_BUS_INFO_V2, &mut v2), 0);
+        let mut top = [0u8; 16];
+        top[..4].copy_from_slice(&1u32.to_le_bytes());
+        top[8..].copy_from_slice(&0x2000u64.to_le_bytes());
+        let mut v1 = [0u8; 8];
+        v1[..4].copy_from_slice(&0x2du32.to_le_bytes());
+        let call = Call {
+            caller: sub.who,
+            escape: escape::RM_CONTROL,
+            control_node: true,
+        };
+        let status = capability_control(
+            &mut sub.node,
+            &mut super::channel::NoEngine,
+            &call,
+            [sub.client, sub.subdevice],
+            CMD_BUS_INFO,
+            &mut top,
+            &mut v1,
+        );
+        assert_eq!(status, 0);
+        assert_eq!(word(&v1, 4), word(&v2, 8));
+        word(&v2, 8)
+    };
+    let gm107 = ArchFamily::Maxwell1;
+    // The Link Capabilities speed reads 3 early in stock's start and 2 later: the reply is the same.
+    for lnkcap in [0x0045_3d03, 0x0045_3d02] {
+        let got = reply(lnkcap, 0x1042, gm107, 0x1001, 0, 0x0012_0032);
+        assert_eq!(got, 0x0021_1000, "{lnkcap:#x}");
+    }
+    for (speed_cap, want) in [
+        (0x0002_0032, 0x0021_2000),
+        (0x0022_0032, 0x0020_0000),
+        (0x0032_0032, 0x0020_0000),
+    ] {
+        let got = reply(0x0045_3d03, 0x1042, gm107, 0x1001, 0, speed_cap);
+        assert_eq!(got, want, "{speed_cap:#x}");
+    }
+    let got = reply(
+        0x0045_4103,
+        0x1103,
+        ArchFamily::Volta,
+        0x1001,
+        0,
+        0x0003_0036,
+    );
+    assert_eq!(got, 0x0022_2000);
+    // GEN is never above the Link Capabilities speed, whatever the field allows.
+    let got = reply(0x0045_3d02, 0x1042, gm107, 0x1001, 0, 0x0003_0036);
+    assert_eq!(got, 0x0021_1000);
+    for bad in [u32::MAX, 0xbadf_1100] {
+        for (strap, fuse, speed_cap) in [
+            (bad, 0, 0x0012_0032),
+            (0x1001, bad, 0x0012_0032),
+            (0x1001, 0, bad),
+        ] {
+            let got = reply(0x0045_3d03, 0x1042, gm107, strap, fuse, speed_cap);
+            assert_eq!(got, 0x0021_2000, "{bad:#x}");
+        }
+    }
+    // No Gen3 strap, the FUSE bit, an unreadable word, or a chip stock answers from GSP-RM: the caps speed as before.
+    let before = 0x0021_2000;
+    let mut lnk =
+        |family, strap, fuse, speed_cap| reply(0x0045_3d03, 0x1042, family, strap, fuse, speed_cap);
+    assert_eq!(lnk(gm107, 0x0001, 0, 0x0012_0032), before);
+    assert_eq!(lnk(gm107, 0x1001, 1, 0x0012_0032), before);
+    assert_eq!(lnk(ArchFamily::Turing, 0x1001, 0, 0x0012_0032), before);
+    assert_eq!(PcieGenRegs::read_with(Some(gm107), |_| None), None);
 }
 
 /// `0x20809004` (`CMD_CLK_GET_INFO_V2`) writes the domain frequency to actualFreq (+0x08),
@@ -33323,6 +35713,61 @@ fn pascal_video_clock_is_the_live_sys_clock() {
         sub.facts().live_sys_khz = 1_075_000;
         sub.facts().live_nvd_khz = 540_000;
         assert_eq!(shown_video_mhz(&mut sub), Ok(read_mhz), "{pci:#x}");
+    }
+}
+
+/// A GTX 750 Ti (GM107, bit 27 of 0x137198 set) shows the SYS clock as the video clock, 405 MHz
+/// at P8 where NVDCLK is 648 MHz, and keeps its maximum of 1164 MHz. Both are stock's values [O].
+#[test]
+fn gm107_video_clock_is_the_sys_clock_when_the_board_names_it() {
+    use crate::gpu::maxwell_clock::{gm107_video_is_sys2clk, live_core_clocks_khz};
+    use crate::rmapi::nvml_ctrl::MaxClocks;
+    const GM107: (u32, u32) = (0x1170_00a2, 0x1380_10de);
+    // Words of that card at P8: the crystal, both SPPLL, the SYS2CLK and the NVDCLK registers.
+    let p8 = [
+        (0x10_1000, 0x8040_009a),
+        (0xe800, 0x0103_0005),
+        (0xe804, 0x0506_3c01),
+        (0xe820, 0x0103_0005),
+        (0xe824, 0x0506_3c01),
+        (0x13_7100, 0),
+        (0x13_717c, 0x2000_0003),
+        (0x13_726c, 0x8120_0202),
+        (0x13_7180, 3),
+        (0x13_7270, 0x8120_0303),
+    ];
+    let clocks = live_core_clocks_khz(|at| p8.iter().find(|w| w.0 == at).map(|w| w.1));
+    // "Clocks / Video" and "Max Clocks / Video" in MHz, joined from the replies as NVML does.
+    let shown = |(boot0, pci), word: Option<u32>| {
+        let mut sub = Gp100Subdevice::with_chip(boot0, pci);
+        let facts = sub.facts();
+        facts.gm107_video_is_sys2clk = gm107_video_is_sys2clk(facts.arch(), |at| {
+            assert_eq!(at, 0x13_7198);
+            word
+        });
+        facts.live_sys_khz = clocks.sys_khz.unwrap();
+        facts.live_nvd_khz = clocks.nvd_khz.unwrap();
+        // Half of the 2328300 kHz SYS2CLK maximum of that card.
+        facts.vbios_max_clocks = Some(MaxClocks {
+            gpc_khz: 1_293_500,
+            video_khz: 1_164_150,
+        });
+        (
+            shown_video_mhz(&mut sub).unwrap(),
+            nvidia_smi_clock_lines(&mut sub)[4],
+        )
+    };
+    assert_eq!(shown(GM107, Some(0x0800_0000)), (405, 1164));
+    // Bit clear, a PRI error, all ones, no read, or another chip: NVDCLK as before.
+    for (chip, word) in [
+        (GM107, Some(0)),
+        (GM107, Some(0xbadf_5040)),
+        (GM107, Some(u32::MAX)),
+        (GM107, None),
+        ((0x1180_00a2, 0x1340_10de), Some(0x0800_0000)),
+        ((0x1240_00a1, 0x13c2_10de), Some(0x0800_0000)),
+    ] {
+        assert_eq!(shown(chip, word), (648, 1164), "{chip:x?} {word:x?}");
     }
 }
 
@@ -34150,6 +36595,36 @@ fn tu102_nvlink_caps_and_status_match_stock_without_a_bridge() {
     assert_eq!(status[0x20 + 5 * 0xd0 + 0x0f], 2, "link 5 nvlinkVersion");
 }
 
+/// 0x219 `NV0000_CTRL_CMD_GPU_GET_VIDEO_LINKS` on the client object (`gpumgrGetSliLinks`, 620.85.02
+/// `gpu_mgr_sli.c:497-586`): with one attached GPU every word of the 1152 bytes is INVALID_ID and the status OK; with
+/// two it stays NOT_SUPPORTED and the buffer is left (SD-204).
+#[test]
+fn video_links_of_one_attached_gpu_are_all_invalid() {
+    for gpus in [1u32, 2] {
+        let mut node = shared_dir_node(gpus, false);
+        let who = caller(0, false, 0);
+        let client = root(&mut node, &who);
+        let call = Call {
+            caller: who,
+            escape: escape::RM_CONTROL,
+            control_node: true,
+        };
+        let mut params = std::vec![0xa5u8; 1152];
+        let result = capability_control(
+            &mut node,
+            &mut super::channel::NoEngine,
+            &call,
+            [client, client],
+            0x219,
+            &mut params,
+            &mut [],
+        );
+        let (status, byte) = if gpus == 1 { (0, 0xff) } else { (0x56, 0xa5) };
+        assert_eq!(result, status, "{gpus} GPUs");
+        assert!(params.iter().all(|b| *b == byte), "{gpus} GPUs");
+    }
+}
+
 /// 0x139 `NV0000_CTRL_CMD_SYSTEM_GET_RM_INSTANCE_ID` on the client object: the id the module load set
 /// (`OBJSYS::rmInstanceId`), the same for every client.
 #[test]
@@ -34176,6 +36651,62 @@ fn rm_instance_id_reports_the_load_time_id() {
         assert_eq!(word(&top, 28), 0);
         assert_eq!(params, 0x0006_4b1d_0c3a_5e11u64.to_le_bytes());
     }
+}
+
+/// 0x603 `NV0000_CTRL_CMD_NVD_GET_TIMESTAMP` on the client object (`cliresCtrlCmdNvdGetTimestamp_IMPL`, 620.85.02
+/// `client_resource.c:4121-4165`): the clock id is checked first, then the engine's CPU clock of that id is the
+/// timestamp. An unknown id (0xa5 from the control sweep) is INVALID_ARGUMENT and reads no clock.
+#[test]
+fn nvd_timestamp_reads_the_cpu_clock_of_the_id() {
+    use super::channel_tests::RecordingEngine;
+
+    let mut node = Box::new(Node::new());
+    let who = caller(0, false, 0);
+    let client = root(&mut node, &who);
+    let call = Call {
+        caller: who,
+        escape: escape::RM_CONTROL,
+        control_node: true,
+    };
+    let mut engine = RecordingEngine::default();
+    let mut ask = |engine: &mut RecordingEngine, id: u8| {
+        let mut params = [0xa5u8; 16];
+        params[8] = id;
+        let result = capability_control(
+            &mut node,
+            engine,
+            &call,
+            [client, client],
+            0x603,
+            &mut params,
+            &mut [],
+        );
+        (result, params)
+    };
+    for (id, clock, time) in [
+        (0, 1, 1_766_580_000_123_456u64),
+        (1, 1, 1_766_580_000_123_999),
+        (2, 2, 0x0123_4567_89ab),
+        (3, 3, 5_000_000_001),
+    ] {
+        engine.clocks = [(clock, time)].into();
+        let (result, params) = ask(&mut engine, id);
+        assert_eq!(result, 0, "id {id}");
+        assert_eq!(params[..8], time.to_le_bytes(), "id {id}");
+        assert_eq!(params[8..], [id, 0xa5, 0xa5, 0xa5, 0xa5, 0xa5, 0xa5, 0xa5]);
+        assert!(engine.clocks.is_empty());
+    }
+    for id in [4, 0x10, 0xa5, 0xff] {
+        let (result, params) = ask(&mut engine, id);
+        assert_eq!(result, 0x1f, "id {id:#x}");
+        let mut kept = [0xa5u8; 16];
+        kept[8] = id;
+        assert_eq!(params, kept, "id {id:#x}");
+    }
+    // The engine has no such clock (the kernel's adapter has no TSC off x86, SD-201).
+    let (result, params) = ask(&mut engine, 2);
+    assert_eq!(result, 0x56);
+    assert_eq!(params[..8], [0xa5; 8]);
 }
 
 #[test]
@@ -35093,4 +37624,1512 @@ fn failed_control_params_stay_untouched_like_stock() {
     // GV100 keeps the extended batch's NOT_SUPPORTED, after clearing the reply.
     assert_eq!(word(&top, 28), status::NOT_SUPPORTED.0);
     assert!(!Node::params_copy_out(rm_control, &top));
+}
+
+/// `NV0080_CTRL_CMD_GPU_GET_VGX_CAPS` (1 byte) is bit 0 of fuse 0x21510. Expected bytes: stock
+/// 580.178.04 run offline on GV100 (`_nv030821rm`, then the control) with the register at 0 and 1.
+/// The GP102 reads the same register; GP100 device 0x15f0 is clear in stock's getter.
+#[test]
+fn vgx_caps_give_the_branding_fuse() {
+    use super::node::{ATTACH_REGISTERS, ATTACH_VGX_FUSE};
+
+    for (boot, pci, fuse, expected) in [
+        (0x1400_00a1, 0x1db5_10de, 1, 1),
+        (0x1400_00a1, 0x1db5_10de, 0, 0),
+        (0x1400_00a1, 0x1db5_10de, 0xbadf_5040, 0),
+        (0x1320_00a1, 0x1b38_10de, 1, 1),
+        (0x1300_00a1, 0x15f0_10de, 1, 0),
+    ] {
+        let (mut node, call, owner, device, _) = pre_gsp_caps_node(boot, pci);
+        let mut values = [0u32; ATTACH_REGISTERS.len()];
+        values[ATTACH_VGX_FUSE] = fuse;
+        node.gpu_attach_registers(0, &values).unwrap();
+        let mut params = [0xeeu8];
+        assert_eq!(
+            capability_control(
+                &mut node,
+                &mut super::channel::NoEngine,
+                &call,
+                [owner, device],
+                CMD_GPU_GET_BYTE_541D,
+                &mut params,
+                &mut [],
+            ),
+            status::OK.0
+        );
+        assert_eq!(params, [expected], "{boot:#x} {pci:#x} {fuse:#x}");
+    }
+}
+
+/// `NV0080_CTRL_CMD_MSENC_GET_CAPS_V2` (12 bytes) of a GV100. Expected bytes: stock 580.178.04
+/// run offline (`_nv037435rm` on a VBIOS with these BIT 'B' flags, `_nv046437rm`, then the control)
+/// with these values of 0x21610 and 0x22408.
+#[test]
+fn nvenc_caps_v2_of_gv100_come_from_the_fuse_the_strap_and_the_vbios() {
+    use super::node::{ATTACH_NVENC, ATTACH_REGISTERS};
+
+    let ask = |fuse: u32, strap: u32, flags: Option<u32>| {
+        let (mut node, call, owner, device, _) = pre_gsp_caps_node(0x1400_00a1, 0x1db5_10de);
+        let mut values = [0u32; ATTACH_REGISTERS.len()];
+        values[ATTACH_NVENC] = fuse;
+        values[ATTACH_NVENC + 1] = strap;
+        node.gpu_attach_registers(0, &values).unwrap();
+        let prom = flags.map(|flags| {
+            let mut rom = std::vec![0u8; 0x1000];
+            rom[0x100..0x10b].copy_from_slice(b"\xff\xb8BIT\0\0\0\x0c\x06\x01");
+            rom[0x10c..0x112].copy_from_slice(&[b'B', 2, 0x25, 0, 0, 2]);
+            rom[0x20c..0x210].copy_from_slice(&flags.to_le_bytes());
+            rom
+        });
+        if let Some(rom) = prom {
+            let gpu = node.gpus.facts_mut(0xb300).unwrap();
+            gpu.read_vbios_nvenc_flags(|addr| {
+                let at = addr.checked_sub(0x30_0000)? as usize;
+                Some(u32::from_le_bytes(rom.get(at..at + 4)?.try_into().unwrap()))
+            });
+        }
+        let mut params = [0xeeu8; 12];
+        let rc = capability_control(
+            &mut node,
+            &mut super::channel::NoEngine,
+            &call,
+            [owner, device],
+            super::ctrl_ext5::CMD_DEV_GR1B_1B02,
+            &mut params,
+            &mut [],
+        );
+        assert_eq!(params[5..], [0xee; 7]);
+        (rc, <[u8; 5]>::try_from(&params[..5]).unwrap())
+    };
+
+    for (fuse, strap, flags, expected) in [
+        (0, 0, 0, [0, 0, 0, 0, 0]),
+        (1, 0, 0, [0, 1, 0, 0, 0]),
+        (0, 0x2000_0000, 0, [0, 0, 0, 1, 0]),
+        (0, 0x8000_0000, 0, [0, 0, 1, 0, 0]),
+        (0, 0x5000_0000, 0, [0, 0, 0, 0, 0]),
+        (1, 0xf000_0000, 0, [0, 1, 1, 1, 0]),
+        (0, 0, 0x0112, [0, 0, 0, 1, 0]),
+        (0, 0, 0x0118, [0, 0, 1, 0, 0]),
+        (0, 0, 0x4110, [0, 0, 0, 0, 1]),
+        // Flags count only with bits 8..10 and bits 4..7 both non-zero.
+        (0, 0, 0x0012, [0, 0, 0, 0, 0]),
+        (0, 0, 0x0102, [0, 0, 0, 0, 0]),
+    ] {
+        let answer = ask(fuse, strap, Some(flags));
+        assert_eq!(
+            answer,
+            (status::OK.0, expected),
+            "{fuse} {strap:#x} {flags:#x}"
+        );
+    }
+    // Refused, with nothing written, while an input is not read.
+    let refused = (status::NOT_SUPPORTED.0, [0xee; 5]);
+    assert_eq!(ask(0, 0, None), refused);
+    assert_eq!(ask(0, 0, Some(u32::MAX)), refused);
+    assert_eq!(ask(0, 0, Some(0xbadf_1300)), refused);
+    assert_eq!(ask(0xbadf_5040, 0, Some(0)), refused);
+    assert_eq!(ask(0, 0xbadf_5040, Some(0)), refused);
+}
+
+/// `GET_COMPUTE_POLICY_CONFIG` lists the policies of the caller's release: TIMESLICE for R580 (580.178.04
+/// `subdevice_ctrl_gpu_kernel.c:2786-2833`), TIMESLICE and SCHEDULING_PRIORITY for R620 on a GPU run by GSP-RM
+/// (620.85.02 `subdevice_ctrl_gpu_kernel.c:2848-2909`, `g_kernel_fifo_nvoc.c:1404-1417`), both DEFAULT; the entries past
+/// `numConfigs` keep the caller's bytes, as stock copies the block in and back out.
+#[test]
+fn compute_policy_config_follows_the_caller_release_and_keeps_the_unused_entries() {
+    use super::channel::NoEngine;
+
+    let expect = |configs: &[u32]| {
+        let mut block = std::vec![0xa5u8; 260];
+        block[0..4].copy_from_slice(&(configs.len() as u32).to_le_bytes());
+        for (i, &policy) in configs.iter().enumerate() {
+            block[4 + 8 * i..8 + 8 * i].copy_from_slice(&policy.to_le_bytes());
+            block[8 + 8 * i..12 + 8 * i].copy_from_slice(&0u32.to_le_bytes());
+        }
+        block
+    };
+    let negotiate = |node: &mut Node, owner: u64, version: &[u8]| {
+        let mut request = [0u8; 72];
+        request[8..8 + version.len()].copy_from_slice(version);
+        assert_eq!(node.check_version_str(owner, &mut request), 0);
+    };
+    for (gpu, gsp_rm) in [
+        (gsp_gpu(0, 0xb300, 0x2204, 0x1720_00a1), true),
+        (v100(0), false),
+    ] {
+        let mut node = Box::new(Node::new());
+        node.gpus.add(gpu).unwrap();
+        node.gpu_open(0).unwrap();
+        for (file, version, configs) in [
+            (
+                1,
+                &b"620.85.02"[..],
+                if gsp_rm { &[0u32, 1][..] } else { &[0][..] },
+            ),
+            (2, &b"580.178.04"[..], &[0][..]),
+            (3, &b"615.71.09"[..], &[0][..]),
+        ] {
+            let who = caller(file, false, 1);
+            negotiate(&mut node, who.owner, version);
+            let client = root(&mut node, &who);
+            let (rc, device) = alloc_for_client(
+                &mut node,
+                &who,
+                client,
+                client,
+                CLASS_DEVICE,
+                &device_block(client),
+            );
+            assert_eq!(rc, 0);
+            let (rc, subdevice) =
+                alloc_for_client(&mut node, &who, client, device, CLASS_SUBDEVICE, &[0; 4]);
+            assert_eq!(rc, 0);
+            let call = Call {
+                caller: who,
+                escape: escape::RM_CONTROL,
+                control_node: true,
+            };
+            let mut params = [0xa5u8; 260];
+            let status = capability_control(
+                &mut node,
+                &mut NoEngine,
+                &call,
+                [client, subdevice],
+                CMD_GPU_COMPUTE_POLICY,
+                &mut params,
+                &mut [],
+            );
+            let label = core::str::from_utf8(version).unwrap();
+            assert_eq!(status, 0, "{label}, GSP-RM {gsp_rm}");
+            assert_eq!(
+                &params[..],
+                &expect(configs)[..],
+                "{label}, GSP-RM {gsp_rm}"
+            );
+            // the release is loaded for this control only
+            assert_eq!(node.classes.control_userspace_major, None);
+        }
+    }
+    // a caller with no release asks nothing of it
+    let mut params = [0xa5u8; 260];
+    assert_eq!(
+        super::gpu::compute_policy_config(&mut params, None, true),
+        status::OK
+    );
+    assert_eq!(&params[..], &expect(&[0])[..]);
+}
+
+#[test]
+fn gp100_floorswept_c0e1_geometry_respects_active_subp_mask() {
+    let mut facts = GpuFacts::new(0x1300_00a1, 0x15f8_10de, 0x118f_10de, 0xa1);
+    facts.ecc_enabled = true;
+    // Floorswept GP100: 12 active partitions (phys 0..11), with partition 11 half-width (subp 0 only).
+    let mask = 0x007f_ffffu32;
+    facts.fb_geo = Some(FbGeometry {
+        bus_width: 3072,
+        fbp_count: 6,
+        ltc_count: 12,
+        lts_count: 24,
+        l2_cache_bytes: 3 * 1024 * 1024,
+        ram_type: 0,
+        fbp_mask: 0x3f,
+        partition_mask: 0x0fff,
+        active_subp_mask: mask,
+    });
+    let geo = facts.c0e1_ecc_geometry();
+    assert_eq!(geo.partition_count, 12);
+    assert_eq!(geo.subpartition_count, 2);
+    assert!(geo.is_gp100);
+    assert!(geo.geometry_valid);
+    assert_eq!(facts.c0e1_active_subp_mask(), mask);
+    let mut addr = [0u8; 0x310];
+    addr[0..4].copy_from_slice(&11u32.to_le_bytes()); // logical partition 11
+    addr[4..8].copy_from_slice(&1u32.to_le_bytes()); // disabled subpartition 1
+    assert_eq!(
+        crate::rmapi::nvml_ctrl::fb_c0e1_get_ecc_addresses(
+            geo,
+            mask,
+            true,
+            &facts.live_ecc.per_subp_sbe,
+            &mut addr,
+        ),
+        status::INVALID_ARGUMENT
+    );
+}
+
+#[test]
+fn pascal_c0e1_ecc_class_and_controls_match_stock_layouts() {
+    use crate::gpu::inforom_spi::{InfoRomScanScratch, NV_PROM_DATA_BASE};
+    use crate::gpu::registers::RegisterIo;
+    use crate::gpu::vbios_devinit::inforom_calculate_checksum;
+    use crate::rmapi::ctrl_ext10;
+    use nv_rs_abi::NvStatus;
+
+    struct PromSlice<'a>(&'a [u8]);
+    impl RegisterIo for PromSlice<'_> {
+        fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+            let rel = (offset as usize).saturating_sub(NV_PROM_DATA_BASE);
+            if offset as usize >= NV_PROM_DATA_BASE && rel + 4 <= self.0.len() {
+                Ok(u32::from_le_bytes([
+                    self.0[rel],
+                    self.0[rel + 1],
+                    self.0[rel + 2],
+                    self.0[rel + 3],
+                ]))
+            } else {
+                Ok(0xffff_ffff)
+            }
+        }
+        fn write32(&mut self, _offset: u32, _value: u32) -> Result<(), NvStatus> {
+            Ok(())
+        }
+    }
+
+    let finish = |buf: &mut [u8], tag: &[u8; 3], ver: u8, subver: u8| {
+        let sz = buf.len() as u16;
+        buf[0..3].copy_from_slice(tag);
+        buf[3] = ver;
+        buf[4] = subver;
+        buf[5..7].copy_from_slice(&sz.to_le_bytes());
+        buf[7] = 0;
+        buf[7] = inforom_calculate_checksum(buf);
+    };
+
+    let alloc = |node: &mut Node,
+                 who: Caller,
+                 client: u32,
+                 parent: u32,
+                 class: u32,
+                 p: &[u8]|
+     -> (u32, u32) {
+        let mut req = [0u8; 0x30];
+        req[0..4].copy_from_slice(&client.to_le_bytes());
+        req[4..8].copy_from_slice(&parent.to_le_bytes());
+        req[12..16].copy_from_slice(&class.to_le_bytes());
+        if !p.is_empty() {
+            req[16..24].copy_from_slice(&0x1000u64.to_le_bytes());
+            req[24..28].copy_from_slice(&(p.len() as u32).to_le_bytes());
+        }
+        let call = Call {
+            caller: who,
+            escape: escape::RM_ALLOC,
+            control_node: true,
+        };
+        let mut vec = p.to_vec();
+        let (rc, top) = escape_call(node, &call, &req, &mut vec);
+        assert_eq!(rc, 0);
+        (word(&top, 40), word(&top, 8))
+    };
+
+    let ctrl =
+        |node: &mut Node, who: Caller, client: u32, obj: u32, cmd: u32, params: &mut [u8]| -> u32 {
+            let mut req = [0u8; 0x20];
+            req[0..4].copy_from_slice(&client.to_le_bytes());
+            req[4..8].copy_from_slice(&obj.to_le_bytes());
+            req[8..12].copy_from_slice(&cmd.to_le_bytes());
+            req[16..24].copy_from_slice(&0x1000u64.to_le_bytes());
+            req[24..28].copy_from_slice(&(params.len() as u32).to_le_bytes());
+            let call = Call {
+                caller: who,
+                escape: escape::RM_CONTROL,
+                control_node: true,
+            };
+            let mut buf = params.to_vec();
+            let (rc, top) = escape_call(node, &call, &req, &mut buf);
+            assert_eq!(rc, 0);
+            params.copy_from_slice(&buf[..params.len()]);
+            word(&top, 28)
+        };
+
+    // 1. GP104 admits 0xc0e1 (while keeping 0xc0e0 NOT_SUPPORTED); GV100 rejects 0xc0e1.
+    let mut node = Box::new(Node::new());
+    let mut p4_gpu = v100(0);
+    p4_gpu.card.pci_info.device_id = 0x1bb3;
+    p4_gpu.card.gpu_id = 0x0100;
+    let mut facts = GpuFacts::new(0x1340_00a1, 0x1bb3_10de, 0x11d8_10de, 0xa1);
+    facts.ecc_enabled = true;
+    facts.fb_geo = Some(FbGeometry {
+        bus_width: 256,
+        ram_type: 0x0c,
+        fbp_count: 4,
+        fbp_mask: 0x0f,
+        partition_mask: 0x0f,
+        l2_cache_bytes: 2 * 1024 * 1024,
+        ltc_count: 8,
+        lts_count: 16,
+        active_subp_mask: 0xff,
+    });
+    facts.live_ecc.per_subp_sbe[2][0] = 9;
+    facts.live_ecc.per_subp_dbe[2][0] = 1;
+    facts.live_ecc.valid = true;
+    p4_gpu.facts = Some(facts);
+    node.gpus.add(p4_gpu).unwrap();
+    node.gpus.open(0).unwrap();
+
+    let mut gv_gpu = v100(1);
+    gv_gpu.card.gpu_id = 0xb300;
+    node.gpus.add(gv_gpu).unwrap();
+    node.gpus.open(1).unwrap();
+
+    let who = caller(1, true, 3);
+    let (res, client) = alloc(&mut node, who, 0, 0, 0x41, &[]);
+    assert_eq!(res, status::OK.0);
+    let (res, dev) = alloc(&mut node, who, client, client, CLASS_DEVICE, &[0u8; 0x28]);
+    assert_eq!(res, status::OK.0);
+    let (res, sub) = alloc(&mut node, who, client, dev, CLASS_SUBDEVICE, &[0u8; 4]);
+    assert_eq!(res, status::OK.0);
+
+    // 0xc0e0 stays NOT_SUPPORTED so libnvidia-ml skips SRAM ECC (`N/A`) on GP104.
+    assert_eq!(
+        alloc(&mut node, who, client, sub, 0xc0e0, &[]).0,
+        status::NOT_SUPPORTED.0
+    );
+    let (res, c0e1) = alloc(&mut node, who, client, sub, 0xc0e1, &[]);
+    assert_eq!(res, status::OK.0);
+
+    // Wrong object class (0x2080 subdevice) rejected at RM control dispatch before reaching 0xc0e1.
+    let mut mask = [0xAAu8; 4];
+    assert_eq!(
+        ctrl(
+            &mut node,
+            who,
+            client,
+            sub,
+            ctrl_ext10::CMD_CLS_C0E1_0108,
+            &mut mask
+        ),
+        status::NOT_SUPPORTED.0
+    );
+
+    // 0xc0e10108: bit 0 = DRAM ECC (1), bit 1 = LTC ECC (0 on GP104).
+    assert_eq!(
+        ctrl(
+            &mut node,
+            who,
+            client,
+            c0e1,
+            ctrl_ext10::CMD_CLS_C0E1_0108,
+            &mut mask
+        ),
+        status::OK.0
+    );
+    assert_eq!(word(&mask, 0), 1);
+
+    // 0xc0e10101: clamps to (2, 2, 4) and places { u64 corrected_sbe, u64 uncorrected_dbe } at +0x20/+0x28.
+    let mut counts = [0xAAu8; 0x410];
+    counts[0..4].copy_from_slice(&2u32.to_le_bytes());
+    counts[4..8].copy_from_slice(&2u32.to_le_bytes());
+    counts[8..12].copy_from_slice(&16u32.to_le_bytes());
+    assert_eq!(
+        ctrl(
+            &mut node,
+            who,
+            client,
+            c0e1,
+            ctrl_ext10::CMD_CLS_C0E1_0101,
+            &mut counts
+        ),
+        status::OK.0
+    );
+    assert_eq!(word(&counts, 0x00), 2);
+    assert_eq!(word(&counts, 0x04), 2);
+    assert_eq!(word(&counts, 0x08), 4);
+    let p2 = 0x10 + 2 * 0x40;
+    assert_eq!(word(&counts, p2 + 0x20), 9); // subp 0 SBE
+    assert_eq!(word(&counts, p2 + 0x28), 1); // subp 0 DBE
+    assert_eq!(word(&counts, p2 + 0x30), 0); // subp 1 cleared
+    assert_eq!(word(&counts, p2 + 0x38), 0);
+
+    // 0xc0e10103 / 0xc0e10104 validate bounds (`< 4` partitions, `< 2` subp) -> `0x1f`, and return
+    // `OK` with `addressCount = 0` when no ECC fault addresses are logged (`_nv045111rm`/`_nv044836rm`).
+    let mut addrs = [0xAAu8; 76];
+    addrs[0..4].copy_from_slice(&3u32.to_le_bytes());
+    addrs[4..8].copy_from_slice(&1u32.to_le_bytes());
+    assert_eq!(
+        ctrl(
+            &mut node,
+            who,
+            client,
+            c0e1,
+            ctrl_ext10::CMD_CLS_C0E1_0103,
+            &mut addrs
+        ),
+        status::OK.0
+    );
+    assert_eq!(word(&addrs, 8), 0);
+    addrs[0..4].copy_from_slice(&4u32.to_le_bytes());
+    assert_eq!(
+        ctrl(
+            &mut node,
+            who,
+            client,
+            c0e1,
+            ctrl_ext10::CMD_CLS_C0E1_0104,
+            &mut addrs
+        ),
+        status::INVALID_ARGUMENT.0
+    );
+
+    // 0xc0e10105 / 010b / 010c return NOT_SUPPORTED when InfoROM ECC v4.1 is absent.
+    let mut agg = std::vec![0xAAu8; 2112];
+    assert_eq!(
+        ctrl(
+            &mut node,
+            who,
+            client,
+            c0e1,
+            ctrl_ext10::CMD_CLS_C0E1_0105,
+            &mut agg
+        ),
+        status::NOT_SUPPORTED.0
+    );
+    let mut list_fb = std::vec![0xAAu8; 784];
+    assert_eq!(
+        ctrl(
+            &mut node,
+            who,
+            client,
+            c0e1,
+            ctrl_ext10::CMD_CLS_C0E1_010B,
+            &mut list_fb
+        ),
+        status::NOT_SUPPORTED.0
+    );
+
+    // 0xc0e10109 volatile nonzero FBPA entry list + 0xc0e1010a (NOT_SUPPORTED on GP104) + 0106 latest addrs.
+    assert_eq!(
+        ctrl(
+            &mut node,
+            who,
+            client,
+            c0e1,
+            ctrl_ext10::CMD_CLS_C0E1_0109,
+            &mut list_fb
+        ),
+        status::OK.0
+    );
+    assert_eq!(word(&list_fb, 0x00), 0);
+    assert_eq!(word(&list_fb, 0x308), 1);
+    assert_eq!(word(&list_fb, 0x08), 2); // partition 2
+    assert_eq!(word(&list_fb, 0x0c), 0); // subpartition 0
+    assert_eq!(word(&list_fb, 0x10), 9); // SBE
+    assert_eq!(word(&list_fb, 0x18), 1); // DBE
+                                         // `_nv045004rm`: non-GP100 (GP104) returns NOT_SUPPORTED on volatile LTC 0xc0e1010a.
+    let mut list_ltc = std::vec![0xAAu8; 520];
+    assert_eq!(
+        ctrl(
+            &mut node,
+            who,
+            client,
+            c0e1,
+            ctrl_ext10::CMD_CLS_C0E1_010A,
+            &mut list_ltc
+        ),
+        status::NOT_SUPPORTED.0
+    );
+    // `_nv044983rm`: 0xc0e10106 returns NOT_SUPPORTED when live counts are nonzero without address tracking.
+    let mut latest = std::vec![0xAAu8; 1544];
+    assert_eq!(
+        ctrl(
+            &mut node,
+            who,
+            client,
+            c0e1,
+            ctrl_ext10::CMD_CLS_C0E1_0106,
+            &mut latest
+        ),
+        status::NOT_SUPPORTED.0
+    );
+    assert!(latest.iter().all(|&b| b == 0xAA));
+
+    // Zero-error `(0, 0)` on 0xc0e10103 returns OK (`addressCount = 0`), while `(2, 0)` with
+    // nonzero SBE returns NOT_SUPPORTED because fault addresses are not tracked.
+    let mut sbe_addr = [0u8; 76];
+    sbe_addr[0..4].copy_from_slice(&2u32.to_le_bytes());
+    assert_eq!(
+        ctrl(
+            &mut node,
+            who,
+            client,
+            c0e1,
+            ctrl_ext10::CMD_CLS_C0E1_0103,
+            &mut sbe_addr
+        ),
+        status::NOT_SUPPORTED.0
+    );
+    let mut zero_sbe_addr = [0u8; 76];
+    for chunk in zero_sbe_addr[8..].as_chunks_mut::<4>().0 {
+        chunk.copy_from_slice(&0xdead_beefu32.to_le_bytes());
+    }
+    assert_eq!(
+        ctrl(
+            &mut node,
+            who,
+            client,
+            c0e1,
+            ctrl_ext10::CMD_CLS_C0E1_0103,
+            &mut zero_sbe_addr
+        ),
+        status::OK.0
+    );
+    assert_eq!(word(&zero_sbe_addr, 8), 0);
+    // Stock `_nv045111rm` leaves the 16 address slots `[12..76]` untouched when count is 0.
+    for off in (12..76).step_by(4) {
+        assert_eq!(word(&zero_sbe_addr, off), 0xdead_beef);
+    }
+
+    // Floorswept active_subp_mask 0xf3 (logical [0, 1, 2] -> physical [0, 2, 3]):
+    // physical P2 error must fail logical 1, pass logical 2 (physical P3 = 0), and fail 0106
+    // when only physical P3 has an error.
+    let fs_geo = crate::rmapi::nvml_ctrl::C0e1EccGeometry {
+        is_gp100: false,
+        geometry_valid: true,
+        dram_ecc_enabled: true,
+        ltc_ecc_enabled: false,
+        partition_count: 3,
+        subpartition_count: 2,
+        ltc_slice_count: 2,
+    };
+    let mut fs_sbe = [[0u64; 2]; 16];
+    fs_sbe[2][0] = 9;
+    let fs_dbe = [[0u64; 2]; 16];
+    let mut fs_p1 = [0u8; 76];
+    fs_p1[0..4].copy_from_slice(&1u32.to_le_bytes());
+    assert_eq!(
+        crate::rmapi::nvml_ctrl::fb_c0e1_get_ecc_addresses(fs_geo, 0xf3, true, &fs_sbe, &mut fs_p1,),
+        status::NOT_SUPPORTED
+    );
+    let mut fs_p2 = [0u8; 76];
+    fs_p2[0..4].copy_from_slice(&2u32.to_le_bytes());
+    assert_eq!(
+        crate::rmapi::nvml_ctrl::fb_c0e1_get_ecc_addresses(fs_geo, 0xf3, true, &fs_sbe, &mut fs_p2,),
+        status::OK
+    );
+    let mut fs_p3_only = [[0u64; 2]; 16];
+    fs_p3_only[3][1] = 1;
+    let mut fs_latest = [0xAAu8; 1544];
+    assert_eq!(
+        crate::rmapi::nvml_ctrl::fb_c0e1_get_latest_ecc_addresses(
+            fs_geo,
+            0xf3,
+            true,
+            &fs_p3_only,
+            &fs_dbe,
+            &mut fs_latest,
+        ),
+        status::NOT_SUPPORTED
+    );
+
+    // Zero-error snapshot (`valid == true`, all counts 0) returns empty OK on 0xc0e10106.
+    let mut zero_poll = crate::gpu::hbm_clock::FbpaEccSnapshot::zero();
+    zero_poll.valid_subp_mask = 0xffff;
+    {
+        let p4_facts = node.gpus.facts_mut(0x0100).unwrap();
+        p4_facts.clear_live_ecc();
+        p4_facts.update_live_ecc_from_snapshot(&zero_poll);
+        assert!(p4_facts.live_ecc.valid);
+    }
+    latest.fill(0xAA);
+    assert_eq!(
+        ctrl(
+            &mut node,
+            who,
+            client,
+            c0e1,
+            ctrl_ext10::CMD_CLS_C0E1_0106,
+            &mut latest
+        ),
+        status::OK.0
+    );
+    assert_eq!(word(&latest, 0), 0);
+    assert_eq!(word(&latest, 4), 0);
+    assert!(latest.iter().all(|&b| b == 0));
+
+    // Narrowing expected mask after an initial broad (0xff) snapshot clears inactive established
+    // bits cleanly and immediately recomputes `per_fbpa_*` and `dram_*` totals before the next
+    // poll so excluded subpartitions cannot leave stale counts in published totals.
+    {
+        let narrow_facts = node.gpus.facts_mut(0x0100).unwrap();
+        narrow_facts.clear_live_ecc();
+        let mut broad = crate::gpu::hbm_clock::FbpaEccSnapshot::zero();
+        broad.valid_subp_mask = 0xff;
+        narrow_facts.live_ecc.update_from_snapshot(&broad, 0);
+        // Accumulate errors on subp 6 (fbpa 3, subp 0) and subp 7 (fbpa 3, subp 1).
+        broad.per_subp_sbe[3][0] = 2;
+        broad.per_subp_dbe[3][0] = 1;
+        broad.per_subp_sbe[3][1] = 5;
+        broad.per_subp_dbe[3][1] = 3;
+        narrow_facts.live_ecc.update_from_snapshot(&broad, 0);
+        assert_eq!(narrow_facts.live_ecc.established_subp_mask, 0xff);
+        assert_eq!(narrow_facts.live_ecc.per_fbpa_sbe[3], 7);
+        assert_eq!(narrow_facts.live_ecc.per_fbpa_dbe[3], 4);
+        assert_eq!(narrow_facts.live_ecc.dram_sbe, 7);
+        assert_eq!(narrow_facts.live_ecc.dram_dbe, 4);
+        narrow_facts.live_ecc.reconcile_expected_mask(0x7f);
+        assert_eq!(narrow_facts.live_ecc.established_subp_mask, 0x7f);
+        assert_eq!(narrow_facts.live_ecc.per_subp_sbe[3][1], 0);
+        assert_eq!(narrow_facts.live_ecc.per_subp_dbe[3][1], 0);
+        assert_eq!(narrow_facts.live_ecc.per_fbpa_sbe[3], 2);
+        assert_eq!(narrow_facts.live_ecc.per_fbpa_dbe[3], 1);
+        assert_eq!(narrow_facts.live_ecc.dram_sbe, 2);
+        assert_eq!(narrow_facts.live_ecc.dram_dbe, 1);
+        let mut narrowed = crate::gpu::hbm_clock::FbpaEccSnapshot::zero();
+        narrowed.valid_subp_mask = 0x7f;
+        narrowed.per_subp_sbe[3][0] = 2;
+        narrowed.per_subp_dbe[3][0] = 1;
+        narrow_facts.live_ecc.update_from_snapshot(&narrowed, 0x7f);
+        assert!(narrow_facts.live_ecc.valid);
+    }
+
+    // 1b. Invalid/missing live ECC sample returns NOT_SUPPORTED on 0xc0e10101, 0xc0e10103, 0xc0e10106,
+    //     and 0xc0e10109, valid zero sample preserves OK, partial poll failures preserve baselines without
+    //     resetting to zero, and GP100 LTC-enabled 0xc0e10101 returns NOT_SUPPORTED.
+    {
+        let p4_facts = node.gpus.facts_mut(0x0100).unwrap();
+        p4_facts.clear_live_ecc();
+        assert!(!p4_facts.live_ecc.valid);
+    }
+    assert_eq!(
+        ctrl(
+            &mut node,
+            who,
+            client,
+            c0e1,
+            ctrl_ext10::CMD_CLS_C0E1_0103,
+            &mut zero_sbe_addr
+        ),
+        status::NOT_SUPPORTED.0
+    );
+    assert_eq!(
+        ctrl(
+            &mut node,
+            who,
+            client,
+            c0e1,
+            ctrl_ext10::CMD_CLS_C0E1_0106,
+            &mut latest
+        ),
+        status::NOT_SUPPORTED.0
+    );
+    assert_eq!(
+        ctrl(
+            &mut node,
+            who,
+            client,
+            c0e1,
+            ctrl_ext10::CMD_CLS_C0E1_0101,
+            &mut counts
+        ),
+        status::NOT_SUPPORTED.0
+    );
+    assert_eq!(
+        ctrl(
+            &mut node,
+            who,
+            client,
+            c0e1,
+            ctrl_ext10::CMD_CLS_C0E1_0109,
+            &mut list_fb
+        ),
+        status::NOT_SUPPORTED.0
+    );
+    {
+        use crate::gpu::hbm_clock::FbpaEccSnapshot;
+        // Partial first snapshot (missing active partition 1): must stay invalid (`NOT_SUPPORTED`
+        // from controls) until all non-floorswept partitions read cleanly, while establishing
+        // baselines for the readable partitions.
+        let p4_facts = node.gpus.facts_mut(0x0100).unwrap();
+        p4_facts.clear_live_ecc();
+        let mut first_partial = FbpaEccSnapshot::zero();
+        first_partial.valid_subp_mask = 0b11_11_00_11;
+        for p in [0, 2, 3] {
+            first_partial.per_subp_sbe[p][0] = 100;
+            first_partial.per_subp_sbe[p][1] = 200;
+        }
+        p4_facts.update_live_ecc_from_snapshot(&first_partial);
+        assert!(!p4_facts.live_ecc.valid);
+        assert_eq!(p4_facts.live_ecc.base_subp_sbe[0], [100, 200]);
+        assert_eq!(p4_facts.live_ecc.established_subp_mask, 0b11_11_00_11);
+    }
+    assert_eq!(
+        ctrl(
+            &mut node,
+            who,
+            client,
+            c0e1,
+            ctrl_ext10::CMD_CLS_C0E1_0101,
+            &mut counts
+        ),
+        status::NOT_SUPPORTED.0
+    );
+    assert_eq!(
+        ctrl(
+            &mut node,
+            who,
+            client,
+            c0e1,
+            ctrl_ext10::CMD_CLS_C0E1_0109,
+            &mut list_fb
+        ),
+        status::NOT_SUPPORTED.0
+    );
+    {
+        use crate::gpu::hbm_clock::FbpaEccSnapshot;
+        // Full snapshot completes partition 1's baseline; delta on partition 0 (105 - 100 = 5) is visible.
+        let mut snap = FbpaEccSnapshot::zero();
+        snap.valid_subp_mask = 0xff;
+        for slot in snap.per_subp_sbe.iter_mut().take(4) {
+            slot[0] = 100;
+            slot[1] = 200;
+        }
+        snap.per_subp_sbe[0][0] = 105;
+        let p4_facts = node.gpus.facts_mut(0x0100).unwrap();
+        p4_facts.update_live_ecc_from_snapshot(&snap);
+        assert!(p4_facts.live_ecc.valid);
+        assert_eq!(p4_facts.live_ecc.dram_sbe, 5);
+        assert_eq!(p4_facts.live_ecc.per_subp_sbe[1], [0, 0]);
+        // Floorswept partition mask (e.g. partition 1 floorswept -> active_subp_mask = 0b11_11_00_11):
+        // partial-hardware-only poll covering all non-floorswept partitions succeeds immediately.
+        let mut floorswept = LiveEccState::new();
+        let mut fs_snap = FbpaEccSnapshot::zero();
+        fs_snap.valid_subp_mask = 0b11_11_00_11;
+        floorswept.update_from_snapshot(&fs_snap, 0b11_11_00_11);
+        assert!(floorswept.valid);
+        let mut p4_snap = FbpaEccSnapshot::zero();
+        p4_snap.valid_subp_mask = 0xff;
+        for slot in p4_snap.per_subp_sbe.iter_mut().take(4) {
+            slot[0] = 100;
+            slot[1] = 200;
+        }
+        p4_facts.clear_live_ecc();
+        p4_facts.update_live_ecc_from_snapshot(&p4_snap);
+        assert!(p4_facts.live_ecc.valid);
+        assert_eq!(p4_facts.live_ecc.dram_sbe, 0);
+    }
+    assert_eq!(
+        ctrl(
+            &mut node,
+            who,
+            client,
+            c0e1,
+            ctrl_ext10::CMD_CLS_C0E1_0101,
+            &mut counts
+        ),
+        status::OK.0
+    );
+    assert_eq!(
+        ctrl(
+            &mut node,
+            who,
+            client,
+            c0e1,
+            ctrl_ext10::CMD_CLS_C0E1_0109,
+            &mut list_fb
+        ),
+        status::OK.0
+    );
+    assert_eq!(word(&list_fb, 0x308), 0);
+    {
+        use crate::gpu::hbm_clock::FbpaEccSnapshot;
+        // Partition 1 transiently unreadable (mask missing partition 1): must invalidate sample
+        // without clobbering partition 1's baseline (100, 200).
+        let mut partial = FbpaEccSnapshot::zero();
+        partial.valid_subp_mask = 0b11_11_00_11; // partitions 0, 2, 3 valid; partition 1 unreadable
+        for p in [0, 2, 3] {
+            partial.per_subp_sbe[p][0] = 100;
+            partial.per_subp_sbe[p][1] = 200;
+        }
+        let p4_facts = node.gpus.facts_mut(0x0100).unwrap();
+        p4_facts.update_live_ecc_from_snapshot(&partial);
+        assert!(!p4_facts.live_ecc.valid);
+        assert_eq!(p4_facts.live_ecc.base_subp_sbe[1][0], 100);
+        assert_eq!(p4_facts.live_ecc.base_subp_sbe[1][1], 200);
+    }
+    assert_eq!(
+        ctrl(
+            &mut node,
+            who,
+            client,
+            c0e1,
+            ctrl_ext10::CMD_CLS_C0E1_0101,
+            &mut counts
+        ),
+        status::NOT_SUPPORTED.0
+    );
+    {
+        use crate::gpu::hbm_clock::FbpaEccSnapshot;
+        // Partition 1 recovers at 105 / 65535 (plus 65535 on subp 1): delta is 5 / 65335 without u16 clipping.
+        let mut recovered = FbpaEccSnapshot::zero();
+        recovered.valid_subp_mask = 0xff;
+        for slot in recovered.per_subp_sbe.iter_mut().take(4) {
+            slot[0] = 100;
+            slot[1] = 200;
+        }
+        recovered.per_subp_sbe[1][0] = 105;
+        recovered.per_subp_sbe[1][1] = 65535;
+        let p4_facts = node.gpus.facts_mut(0x0100).unwrap();
+        p4_facts.update_live_ecc_from_snapshot(&recovered);
+        assert!(p4_facts.live_ecc.valid);
+        assert_eq!(p4_facts.live_ecc.per_subp_sbe[1][0], 5);
+        assert_eq!(p4_facts.live_ecc.per_subp_sbe[1][1], 65335);
+        assert_eq!(p4_facts.live_ecc.dram_sbe, 65340);
+    }
+    assert_eq!(
+        ctrl(
+            &mut node,
+            who,
+            client,
+            c0e1,
+            ctrl_ext10::CMD_CLS_C0E1_0101,
+            &mut counts
+        ),
+        status::OK.0
+    );
+    let p1_entry = 0x10 + 0x40;
+    assert_eq!(word(&counts, p1_entry + 0x20), 5);
+    assert_eq!(word(&counts, p1_entry + 0x30), 65335);
+    // GP100 (`_nv044860rm` / `_nv045005rm`): returns OK when live DRAM sample is valid (0 LTC errors)
+    // and NOT_SUPPORTED when live_ecc_valid is false.
+    // 1. GP100 volatile 0xc0e10101 / 0xc0e1010a with live LTC ECC enabled fail closed (SD-91);
+    // DRAM-only geometry succeeds when live DRAM counts are valid.
+    let gp100_geo = crate::rmapi::nvml_ctrl::C0e1EccGeometry {
+        partition_count: 16,
+        subpartition_count: 2,
+        ltc_slice_count: 2,
+        dram_ecc_enabled: true,
+        ltc_ecc_enabled: true,
+        is_gp100: true,
+        geometry_valid: true,
+    };
+    let mut gp100_counts = [0xAAu8; 0x410];
+    gp100_counts[0..4].copy_from_slice(&2u32.to_le_bytes());
+    gp100_counts[4..8].copy_from_slice(&2u32.to_le_bytes());
+    gp100_counts[8..12].copy_from_slice(&16u32.to_le_bytes());
+    let mut gp100_dram_sbe = [[0u64; 2]; 16];
+    gp100_dram_sbe[1][0] = 7;
+    assert_eq!(
+        crate::rmapi::nvml_ctrl::fb_c0e1_get_ecc_counts(
+            gp100_geo,
+            0,
+            true,
+            &gp100_dram_sbe,
+            &[[0; 2]; 16],
+            &mut gp100_counts,
+        ),
+        status::NOT_SUPPORTED
+    );
+    let mut gp100_dram_only = gp100_geo;
+    gp100_dram_only.ltc_ecc_enabled = false;
+    assert_eq!(
+        crate::rmapi::nvml_ctrl::fb_c0e1_get_ecc_counts(
+            gp100_dram_only,
+            0,
+            false,
+            &gp100_dram_sbe,
+            &[[0; 2]; 16],
+            &mut gp100_counts,
+        ),
+        status::NOT_SUPPORTED
+    );
+    assert_eq!(
+        crate::rmapi::nvml_ctrl::fb_c0e1_get_ecc_counts(
+            gp100_dram_only,
+            0,
+            true,
+            &gp100_dram_sbe,
+            &[[0; 2]; 16],
+            &mut gp100_counts,
+        ),
+        status::OK
+    );
+    assert_eq!(word(&gp100_counts, 0x10 + 0x40 + 0x20), 7);
+    let mut gp100_ltc = [0xAAu8; 520];
+    assert_eq!(
+        crate::rmapi::nvml_ctrl::fb_c0e1_get_ltc_ecc_counts(
+            gp100_geo,
+            false,
+            false,
+            &[[0; 8]; 16],
+            &mut gp100_ltc,
+        ),
+        status::NOT_SUPPORTED
+    );
+    // Floorswept partition (partition 1 absent -> active_subp_mask = 0xf3, bus_width = 192)
+    // and half-width FBPA (partition 3 half -> active_subp_mask = 0x7f, bus_width = 224):
+    // partition_count matches active FBPAs, and logical index packs physical slots without dropping P3.
+    {
+        let mut fs_facts = GpuFacts::new(0x1320_00a1, 0x1b06_10de, 0, 0xa1);
+        fs_facts.ecc_enabled = true;
+        fs_facts.fb_geo = Some(FbGeometry {
+            bus_width: 192,
+            ram_type: 0x0f,
+            fbp_count: 3,
+            fbp_mask: 0x0b,
+            partition_mask: 0x0b,
+            l2_cache_bytes: 1536 * 1024,
+            ltc_count: 6,
+            lts_count: 12,
+            active_subp_mask: 0b11_11_00_11,
+        });
+        let fs_geo = fs_facts.c0e1_ecc_geometry();
+        assert_eq!(fs_geo.partition_count, 3);
+        assert_eq!(fs_geo.subpartition_count, 2);
+        let mut fs_snap = crate::gpu::hbm_clock::FbpaEccSnapshot::zero();
+        fs_snap.valid_subp_mask = 0b11_11_00_11;
+        fs_facts.update_live_ecc_from_snapshot(&fs_snap);
+        fs_snap.per_subp_sbe[3] = [9, 4];
+        fs_snap.per_subp_dbe[3][1] = 2;
+        fs_facts.update_live_ecc_from_snapshot(&fs_snap);
+        assert!(fs_facts.live_ecc.valid);
+        let mut fs_counts = [0u8; 0x410];
+        fs_counts[0..4].copy_from_slice(&2u32.to_le_bytes());
+        fs_counts[4..8].copy_from_slice(&2u32.to_le_bytes());
+        fs_counts[8..12].copy_from_slice(&16u32.to_le_bytes());
+        assert_eq!(
+            crate::rmapi::nvml_ctrl::fb_c0e1_get_ecc_counts(
+                fs_geo,
+                fs_facts.c0e1_active_subp_mask(),
+                fs_facts.live_ecc.valid,
+                &fs_facts.live_ecc.per_subp_sbe,
+                &fs_facts.live_ecc.per_subp_dbe,
+                &mut fs_counts,
+            ),
+            status::OK
+        );
+        assert_eq!(word(&fs_counts, 8), 3);
+        let logical_2 = 0x10 + 2 * 0x40;
+        assert_eq!(word(&fs_counts, logical_2 + 0x20), 9);
+        assert_eq!(word(&fs_counts, logical_2 + 0x30), 4);
+        assert_eq!(word(&fs_counts, logical_2 + 0x38), 2);
+        let mut fs_list = [0u8; 784];
+        assert_eq!(
+            crate::rmapi::nvml_ctrl::fb_c0e1_get_fbpa_ecc_counts(
+                fs_geo,
+                fs_facts.c0e1_active_subp_mask(),
+                false,
+                false,
+                &[[0; 8]; 16],
+                fs_facts.live_ecc.valid,
+                &fs_facts.live_ecc.per_subp_sbe,
+                &fs_facts.live_ecc.per_subp_dbe,
+                &mut fs_list,
+            ),
+            status::OK
+        );
+        assert_eq!(word(&fs_list, 0x308), 2);
+        assert_eq!(word(&fs_list, 0x08), 2);
+        assert_eq!(word(&fs_list, 0x0c), 0);
+        assert_eq!(word(&fs_list, 0x10), 9);
+        assert_eq!(word(&fs_list, 0x08 + 24), 2);
+        assert_eq!(word(&fs_list, 0x0c + 24), 1);
+        assert_eq!(word(&fs_list, 0x10 + 24), 4);
+        assert_eq!(word(&fs_list, 0x18 + 24), 2);
+
+        fs_facts.fb_geo = Some(FbGeometry {
+            bus_width: 224,
+            ram_type: 0x0f,
+            fbp_count: 4,
+            fbp_mask: 0x0f,
+            partition_mask: 0x0f,
+            l2_cache_bytes: 2 * 1024 * 1024,
+            ltc_count: 8,
+            lts_count: 16,
+            active_subp_mask: 0b01_11_11_11,
+        });
+        let half_geo = fs_facts.c0e1_ecc_geometry();
+        assert_eq!(half_geo.partition_count, 4);
+        assert_eq!(half_geo.subpartition_count, 2);
+
+        // Half-width expected mask (0x7f): readable disabled subpartition P3[1] (bit 7) with nonzero
+        // counters in a 0xff snapshot is excluded from baselines, established_subp_mask, and DRAM totals,
+        // and subsequent 0x7f polls keep valid=true.
+        fs_facts.clear_live_ecc();
+        let mut half_poll0 = crate::gpu::hbm_clock::FbpaEccSnapshot::zero();
+        half_poll0.valid_subp_mask = 0xff;
+        half_poll0.per_subp_sbe[3] = [10, 500];
+        fs_facts.update_live_ecc_from_snapshot(&half_poll0);
+        assert!(fs_facts.live_ecc.valid);
+        assert_eq!(fs_facts.live_ecc.valid_subp_mask, 0x7f);
+        assert_eq!(fs_facts.live_ecc.established_subp_mask, 0x7f);
+        let mut half_poll1 = crate::gpu::hbm_clock::FbpaEccSnapshot::zero();
+        half_poll1.valid_subp_mask = 0xff;
+        half_poll1.per_subp_sbe[3] = [13, 999];
+        fs_facts.update_live_ecc_from_snapshot(&half_poll1);
+        assert!(fs_facts.live_ecc.valid);
+        assert_eq!(fs_facts.live_ecc.dram_sbe, 3);
+        assert_eq!(fs_facts.live_ecc.per_subp_sbe[3], [3, 0]);
+        let mut half_poll2 = crate::gpu::hbm_clock::FbpaEccSnapshot::zero();
+        half_poll2.valid_subp_mask = 0x7f;
+        half_poll2.per_subp_sbe[3] = [15, 0];
+        fs_facts.update_live_ecc_from_snapshot(&half_poll2);
+        assert!(fs_facts.live_ecc.valid);
+        assert_eq!(fs_facts.live_ecc.dram_sbe, 5);
+        assert_eq!(fs_facts.live_ecc.per_subp_sbe[3], [5, 0]);
+
+        let mut half_counts = [0u8; 0x410];
+        half_counts[0..4].copy_from_slice(&2u32.to_le_bytes());
+        half_counts[4..8].copy_from_slice(&2u32.to_le_bytes());
+        half_counts[8..12].copy_from_slice(&16u32.to_le_bytes());
+        assert_eq!(
+            crate::rmapi::nvml_ctrl::fb_c0e1_get_ecc_counts(
+                half_geo,
+                fs_facts.c0e1_active_subp_mask(),
+                fs_facts.live_ecc.valid,
+                &fs_facts.live_ecc.per_subp_sbe,
+                &fs_facts.live_ecc.per_subp_dbe,
+                &mut half_counts,
+            ),
+            status::OK
+        );
+        assert_eq!(word(&half_counts, 0x10 + 3 * 0x40 + 0x20), 5);
+        assert_eq!(word(&half_counts, 0x10 + 3 * 0x40 + 0x30), 0);
+
+        // Disabled subpartition (3, 1) under half-width mask 0x7f must fail closed INVALID_ARGUMENT
+        // in fb_c0e1_get_ecc_addresses, while enabled (3, 0) with 0 counts succeeds.
+        let mut half_addrs = [0u8; 76];
+        half_addrs[0..4].copy_from_slice(&3u32.to_le_bytes());
+        half_addrs[4..8].copy_from_slice(&1u32.to_le_bytes());
+        assert_eq!(
+            crate::rmapi::nvml_ctrl::fb_c0e1_get_ecc_addresses(
+                half_geo,
+                fs_facts.c0e1_active_subp_mask(),
+                true,
+                &[[0; 2]; 16],
+                &mut half_addrs,
+            ),
+            status::INVALID_ARGUMENT
+        );
+        half_addrs[4..8].copy_from_slice(&0u32.to_le_bytes());
+        assert_eq!(
+            crate::rmapi::nvml_ctrl::fb_c0e1_get_ecc_addresses(
+                half_geo,
+                fs_facts.c0e1_active_subp_mask(),
+                true,
+                &[[0; 2]; 16],
+                &mut half_addrs,
+            ),
+            status::OK
+        );
+        // Stock `_nv037265rm` (0xc0e10105) and `_nv037261rm` (0xc0e1010b) index InfoROM ECC v4.1
+        // linearly across `0..partition_count` and `0..subpartition_count` without physical FBPA
+        // remapping or per-subpartition mask filtering.
+        let mut half_ir = [[0u32; 8]; 16];
+        half_ir[3][4] = 17;
+        half_ir[3][5] = 2;
+        half_ir[3][6] = 88;
+        half_ir[3][7] = 9;
+        let mut half_agg = std::vec![0u8; 2112];
+        assert_eq!(
+            crate::rmapi::nvml_ctrl::fb_c0e1_get_aggregate_ecc_counts(
+                half_geo,
+                fs_facts.c0e1_active_subp_mask(),
+                true,
+                &half_ir,
+                &mut half_agg,
+            ),
+            status::OK
+        );
+        assert_eq!(word(&half_agg, 3 * 0x60 + 0x40), 17);
+        assert_eq!(word(&half_agg, 3 * 0x60 + 0x48), 2);
+        assert_eq!(word(&half_agg, 3 * 0x60 + 0x50), 88);
+        assert_eq!(word(&half_agg, 3 * 0x60 + 0x58), 9);
+        let mut half_list = [0u8; 784];
+        assert_eq!(
+            crate::rmapi::nvml_ctrl::fb_c0e1_get_fbpa_ecc_counts(
+                half_geo,
+                fs_facts.c0e1_active_subp_mask(),
+                true,
+                true,
+                &half_ir,
+                false,
+                &[[0; 2]; 16],
+                &[[0; 2]; 16],
+                &mut half_list,
+            ),
+            status::OK
+        );
+        assert_eq!(word(&half_list, 0x308), 2);
+        assert_eq!(word(&half_list, 0x08), 3);
+        assert_eq!(word(&half_list, 0x0c), 0);
+        assert_eq!(word(&half_list, 0x10), 17);
+        assert_eq!(word(&half_list, 0x18), 2);
+        assert_eq!(word(&half_list, 0x08 + 24), 3);
+        assert_eq!(word(&half_list, 0x0c + 24), 1);
+        assert_eq!(word(&half_list, 0x10 + 24), 88);
+        assert_eq!(word(&half_list, 0x18 + 24), 9);
+
+        // Non-64-aligned bus_width (e.g. 224-bit) with active_subp_mask == 0 fails closed
+        // instead of silently truncating to 192-bit (3 partitions).
+        fs_facts.fb_geo.as_mut().unwrap().active_subp_mask = 0;
+        assert!(!fs_facts.c0e1_ecc_geometry().geometry_valid);
+        assert_eq!(fs_facts.expected_live_ecc_subp_mask(), u32::MAX);
+
+        // Unavailable non-GP100 fb_geo: expected_live_ecc_subp_mask requires all 32 subpartitions,
+        // and 0xc0e1 count/address controls fail closed instead of guessing 4 partitions.
+        fs_facts.fb_geo = None;
+        let unavail_geo = fs_facts.c0e1_ecc_geometry();
+        assert!(!unavail_geo.geometry_valid);
+        assert_eq!(fs_facts.expected_live_ecc_subp_mask(), u32::MAX);
+
+        // When GP100 `fb_geo` is unavailable (e.g. LTC PRI error) but `ecc_active_subp_mask` was
+        // decoded from fuses (`0xffff_ff00`: physical FBPAs 4..16), both `c0e1_ecc_geometry()` and
+        // `c0e1_active_subp_mask()` must derive from that same fuse mask so logical partition 0
+        // maps to physical FBPA 4 instead of falling back to 16-partition identity mapping.
+        let mut gp100_fuse_only = GpuFacts::new(0x1300_00a1, 0x15f8_10de, 0x118f_10de, 0xa1);
+        assert!(gp100_fuse_only.is_gp100());
+        gp100_fuse_only.ecc_enabled = true;
+        gp100_fuse_only.ecc_active_subp_mask = Some(0xffff_ff00);
+        let gp100_geo = gp100_fuse_only.c0e1_ecc_geometry();
+        assert!(gp100_geo.geometry_valid);
+        assert_eq!(gp100_geo.partition_count, 12);
+        assert_eq!(gp100_geo.subpartition_count, 2);
+        assert_eq!(gp100_fuse_only.c0e1_active_subp_mask(), 0xffff_ff00);
+        assert_eq!(
+            gp100_fuse_only.known_live_ecc_subp_mask(),
+            Some(0xffff_ff00)
+        );
+        // Full 16-partition GV100/GP100 mask (`0xffff_ffff`) is a known mask, not unknown.
+        let mut gp100_full = GpuFacts::new(0x1300_00a1, 0x15f8_10de, 0x118f_10de, 0xa1);
+        assert!(gp100_full.is_gp100());
+        gp100_full.ecc_active_subp_mask = Some(u32::MAX);
+        assert_eq!(gp100_full.known_live_ecc_subp_mask(), Some(u32::MAX));
+        assert_eq!(
+            crate::rmapi::nvml_ctrl::fb_c0e1_get_ecc_counts(
+                unavail_geo,
+                0,
+                true,
+                &[[0; 2]; 16],
+                &[[0; 2]; 16],
+                &mut fs_counts,
+            ),
+            status::NOT_SUPPORTED
+        );
+        assert_eq!(
+            crate::rmapi::nvml_ctrl::fb_c0e1_get_fbpa_ecc_counts(
+                unavail_geo,
+                0,
+                false,
+                false,
+                &[[0; 8]; 16],
+                true,
+                &[[0; 2]; 16],
+                &[[0; 2]; 16],
+                &mut fs_list,
+            ),
+            status::NOT_SUPPORTED
+        );
+        let mut unavail_agg = std::vec![0u8; 2112];
+        assert_eq!(
+            crate::rmapi::nvml_ctrl::fb_c0e1_get_aggregate_ecc_counts(
+                unavail_geo,
+                0,
+                true,
+                &[[0; 8]; 16],
+                &mut unavail_agg,
+            ),
+            status::NOT_SUPPORTED
+        );
+        let mut unavail_addrs = [0xAAu8; 76];
+        unavail_addrs[0..4].copy_from_slice(&1u32.to_le_bytes());
+        unavail_addrs[4..8].copy_from_slice(&1u32.to_le_bytes());
+        assert_eq!(
+            crate::rmapi::nvml_ctrl::fb_c0e1_get_ecc_addresses(
+                unavail_geo,
+                0,
+                true,
+                &[[0; 2]; 16],
+                &mut unavail_addrs
+            ),
+            status::NOT_SUPPORTED
+        );
+        assert_eq!(word(&unavail_addrs, 0), 1);
+        assert_eq!(word(&unavail_addrs, 4), 1);
+        assert!(unavail_addrs[8..76].iter().all(|&b| b == 0xAA));
+    }
+
+    // 2. Populate InfoROM ECC v4.1 (4032 B) from PROM and check 0xc0e10105 / 010b / 010c.
+    let mut prom = std::vec![0u8; 0x2000];
+    let dir_base = 256usize;
+    prom[dir_base + 0x0e..dir_base + 0x11].copy_from_slice(b"ECC");
+    prom[dir_base + 0x11..dir_base + 0x13].copy_from_slice(&0x40u16.to_le_bytes());
+    finish(&mut prom[dir_base..dir_base + 0x40], b"ROM", 1, 0);
+
+    let mut ecc = std::vec![0u8; 4032];
+    let row = 0x10 + 20;
+    ecc[row..row + 4].copy_from_slice(&4u32.to_le_bytes()); // ltc0 sbe
+    ecc[row + 4] = 1; // ltc0 dbe
+    ecc[row + 10..row + 14].copy_from_slice(&11u32.to_le_bytes()); // fb0 sbe
+    ecc[row + 14] = 2; // fb0 dbe
+    ecc[row + 15..row + 19].copy_from_slice(&3u32.to_le_bytes()); // fb1 sbe
+    finish(&mut ecc, b"ECC", 4, 1);
+    prom[dir_base + 0x40..dir_base + 0x40 + ecc.len()].copy_from_slice(&ecc);
+
+    let mut scratch = InfoRomScanScratch::new();
+    node.gpus
+        .facts_mut(0x0100)
+        .unwrap()
+        .props
+        .populate_inforom_from_prom(&mut PromSlice(&prom), &mut scratch);
+    assert!(scratch.ecc_v41_valid);
+    let ecc_v41: &'static [[u32; 8]; 16] =
+        std::boxed::Box::leak(std::boxed::Box::new(scratch.ecc_v41_entries));
+    node.gpus.facts_mut(0x0100).unwrap().props.inforom_ecc_v41 =
+        Some(crate::rmapi::nvml_ctrl::VbiosTableRef::Static(ecc_v41));
+
+    assert_eq!(
+        ctrl(
+            &mut node,
+            who,
+            client,
+            c0e1,
+            ctrl_ext10::CMD_CLS_C0E1_0105,
+            &mut agg
+        ),
+        status::OK.0
+    );
+    let p1 = 0x60;
+    assert_eq!(word(&agg, p1), 4); // ltc0 sbe
+    assert_eq!(word(&agg, p1 + 0x08), 1); // ltc0 dbe
+    assert_eq!(word(&agg, p1 + 0x40), 11); // fb0 sbe
+    assert_eq!(word(&agg, p1 + 0x48), 2); // fb0 dbe
+    assert_eq!(word(&agg, p1 + 0x50), 3); // fb1 sbe
+    assert_eq!(word(&agg, p1 + 0x58), 0); // fb1 dbe
+
+    assert_eq!(
+        ctrl(
+            &mut node,
+            who,
+            client,
+            c0e1,
+            ctrl_ext10::CMD_CLS_C0E1_010B,
+            &mut list_fb
+        ),
+        status::OK.0
+    );
+    assert_eq!(word(&list_fb, 0x308), 2);
+    assert_eq!(word(&list_fb, 0x08), 1);
+    assert_eq!(word(&list_fb, 0x0c), 0);
+    assert_eq!(word(&list_fb, 0x10), 11);
+    assert_eq!(word(&list_fb, 0x18), 2);
+
+    assert_eq!(
+        ctrl(
+            &mut node,
+            who,
+            client,
+            c0e1,
+            ctrl_ext10::CMD_CLS_C0E1_010C,
+            &mut list_ltc
+        ),
+        status::OK.0
+    );
+    assert_eq!(word(&list_ltc, 0x204), 1);
+    assert_eq!(word(&list_ltc, 0x04), 1);
+    assert_eq!(word(&list_ltc, 0x08), 0);
+    assert_eq!(word(&list_ltc, 0x0c), 4);
+    assert_eq!(word(&list_ltc, 0x10), 1);
+
+    // 3. GV100 refuses 0xc0e1 allocation (`class_db_gv100` uses 0xc3e0/0xc3e1).
+    let (res, gv_dev) = alloc(
+        &mut node,
+        who,
+        client,
+        client,
+        CLASS_DEVICE,
+        &1u32.to_le_bytes(),
+    );
+    assert_eq!(res, status::OK.0);
+    let (res, gv_sub) = alloc(&mut node, who, client, gv_dev, CLASS_SUBDEVICE, &[0u8; 4]);
+    assert_eq!(res, status::OK.0);
+    assert_eq!(
+        alloc(&mut node, who, client, gv_sub, 0xc0e1, &[]).0,
+        status::NOT_SUPPORTED.0
+    );
+}
+
+#[test]
+fn reconcile_expected_mask_invalidates_partial_sample_on_u32_max_widening() {
+    let mut ecc = super::gpu::LiveEccState::new();
+    let mut snap = crate::gpu::hbm_clock::FbpaEccSnapshot::zero();
+    snap.valid_subp_mask = 0xff;
+    // Establish a complete sample for 4 FBPAs (8 subpartitions: 0xff).
+    ecc.update_from_snapshot(&snap, 0xff);
+    assert!(ecc.valid);
+    assert_eq!(ecc.valid_subp_mask, 0xff);
+
+    // Widening to a full 16-FBPA / 32-subpartition mask (`u32::MAX`) leaves 24 subpartitions
+    // unsampled and must invalidate `ecc.valid`.
+    ecc.reconcile_expected_mask(u32::MAX);
+    assert!(!ecc.valid);
+    assert_eq!(ecc.valid_subp_mask, 0xff);
+}
+
+#[test]
+fn active_fbpa_subp_mask_from_fuses_rejects_unrepresentable_fbpa_ge_16() {
+    // GP104 boot0 with 17 FBPAs and bit 16 active (`opt_fbio = 0`) cannot fit in the 32-bit
+    // subpartition completeness mask and must fail closed (`None`).
+    assert_eq!(
+        super::gpu::FbGeometry::active_fbpa_subp_mask_from_fuses(0x1340_00a1, 17, 0, 0),
+        None
+    );
+    // 16 active FBPAs (`0..=15`) remain representable as `u32::MAX`.
+    assert_eq!(
+        super::gpu::FbGeometry::active_fbpa_subp_mask_from_fuses(0x1340_00a1, 16, 0, 0),
+        Some(u32::MAX)
+    );
+}
+
+#[test]
+fn c0e1_geometry_and_active_mask_agree_when_fb_geo_lacks_subp_mask() {
+    let mut facts = GpuFacts::new(0x1340_00a1, 0x1bb3_10de, 0x11d8_10de, 0xa1);
+    facts.ecc_enabled = true;
+    // `fb_geo` has a 256-bit bus width (4 full FBPAs) with `active_subp_mask == 0`, while
+    // `ecc_active_subp_mask` holds a narrower 3-partition mask (`0xf3`: phys 0, 2, 3).
+    // Both `c0e1_ecc_geometry` and `c0e1_active_subp_mask` must derive from the same
+    // authoritative `fb_geo` source (4 partitions, mask `0xff`) so logical partitions 2 and 3
+    // never alias onto physical partition 3.
+    facts.fb_geo = Some(FbGeometry {
+        bus_width: 256,
+        fbp_count: 4,
+        ltc_count: 8,
+        lts_count: 16,
+        l2_cache_bytes: 2 * 1024 * 1024,
+        ram_type: 3,
+        fbp_mask: 0x0f,
+        partition_mask: 0x0f,
+        active_subp_mask: 0,
+    });
+    facts.ecc_active_subp_mask = Some(0xf3);
+    let geo = facts.c0e1_ecc_geometry();
+    let active_mask = facts.c0e1_active_subp_mask();
+    assert_eq!(geo.partition_count, 4);
+    assert_eq!(active_mask, 0xff);
+
+    let mut snap0 = crate::gpu::hbm_clock::FbpaEccSnapshot::zero();
+    snap0.valid_subp_mask = 0xff;
+    facts.update_live_ecc_from_snapshot(&snap0);
+
+    let mut snap1 = crate::gpu::hbm_clock::FbpaEccSnapshot::zero();
+    snap1.valid_subp_mask = 0xff;
+    snap1.per_subp_sbe[0][0] = 1;
+    snap1.per_subp_sbe[1][0] = 2;
+    snap1.per_subp_sbe[2][0] = 3;
+    snap1.per_subp_sbe[3][0] = 4;
+    facts.update_live_ecc_from_snapshot(&snap1);
+
+    let mut counts = [0u8; 0x410];
+    counts[0x00..0x04].copy_from_slice(&2u32.to_le_bytes()); // sliceCount
+    counts[0x04..0x08].copy_from_slice(&2u32.to_le_bytes()); // subLocationCount
+    counts[0x08..0x0c].copy_from_slice(&4u32.to_le_bytes()); // partitionCount
+    assert_eq!(
+        crate::rmapi::nvml_ctrl::fb_c0e1_get_ecc_counts(
+            geo,
+            active_mask,
+            facts.live_ecc.valid,
+            &facts.live_ecc.per_subp_sbe,
+            &facts.live_ecc.per_subp_dbe,
+            &mut counts,
+        ),
+        status::OK
+    );
+    for p in 0..4usize {
+        let entry = 0x10 + p * 0x40;
+        let fb0_sbe = u64::from_le_bytes(counts[entry + 0x20..entry + 0x28].try_into().unwrap());
+        assert_eq!(fb0_sbe, (p + 1) as u64, "logical partition {p}");
+    }
+}
+
+#[test]
+fn pascal_detailed_ecc_counts_uses_fb_geo_partition_mask_when_live_ecc_invalid() {
+    let (mut node, call, client, _, subdevice) = pre_gsp_caps_node(0x1340_00a1, 0x1bb3_10de);
+    let gpu = node.gpus.gpu_id_of_minor(0).unwrap();
+    {
+        let facts = node.gpus.facts_mut(gpu).unwrap();
+        facts.ecc_enabled = true;
+        facts.live_ecc.valid = false;
+        facts.fb_geo = Some(FbGeometry {
+            bus_width: 128,
+            fbp_count: 2,
+            ltc_count: 4,
+            lts_count: 8,
+            l2_cache_bytes: 1024 * 1024,
+            ram_type: 3,
+            fbp_mask: 0x05,
+            partition_mask: 0x05,
+            active_subp_mask: 0x33,
+        });
+    }
+
+    // `partition_mask = 0x05` has 2 enabled FBPAs (physical 0 and 2), so logical locations
+    // `0..2` resolve to present FBPAs (`NOT_SUPPORTED` while `!live_ecc.valid`), while logical
+    // locations `>= 2` are absent and return empty `OK`.
+    for (loc, want) in [
+        (0u32, status::NOT_SUPPORTED),
+        (1, status::NOT_SUPPORTED),
+        (2, status::OK),
+        (4, status::OK),
+    ] {
+        let mut params = [0u8; 56];
+        params[0..4].copy_from_slice(&9u32.to_le_bytes()); // unit = DRAM
+        params[4..8].copy_from_slice(&loc.to_le_bytes()); // location = FBPA index
+        params[8..12].copy_from_slice(&0u32.to_le_bytes()); // sublocation = 0
+        let (engine, at) = (&mut super::channel::NoEngine, [client, subdevice]);
+        assert_eq!(
+            capability_control(
+                &mut node,
+                engine,
+                &call,
+                at,
+                CMD_ECC_GET_DETAILED_ERROR_COUNTS,
+                &mut params,
+                &mut [],
+            ),
+            want.0,
+            "location={loc}"
+        );
+    }
+}
+
+#[test]
+fn pascal_detailed_ecc_counts_falls_back_to_fuse_subp_mask_when_fb_geo_absent() {
+    let (mut node, call, client, _, subdevice) = pre_gsp_caps_node(0x1340_00a1, 0x1bb3_10de);
+    let gpu = node.gpus.gpu_id_of_minor(0).unwrap();
+    {
+        let facts = node.gpus.facts_mut(gpu).unwrap();
+        facts.ecc_enabled = true;
+        facts.fb_geo = None;
+        // Floorswept fuse mask `0xf3`: active physical FBPAs are 0, 2, 3 (physical 1 disabled).
+        facts.ecc_active_subp_mask = Some(0xf3);
+        facts.live_ecc.valid = true;
+        facts.live_ecc.per_fbpa_sbe[0] = 11;
+        facts.live_ecc.per_fbpa_sbe[1] = 999; // inactive physical partition 1
+        facts.live_ecc.per_fbpa_sbe[2] = 22;
+        facts.live_ecc.per_fbpa_sbe[3] = 33;
+    }
+
+    // Logical partition 1 must map to active physical partition 2 (SBE=22), NOT inactive
+    // physical partition 1 (SBE=999), and logical partition 3 must return empty OK.
+    for (loc, want_sbe) in [(0u32, 11u64), (1, 22), (2, 33), (3, 0)] {
+        let mut params = [0u8; 56];
+        params[0..4].copy_from_slice(&9u32.to_le_bytes()); // unit = DRAM
+        params[4..8].copy_from_slice(&loc.to_le_bytes()); // location = logical FBPA
+        params[8..12].copy_from_slice(&0u32.to_le_bytes()); // sublocation = 0
+        let (engine, at) = (&mut super::channel::NoEngine, [client, subdevice]);
+        assert_eq!(
+            capability_control(
+                &mut node,
+                engine,
+                &call,
+                at,
+                CMD_ECC_GET_DETAILED_ERROR_COUNTS,
+                &mut params,
+                &mut [],
+            ),
+            status::OK.0,
+            "location={loc}"
+        );
+        let got_sbe = u64::from_le_bytes(params[24..32].try_into().unwrap());
+        assert_eq!(got_sbe, want_sbe, "location={loc}");
+    }
 }

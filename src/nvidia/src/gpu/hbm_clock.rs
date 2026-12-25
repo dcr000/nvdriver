@@ -868,32 +868,40 @@ pub const FBPA_ECC_DED_COUNT_OFF: u32 = 0x0488;
 const FBPA_ECC_STATUS_SEC_OVERFLOW: u32 = 1 << 17;
 const FBPA_ECC_STATUS_DED_OVERFLOW: u32 = 1 << 18;
 
-/// Live snapshot of GV100 BAR0 FBPA DRAM ECC counters across all 16 partitions.
+/// Live snapshot of GV100/Pascal BAR0 FBPA DRAM ECC counters across all 16 partitions.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct FbpaEccSnapshot {
     pub total_sbe: u64,
     pub total_dbe: u64,
     pub per_fbpa_sbe: [u64; FBPA_COUNT],
     pub per_fbpa_dbe: [u64; FBPA_COUNT],
+    pub per_subp_sbe: SubpDbe,
     pub per_subp_dbe: SubpDbe,
-    /// Bit `2 * i + s`: subpartition `s` of partition `i` was read. The partition number is physical, as in stock.
-    pub valid_subp_mask: u32,
     pub valid_partitions: u32,
+    /// Bit `2 * i + s`: subpartition `s` (`0..2`) of partition `i` read cleanly. The partition number is physical, as in stock.
+    pub valid_subp_mask: u32,
 }
 
-/// Double-bit count of each subpartition, by partition.
+/// Double-bit (or single-bit) count of each subpartition, by partition.
 pub type SubpDbe = [[u64; FBPA_ECC_SUBPARTITIONS as usize]; FBPA_COUNT];
 
 impl FbpaEccSnapshot {
-    pub const fn zero() -> Self {
+    pub fn zero() -> Self {
         Self {
             total_sbe: 0,
             total_dbe: 0,
-            per_fbpa_sbe: [0; FBPA_COUNT],
-            per_fbpa_dbe: [0; FBPA_COUNT],
-            per_subp_dbe: [[0; FBPA_ECC_SUBPARTITIONS as usize]; FBPA_COUNT],
-            valid_subp_mask: 0,
+            // hygiene-allow: black_box (prevent LLVM memset lowering in forbid(unsafe_code) core)
+            per_fbpa_sbe: [core::hint::black_box(0u64); FBPA_COUNT],
+            // hygiene-allow: black_box (prevent LLVM memset lowering in forbid(unsafe_code) core)
+            per_fbpa_dbe: [core::hint::black_box(0u64); FBPA_COUNT],
+            // hygiene-allow: black_box (prevent LLVM memset lowering in forbid(unsafe_code) core)
+            per_subp_sbe: [[core::hint::black_box(0u64); FBPA_ECC_SUBPARTITIONS as usize];
+                FBPA_COUNT],
+            // hygiene-allow: black_box (prevent LLVM memset lowering in forbid(unsafe_code) core)
+            per_subp_dbe: [[core::hint::black_box(0u64); FBPA_ECC_SUBPARTITIONS as usize];
+                FBPA_COUNT],
             valid_partitions: 0,
+            valid_subp_mask: 0,
         }
     }
 
@@ -929,18 +937,19 @@ fn fbpa_ecc_count(word: u32, status: u32, overflow: u32) -> u64 {
 
 /// Polls all 16 GV100 FBPA ECC partitions across both subpartitions
 /// (`0x900000 + i*0x4000 + {0x478, 0x480, 0x488} + 4*s`).
-/// Floorswept or `0xbadf` partitions are skipped safely.
+/// Floorswept or `0xbadf` partitions are skipped safely and excluded from `valid_subp_mask`.
 pub fn poll_gv100_fbpa_ecc(io: &mut impl RegisterIo) -> FbpaEccSnapshot {
-    let mut snap = FbpaEccSnapshot {
-        total_sbe: 0,
-        total_dbe: 0,
-        per_fbpa_sbe: [core::hint::black_box(0u64); FBPA_COUNT],
-        per_fbpa_dbe: [core::hint::black_box(0u64); FBPA_COUNT],
-        per_subp_dbe: [[core::hint::black_box(0); 2]; FBPA_COUNT],
-        valid_subp_mask: 0,
-        valid_partitions: 0,
-    };
+    poll_fbpa_ecc_partitions(io, 0xffff)
+}
+
+/// Polls the FBPA ECC partitions selected by `partition_mask` (bit `i` = partition `i`)
+/// across both subpartitions (`0x900000 + i*0x4000 + {0x478, 0x480, 0x488} + 4*s`).
+pub fn poll_fbpa_ecc_partitions(io: &mut impl RegisterIo, partition_mask: u16) -> FbpaEccSnapshot {
+    let mut snap = FbpaEccSnapshot::zero();
     for i in 0..FBPA_COUNT {
+        if (partition_mask & (1u16 << i)) == 0 {
+            continue;
+        }
         let base = FBPA_ECC_BASE + (i as u32) * FBPA_ECC_STRIDE;
         let mut part_valid = false;
         let mut part_sbe = 0u64;
@@ -963,10 +972,12 @@ pub fn poll_gv100_fbpa_ecc(io: &mut impl RegisterIo) -> FbpaEccSnapshot {
                 continue;
             }
             part_valid = true;
+            let sbe = fbpa_ecc_count(sec, status, FBPA_ECC_STATUS_SEC_OVERFLOW);
             let ded = fbpa_ecc_count(ded, status, FBPA_ECC_STATUS_DED_OVERFLOW);
-            part_sbe += fbpa_ecc_count(sec, status, FBPA_ECC_STATUS_SEC_OVERFLOW);
-            part_dbe += ded;
+            snap.per_subp_sbe[i][s as usize] = sbe;
             snap.per_subp_dbe[i][s as usize] = ded;
+            part_sbe += sbe;
+            part_dbe += ded;
             snap.valid_subp_mask |= 1 << (2 * i + s as usize);
         }
         if part_valid {
@@ -988,6 +999,8 @@ pub enum HbmSessionState {
     SurveyFailed,
     RolledBack,
     ClockUnknown,
+    /// See [`HbmSession::refuse_unconfirmed_precharge`].
+    PrechargeUnconfirmed,
 }
 
 /// Safe HBM2 clock management session combining verified baseline survey/restore
@@ -1044,6 +1057,9 @@ pub enum HbmOutcome {
     /// Target requested but `PMC_BOOT_0` did not read as GV100 just before the attempt;
     /// clock untouched. Says nothing about the PLL coefficient.
     CanaryFailed = 9,
+    /// The PMU did not confirm the precharge time before the start; clock untouched, and
+    /// writes stay inhibited.
+    PrechargeUnconfirmed = 10,
 }
 
 impl HbmSession {
@@ -1159,6 +1175,14 @@ impl HbmSession {
         }
     }
 
+    /// Leaves the memory clock alone until the next bring-up, at teardown too: the PMU did not
+    /// confirm the script that sets the precharge time, so it may still hold the memory traffic
+    /// stopped (stock divergence SD-193).
+    pub const fn refuse_unconfirmed_precharge(&mut self) {
+        self.state = HbmSessionState::PrechargeUnconfirmed;
+        self.baseline = None;
+    }
+
     #[inline]
     pub const fn write_inhibited(&self) -> bool {
         !matches!(self.state, HbmSessionState::Ready)
@@ -1177,15 +1201,21 @@ impl HbmSession {
     /// runtime teardown and its startup survey failed (`SurveyFailed`, `current_khz == 0`).
     /// Performs read-only survey checks; once the transient fault clears, populates
     /// `baseline`/`current_khz` while keeping writes inhibited (`RolledBack`) so the caller
-    /// can release any retained PFIFO pause.
+    /// can release any retained PFIFO pause. `PrechargeUnconfirmed` stays as it is and gets
+    /// no `baseline`, which the teardown would write back.
     pub fn resurvey_inherited_unknown(&mut self, io: &mut impl RegisterIo) -> bool {
-        if self.state != HbmSessionState::SurveyFailed || self.current_khz != 0 {
+        let precharge_unconfirmed = self.state == HbmSessionState::PrechargeUnconfirmed;
+        if !(precharge_unconfirmed || self.state == HbmSessionState::SurveyFailed)
+            || self.current_khz != 0
+        {
             return false;
         }
         match survey_gv100_hbm_checked_with_mask(io) {
             Ok((cur, enabled_mask)) => {
-                self.state = HbmSessionState::RolledBack;
-                self.baseline = Some(cur);
+                if !precharge_unconfirmed {
+                    self.state = HbmSessionState::RolledBack;
+                    self.baseline = Some(cur);
+                }
                 self.current_khz = cur.khz();
                 self.backoff.active_ndiv = cur.ndiv();
                 self.backoff.ceiling_ndiv = cur.ndiv();
@@ -1205,6 +1235,9 @@ impl HbmSession {
     /// reserved for a start or step whose effective target was zero: a refused baseline
     /// restoration (`v100_hbm_ndiv = 0`) is classified by its actual skip reason.
     pub const fn outcome(&self, status: HbmUnlockStatus) -> HbmOutcome {
+        if matches!(self.state, HbmSessionState::PrechargeUnconfirmed) {
+            return HbmOutcome::PrechargeUnconfirmed;
+        }
         match status {
             HbmUnlockStatus::Unlocked { .. } => HbmOutcome::Unlocked,
             HbmUnlockStatus::AlreadyAtOrAbove { .. } => HbmOutcome::AlreadyAtTarget,
@@ -1214,7 +1247,9 @@ impl HbmSession {
                 // `FailedRolledBack` means the rollback itself was verified (an unverified
                 // one is `FailedUnverified`); the clock was lost by the survey after it.
                 HbmSessionState::ClockUnknown => HbmOutcome::RolledBackSurveyLost,
-                HbmSessionState::Ready | HbmSessionState::RolledBack => HbmOutcome::RolledBack,
+                HbmSessionState::Ready
+                | HbmSessionState::RolledBack
+                | HbmSessionState::PrechargeUnconfirmed => HbmOutcome::RolledBack,
             },
             HbmUnlockStatus::Skipped => {
                 if self.write_inhibited() {
@@ -3716,6 +3751,51 @@ mod tests {
         }
     }
 
+    /// SD-193: with an unconfirmed precharge nothing writes the PLL: not the start, a later
+    /// parameter write, an ECC error or the teardown. A failed survey does not change that.
+    #[test]
+    fn unconfirmed_precharge_keeps_every_clock_write_away() {
+        let mut gpu = MockGv100::new(65);
+        let (mut sess, st) = HbmSession::begin(&mut gpu, 0, |_| {});
+        sess.refuse_unconfirmed_precharge();
+        assert_eq!(sess.outcome(st), HbmOutcome::PrechargeUnconfirmed);
+        assert_eq!(sess.current_khz, 877_500);
+        assert_eq!(sess.on_user_write(&mut gpu, 70, |_| {}), None);
+        assert_eq!(sess.on_user_request(&mut gpu, 70, |_| {}), None);
+        assert_eq!(sess.on_instability(&mut gpu, |_| {}), None);
+        assert!(!sess.restore(&mut gpu, |_| {}));
+        assert!(sess.is_clock_verified(false));
+        assert!(!sess.resurvey_inherited_unknown(&mut gpu));
+        assert_eq!(gpu.writes, 0);
+    }
+
+    /// The clock is unknown from the session before, the first survey fails and the precharge is not
+    /// confirmed: a later survey may still find the clock, but it must not bring the writes back.
+    #[test]
+    fn unconfirmed_precharge_leaves_the_read_only_recovery() {
+        let mut gpu = cmp_100_210_three_stack();
+        gpu.fbio_fuse = 0;
+        let (mut sess, st) = HbmSession::begin(&mut gpu, 0, |_| {});
+        sess.refuse_unconfirmed_precharge();
+        assert_eq!(sess.outcome(st), HbmOutcome::PrechargeUnconfirmed);
+        assert!(!sess.resurvey_inherited_unknown(&mut gpu));
+        assert!(sess.survey_fault.is_some());
+        assert!(!sess.is_clock_verified(true));
+
+        gpu.fbio_fuse = 0xf;
+        assert!(sess.resurvey_inherited_unknown(&mut gpu));
+        assert!(sess.is_clock_verified(true));
+        assert_eq!((sess.current_khz, sess.survey_fault), (877_500, None));
+        assert_eq!(sess.state, HbmSessionState::PrechargeUnconfirmed);
+        assert_eq!(sess.baseline, None);
+        assert_eq!(sess.on_user_write(&mut gpu, 70, |_| {}), None);
+        assert_eq!(sess.on_user_request(&mut gpu, 70, |_| {}), None);
+        assert_eq!(sess.on_instability(&mut gpu, |_| {}), None);
+        assert!(!sess.restore(&mut gpu, |_| {}));
+        assert!(sess.is_clock_verified(true));
+        assert_eq!(gpu.writes, 0);
+    }
+
     #[test]
     fn hbm_session_outcome_names_every_start_and_step_result() {
         // Values are shared with nv_rs_hbm_clock_outcome_log in kernel-open/nvidia/gpu_owner.c.
@@ -3727,6 +3807,7 @@ mod tests {
         assert_eq!(HbmOutcome::RolledBack as u32, 5);
         assert_eq!(HbmOutcome::ClockUnknown as u32, 6);
         assert_eq!(HbmOutcome::WriteInhibited as u32, 7);
+        assert_eq!(HbmOutcome::PrechargeUnconfirmed as u32, 10);
         assert_eq!(HbmSurveyFaultKind::CanaryMismatch as u32, 1);
         assert_eq!(HbmSurveyFaultKind::CfgUnreadable as u32, 2);
         assert_eq!(HbmSurveyFaultKind::CoeffUnreadable as u32, 3);
@@ -4148,6 +4229,7 @@ mod tests {
         mock_ecc.sbe[15][0] = 99; // floorswept -> ignored
         let snap = poll_gv100_fbpa_ecc(&mut mock_ecc);
         assert_eq!(snap.valid_partitions, 15);
+        assert_eq!(snap.valid_subp_mask, 0x3fff_ffff);
         assert_eq!(snap.total_sbe, 147);
         assert_eq!(snap.total_dbe, 1);
         assert_eq!(snap.per_fbpa_sbe[0], 3);
@@ -4155,7 +4237,8 @@ mod tests {
         assert_eq!(snap.per_fbpa_sbe[7], 5);
         assert_eq!(snap.per_fbpa_dbe[7], 1);
         assert_eq!(snap.per_fbpa_sbe[15], 0);
-        assert_eq!(snap.valid_subp_mask, 0x3fff_ffff);
+        assert_eq!(snap.per_subp_sbe[6], [137, 2]);
+        assert_eq!(snap.per_subp_dbe[7], [0, 1]);
 
         let mut known = SubpDbe::default();
         let mut risen = |ecc: &mut MockEcc| poll_gv100_fbpa_ecc(ecc).take_risen_dbe(&mut known);
@@ -4229,6 +4312,21 @@ mod tests {
         assert_eq!(risen(&mut mock_ecc), 0);
         mock_ecc.dbe[3][0] = 1;
         assert_eq!(risen(&mut mock_ecc), 1 << 6);
+
+        // Two subpartitions holding 40,000+ errors each sum cleanly in u64 via partition-masked poll.
+        let mut wide_ecc = MockEcc {
+            sbe: [[0; 2]; FBPA_COUNT],
+            dbe: [[0; 2]; FBPA_COUNT],
+            status: [[2; 2]; FBPA_COUNT],
+            floorswept_mask: 0xfffe,
+        };
+        wide_ecc.sbe[0] = [40_000, 40_000];
+        wide_ecc.dbe[0] = [40_001, 40_002];
+        let wide_snap = poll_fbpa_ecc_partitions(&mut wide_ecc, 1);
+        assert_eq!(wide_snap.per_fbpa_sbe[0], 80_000);
+        assert_eq!(wide_snap.per_fbpa_dbe[0], 80_003);
+        assert_eq!(wide_snap.total_sbe, 80_000);
+        assert_eq!(wide_snap.total_dbe, 80_003);
     }
 
     #[test]

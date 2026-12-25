@@ -217,7 +217,7 @@ MODULE_PARM_DESC(runtime_engines, "Run faithful first-open stages through Level 
 bool nv_rs_runtime_engines(void) { return runtime_engines; }
 static bool pascal_cold_post_unverified;
 module_param(pascal_cold_post_unverified, bool, 0400);
-MODULE_PARM_DESC(pascal_cold_post_unverified, "Opt in to Pascal cold POST on GP104 (except GTX 1080), GP106, GP107, and GP108 boards beyond the verified GTX 1070, Tesla P4, and Quadro P400 (default: 0)");
+MODULE_PARM_DESC(pascal_cold_post_unverified, "Opt in to Pascal cold POST on unverified GP102, GP104 (except GTX 1080), GP106, GP107, and GP108 boards beyond the verified GTX 1080 Ti, GTX 1070, Tesla P4, and Quadro P400 (default: 0)");
 bool nv_rs_pascal_cold_post_unverified(void) { return pascal_cold_post_unverified; }
 static bool gp100_cold_post;
 module_param(gp100_cold_post, bool, 0400);
@@ -488,7 +488,7 @@ void nv_rs_hbm_clock_outcome_log(u32 outcome, u32 requested_ndiv, u32 current_kh
                requested_ndiv);
         break;
     case 7:
-        pr_warn("nvidia_rs: GV100 HBM2 clock: v100_hbm_ndiv=%u ignored, an earlier survey or lock failure disabled HBM2 clock changes until the next bring-up\n",
+        pr_warn("nvidia_rs: GV100 HBM2 clock: v100_hbm_ndiv=%u ignored, an earlier failure disabled HBM2 clock changes until the next bring-up\n",
                 requested_ndiv);
         break;
     case 8:
@@ -498,6 +498,10 @@ void nv_rs_hbm_clock_outcome_log(u32 outcome, u32 requested_ndiv, u32 current_kh
     case 9:
         pr_warn("nvidia_rs: GV100 HBM2 clock: v100_hbm_ndiv=%u not applied (%s); left at %u.%u MHz\n",
                 requested_ndiv, fault, mhz, mhz_tenth);
+        break;
+    case 10:
+        pr_warn("nvidia_rs: GV100 HBM2 clock: the PMU did not confirm the memory's precharge time; clock not changed, v100_hbm_ndiv=%u ignored until the next bring-up\n",
+                requested_ndiv);
         break;
     default:
         pr_warn("nvidia_rs: GV100 HBM2 clock: unexpected outcome %u (v100_hbm_ndiv=%u)\n",

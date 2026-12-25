@@ -438,10 +438,27 @@ modules unloaded or masked) `cuInit` aborts with 999. When `nvidia_rs.ko` owns t
 `/sys/module/nvidia_uvm` as a link to `/sys/module/nvidia_rs` so the probe sees `live` and uses the
 built-in UVM. This is on by default; load the module with `uvm_sysfs_compat=0` to turn the link off on
 a host where stock `nvidia_uvm` owns that name. Check with `cat /sys/module/nvidia_uvm/initstate`
-(prints `live`). The `/dev/nvidia-uvm` node must also reach nvdriver's UVM misc device
+(prints `live`). The `/dev/nvidia-uvm` node must also reach nvdriver's UVM device
 (`/dev/nvidia-rs-uvm`, `tools/bind_dev_nodes.sh` / `tools/vm/run_vfio_guest.py` bind it). A stale
 stock `240:0` node left from a previous stock module load makes `cuInit` fail with 999 again even
-with the sysfs link present; replace it with the bind mount or symlink to `/dev/nvidia-rs-uvm`.
+with the sysfs link present; replace it with the bind mount or symlink to `/dev/nvidia-rs-uvm`. When
+the UVM node has stock's kind of number (next section), `nvidia-modprobe` repairs a stale node itself.
+
+### The UVM node's device number and mode
+
+When `nvidia_rs` stands in for `nvidia_uvm` (the case above), `/dev/nvidia-rs-uvm` has stock's kind of number: minor 0
+of a major that `/proc/devices` lists as `nvidia-uvm`. NVML and CUDA compare the two at every start and otherwise run
+the setuid `nvidia-modprobe`. The first start after a boot still runs it, to make `/dev/nvidia-uvm-tools` (nvdriver does
+not serve that node). With `uvm_sysfs_compat=0`, or when stock `nvidia` owns major 195, the node is a misc device.
+
+- As with stock, `nvidia-modprobe` gives the UVM node to root with mode 0666, whatever `NVreg_DeviceFileUID`,
+  `NVreg_DeviceFileGID`, `NVreg_DeviceFileMode`, your udev rules or `tools/dev_mode.sh` say. NVML and CUDA do the same
+  themselves when they run as root. With the bind mount or the symlink it is the same node under both names.
+- The node is in the udev subsystem `nvidia-rs-compat`, not in `misc`. After an update from an older nvdriver, run
+  `tools/install_desktop_boot.sh` or `tools/dev_mode.sh on` again if you use them, and let your own rules for it
+  match both: `SUBSYSTEM=="misc|nvidia-rs-compat"`.
+- The number can change when the module is loaded again. Recreate containers that were started with
+  `--device /dev/nvidia-uvm` before the update or the reload.
 
 ### NVIDIA CDI refresh requires PyYAML
 
@@ -472,9 +489,35 @@ Some custom kernels (such as CachyOS or custom Gentoo kernels) disable `CONFIG_M
 
 ### GP104 recovery after a Devinit DMA timeout
 
-If a Tesla P4, GTX 1070, Quadro P400, or a board admitted by `pascal_cold_post_unverified` logs `Devinit DMA retained`, close its clients and unbind its PCI function from `nvidia_rs`. The driver keeps the DMA buffers and pins the module, so an unload attempt reports that the module is in use. For a connected function, cleanup checks for disabled bus mastering and drained PCIe transactions while it is unbound; physical disconnect also allows the retained owner to be released.
+If a GTX 1080 Ti, Tesla P4, GTX 1070, Quadro P400, or a board admitted by `pascal_cold_post_unverified` logs `Devinit DMA retained`, close its clients and unbind its PCI function from `nvidia_rs`. The driver keeps the DMA buffers and pins the module, so an unload attempt reports that the module is in use. For a connected function, cleanup checks for disabled bus mastering and drained PCIe transactions while it is unbound; physical disconnect also allows the retained owner to be released.
 
 Binding the connected function to `nvidia_rs` retries the drain during PCI probe. The probe returns `EAGAIN` while the old owner finishes cleanup. Once the kernel logs `Devinit DMA cleanup complete; BAR0 released`, bind again; this line can also follow physical disconnect, when there is no function to bind. If the device remains connected and the drain keeps failing, arrange a maintenance power cycle.
+
+### Starting a Tesla P100 that no firmware initialized
+
+A Tesla P100 stays uninitialized when no firmware runs its option ROM, for example in a VM without the ROM or on a host whose UEFI skips the slot. Its memory then has no size, and the kernel log says `GPU not started: its memory size cannot be measured`. Load the module with `gp100_cold_post=1`, and the first open starts the card from its own VBIOS, the way nouveau does. Only the Tesla P100 PCIe 16 GB (`10de:15f8`) is supported.
+
+The kernel log has one `bringup note` per step. `4c47035d` is the result:
+
+| `4c47035d` | Meaning |
+| :--- | :--- |
+| `00000000` | The card was cold and was started. All 16 memory partitions are there and add up to the size the card reports. |
+| `00000001` | The card was already initialized. Nothing was written. |
+| `800000xx` | Refused or failed; `4c470351` holds `xx` again in its top byte, then a detail. |
+
+| `xx` | Reason |
+| :--- | :--- |
+| `01`, `02`, `07` | A register was unstable, read as a PRI error, or could not be read. `07` can also come after the start, when the result is checked. |
+| `03` | Not a GP100 A1. |
+| `04`, `05` | Neither initialized nor in the power-on state, for example because something else used the PMU since power-on, or not a `10de:15f8` (detail `088000`). |
+| `06` | The card already had its attempt since the module was loaded. |
+| `10` to `15` | The VBIOS could not be read twice with the same content, has a layout this code does not know, or there was no memory to hold it. Nothing was written to the PMU. |
+| `20` to `23` | The PMU upload, the VBIOS program or the start of the second VBIOS program failed. |
+| `30` to `34` | The VBIOS program finished, but the memory is not complete. |
+
+The power-on state was measured after the power had been cut. A card that was reset in another way, for example by VFIO between two guests, may not match it and is then refused with `05`.
+
+When the kernel log says `Tesla P100 cold start failed after it began`, shut the machine down and cut its power before the next attempt. Go by this line, not by the number: it comes with every reason from `20` up, and with a late `07`. Later opens log another line, for example that the start is not repeated (`06`); the advice still holds. A reboot may leave the card as it is, and after a module reload a card whose start failed late can pass for an initialized one.
 
 ### `nvidia_rs` stays in use after `GSP-RM not confirmed stopped`
 

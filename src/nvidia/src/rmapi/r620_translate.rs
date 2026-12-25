@@ -97,6 +97,38 @@ pub fn gpu_info_index_in_580(index: u32) -> bool {
         && index != GPU_INFO_INDEX_GPU_FLA_SYSMEM_CAPABILITY
 }
 
+/// `NV2080_CTRL_CMD_GPU_GET_GID_INFO` (268 B: `index`, `flags`, `length`, `data[256]`; same in 580 and 620).
+pub const CMD_GPU_GET_GID_INFO: u32 = 0x2080_014a;
+
+/// The status stock 620.85.02 answers `NV2080_CTRL_CMD_GPU_GET_GID_INFO` with before it reads the GPU's GID, for a
+/// request whose 620 answer is not 580's; `None` when the 580 answer (580 GSP-RM's) is also 620's.
+///
+/// `subdeviceCtrlCmdGpuGetGidInfo_IMPL` (620.85.02 `subdevice_ctrl_gpu_kernel.c:3715-3758`, flags 0x10118: CPU-RM,
+/// no COPYOUT_ON_ERROR) dispatches on `flags` MODE (5:3), which 580.178.04's (`subdevice_ctrl_gpu_kernel.c:3627-3655`)
+/// does not read:
+/// - GPU (0): `gpuGetGidInfo` (`gpu.c:5391-5456`), 580's (`gpu.c:5036-5099`) plus `gpuValidateUuid_HAL`, which is
+///   NV_OK on every chip but GR100/GR102 (`g_gpu_nvoc.c:1547-1556`): `None`.
+/// - UGPU (1): `gpuGetUgidInfo` (`gpu.c:5458-5513`): a TYPE (2:2) other than SHA1 is INVALID_FLAGS, then
+///   `gpuGenUgidData_HAL` is the NOT_SUPPORTED stub (`g_gpu_nvoc.h:5960-5962`) on every chip outside the
+///   GB100..GR102 list (`g_gpu_nvoc.c:1558-1568`). `ugid_hal` is that list (Blackwell, Rubin), whose UGID is not
+///   answered here (`None`).
+/// - anything else: INVALID_PARAMETER.
+///
+/// The block is not copied back with any of these.
+pub fn gid_info_r620_status(params: &[u8], ugid_hal: bool) -> Option<u32> {
+    if params.len() < 8 {
+        return None;
+    }
+    let flags = rd32(params, 4);
+    match (flags >> 3) & 7 {
+        0 => None,
+        1 if flags & 4 != 0 => Some(status::INVALID_FLAGS.0),
+        1 if ugid_hal => None,
+        1 => Some(status::NOT_SUPPORTED.0),
+        _ => Some(status::INVALID_PARAMETER.0),
+    }
+}
+
 pub const SIZE_580_GPU_GET_NAME: usize = 132;
 pub const SIZE_620_GPU_GET_NAME: usize = 68;
 
@@ -1706,6 +1738,25 @@ pub fn gr_info_fill_r620_only(plan: &GrInfoPlan, nested: &mut [u8]) {
     }
 }
 
+/// `NV2080_CTRL_CMD_BIF_GET_DATA` (268 B: `featureId`, `paramId[32]`, `paramVal[32]`, `flags`, `paramSize`).
+pub const CMD_BIF_GET_DATA: u32 = 0x2080_3b01;
+/// `NV2080_CTRL_CMD_BIF_DATA_PARAMS_MAX` (620.85.02 `ctrl2080bif.h:63`): the entries of `paramId` and `paramVal`.
+const BIF_DATA_PARAMS_MAX: u32 = 32;
+/// `paramSize` of `NV2080_CTRL_BIF_GET_DATA_PARAMS`.
+const BIF_GET_DATA_PARAM_SIZE: usize = 264;
+
+/// The status stock 620.85.02 refuses `NV2080_CTRL_CMD_BIF_GET_DATA` with before anything else, `None` when its first
+/// check passes. 620's CPU-RM answers the control itself (flags 0x8, no ROUTE_TO_PHYSICAL):
+/// `subdeviceCtrlCmdBifGetData_IMPL` (`kernel_bif.c:1758-1801`) returns INVALID_ARGUMENT for a `paramSize` above
+/// `NV2080_CTRL_CMD_BIF_DATA_PARAMS_MAX` before it looks at `featureId` (`kernel_bif.c:1769-1772`), the block not
+/// copied back (no COPYOUT_ON_ERROR). 580.178.04 routes the control to GSP-RM (flags 0x48), which answered OK for
+/// the all-0xa5 sweep block.
+pub fn bif_get_data_r620_status(params: &[u8]) -> Option<u32> {
+    (params.len() >= BIF_GET_DATA_PARAM_SIZE + 4
+        && rd32(params, BIF_GET_DATA_PARAM_SIZE) > BIF_DATA_PARAMS_MAX)
+        .then_some(status::INVALID_ARGUMENT.0)
+}
+
 #[cfg(test)]
 mod tests {
     extern crate std;
@@ -1732,6 +1783,30 @@ mod tests {
         let mut short = [0xa5u8; 11];
         zbc_table_size_reply_r620(&mut short);
         assert_eq!(short, [0xa5u8; 11]);
+    }
+
+    /// 620.85.02's `GPU_GET_GID_INFO` MODE dispatch: GPU as 580, UGPU refused below Blackwell (INVALID_FLAGS for a
+    /// TYPE other than SHA1 first), any other MODE INVALID_PARAMETER, the all-0xa5 block (MODE 4) included.
+    #[test]
+    fn gid_info_mode_follows_620() {
+        let status = |flags: u32, ugid_hal: bool| {
+            let mut p = [0xa5u8; 268];
+            wr32(&mut p, 4, flags);
+            gid_info_r620_status(&p, ugid_hal)
+        };
+        assert_eq!(status(0, false), None);
+        assert_eq!(status(0x7, false), None);
+        assert_eq!(status(0x8, false), Some(0x56));
+        assert_eq!(status(0xa, false), Some(0x56));
+        assert_eq!(status(0xc, false), Some(0x29));
+        assert_eq!(status(0x8, true), None);
+        assert_eq!(status(0xc, true), Some(0x29));
+        for mode in 2..8u32 {
+            assert_eq!(status(mode << 3, false), Some(0x3b));
+            assert_eq!(status(mode << 3 | 0xc0, true), Some(0x3b));
+        }
+        assert_eq!(gid_info_r620_status(&[0xa5; 268], false), Some(0x3b));
+        assert_eq!(gid_info_r620_status(&[0xa5; 7], false), None);
     }
 
     /// Stock 595.112.07 replies on a GTX 1650 Mobile without a fan (#2264).
@@ -3063,5 +3138,23 @@ mod tests {
         assert_eq!(rd32(&v580, 0x30 + 28 * 0x2c + 0xc), 0x7f00);
         assert_eq!(rd32(&r610, 0x34 + 28 * 0x3c + 0xc), 0x7f00);
         assert_eq!(r610[0x34], 1);
+    }
+
+    /// 620.85.02's first `BIF_GET_DATA` check: a `paramSize` above 32 is INVALID_ARGUMENT whatever the feature, the
+    /// all-0xa5 block included; 32 and below pass to the feature dispatch.
+    #[test]
+    fn bif_get_data_param_size_check_follows_620() {
+        let with_size = |size: u32| {
+            let mut p = [0xa5u8; 268];
+            wr32(&mut p, 264, size);
+            bif_get_data_r620_status(&p)
+        };
+        assert_eq!(bif_get_data_r620_status(&[0xa5; 268]), Some(0x1f));
+        assert_eq!(with_size(33), Some(0x1f));
+        assert_eq!(with_size(u32::MAX), Some(0x1f));
+        for size in [0, 1, 31, 32] {
+            assert_eq!(with_size(size), None);
+        }
+        assert_eq!(bif_get_data_r620_status(&[0xa5; 267]), None);
     }
 }

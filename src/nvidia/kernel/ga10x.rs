@@ -69,6 +69,7 @@ unsafe extern "C" {
     fn nv_rs_pci_gpu_id(pci: *mut c_void) -> u32;
     fn nv_rs_pci_dsn(pci: *mut c_void) -> u64;
     fn nv_rs_pci_is_removed(pci: *mut c_void) -> bool;
+    fn nv_rs_pci_is_suspended(pci: *mut c_void) -> bool;
     #[cfg(not(any(test, feature = "host")))]
     fn nv_rs_pci_notify_boot_ended();
     fn nv_rs_ga10x_pci_info(pci: *mut c_void, info: *mut PciInfo) -> i32;
@@ -2568,6 +2569,10 @@ impl Ga10xGpu {
         !self.gsp.is_null() && unsafe { (*self.gsp).gmc }
     }
 
+    pub(crate) fn turing(&self) -> bool {
+        !self.gsp.is_null() && unsafe { (*self.gsp).turing() }
+    }
+
     /// The GPU's and its root port's PCIe Link Capabilities and Link Control/Status registers,
     /// read now (`cpu_rm_info`).
     pub(crate) fn link_caps_for_pci(pci: *mut c_void) -> nv_rs_core::gpu::cpu_rm_info::LinkCaps {
@@ -2589,6 +2594,7 @@ impl Ga10xGpu {
             gpu_ctrl_status,
             root_ctrl_status,
             irq,
+            gen_regs: None,
         }
     }
 
@@ -2804,14 +2810,16 @@ impl Ga10xGpu {
 
     /// The cache operations of a GPU-cacheable system-memory free on Turing, Ampere and Ada
     /// (`memdescFlushGpuCaches` -> `kmemsysCacheOp_GM200`): sysmembar, L2 writeback, L2 sysmem invalidate.
-    /// Hopper and later use `kmemsysCacheOp_GH100`, not done here. Failures are logged; stock goes on too.
-    pub fn evict_sysmem_from_l2(&mut self) {
+    /// Hopper and later use `kmemsysCacheOp_GH100`, not done here: `NOT_SUPPORTED`. A timeout is logged; the free goes
+    /// on, as in stock.
+    pub fn evict_sysmem_from_l2(&mut self) -> Result<(), nv_rs_abi::NvStatus> {
+        use nv_rs_core::rmapi::status;
         use nv_rs_core::gpu::chip_arch::ArchFamily;
         if !matches!(
             self.boot_id().arch_family(),
             Some(ArchFamily::Turing | ArchFamily::Ampere | ArchFamily::Ada)
         ) {
-            return;
+            return Err(status::NOT_SUPPORTED);
         }
         let flush = self.fb_flush();
         let deadline = ga10x_gsp::now_ns() + ga10x_gsp::GPU_TIMEOUT_US * 1000;
@@ -2830,7 +2838,9 @@ impl Ga10xGpu {
                 0,
                 0,
             );
+            return Err(status::TIMEOUT);
         }
+        Ok(())
     }
 
     /// Stock's `bNeedL2InvalidateAtUnmap`: system memory that was mapped through the L2 has been unmapped, and its TLB
@@ -2844,7 +2854,7 @@ impl Ga10xGpu {
             self.boot_id().arch_family(),
             Some(ArchFamily::Ampere | ArchFamily::Ada)
         ) {
-            self.evict_sysmem_from_l2();
+            let _ = self.evict_sysmem_from_l2();
         }
     }
 
@@ -6939,6 +6949,29 @@ pub(crate) fn sync_clock_overrides() -> bool {
 /// Module parameter `ga10x_gsp` (default on): off sends a GA10x GPU down gsp_bringup's own path.
 pub(crate) fn gsp_enabled() -> bool {
     unsafe { nv_rs_ga10x_gsp_enabled() }
+}
+
+/// [`objs::sample_channels`] for every GPU; false when none has a channel. The caller holds the RM API node's lock.
+#[unsafe(no_mangle)]
+pub extern "C" fn nv_rs_sample_channels() -> bool {
+    let mut any = false;
+    each_active(|g| {
+        let asleep = unsafe { nv_rs_pci_is_suspended(g.pci) };
+        any |= crate::ga10x_objects::sample_channels(g, asleep);
+    });
+    any
+}
+
+/// `f` with the id of every GPU that does not sleep. The caller holds the RM API node's lock.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) fn for_each_awake(f: impl Fn(u32)) {
+    // A free slot keeps the id of its last GPU, which may be in another one now.
+    for s in SLOTS.iter().filter(|s| s.state.load(Ordering::Acquire) == ACTIVE) {
+        let gpu = s.gpu_id.load(Ordering::Relaxed);
+        if get(gpu).is_some_and(|g| !unsafe { nv_rs_pci_is_suspended(g.pci) }) {
+            f(gpu);
+        }
+    }
 }
 
 /// Whether any GA10x GPU is published.

@@ -40,6 +40,9 @@ use nv_rs_abi::NvStatus;
 /// Physical copy engines of a GV100 (OBJCE HAL +0x338 `_nv018952rm`).
 pub const PCE_COUNT: usize = 9;
 const GP100_PCE_COUNT: usize = 6;
+/// The logical copy engines that stock 580.178.04 reports on a PCIe Tesla P100 (`10de:15f8`). PTOP
+/// lists LCE 3 to 5 too, but no PCE serves them.
+pub const GP100_PCIE_PRESENT: u32 = 0x07;
 /// Graphics copy engines (OBJCE HAL +0x330).
 pub const GRCE_COUNT: usize = 2;
 /// Logical copy engines the GPU object constructs (GPU+0xdf4).
@@ -253,6 +256,37 @@ impl CeMapping {
         }
     }
 
+    /// The words of [`REGISTERS`] (bit i for word i) that [`Self::from_registers_for_arch`] takes the map of
+    /// this chip from: none on Maxwell, and the physical PCE window and `GRCE_CONFIG` on Pascal and GV11B.
+    pub(crate) fn words_used(arch: [u32; 3]) -> u32 {
+        let all = (1u32 << REGISTERS.len()) - 1;
+        let grce = all & !((1u32 << PCE_COUNT) - 1);
+        match arch[0] {
+            0x110 | 0x120 => 0,
+            0x130 | 0x150 => ((1u32 << Self::pce_window(arch).0) - 1) | grce,
+            _ => all,
+        }
+    }
+
+    /// The words that the map of this chip is made from and that `values` holds.
+    pub(crate) fn words_read(arch: [u32; 3], values: &[u32; REGISTERS.len()]) -> u32 {
+        (0..REGISTERS.len())
+            .filter(|&i| !register_unreadable(values[i]))
+            .fold(0, |read, i| read | 1 << i)
+            & Self::words_used(arch)
+    }
+
+    /// The PCE words and the copy engines that a Pascal or GV11B chip has.
+    fn pce_window(arch: [u32; 3]) -> (usize, u32) {
+        if arch[0] == 0x130 && arch[1] == 0 {
+            (GP100_PCE_COUNT, GP100_PCE_COUNT as u32)
+        } else if arch[0] == 0x150 || arch[1] <= 6 {
+            (4, 4)
+        } else {
+            (3, 3)
+        }
+    }
+
     /// Architecture-aware CE topology decoder for [`REGISTERS`].
     ///
     /// - Volta (`0x140`, GV100): requires all 9 `PCE2LCE_CONFIG` + 2 `GRCE_CONFIG` words non-`0xbad`.
@@ -268,17 +302,10 @@ impl CeMapping {
     ) -> Option<Self> {
         match arch[0] {
             0x110 | 0x120 => Self::default_for_arch(arch),
-            0x130 => {
-                let (pce_count, max_lce) = if arch[1] == 0 {
-                    (GP100_PCE_COUNT, GP100_PCE_COUNT as u32)
-                } else if arch[1] <= 6 {
-                    (4usize, 4u32)
-                } else {
-                    (3usize, 3u32)
-                };
+            0x130 | 0x150 => {
+                let (pce_count, max_lce) = Self::pce_window(arch);
                 Self::decode_partial_pce(arch, values, pce_count, max_lce)
             }
-            0x150 => Self::decode_partial_pce(arch, values, 4, 4),
             _ => Self::from_registers(values),
         }
     }

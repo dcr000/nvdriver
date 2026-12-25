@@ -60,10 +60,11 @@ pub const MAX_PARAMS: usize = 0x4_0000;
 /// (`0x9a050c`), the six GV100 NVLink DLPL `NV_PNVL_LINK_STATE` registers
 /// (`0xa10000 + 0x8000 * i`, `i = 0..6`), and the thermal sensor `NV_THERM_I2CS_SENSOR_00`
 /// (`0x20400`), the 11 pre-GSP FB/L2/bus-width geometry registers
-/// (`FbGeometry::REGISTERS`), and the four optional branding registers (`brand_caps::from_attach`).
+/// (`FbGeometry::REGISTERS`), the four optional branding registers (`brand_caps::from_attach`) and the two
+/// NVENC capability words of GV100.
 /// The adapter reads them through [`ControlNode::gpu_attach_register`], which puts the
 /// chip's temperature sensor in place of `0x20400` ([`ATTACH_TEMPERATURE`]).
-pub const ATTACH_REGISTERS: [u32; 45] = [
+pub const ATTACH_REGISTERS: [u32; 47] = [
     class_db::REGISTERS[0],
     class_db::REGISTERS[1],
     kernel_ce::REGISTERS[0],
@@ -109,14 +110,19 @@ pub const ATTACH_REGISTERS: [u32; 45] = [
     0x2_14f8, // fuse id 0xff00001e (NVS)
     0x2_2400, // bit 16: Quadro (`_nv031116rm`)
     0x2_1ed4, // Titan fuse of GV100 (`_nv031107rm`)
+    0x2_1610, // fuse id 0xff000026 of GV100 (`_nv046437rm`, NVENC capabilities)
+    0x2_2408, // NVENC strap bits of GV100 (`_nv031121rm`)
 ];
 
 /// The temperature sensor's index in [`ATTACH_REGISTERS`]. Each chip reads one register
 /// there, the sensor stock reads for it (`thermal_power::temperature_register`).
 pub const ATTACH_TEMPERATURE: usize = 29;
+/// The first of the `FbGeometry::REGISTERS`, which end before [`ATTACH_VGX_FUSE`].
+pub const ATTACH_FB: usize = 30;
 /// Optional VGX branding fuse, the first of the four branding registers. Only Maxwell, Pascal and GV100 read them, and
-/// only GV100 the last one.
+/// only GV100 the last one and the two words from [`ATTACH_NVENC`] on.
 pub const ATTACH_VGX_FUSE: usize = 41;
+pub const ATTACH_NVENC: usize = 45;
 
 /// Whether a failed read of attach register `index` leaves the snapshot publishable with the
 /// word passed on as all ones. This applies to temperature and the branding registers; other
@@ -2275,7 +2281,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         };
         let pte_adjust = eff_offset & 0xfff;
         let mem_off_aligned = eff_offset & !0xfff;
-        let Some(mem) = self
+        let Some(mut mem) = self
             .classes
             .memory
             .find(client, mem_h)
@@ -2283,7 +2289,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         else {
             return status::INVALID_OBJECT_HANDLE;
         };
-        let (phys_gpu, size, backing) = (mem.gpu, mem.size, mem.backing);
+        let (phys_gpu, size) = (mem.gpu, mem.size);
         // Mapping target: the GPU of the virtual (DMA) object; backing pins remain on `phys_gpu`.
         let gpu = dma_gpu.unwrap_or(phys_gpu);
         self.server.record_client_gpu(client, gpu);
@@ -2291,7 +2297,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         if space_dir_gpu != 0 && space_dir_gpu != gpu {
             return status::INVALID_ARGUMENT;
         }
-        if matches!(backing, Backing::Video { .. }) && gpu != phys_gpu {
+        if matches!(mem.backing, Backing::Video { .. }) && gpu != phys_gpu {
             return status::NOT_SUPPORTED;
         }
         let Some(avail) = size.checked_sub(eff_offset) else {
@@ -2322,7 +2328,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 return status::INVALID_ARGUMENT;
             }
         }
-        if let Err(st) = memory::dma_map_read_only(&backing, flags) {
+        if let Err(st) = memory::dma_map_read_only(&mem.backing, flags) {
             return st;
         }
         let req_map = if let Some(range) = virt_range {
@@ -2348,6 +2354,17 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         } else {
             avail
         };
+        if req_map != 0
+            && gpu == phys_gpu
+            && handle == mem_h
+            && matches!(mem.backing, Backing::System { .. })
+            && let Some(heap) = self.gpus.facts(gpu).and_then(|f| f.video)
+            && let Some(ce) = engine.eviction_engine(gpu)
+            && let Some(local) = self.classes.promote_before_map(os, ce, mem, heap)
+        {
+            mem.backing = local;
+        }
+        let backing = mem.backing;
         let Some(map_len) = req_map.checked_add(pte_adjust) else {
             return status::INVALID_ARGUMENT;
         };
@@ -5351,9 +5368,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         writes: &mut UserWrites,
     ) -> NvStatus {
         let mut neg_buf = [0u8; 64];
-        let neg_slice = if request.cmd == client::CMD_BUILD_VERSION
-            || request.cmd == client::CMD_BUILD_VERSION_V2
-        {
+        let neg_slice = if client::serves_negotiated_version(request.cmd) {
             // Select the negotiated version from `file_owner` (the physical issuing file)
             // rather than `caller.owner` (which may be a registered control file) or
             // `request.client`'s owner, while preserving `Server::control_with_version`'s
@@ -5387,6 +5402,8 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         if request.object == request.client
             && request.cmd != memory::CMD_ADDR_SPACE_TYPE
             && request.cmd != 0x275
+            // NVD_GET_TIMESTAMP reads the engine's CPU clocks
+            && request.cmd != client::CMD_NVD_GET_TIMESTAMP
         {
             if matches!(
                 request.cmd,
@@ -5420,7 +5437,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                     || self.gpus.external_kernel_clients(gpu_id) > 0;
                 self.gpus.set_in_use(gpu_id, in_use);
             }
-            self.server.control_with_version(
+            let result = self.server.control_with_version(
                 caller,
                 request,
                 params,
@@ -5429,7 +5446,14 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 writes,
                 store,
                 neg_slice,
-            )
+            );
+            if result == status::OK && request.cmd == client::CMD_P2P_GET_CAPS_V2_EXT {
+                // The peer ids are the engine's: a link is there from its P2P object on.
+                client::p2p_peer_id_tables(&self.gpus, params, |local, remote| {
+                    engine.p2p_peer_id(local, remote)
+                });
+            }
+            result
         } else if request.cmd == 0x00da_0001 {
             self.handle_semsurf_ref_memory(caller, request, params)
         } else if matches!(request.cmd, 0x00da_0003..=0x00da_0005) {
@@ -5440,6 +5464,12 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         ) {
             self.handle_pid_control(os, caller, request, params)
         } else {
+            // the only object control whose answer follows the caller's release (`gpu::compute_policy_config`)
+            let userspace_major = if request.cmd == crate::rmapi::gpu::CMD_GPU_COMPUTE_POLICY {
+                self.negotiated_major(file_owner)
+            } else {
+                None
+            };
             let mut bound = Bound {
                 classes: &mut self.classes,
                 gpus: &mut self.gpus,
@@ -5447,9 +5477,12 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 engine,
                 nested,
             };
-            self.server.control_with_version(
+            bound.classes.control_userspace_major = userspace_major;
+            let result = self.server.control_with_version(
                 caller, request, params, &NoSystem, &mut bound, writes, store, neg_slice,
-            )
+            );
+            bound.classes.control_userspace_major = None;
+            result
         }
     }
 
@@ -5485,6 +5518,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                     Err(st) => return st,
                 };
                 let mut count = 0usize;
+                // In the order of the entries, not of the clients (stock divergence SD-253).
                 for entry in self.classes.entries() {
                     if entry.gpu_id != gpu {
                         continue;
@@ -5526,17 +5560,12 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                     Ok(n) => n,
                     Err(st) => return st,
                 };
-                let server = &self.server;
-                match self
-                    .classes
-                    .memory
-                    .video_usage(gpu, |client, bytes, share| {
-                        let pid = os.caller_ns_pid(server.client_pid(client).unwrap_or(0));
-                        pi::pid_info_add(params, count, pid, bytes, share);
-                    }) {
-                    Ok(()) => status::OK,
-                    Err(st) => st,
-                }
+                self.classes.memory.video_usage(
+                    gpu,
+                    |client| os.caller_ns_pid(self.server.client_pid(client).unwrap_or(0)),
+                    |pid, bytes, share| pi::pid_info_add(params, count, pid, bytes, share),
+                );
+                status::OK
             }
             _ => status::NOT_SUPPORTED,
         }
@@ -7044,19 +7073,32 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         Ok(())
     }
 
-    /// Whether the GPU's attach-time registers (`class_db::REGISTERS`) are still to be
-    /// read: any pre-GSP GPU (Maxwell, Pascal, Volta) whose display fuse has not been read yet
-    /// or cached a PCIe bus-loss / PRI fault word, or whose floorsweeping or copy-engine words failed.
+    /// Whether something of the GPU's attach-time reads is still missing: a pre-GSP GPU (Maxwell, Pascal, Volta)
+    /// with a register that the next open reads (`lacks_attach_register`), or with VBIOS NVENC flags that a
+    /// failed PROM read left out.
     pub fn gpu_needs_attach_registers(&mut self, minor: u32) -> bool {
         self.gpus
             .gpu_id_of_minor(minor)
             .and_then(|gpu_id| self.gpus.facts_mut(gpu_id))
             .is_some_and(|facts| {
                 facts.is_pre_gsp()
-                    && (!facts.display_fuse_read()
-                        || facts.gr_fs.is_none()
-                        || facts.ce == CeState::Unknown)
+                    && (facts.vbios_nvenc_flags_failed
+                        || (0..ATTACH_REGISTERS.len())
+                            .any(|index| facts.lacks_attach_register(index)))
             })
+    }
+
+    /// Reads the NVENC flags of the VBIOS again for a GV100 whose earlier PROM read failed.
+    /// `rd32` reads one BAR0 word of the GPU behind `minor`.
+    pub fn gpu_attach_prom(&mut self, minor: u32, rd32: impl FnMut(u64) -> Option<u32>) {
+        if let Some(facts) = self
+            .gpus
+            .gpu_id_of_minor(minor)
+            .and_then(|gpu_id| self.gpus.facts_mut(gpu_id))
+            .filter(|facts| facts.vbios_nvenc_flags_failed)
+        {
+            facts.read_vbios_nvenc_flags(rd32);
+        }
     }
 
     /// The values the adapter read from [`ATTACH_REGISTERS`], in that order.
@@ -7072,17 +7114,34 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             .ok_or(system::ENOENT)?;
         // A failed read gives no value: what an earlier read gave stays, and the next open reads again.
         let failed = crate::gpu::bar0_poll::is_pri_fault_word;
+        // What the adapter was told to read, before the facts change.
+        let asked = (0..ATTACH_REGISTERS.len())
+            .filter(|&index| facts.has_attach_register(index) && facts.lacks_attach_register(index))
+            .fold(0u64, |mask, index| mask | 1 << index);
+        // Whether each word of `from..to` that the chip takes a value from is there.
+        let complete = |facts: &super::gpu::GpuFacts, from: usize, to: usize| {
+            (from..to).all(|i| !facts.attach_word_decides(i) || !failed(values[i]))
+        };
         if !failed(values[1]) || !facts.display_fuse_read() {
+            let jtag = facts
+                .display_fuse
+                .filter(|_| failed(values[0]))
+                .map(|old| old.jtag);
             facts.display_fuse = Some(DisplayFuse {
-                jtag: values[0],
+                jtag: jtag.unwrap_or(values[0]),
                 fuse: values[1],
             });
         }
         let vgx_fuse = values[ATTACH_VGX_FUSE];
         if !failed(vgx_fuse) {
-            facts.is_vgx = facts.maxwell_pascal_chip().is_some()
+            facts.vgx_fuse_read = true;
+            facts.is_vgx = (facts.maxwell_pascal_chip().is_some() || facts.is_gv100())
                 && !matches!(facts.pci_device_id, 0x15f0_10de | 0x15c1_10de)
                 && vgx_fuse & 1 != 0;
+        }
+        let nvenc = [values[ATTACH_NVENC], values[ATTACH_NVENC + 1]];
+        if facts.is_gv100() && !failed(nvenc[0]) && !failed(nvenc[1]) {
+            facts.nvenc_caps_words = Some(nvenc);
         }
         // A failed word only takes brand bits away, so what an earlier read gave stays.
         facts.brand_caps |= if facts.maxwell_pascal_chip().is_some() || facts.is_gv100() {
@@ -7122,31 +7181,53 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         {
             // PCIe P100 on stock 580.178.04 reports async CE0/CE1 and dedicated GRCE2.
             // Publish one mapping for the CE caps and engine/class enumeration.
-            Some(CeMapping::from_present_mask(0x07, 0))
+            Some(CeMapping::from_present_mask(
+                kernel_ce::GP100_PCIE_PRESENT,
+                0,
+            ))
         } else {
             CeMapping::from_registers_for_arch(arch, &words)
         };
-        facts.ce = match mapping {
+        // With a word of the chip's window unread, or not asked for, the map is partly or wholly a default:
+        // it replaces one that an earlier open gave only if it has each word of that one, and more.
+        let ce_read = CeMapping::words_read(arch, &words);
+        let ce_better = complete(facts, 2, 2 + kernel_ce::REGISTERS.len())
+            || (ce_read & facts.ce_words == facts.ce_words && ce_read != facts.ce_words);
+        match mapping {
             // `refresh_invalidated_ce` reads the map again when the topology change is complete.
-            _ if facts.ce == CeState::Invalidated => facts.ce,
-            Some(mapping) => CeState::Loaded(mapping),
-            None if facts.ce == CeState::NotLoaded => CeState::Unknown, // `gpu_open` did this before
-            None => facts.ce,
-        };
+            _ if facts.ce == CeState::Invalidated => {}
+            _ if !ce_better && matches!(facts.ce, CeState::Loaded(_)) => {}
+            Some(mapping) => facts.publish_ce(mapping, &words),
+            None if facts.ce == CeState::NotLoaded => facts.ce = CeState::Unknown, // `gpu_open` did this before
+            None => {}
+        }
         // ATTACH_REGISTERS[29] is NV_THERM_I2CS_SENSOR_00 (0x20400): integer °C in bits [8:0].
         // `gpu_attach_register` reads the chip's die sensor there instead when it is modelled
-        // (`DieSensor`). No reading is unknown (0), never a stale or low value.
+        // (`DieSensor`). No reading is unknown (0), and does not replace an earlier one.
         let sensor = crate::gpu::thermal_power::DieSensor::for_pmc_boot0(facts.boot0);
-        facts.temp_celsius = crate::gpu::thermal_power::die_temperature_celsius(sensor, |_| {
+        if let Some(celsius) = crate::gpu::thermal_power::die_temperature_celsius(sensor, |_| {
             values[ATTACH_TEMPERATURE]
-        })
-        .unwrap_or(0);
-        // ATTACH_REGISTERS[30..41] are FbGeometry::REGISTERS.
-        let mut fb_words = [0u32; super::gpu::FbGeometry::REGISTERS.len()];
-        fb_words.copy_from_slice(&values[30..30 + super::gpu::FbGeometry::REGISTERS.len()]);
-        if let Some(geo) = super::gpu::FbGeometry::from_registers(facts.boot0, &fb_words) {
-            facts.fb_geo = Some(geo);
-            facts.props.l2_cache.total_l2_bytes = geo.l2_cache_bytes;
+        }) {
+            facts.temp_celsius = celsius;
+        }
+        // ATTACH_REGISTERS[30..41] are FbGeometry::REGISTERS. The decoder puts a default or a fallback word in
+        // place of some words, so a result replaces an earlier one only if it rests on each word of that one, and
+        // on more or on a complete read.
+        let fb_words: [u32; super::gpu::FbGeometry::REGISTERS.len()] =
+            core::array::from_fn(|i| values[ATTACH_FB + i]);
+        if let Some((geo, rests_on)) = super::gpu::FbGeometry::decode(facts.boot0, &fb_words)
+            && (facts.fb_geo.is_none()
+                || (rests_on & facts.fb_words == facts.fb_words
+                    && (complete(facts, ATTACH_FB, ATTACH_VGX_FUSE) || rests_on != facts.fb_words)))
+        {
+            facts.publish_fb_geo(geo, rests_on);
+        }
+        for (index, &value) in values.iter().enumerate() {
+            if !failed(value) {
+                facts.attach_unread &= !(1 << index);
+            } else if asked >> index & 1 != 0 && facts.attach_word_decides(index) {
+                facts.attach_unread |= 1 << index;
+            }
         }
         facts.gpu_initialized = true;
         Ok(())
@@ -7154,19 +7235,15 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
 
     /// The BAR0 offset the adapter reads for attach register `index` of the GPU behind
     /// `minor`: [`ATTACH_REGISTERS`]`[index]`, except at [`ATTACH_TEMPERATURE`], where it is
-    /// the temperature sensor of the chip. `None` for an unknown GPU or index.
+    /// the temperature sensor of the chip. `None` for an unknown GPU or index, for a register that this
+    /// chip does not have, and for one that an earlier open has read.
     pub fn gpu_attach_register(&self, minor: u32, index: usize) -> Option<u32> {
         let facts = self
             .gpus
             .gpu_id_of_minor(minor)
             .and_then(|gpu_id| self.gpus.facts(gpu_id))?;
         let register = *ATTACH_REGISTERS.get(index)?;
-        let last = ATTACH_REGISTERS.len() - 1;
-        if index == last && !facts.is_gv100()
-            || index >= ATTACH_VGX_FUSE
-                && facts.maxwell_pascal_chip().is_none()
-                && !facts.is_gv100()
-        {
+        if !facts.has_attach_register(index) || !facts.lacks_attach_register(index) {
             return None;
         }
         Some(if index == ATTACH_TEMPERATURE {
@@ -8224,6 +8301,71 @@ mod version_negotiation_tests {
         assert_eq!(word(&top, 28), status::INVALID_CLIENT.0);
     }
 
+    /// 0x137 `NV0000_CTRL_CMD_VGPU_GET_VGPU_VERSION` answers with the range of the release the issuing file
+    /// negotiated, the one 0x13e reports, not that of the fallback; a negotiated release whose range was not read is
+    /// NOT_SUPPORTED with the buffer kept even when the fallback's range is known (SD-244).
+    #[test]
+    fn vgpu_version_0x137_follows_the_issuing_file_negotiated_version() {
+        let r580 = [0x0012_0001u32, 0x001a_0001];
+        let r620 = [0x001a_0001u32, 0x001f_0001];
+        let cases: [(&[u8], &[u8], Option<[u32; 2]>); 3] = [
+            (b"580.178.04", b"620.85.02", Some(r620)),
+            (b"620.85.02", b"580.178.04", Some(r580)),
+            (b"580.178.04", b"620.73.04", None),
+        ];
+        for (fallback, negotiated, want) in cases {
+            let mut node: ControlNode<0, 0> = ControlNode::new();
+            node.configure_version_for_test(false, false, fallback);
+            let owner = 0x3101u64;
+            let client = 0xc137_0001u32;
+            let (rc, _) = run_version_ioctl(&mut node, owner, true, 0, negotiated);
+            assert_eq!(rc, 0);
+            alloc_root(&mut node, owner, client);
+            assert_eq!(
+                read_cstr(&query_build_version_v2(&mut node, owner, client)[..256]),
+                negotiated
+            );
+
+            let mut top = [0u8; 32];
+            set_word(&mut top, 0, client);
+            set_word(&mut top, 4, client);
+            set_word(&mut top, 8, client::CMD_VGPU_GET_VGPU_VERSION);
+            top[16..24].copy_from_slice(&0x1000u64.to_le_bytes());
+            set_word(&mut top, 24, 16);
+            let mut params = [0xa5u8; 16];
+            let call = Call {
+                caller: caller_for(owner),
+                escape: escape::RM_CONTROL,
+                control_node: true,
+            };
+            let mut writes = UserWrites::default();
+            assert_eq!(node.execute(&call, &mut top, &mut params, &mut writes), 0);
+            match want {
+                Some([min, max]) => {
+                    assert_eq!(word(&top, 28), status::OK.0, "{fallback:?} {negotiated:?}");
+                    assert_eq!(
+                        [
+                            word(&params, 0),
+                            word(&params, 4),
+                            word(&params, 8),
+                            word(&params, 12)
+                        ],
+                        [min, max, min, max],
+                        "{fallback:?} {negotiated:?}"
+                    );
+                }
+                None => {
+                    assert_eq!(
+                        word(&top, 28),
+                        status::NOT_SUPPORTED.0,
+                        "{fallback:?} {negotiated:?}"
+                    );
+                    assert_eq!(params, [0xa5; 16]);
+                }
+            }
+        }
+    }
+
     #[test]
     fn negotiated_version_slot_alloc_failure_returns_enomem() {
         extern crate std;
@@ -8245,6 +8387,9 @@ mod version_negotiation_tests {
                 let idx = self.0.len();
                 self.0.push(None);
                 Some(idx)
+            }
+            fn pop_slot(&mut self) {
+                self.0.pop();
             }
         }
         struct CappedAlloc<const N: usize>;
@@ -8766,7 +8911,7 @@ mod version_negotiation_tests {
         fn reserve_page_tables(&mut self, gpu: u32, base: u64, size: u64) -> NvStatus {
             NoOs.reserve_page_tables(gpu, base, size)
         }
-        fn flush_gpu_cache(&mut self, gpu: u32) {
+        fn flush_gpu_cache(&mut self, gpu: u32) -> Result<(), nv_rs_abi::NvStatus> {
             NoOs.flush_gpu_cache(gpu)
         }
         fn ctl_fd_owner(&self, fd: i32) -> Option<u64> {
@@ -9885,7 +10030,7 @@ mod version_negotiation_tests {
             fn reserve_page_tables(&mut self, gpu: u32, base: u64, size: u64) -> NvStatus {
                 NoOs.reserve_page_tables(gpu, base, size)
             }
-            fn flush_gpu_cache(&mut self, gpu: u32) {
+            fn flush_gpu_cache(&mut self, gpu: u32) -> Result<(), nv_rs_abi::NvStatus> {
                 NoOs.flush_gpu_cache(gpu)
             }
             fn map_video(

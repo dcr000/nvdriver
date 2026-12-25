@@ -734,21 +734,29 @@ pub fn legacy_runtime_capacity(
 }
 
 /// NUL-terminated `dev_err` text for a board that [`legacy_runtime_capacity`] refuses.
-/// `cold_post_option` is the state of `pascal_cold_post_unverified`: the text names the option
-/// only where it can help.
+/// `cold_post_option` is the state of the option that starts a cold `chip`: `gp100_cold_post` on
+/// GP100, `pascal_cold_post_unverified` on the others. The text names an option only where it can
+/// help.
 pub const fn no_vram_size_log(
     chip: crate::gpu::legacy_hal::chip::ChipId,
     pci_device: u16,
     cold_post_option: bool,
 ) -> &'static [u8] {
-    use crate::gpu::legacy_hal::chip::ChipId;
-    if matches!(
-        chip,
-        ChipId::Gp104 | ChipId::Gp106 | ChipId::Gp107 | ChipId::Gp108
-    ) && !cold_post_option
-        && !crate::gpu::vbios_devinit::is_gtx_1080(pci_device)
-    {
+    use crate::gpu::vbios_devinit::{self, PascalDevinitChip};
+    let opt_in_would_admit = match PascalDevinitChip::from_chip_id(chip) {
+        Some(devinit_chip) => {
+            !vbios_devinit::cold_post_admitted(pci_device, devinit_chip, false)
+                && vbios_devinit::cold_post_admitted(pci_device, devinit_chip, true)
+        }
+        None => false,
+    };
+    if opt_in_would_admit && !cold_post_option {
         b"GPU not started: its memory size cannot be measured; if the system firmware did not initialize this card, see pascal_cold_post_unverified in docs/MODULE_PARAMETERS.md\0"
+    } else if matches!(chip, ChipId::Gp100)
+        && !cold_post_option
+        && pci_device == (crate::gpu::gp100_cold_post::P100_PCI_ID >> 16) as u16
+    {
+        b"GPU not started: its memory size cannot be measured; if the system firmware did not initialize this card, see gp100_cold_post in docs/MODULE_PARAMETERS.md\0"
     } else {
         b"GPU not started: its memory size cannot be measured; the system firmware may not have initialized this card\0"
     }
@@ -836,18 +844,30 @@ fn a_refused_start_restores_the_retained_memory_settings() {
 #[test]
 fn the_refusal_names_the_cold_post_option_only_where_it_can_help() {
     use crate::gpu::legacy_hal::chip::ChipId::*;
-    let names = |chip, device, option| {
-        let text = no_vram_size_log(chip, device, option);
+    let has = |chip, device, on, option: &str| {
+        let text = no_vram_size_log(chip, device, on);
         assert_eq!(text.iter().position(|&b| b == 0), Some(text.len() - 1));
-        let option = b"pascal_cold_post_unverified";
-        text.windows(option.len()).any(|part| part == option)
+        text.windows(option.len())
+            .any(|part| part == option.as_bytes())
     };
+    let names = |chip, device, on| has(chip, device, on, "pascal_cold_post_unverified");
     assert!(names(Gp107, 0x1c81, false));
     assert!(names(Gp106, 0x1c20, false));
+    assert!(names(Gp102, 0x1b38, false)); // Tesla P40: unverified GP102 opt-in
+    assert!(!names(Gp102, 0x1b38, true)); // already on
     assert!(!names(Gp107, 0x1c81, true)); // already on
     assert!(!names(Gp104, 0x1b80, false)); // GTX 1080: refused with the option too
-    assert!(!names(Gp102, 0x1b06, false));
+    assert!(!names(Gp102, 0x1b06, false)); // GTX 1080 Ti: verified by default
+    assert!(!names(Gp104, 0x1b81, false)); // GTX 1070: verified by default
+    assert!(!names(Gp104, 0x1b06, false)); // mismatched verified device: refused with opt-in too
+    assert!(!names(Gp102, 0x1b81, false)); // mismatched verified device: refused with opt-in too
     assert!(!names(Gp100, 0x15f8, false));
+    let p100 = |chip, device, on| has(chip, device, on, "gp100_cold_post");
+    assert!(p100(Gp100, 0x15f8, false));
+    assert!(!p100(Gp100, 0x15f8, true)); // already on
+    assert!(!p100(Gp100, 0x15f7, false)); // 12 GB and SXM2: refused with the option too
+    assert!(!p100(Gp100, 0x15f9, false));
+    assert!(!p100(Gp106, 0x1c20, false));
     assert!(!names(Gm204, 0x13c2, false));
 }
 

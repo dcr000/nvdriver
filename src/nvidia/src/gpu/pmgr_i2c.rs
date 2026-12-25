@@ -8,6 +8,7 @@
 //! - `0x0000_d00c + port * 0x20`: `NV_PMGR_I2C_DATA`
 //! - `0x0000_d010 + port * 0x20`: `NV_PMGR_I2C_POLL`
 //! - `0x0000_d014 + port * 0x20`: `NV_PMGR_I2C_OVERRIDE`
+use crate::gpu::ada_tensor_unlock::PLM_WRITE_LEVEL0_ENABLE;
 use crate::gpu::bar0_poll::{is_pri_fault_word as is_bad_read, poll_until_checked};
 use crate::gpu::registers::RegisterIo;
 use crate::gpu::stage::GPU_IS_LOST;
@@ -75,6 +76,12 @@ pub const OVERRIDE_SCL_IN: u32 = 1 << 4;
 pub const OVERRIDE_SDA_IN: u32 = 1 << 5;
 pub const OVERRIDE_IDLE_HIGH: u32 = OVERRIDE_SCL_IN | OVERRIDE_SDA_IN;
 
+/// Access mask of I2C port 0 on Pascal, one word per port. NVIDIA's driver reads each word before
+/// it takes the port over and leaves a port alone whose word does not let the CPU write
+/// (recorded on a P100, and on a P40 and a P106-090 in #1760).
+const PASCAL_PORT_MASK_BASE: u32 = 0x0000_d7a0;
+const PLM_READ_LEVEL0_ENABLE: u32 = 1 << 0;
+
 const POLL_LIMIT: u32 = 2_000;
 
 #[inline]
@@ -86,6 +93,20 @@ pub const fn port_reg(port: u32, off: u32) -> Option<u32> {
     }
 }
 
+/// The access mask of a Pascal port when it says that the CPU may read the port but not write it.
+///
+/// Such a port drops every bit-bang write without an error. The lines stay high, so a transfer
+/// ends in [`I2cError::NoAck`] although nothing reached the bus. `None` when the CPU may write,
+/// or when the word cannot be read: then it is not known.
+pub fn pascal_port_locked<R: RegisterIo>(regs: &mut R, port: u32) -> Option<u32> {
+    if port >= PMGR_I2C_MAX_PORTS {
+        return None;
+    }
+    let mask = regs.read32(PASCAL_PORT_MASK_BASE + 4 * port).ok()?;
+    let cpu = mask & (PLM_READ_LEVEL0_ENABLE | PLM_WRITE_LEVEL0_ENABLE);
+    (!is_bad_read(mask) && cpu == PLM_READ_LEVEL0_ENABLE).then_some(mask)
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum I2cError {
     InvalidPort,
@@ -93,6 +114,7 @@ pub enum I2cError {
     NoAck,
     Timeout,
     BusBusy,
+    InvalidSample,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -569,6 +591,18 @@ pub fn ina3221_read_board_power<R: RegisterIo, D: FnMut(u32)>(
     )
 }
 
+/// Returns whether `(mfg_id, die_id)` matches a Texas Instruments INA3221 power monitor.
+pub const fn is_ina3221_id(mfg_id: u16, die_id: u16) -> bool {
+    mfg_id == INA3221_MFG_ID_TI && die_id == INA3221_DIE_ID_3221
+}
+
+impl Ina3221Reading {
+    /// Returns whether this reading's ID registers match a TI INA3221.
+    pub const fn is_ti_3221(&self) -> bool {
+        is_ina3221_id(self.mfg_id, self.die_id)
+    }
+}
+
 /// Shared INA3221 probe and 3-channel power summation over an arbitrary 16-bit register reader.
 pub fn ina3221_read_board_power_with<F>(
     shunt_fxp8_8: [u32; 3],
@@ -579,6 +613,14 @@ where
 {
     let mfg_id = read_reg16(INA3221_REG_MFG_ID)?;
     let die_id = read_reg16(INA3221_REG_DIE_ID)?;
+    if !is_ina3221_id(mfg_id, die_id) {
+        return Ok(Ina3221Reading {
+            mfg_id,
+            die_id,
+            ch_mw: [0; 3],
+            total_mw: 0,
+        });
+    }
     let mut ch_mw = [0u32; 3];
     let mut total_mw = 0u32;
     let regs_pair = [
@@ -591,7 +633,13 @@ where
             continue;
         }
         let shunt = read_reg16(regs_pair[i].0)?;
+        if shunt == 0xffff {
+            return Err(I2cError::InvalidSample);
+        }
         let bus = read_reg16(regs_pair[i].1)?;
+        if bus == 0xffff {
+            return Err(I2cError::InvalidSample);
+        }
         let mw = ina3221_channel_mw_fxp8_8(shunt, bus, shunt_fxp8_8[i]);
         ch_mw[i] = mw;
         total_mw = total_mw.saturating_add(mw);
@@ -691,6 +739,80 @@ mod tests {
     }
 
     #[test]
+    fn ina3221_rejects_ffff_on_any_enabled_channel_and_skips_disabled() {
+        let mut regs_seen = std::vec::Vec::new();
+        let valid_shunt = 0x07d0u16; // 5 mOhm -> 24,000 mW with bus 0x2ee0
+        let valid_bus = 0x2ee0u16;
+        let channels = [
+            (INA3221_REG_CH1_SHUNT, INA3221_REG_CH1_BUS),
+            (INA3221_REG_CH2_SHUNT, INA3221_REG_CH2_BUS),
+            (INA3221_REG_CH3_SHUNT, INA3221_REG_CH3_BUS),
+        ];
+        for (ch_idx, (shunt_reg, bus_reg)) in channels.iter().copied().enumerate() {
+            for bad_reg in [shunt_reg, bus_reg] {
+                regs_seen.clear();
+                let mut shunts = [0x0500u32; 3];
+                let disabled_idx = (ch_idx + 2) % 3;
+                shunts[disabled_idx] = 0;
+                let res = ina3221_read_board_power_with(shunts, |reg| {
+                    regs_seen.push(reg);
+                    Ok(match reg {
+                        INA3221_REG_MFG_ID => INA3221_MFG_ID_TI,
+                        INA3221_REG_DIE_ID => INA3221_DIE_ID_3221,
+                        r if r == bad_reg => 0xffff,
+                        INA3221_REG_CH1_SHUNT | INA3221_REG_CH2_SHUNT | INA3221_REG_CH3_SHUNT => {
+                            valid_shunt
+                        }
+                        INA3221_REG_CH1_BUS | INA3221_REG_CH2_BUS | INA3221_REG_CH3_BUS => {
+                            valid_bus
+                        }
+                        other => panic!("unexpected reg 0x{other:02x}"),
+                    })
+                });
+                assert_eq!(res, Err(I2cError::InvalidSample));
+                assert!(!regs_seen.contains(&channels[disabled_idx].0));
+                assert!(!regs_seen.contains(&channels[disabled_idx].1));
+            }
+        }
+
+        // Disabled channel returning 0xffff if ignored does not affect valid enabled channels.
+        let reading = ina3221_read_board_power_with([0x0500, 0, 0x0500], |reg| match reg {
+            INA3221_REG_MFG_ID => Ok(INA3221_MFG_ID_TI),
+            INA3221_REG_DIE_ID => Ok(INA3221_DIE_ID_3221),
+            INA3221_REG_CH1_SHUNT | INA3221_REG_CH3_SHUNT => Ok(valid_shunt),
+            INA3221_REG_CH1_BUS | INA3221_REG_CH3_BUS => Ok(valid_bus),
+            INA3221_REG_CH2_SHUNT | INA3221_REG_CH2_BUS => {
+                panic!("disabled CH2 must not be polled")
+            }
+            other => panic!("unexpected reg 0x{other:02x}"),
+        })
+        .unwrap();
+        assert_eq!(reading.ch_mw, [24_000, 0, 24_000]);
+        assert_eq!(reading.total_mw, 48_000);
+    }
+
+    #[test]
+    fn ina3221_preserves_unrecognized_ids_before_channel_sample_check() {
+        for (bad_mfg, bad_die) in [(0x1234, INA3221_DIE_ID_3221), (INA3221_MFG_ID_TI, 0x9999)] {
+            let mut regs_seen = std::vec::Vec::new();
+            let reading = ina3221_read_board_power_with([0x0500, 0x0500, 0x0500], |reg| {
+                regs_seen.push(reg);
+                Ok(match reg {
+                    INA3221_REG_MFG_ID => bad_mfg,
+                    INA3221_REG_DIE_ID => bad_die,
+                    _ => 0xffff,
+                })
+            })
+            .expect("wrong IDs must return Ok(reading) for non-retryable ID classification");
+            assert_eq!(reading.mfg_id, bad_mfg);
+            assert_eq!(reading.die_id, bad_die);
+            assert_eq!(reading.ch_mw, [0, 0, 0]);
+            assert_eq!(reading.total_mw, 0);
+            assert_eq!(regs_seen, [INA3221_REG_MFG_ID, INA3221_REG_DIE_ID]);
+        }
+    }
+
+    #[test]
     fn i2c_detects_lost_gpu_ff_reads_as_bus_error() {
         let mut regs = MockBar0::new();
         regs.set(0x0000_d04c, u32::MAX); // DATA returns 0xffff_ffff
@@ -705,6 +827,50 @@ mod tests {
             i2c_read_reg16_be(&mut regs, 2, 0x40, 0x01, |_| {}),
             Err(I2cError::BusError)
         );
+    }
+
+    #[test]
+    fn a_locked_pascal_port_is_seen_without_touching_it() {
+        const MASK_PORT_2: u32 = 0x0000_d7a8;
+        let ovr_reg = port_reg(2, OFF_OVERRIDE).unwrap();
+        // Port 2 of a P100: the mask is 0xcf and the line register keeps 0x33.
+        let mut bar0 = MockBar0::new();
+        bar0.set(MASK_PORT_2, 0xcf)
+            .set(ovr_reg, 0x33)
+            .set_read_only(ovr_reg);
+        // The transfer alone cannot tell a locked port from a missing sensor.
+        assert_eq!(
+            ina3221_read_board_power_fxp8_8(&mut bar0, 2, 0x40, [0x0200; 3], |_| {}),
+            Err(I2cError::NoAck)
+        );
+        bar0.clear_logs();
+        assert_eq!(pascal_port_locked(&mut bar0, 2), Some(0xcf));
+        assert_eq!(bar0.reads, [MASK_PORT_2]);
+        assert!(bar0.writes.is_empty());
+    }
+
+    #[test]
+    fn a_pascal_port_is_only_locked_when_its_mask_says_so() {
+        for port in 0..PMGR_I2C_MAX_PORTS {
+            let mut bar0 = MockBar0::new().with_default(0xff);
+            assert_eq!(pascal_port_locked(&mut bar0, port), None);
+            assert_eq!(bar0.reads, [0x0000_d7a0 + 4 * port]);
+        }
+        // No answer, a bus-fault word and an empty word say nothing about the port.
+        for word in [
+            Err(GPU_IS_LOST),
+            Ok(u32::MAX),
+            Ok(0xbadf_5040),
+            Ok(0xbad0_0101),
+            Ok(0),
+        ] {
+            let mut bar0 = MockBar0::new();
+            bar0.push_read(0x0000_d7a8, word);
+            assert_eq!(pascal_port_locked(&mut bar0, 2), None, "{word:?}");
+        }
+        let mut bar0 = MockBar0::new().with_default(0xcf);
+        assert_eq!(pascal_port_locked(&mut bar0, PMGR_I2C_MAX_PORTS), None);
+        assert!(bar0.reads.is_empty());
     }
 
     #[test]
@@ -1004,5 +1170,26 @@ mod tests {
             Err(I2cError::NoAck)
         );
         assert_eq!(bus.release_attempts, 3);
+    }
+
+    #[test]
+    fn ina3221_shunt_0xffff_returns_invalid_sample_before_bus_read_error() {
+        let mut bus_read = false;
+        let err = ina3221_read_board_power_with([0x0500, 0, 0], |reg| match reg {
+            INA3221_REG_MFG_ID => Ok(INA3221_MFG_ID_TI),
+            INA3221_REG_DIE_ID => Ok(INA3221_DIE_ID_3221),
+            INA3221_REG_CH1_SHUNT => Ok(0xffff),
+            INA3221_REG_CH1_BUS => {
+                bus_read = true;
+                Err(I2cError::Timeout)
+            }
+            _ => Err(I2cError::BusError),
+        })
+        .unwrap_err();
+        assert_eq!(err, I2cError::InvalidSample);
+        assert!(
+            !bus_read,
+            "bus register must not be read after shunt == 0xffff"
+        );
     }
 }

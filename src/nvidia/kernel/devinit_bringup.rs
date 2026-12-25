@@ -1185,42 +1185,44 @@ fn gp104_cold_post(
         .as_slice()
         .get(..packed.data_buf_size as usize)
         .ok_or(-22)?;
-    let mut dma = unsafe { LinuxDma::from_owned_pci(pci, 32) }.map_err(|error| error.0)?;
-    let mut code_dma = None;
-    let mut data_dma = None;
-    let result = (|| {
-        code_dma = Some(stage_devinit_dma(&mut dma, code_bytes).map_err(|error| error.0)?);
-        data_dma = Some(stage_devinit_dma(&mut dma, data_bytes).map_err(|error| error.0)?);
-        let descriptor = vbios_devinit::build_pmu_bl_desc(
-            &packed,
-            code_dma.as_ref().ok_or(-5)?.1.address,
-            data_dma.as_ref().ok_or(-5)?.1.address,
-        );
-        run_gp104_devinit(
-            guard,
-            &pack,
-            workspace,
-            scratch.as_mut_slice(),
-            &descriptor,
-            chip,
-        )
-    })();
-    if guard.devinit_progress().get() != DevinitProgress::DmaRetained {
-        for (backing, mapping) in [data_dma, code_dma].into_iter().flatten() {
-            if dma.unmap(&backing, &mapping).is_ok() {
-                let _ = dma.release(&backing);
+    let track_recovery = matches!(chip, PascalDevinitChip::Gp104 | PascalDevinitChip::Gp106);
+    match guard.with_gp104_cold_post_dma(track_recovery, |guard, dma| {
+        let mut code_dma = None;
+        let mut data_dma = None;
+        let result = (|| {
+            code_dma = Some(stage_devinit_dma(dma, code_bytes).map_err(|error| error.0)?);
+            data_dma = Some(stage_devinit_dma(dma, data_bytes).map_err(|error| error.0)?);
+            let descriptor = vbios_devinit::build_pmu_bl_desc(
+                &packed,
+                code_dma.as_ref().ok_or(-5)?.1.address,
+                data_dma.as_ref().ok_or(-5)?.1.address,
+            );
+            run_gp104_devinit(
+                guard,
+                &pack,
+                workspace,
+                scratch.as_mut_slice(),
+                &descriptor,
+                chip,
+            )
+        })();
+        if guard.devinit_progress().get() != DevinitProgress::DmaRetained {
+            for (backing, mapping) in [data_dma, code_dma].into_iter().flatten() {
+                if dma.unmap(&backing, &mapping).is_ok() {
+                    let _ = dma.release(&backing);
+                }
             }
         }
-        if dma.close_in_place().is_ok() {
-            if result.is_ok() {
-                guard.record_gp104_devinit_posted(true);
-            }
-            return result;
+        result
+    }) {
+        crate::gpu::ColdPostDmaExit::Completed(result) => result,
+        crate::gpu::ColdPostDmaExit::Precondition(err) => Err(err),
+        crate::gpu::ColdPostDmaExit::Retained => {
+            // SAFETY: `pci` is a live PCI token owned by `guard`; `nv_rs_bringup_note` copies immediate diagnostic words.
+            unsafe { nv_rs_bringup_note(pci, NOTE_STAGE, 0x8000_0003) };
+            Err(-5)
         }
     }
-    guard.retain_devinit_dma(dma);
-    unsafe { nv_rs_bringup_note(pci, NOTE_STAGE, 0x8000_0003) };
-    Err(-5)
 }
 
 #[cfg(test)]
@@ -1970,14 +1972,13 @@ pub(crate) fn gp104_runtime_vram(
     allow_unverified: bool,
     firmware: &Result<LoadedPack, crate::firmware_pack::Error>,
 ) -> Result<Option<u64>, i32> {
-    const TESLA_P4: u16 = 0x1bb3;
     const GTX_1070: u16 = 0x1b81;
     // Quadro P400 (GP107GL): never POSTed by the system BIOS when it is not the boot display.
     const QUADRO_P400: u16 = 0x1cb3;
     if vbios_devinit::is_gtx_1080(device) {
         return Ok(None);
     }
-    let verified_device = matches!(device, TESLA_P4 | GTX_1070 | QUADRO_P400);
+    let verified_device = PascalDevinitChip::is_verified_device(device);
     if !allow_unverified && !verified_device {
         return Ok(None);
     }
@@ -2000,7 +2001,7 @@ pub(crate) fn gp104_runtime_vram(
         return Err(-5);
     }
     if !vbios_devinit::cold_post_admitted(device, chip, allow_unverified) {
-        // #545 reports cold GP102 and GTX 1080 legacy-path failures; #545/#1580 own those boards.
+        // #545 reports cold GTX 1080 legacy-path failures; unverified boards require opt-in.
         return Ok(None);
     }
     if progress == DevinitProgress::DmaRetained {
