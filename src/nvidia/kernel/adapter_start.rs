@@ -2067,6 +2067,62 @@ const NOTE_KEPLER_VRAM_HI: u32 = 0x4c47_000a;
 /// `0x100ce0` on a legacy board that is refused because no memory size was measured.
 const NOTE_LEGACY_NO_VRAM: u32 = 0x4c47_0020;
 
+/// Interrupts of a GP100 that runs channels: 2 for MSI, or what kept them off: another mode
+/// (1 MSI-X, 4 INTx) or the negative errno of a failure (the runtime goes on without).
+#[cfg(not(nv_rs_edu_guest))]
+const NOTE_GP100_IRQ: u32 = 0x4c47_0308;
+/// `NV_RS_IRQ_MSI` (`irq_adapter.h`).
+#[cfg(not(nv_rs_edu_guest))]
+const IRQ_MODE_MSI: u32 = 2;
+
+/// Takes a published cold IRQ handle back when it goes out of scope.
+#[cfg(not(nv_rs_edu_guest))]
+struct ColdIrqPublish(*mut core::ffi::c_void);
+
+#[cfg(not(nv_rs_edu_guest))]
+impl Drop for ColdIrqPublish {
+    fn drop(&mut self) {
+        crate::rmapi_engine::set_cold_irq_handle(self.0, core::ptr::null_mut());
+    }
+}
+
+/// Registers and publishes the IRQ that `LiveEngine::activate_legacy` arms on a GP100 that runs
+/// channels. The tuple unpublishes the handle before it closes the registration.
+///
+/// Without it the runtime still works, but libcuda gets no event from the engines and each of
+/// its waits ends at a 1 s poll, so a failure is noted and not returned. MSI only: on an INTx
+/// line shared with another device nothing here answers for a source that is enabled before the
+/// engine binds (stock divergence SD-254).
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+fn publish_gp100_irq(
+    pci: *mut core::ffi::c_void,
+    lease: &GpuLease,
+) -> Option<(ColdIrqPublish, ColdRegistration)> {
+    // SAFETY: the open thread holds no other register guard here. The lease keeps the GP100 in D0
+    // with its device-open gate, its PMC interrupt registers are those of a GV100, and nothing
+    // enables a source before the engine binds.
+    let registered = unsafe {
+        lease
+            .lock_register_io()
+            .and_then(|mut guard| ColdRegistration::register(&mut guard))
+    };
+    let (note, msi) = match registered {
+        Ok(irq) => (irq.mode(), Some(irq).filter(|irq| irq.mode() == IRQ_MODE_MSI)),
+        Err(error) => (error as u32, None),
+    };
+    // SAFETY: `pci` is the leased device; a note only stores the two words.
+    unsafe { nv_rs_bringup_note(pci, NOTE_GP100_IRQ, note) };
+    let Some(irq) = msi else {
+        let what = c"gp100_signed_gr: no MSI, CUDA waits poll once a second";
+        // SAFETY: `pci` is the leased device and `what` a NUL-terminated string.
+        unsafe { nv_rs_legacy_fw_log(pci, what.as_ptr().cast(), note as i32) };
+        return None;
+    };
+    crate::rmapi_engine::set_cold_irq_handle(pci, irq.raw_ptr());
+    Some((ColdIrqPublish(pci), irq))
+}
+
 const LEGACY_ACR_MAX_IMAGE: usize = 24_576;
 
 struct LegacyAcrScratch {
@@ -3356,6 +3412,9 @@ fn boot_maxwell_pascal_pre_gsp_inner(
             fn nv_rs_runtime_gr_reset_complete(pci: *mut core::ffi::c_void, rc: i32);
             fn nv_rs_runtime_hshub_complete(pci: *mut core::ffi::c_void, rc: i32);
         }
+        let _irq = signed_gr
+            .as_ref()
+            .and_then(|_| publish_gp100_irq(pci, lease));
         // SAFETY: `lease` keeps `pci` live. ApiGuard holds the RM API lock for activation,
         // initial telemetry and retirement. Parked ticks use the non-blocking node lock.
         unsafe {
@@ -4037,14 +4096,6 @@ pub unsafe extern "C" fn nv_rs_gpu_first_open(key: *const gpu_registry::Key) -> 
                 };
                 #[cfg(nv_rs_edu_guest)]
                 let _ = pci_token;
-                #[cfg(not(nv_rs_edu_guest))]
-                struct ColdIrqPublish(*mut core::ffi::c_void);
-                #[cfg(not(nv_rs_edu_guest))]
-                impl Drop for ColdIrqPublish {
-                    fn drop(&mut self) {
-                        crate::rmapi_engine::set_cold_irq_handle(self.0, core::ptr::null_mut());
-                    }
-                }
                 #[cfg(not(nv_rs_edu_guest))]
                 crate::rmapi_engine::set_cold_irq_handle(pci_token, _irq.raw_ptr());
                 #[cfg(not(nv_rs_edu_guest))]
