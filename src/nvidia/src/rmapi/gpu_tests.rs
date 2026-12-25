@@ -17768,8 +17768,8 @@ fn nvlink_error_counters_are_cleared_as_in_stock() {
 
 /// `0x20803002` on a Tesla P100 PCIe 16 GB (10de:15f8): stock 580.178.04 answers with no
 /// enabled link; the only non-zero word of the 13,344-byte reply is `enabledLinks.lenMasks`
-/// (+0x08) = 1 [O]. The 12 GB PCIe board (10de:15f7, not observed), the P100 SXM2
-/// (10de:15f9) and GV100 keep the six-link reply.
+/// (+0x08) = 1 [O]. The 12 GB PCIe board (10de:15f7, not observed) gets the same reply. The
+/// P100 SXM2 (10de:15f9) and GV100 keep the six-link reply.
 #[test]
 fn gp100_pcie_nvlink_status_has_no_enabled_link() {
     let status_of = |sub: &mut Gp100Subdevice| {
@@ -17783,12 +17783,39 @@ fn gp100_pcie_nvlink_status_has_no_enabled_link() {
         .collect();
     assert_eq!(nonzero, std::vec![2]);
     assert_eq!(word(&p100, 8), 1);
-    for pci in [0x15f7_10de, 0x15f9_10de] {
-        let other = status_of(&mut Gp100Subdevice::with_chip(0x1300_00a1, pci));
-        assert_eq!(word(&other, 0), 0x3f, "{pci:#x}");
-    }
+    let pcie_12gb = status_of(&mut Gp100Subdevice::with_chip(0x1300_00a1, 0x15f7_10de));
+    assert_eq!(pcie_12gb, p100);
+    let sxm2 = status_of(&mut Gp100Subdevice::with_chip(0x1300_00a1, 0x15f9_10de));
+    assert_eq!(word(&sxm2, 0), 0x3f);
     let v100 = status_of(&mut Gp100Subdevice::with_chip(0x1400_00a1, 0x1db5_10de));
     assert_eq!(word(&v100, 0), 0x3f);
+}
+
+/// `0x20803001` on GP100: NVLink 1.0 with GP100's four links, not GV100's NVLink 2.0 with six. The PCIe 16 GB board
+/// (10de:15f8) gets the reply of stock 580.178.04 [O]: no link in either mask, both `lenMasks` 1, SLI_BRIDGE_SENSABLE.
+/// The PCIe 12 GB board (10de:15f7, not observed) gets the same reply.
+/// GV100's reply is checked against stock's in `gv100_nvlink_caps_matches_stock_sxm2_words`, TU102's in
+/// `tu102_nvlink_caps_and_status_match_stock_without_a_bridge`.
+#[test]
+fn gp100_nvlink_caps_are_nvlink_1_without_a_link_on_the_pcie_boards() {
+    let caps_of = |pci: u32| -> [u32; 12] {
+        let mut params = std::vec![0xa5u8; 48];
+        let mut sub = Gp100Subdevice::with_chip(0x1300_00a1, pci);
+        assert_eq!(sub.control(CMD_NVLINK_CAPS, &mut params), status::OK.0);
+        core::array::from_fn(|i| word(&params, 4 * i))
+    };
+    for pci in [0x15f8_10de, 0x15f7_10de] {
+        assert_eq!(
+            caps_of(pci),
+            [0x118f, 0x0101_0101, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0],
+            "{pci:#x}"
+        );
+    }
+    // The SXM2 module, not observed: the four links of `NvlinkProfile`.
+    assert_eq!(
+        caps_of(0x15f9_10de),
+        [0x110f, 0x0101_0101, 0xf, 0xf, 1, 0, 0xf, 0, 1, 0, 0xf, 0]
+    );
 }
 
 #[test]
