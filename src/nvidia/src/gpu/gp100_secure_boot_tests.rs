@@ -3,7 +3,7 @@ extern crate std;
 use super::{
     card::{
         with_start, with_start_after, Card, FB_MMU_BUFFER_SIZE, FB_MMU_CTRL, FB_MMU_READ,
-        FB_MMU_WRITE, PMC, PMC_BITS, PMU,
+        FB_MMU_WRITE, MMU_COPY, PMC, PMC_BITS, PMU,
     },
     *,
 };
@@ -22,15 +22,19 @@ fn start_protects_the_region_and_stop_releases_it() {
         assert_eq!(card.regions[..2], [0x3fe_1000, 0x3fe_1e00]);
         assert_eq!(card.get(PMC_ENABLE), PMC_BITS);
         assert_eq!(card.get(FB_MMU_CTRL), 0x0100_9863);
-        assert_eq!(card.get(FB_MMU_BUFFER_SIZE), 0x0004_0011);
-        assert_eq!(card.get(FB_MMU_WRITE), 0x03fe_2200);
-        assert_eq!(card.get(FB_MMU_READ), 0x03fe_2400);
+        for set in [0, MMU_COPY] {
+            assert_eq!(card.get(FB_MMU_BUFFER_SIZE + set), 0x0004_0011);
+            assert_eq!(card.get(FB_MMU_WRITE + set), 0x03fe_2200);
+            assert_eq!(card.get(FB_MMU_READ + set), 0x03fe_2400);
+        }
 
         // GR leaves reset before its setup, and the ACR follows the setup.
         let order = [
             (PMC_ENABLE, PMC & !0x1100),
             (PMC_ENABLE, u32::MAX),
             (FB_MMU_READ, 0x03fe_2400),
+            (FB_MMU_CTRL + MMU_COPY, 0x0100_9863),
+            (FB_MMU_READ + MMU_COPY, 0x03fe_2400),
             (0x40_0500, 0x1_0001),
             (PMU + 0x100, 2),
         ]
@@ -92,7 +96,9 @@ fn a_failed_step_is_named_and_rolled_back() {
     );
     check(&refuse(PMC_ENABLE, PMC & !0x1100), lost, Stage::Reset);
     check(&refuse(PMC_ENABLE, u32::MAX), lost, Stage::Enable);
-    check(&refuse(FB_MMU_READ, 0x03fe_2400), lost, Stage::MmuBuffers);
+    for register in [FB_MMU_READ, FB_MMU_READ + MMU_COPY] {
+        check(&refuse(register, 0x03fe_2400), lost, Stage::MmuBuffers);
+    }
     check(
         &|card| card.load_mailbox = 0x10,
         Error::Refused,
@@ -121,8 +127,10 @@ fn a_failed_step_is_named_and_rolled_back() {
     let memory = answer(pmu_off, (PMU + 0x108, fault, 1));
     check(&memory, Error::Fault, Stage::PmuProof);
     let size = (FB_MMU_BUFFER_SIZE, 0x0004_0011);
-    let kept = answer(size, (FB_MMU_CTRL, 0xbadf_1800, 1));
-    check(&kept, Error::Fault, Stage::MmuBuffers);
+    for register in [FB_MMU_CTRL, FB_MMU_CTRL + MMU_COPY] {
+        let kept = answer(size, (register, 0xbadf_1800, 1));
+        check(&kept, Error::Fault, Stage::MmuBuffers);
+    }
     // The table names no graphics engine: found before anything is written.
     let mut card = Card::new();
     card.set(DEVICE_TABLE + 20, 7);
@@ -206,16 +214,20 @@ fn a_failed_unload_is_tried_once_more() {
 }
 
 #[test]
-fn engines_that_do_not_answer_are_not_taken_for_reset() {
-    let mut card = Card::new();
-    with_start(&mut card, |card, session, unload, started| {
-        assert!(started.is_ok());
-        let off = (PMC_ENABLE, PMC_BITS & !0x1100);
-        card.bad_after = Some((off, (PMC_ENABLE, 0xbad0_0200, 1)));
-        assert_eq!(stop(card, session, Some(unload)), Err(Error::Fault));
-        assert_eq!(card.note_values(note::STOP_FAILURES), [1]);
-        card.assert_restored();
-    });
+fn a_register_that_does_not_answer_is_named_by_the_stop() {
+    let engines = (PMC_ENABLE, PMC_BITS & !0x1100);
+    // The other MMU registers go back all the same.
+    let buffers = (FB_MMU_BUFFER_SIZE, 0x0002_0011);
+    for (after, register, failures) in [(engines, PMC_ENABLE, 1), (buffers, FB_MMU_READ, 2)] {
+        let mut card = Card::new();
+        with_start(&mut card, |card, session, unload, started| {
+            assert!(started.is_ok());
+            card.bad_after = Some((after, (register, 0xbad0_0200, 1)));
+            assert_eq!(stop(card, session, Some(unload)), Err(Error::Fault));
+            assert_eq!(card.note_values(note::STOP_FAILURES), [failures]);
+            card.assert_restored();
+        });
+    }
 }
 
 #[test]
