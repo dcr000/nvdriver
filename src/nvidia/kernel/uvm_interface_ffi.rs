@@ -904,9 +904,11 @@ unsafe fn register_live_gpu_inner(
     fault_ring_cpu: usize,
     fault_ring_size: u32,
     pma_window: (u64, u64),
+    active_nvlink_mask: u32,
 ) {
     unsafe {
         let mut desc = UvmGpuDescriptor::tesla_v100(uuid, pci_device_id, fb_size_bytes);
+        desc.active_nvlink_mask = active_nvlink_mask;
         if let Some((family, gpu_arch, gpu_implementation, ecc_enabled, copy_runlists)) =
             legacy_arch
         {
@@ -953,6 +955,7 @@ pub(crate) unsafe fn register_live_gv100(
     fault_ring_cpu: usize,
     fault_ring_size: u32,
     pma_window: (u64, u64),
+    active_nvlink_mask: u32,
 ) {
     unsafe {
         register_live_gpu_inner(
@@ -966,6 +969,7 @@ pub(crate) unsafe fn register_live_gv100(
             fault_ring_cpu,
             fault_ring_size,
             pma_window,
+            active_nvlink_mask,
         );
     }
 }
@@ -989,6 +993,7 @@ pub(crate) unsafe fn register_live_legacy_gpu(
     gpu_implementation: u32,
     ecc_enabled: bool,
     copy_runlists: Option<[Option<u8>; 9]>,
+    active_nvlink_mask: u32,
     pci_dev_cookie: usize,
     bar0_vaddr: usize,
     pma_window: (u64, u64),
@@ -1005,6 +1010,7 @@ pub(crate) unsafe fn register_live_legacy_gpu(
             0,
             0,
             pma_window,
+            active_nvlink_mask,
         );
     }
 }

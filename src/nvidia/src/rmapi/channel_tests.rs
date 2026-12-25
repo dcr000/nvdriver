@@ -99,6 +99,7 @@ pub(super) struct RecordingEngine {
     unavailable_userd_block: Option<u32>,
     pinned_userd_block_owner: Option<(u32, u64)>,
     reserved_group_range: Option<(u32, u32)>,
+    pre_volta_ramfc: bool,
     instances: u64,
     /// Method buffers the core handed back for reuse.
     pub reused: Vec<u64>,
@@ -146,6 +147,7 @@ impl Default for RecordingEngine {
             reused: Vec::new(),
             pinned_userd_block_owner: None,
             reserved_group_range: None,
+            pre_volta_ramfc: false,
             instances: 0,
             bar0: BTreeMap::new(),
         }
@@ -187,6 +189,9 @@ impl Engine for RecordingEngine {
     fn group_id_reserved(&self, _: u32, group: u32) -> bool {
         self.reserved_group_range
             .is_some_and(|(base, end)| (base..end).contains(&group))
+    }
+    fn uses_pre_volta_ramfc(&self, _: u32) -> bool {
+        self.pre_volta_ramfc
     }
     fn engine_runlist(&mut self, _: u32, engine: u32) -> Option<u32> {
         self.ce2_runlist
@@ -8732,6 +8737,113 @@ fn rm_group_id_allocation_skips_reserved_uvm_ce_tsg_range() {
     assert!(allocated
         .iter()
         .all(|id| !(UVM_CE_HW_TSG_BASE..UVM_CE_HW_TSG_END).contains(id)));
+}
+
+#[test]
+fn rm_channel_id_allocation_skips_reserved_uvm_ce_chid_range() {
+    use crate::uvm::interface_dispatch::{UVM_CE_HW_CHID_BASE, UVM_CE_HW_CHID_END};
+
+    let mut world = World::new();
+    world.compute_group(TSG, SHARE);
+    // Reserve blocks 0..7 (CHIDs 0..55) as already occupied and blocks 8..40 (CHIDs 64..319)
+    // for UVM CE channels, leaving block 7 (CHIDs 56..63) and block 40+ (CHIDs 320+) free.
+    let uvm_first_block = UVM_CE_HW_CHID_BASE / channel::CHID_BLOCK;
+    let uvm_block_count = (UVM_CE_HW_CHID_END - UVM_CE_HW_CHID_BASE) / channel::CHID_BLOCK;
+    let uvm_blocks = ((1u64 << uvm_block_count) - 1) << uvm_first_block;
+    world.engine.kernel.channel_blocks = 0x7f | uvm_blocks;
+
+    let mut ids = Vec::new();
+    for i in 0..10u32 {
+        let handle = 0x5c00_6000 + i;
+        assert_eq!(
+            world
+                .channel(
+                    TSG,
+                    handle,
+                    &ChannelParams::workload(u64::from(i), 0, SHARE)
+                )
+                .0,
+            0
+        );
+        let ch = world
+            .node
+            .classes
+            .channels
+            .channel(world.client, handle)
+            .expect("allocated channel");
+        ids.push(ch.id);
+    }
+    assert_eq!(ids, vec![56, 57, 58, 59, 60, 61, 62, 63, 320, 321]);
+    assert!(ids
+        .iter()
+        .all(|id| !(UVM_CE_HW_CHID_BASE..UVM_CE_HW_CHID_END).contains(id)));
+}
+
+#[test]
+fn pascal_pre_volta_channel_instance_uses_pre_volta_ramfc_and_skips_subcontext() {
+    let mut world = World::new();
+    world.engine.pre_volta_ramfc = true;
+    world.compute_group(TSG, SHARE);
+    assert_eq!(
+        world
+            .channel(TSG, CH0, &ChannelParams::workload(0, 0, SHARE))
+            .0,
+        0
+    );
+    let inst = world
+        .node
+        .classes
+        .channels
+        .channel(world.client, CH0)
+        .expect("allocated channel")
+        .instance
+        .address;
+
+    // Pre-Volta RAMFC words are emitted without Volta's 0x1000 PBENTRY trap bit,
+    // without Volta-only 0xac/0xb8/0xfc/0x218/0x220/0x224 slots, and without the
+    // Volta subcontext table (+0x298 / +0x2a0).
+    assert_eq!(world.engine.word(inst, 0x10), Some(0xface));
+    assert_eq!(world.engine.word(inst, 0x30), Some(0x7fff_f902));
+    assert_eq!(world.engine.word(inst, 0x84), Some(0x2040_0000));
+    assert_eq!(world.engine.word(inst, 0x9c), Some(0x100));
+    assert_eq!(world.engine.word(inst, 0xf4).unwrap_or(0) & 0x1000, 0);
+    assert_eq!(world.engine.word(inst, 0xf8), Some(0x1000_3080));
+    for zero_ramfc in [0xac, 0xb8, 0xfc] {
+        assert_eq!(
+            world.engine.word(inst, zero_ramfc),
+            Some(0),
+            "pre-Volta RAMFC offset {zero_ramfc:#x} must stay zero"
+        );
+    }
+    for volta_only in [0x218, 0x220, 0x224, 0x298, 0x2a0] {
+        assert_eq!(
+            world.engine.word(inst, volta_only),
+            None,
+            "pre-Volta instance block must not write Volta-only offset {volta_only:#x}"
+        );
+    }
+
+    // Contrast against Volta (`pre_volta_ramfc == false`): subcontext table and
+    // Volta's 0xf4 bit 0x1000 ARE written.
+    let mut volta = World::new();
+    volta.compute_group(TSG, SHARE);
+    assert_eq!(
+        volta
+            .channel(TSG, CH0, &ChannelParams::workload(0, 0, SHARE))
+            .0,
+        0
+    );
+    let v_inst = volta
+        .node
+        .classes
+        .channels
+        .channel(volta.client, CH0)
+        .expect("allocated volta channel")
+        .instance
+        .address;
+    assert_ne!(volta.engine.word(v_inst, 0xf4).unwrap_or(0) & 0x1000, 0);
+    assert!(volta.engine.word(v_inst, 0x298).is_some());
+    assert_ne!(volta.engine.word(v_inst, 0x2a0).unwrap_or(0), 0);
 }
 
 fn delayed_params(index: u64, share: u32) -> ChannelParams {

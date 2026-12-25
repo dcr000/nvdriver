@@ -1435,14 +1435,10 @@ impl EngineArchMode {
 
     pub const fn supports_pascal_userd_bar1(self) -> bool {
         match self {
-            Self::Pascal(chip) => chip_supports_pascal_userd_bar1(chip),
+            Self::Pascal(chip) => legacy_fifo::supports_pascal_userd_bar1(chip),
             _ => false,
         }
     }
-}
-
-const fn chip_supports_pascal_userd_bar1(chip: ChipId) -> bool {
-    matches!(chip, ChipId::Gp100 | ChipId::Gp104 | ChipId::Gp106)
 }
 
 /// Computes `(vram_cursor, vram_floor, video_last)` from the GPU's real hardware usable VRAM
@@ -8901,7 +8897,7 @@ impl LiveEngine {
         const PFIFO_INTR: u32 = 0x2100;
         use mmu_v2_pascal::Bar1VramSpan as Span;
 
-        if !chip_supports_pascal_userd_bar1(chip) {
+        if !legacy_fifo::supports_pascal_userd_bar1(chip) {
             return Ok(());
         }
         let pmc = self.read_pri_register(PMC_ENABLE).ok_or(-5)?;
@@ -9035,7 +9031,7 @@ impl LiveEngine {
                 }
             }
         }
-        if chip_supports_pascal_userd_bar1(profile.id) && !self.has_pascal_userd_bar1() {
+        if legacy_fifo::supports_pascal_userd_bar1(profile.id) && !self.has_pascal_userd_bar1() {
             // Explicit degraded admission when BAR1 USERD was skipped (`vram_probed == false`)
             // or refused cleanly: caller-supplied USERD stays available while driver-allocated
             // USERD fails closed with `NOT_SUPPORTED`.

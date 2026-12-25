@@ -1940,6 +1940,23 @@ pub mod fifo {
         )
     }
 
+    /// Chips with a driver-owned Pascal BAR1 USERD pool (`GP100`/`GP104`/`GP106`).
+    pub const fn supports_pascal_userd_bar1(chip: ChipId) -> bool {
+        matches!(chip, ChipId::Gp100 | ChipId::Gp104 | ChipId::Gp106)
+    }
+
+    /// Whether an RM `GpuFacts::arch()` triple (`[arch, impl_id, rev]`) uses the
+    /// driver-owned Pascal BAR1 USERD pool.
+    pub fn arch_supports_pascal_userd_bar1(arch: [u32; 3]) -> bool {
+        if (arch[0] & 0x0f) != 0 || (arch[0] >> 4) > u8::MAX as u32 || arch[1] > u8::MAX as u32 {
+            return false;
+        }
+        match super::chip::profile_for_arch_impl((arch[0] >> 4) as u8, arch[1] as u8) {
+            Some(profile) => supports_pascal_userd_bar1(profile.id),
+            None => false,
+        }
+    }
+
     /// Build a bitmask of runlists confirmed to host copy engines by the PTOP table.
     pub fn copy_runlist_mask(copy: [Option<u8>; 9]) -> u32 {
         copy.into_iter().flatten().fold(0, |mask, runlist| {

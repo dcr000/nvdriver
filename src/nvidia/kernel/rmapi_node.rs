@@ -5343,7 +5343,7 @@ unsafe fn finish_runtime_activation(
         }
         let mut bios = None;
         let mut vbios_power_limits: Option<nv_rs_core::rmapi::nvml_ctrl::PwrLimits> = None;
-        let mut gv100_reg: Option<([u8; 16], u32)> = None;
+        let mut gv100_reg: Option<([u8; 16], u32, u32)> = None;
         let function = gp100_inforom_pci_function(node, gpu_id);
         if let Some(f) = node.gpus.facts_mut(gpu_id) {
             f.gv100_gr_static_info_loaded =
@@ -5382,16 +5382,22 @@ unsafe fn finish_runtime_activation(
                     try_rd,
                 );
             }
-            gv100_reg = Some((uuid, f.pci_device_id));
+            gv100_reg = Some((uuid, f.pci_device_id, f.active_nvlink_mask));
         }
         let registration = gv100_reg
-            .map(|(uuid, pci_device_id)| {
+            .map(|(uuid, pci_device_id, active_nvlink_mask)| {
                 let (fault_ring_cpu, fault_ring_size) = (*ptr::addr_of!(LIVE_ENGINES))
                     .by_gpu(gpu_id)
                     .map_or((0usize, 0u32), |e| {
                         (e.fault_ring_cpu as usize, e.fault_ring_entries * 32)
                     });
-                (uuid, pci_device_id, fault_ring_cpu, fault_ring_size)
+                (
+                    uuid,
+                    pci_device_id,
+                    fault_ring_cpu,
+                    fault_ring_size,
+                    active_nvlink_mask,
+                )
             });
         if let Some(log) = node.gpus.clock_log_mut(gpu_id) {
             log.clear();
@@ -5407,7 +5413,9 @@ unsafe fn finish_runtime_activation(
             apply_vbios_power_limits(facts, gpu_id, limits);
         }
         drop(node_guard);
-        if let Some((uuid, pci_device_id, fault_ring_cpu, fault_ring_size)) = registration {
+        if let Some((uuid, pci_device_id, fault_ring_cpu, fault_ring_size, active_nvlink_mask)) =
+            registration
+        {
             let (pdev_cookie, bar0_vaddr) = pci_dev_and_bar0_vaddr(pci);
             crate::uvm_interface_ffi::register_live_gv100(
                 gpu_id,
@@ -5419,6 +5427,7 @@ unsafe fn finish_runtime_activation(
                 fault_ring_cpu,
                 fault_ring_size,
                 pma_window,
+                active_nvlink_mask,
             );
             crate::modeset_ffi::register_live_gpu(gpu_id);
         }
@@ -6501,6 +6510,10 @@ pub(crate) unsafe fn activate_legacy_runtime(
             .gpus
             .facts(gpu_id)
             .map_or((false, false), |f| (f.ecc_enabled, f.has_flash_page_list()));
+        let legacy_nvlink_mask = (&*node)
+            .gpus
+            .facts(gpu_id)
+            .map_or(0, |f| f.active_nvlink_mask);
         let retired_pages =
             apply_live_inforom_retired_pages(&mut *node, gpu_id, legacy_ecc_enabled, pci, flash_list);
         let (has_pascal_userd_bar1, legacy_copy_runlists) =
@@ -6565,6 +6578,7 @@ pub(crate) unsafe fn activate_legacy_runtime(
             legacy_impl,
             legacy_ecc,
             legacy_copy_runlists,
+            legacy_nvlink_mask,
             legacy_pdev_cookie,
             legacy_bar0_vaddr,
             (legacy_pma_base, legacy_pma_limit),

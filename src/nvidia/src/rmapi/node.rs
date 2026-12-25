@@ -1732,10 +1732,11 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                     if channel.userd_aperture != Aperture::Video
                         || (!channel.internal_userd && channel.userd == 0)
                         || (channel.internal_userd
-                            && self
-                                .gpus
-                                .facts(channel.gpu)
-                                .is_some_and(|gpu| matches!(gpu.arch(), [0x130, 0 | 4 | 6, _])))
+                            && self.gpus.facts(channel.gpu).is_some_and(|gpu| {
+                                crate::gpu::legacy_hal::fifo::arch_supports_pascal_userd_bar1(
+                                    gpu.arch(),
+                                )
+                            }))
                     {
                         // Internal Pascal USERD on GP100/GP104/GP106 requires the driver-owned
                         // BAR1 pool (`pascal_bar1_userd`). Caller-owned contiguous video USERD

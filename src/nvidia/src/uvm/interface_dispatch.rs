@@ -105,6 +105,9 @@ pub struct UvmGpuDescriptor {
     pub fault_ring_size: u32,
     pub gpu_id: u32,
     pub copy_runlists: Option<[Option<u8>; 9]>,
+    /// Active NVLink link mask recorded on the GPU (`GpuFacts::active_nvlink_mask`);
+    /// selects NVLink vs PCIe copy-engine direction flags in `ce_all_caps_for_arch`.
+    pub active_nvlink_mask: u32,
 }
 
 static ECC_ERROR_ZERO: u8 = 0;
@@ -210,6 +213,7 @@ impl UvmGpuDescriptor {
             fault_ring_size: 0,
             gpu_id: 0,
             copy_runlists: None,
+            active_nvlink_mask: 0,
         }
     }
 
@@ -243,6 +247,7 @@ impl UvmGpuDescriptor {
             fault_ring_size: 0,
             gpu_id: 0,
             copy_runlists: None,
+            active_nvlink_mask: 0,
         }
     }
 
@@ -2256,7 +2261,7 @@ impl<S: PmaStorage> UvmInterfaceRegistry<S> {
             if present_mask != 0 {
                 let status = crate::rmapi::gpu::ce_all_caps_for_arch(
                     [g.gpu_arch, g.gpu_implementation, 0],
-                    0,
+                    g.active_nvlink_mask,
                     &mapping,
                     &mut rm_caps,
                 );
@@ -6894,6 +6899,33 @@ mod tests {
 
         assert_eq!(
             caps100.copy_engine_caps[3].flags & ce_cap_bits::NVLINK_P2P,
+            0
+        );
+
+        // GP100 with active NVLink links passes `active_nvlink_mask` through to
+        // `ce_all_caps_for_arch`, selecting NVLink CE direction words (`CE0 = 0x01e1`
+        // with GRCE and no SYSMEM_READ, `CE2 = 0x03e4` without GRCE, `CE4/CE5` with NVLINK_P2P).
+        let uuid_gp100_nvl = [0x31; 16];
+        let mut gp100_nvl = gp100;
+        gp100_nvl.uuid = uuid_gp100_nvl;
+        gp100_nvl.gpu_id = 0x201;
+        gp100_nvl.bar0_vaddr = 0xde00_1000;
+        gp100_nvl.active_nvlink_mask = 1;
+        reg.add_probed_gpu(gp100_nvl).unwrap();
+        let dev_nvl = reg.device_create(session, &uuid_gp100_nvl).unwrap();
+        let caps_nvl = reg.query_copy_engines_caps(dev_nvl).unwrap();
+        assert_eq!(
+            caps_nvl.copy_engine_caps[0].flags & ce_cap_bits::SYSMEM_READ,
+            0
+        );
+        assert_ne!(caps_nvl.copy_engine_caps[0].flags & ce_cap_bits::GRCE, 0);
+        assert_eq!(caps_nvl.copy_engine_caps[2].flags & ce_cap_bits::GRCE, 0);
+        assert_eq!(
+            caps_nvl.copy_engine_caps[3].flags & ce_cap_bits::NVLINK_P2P,
+            0
+        );
+        assert_ne!(
+            caps_nvl.copy_engine_caps[4].flags & ce_cap_bits::NVLINK_P2P,
             0
         );
 
