@@ -611,7 +611,7 @@ impl GpuTable {
     ///
     /// `active_nvlink_mask` only selects the copy engine caps. The stopped GV100 starts again with
     /// a CE map without NVLink, so its mask goes. The other GPUs keep theirs, because their CE map
-    /// stays as it was programmed, as on stock. A GP100 keeps the mask it read at its first open.
+    /// stays as it was programmed, as on stock. A GP100 keeps its mask until it starts again.
     pub fn drop_nvlinks_of(&mut self, gpu_id: u32) {
         for gpu in self.gpus.iter_mut().flatten() {
             let own = gpu.card.gpu_id == gpu_id;

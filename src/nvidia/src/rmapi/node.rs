@@ -114,6 +114,8 @@ pub const ATTACH_REGISTERS: [u32; 47] = [
     0x2_2408, // NVENC strap bits of GV100 (`_nv031121rm`)
 ];
 
+/// The first of the six NVLink state registers, which end before [`ATTACH_TEMPERATURE`].
+pub const ATTACH_NVLINK: usize = 23;
 /// The temperature sensor's index in [`ATTACH_REGISTERS`]. Each chip reads one register
 /// there, the sensor stock reads for it (`thermal_power::temperature_register`).
 pub const ATTACH_TEMPERATURE: usize = 29;
@@ -7164,19 +7166,11 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         if !failed(values[22]) {
             facts.ecc_enabled = values[22] & 1 != 0;
         }
-        let mut active_nvlink_mask = 0u32;
-        for (link, &val) in values[23..29].iter().enumerate() {
-            if failed(val) {
-                active_nvlink_mask |= facts.active_nvlink_mask & (1u32 << link);
-            } else if (val & 0xff) == 3 {
-                active_nvlink_mask |= 1u32 << link;
-            }
-        }
-        facts.active_nvlink_mask = active_nvlink_mask;
+        facts.set_nvlink_mask(|link| values[ATTACH_NVLINK + link]);
         let arch = facts.arch();
         let mapping = if facts.pci_device_id == 0x15f8_10de
             && arch[..2] == [0x130, 0]
-            && active_nvlink_mask == 0
+            && facts.active_nvlink_mask == 0
             && CeMapping::gp100_topology_unreadable(&words)
         {
             // PCIe P100 on stock 580.178.04 reports async CE0/CE1 and dedicated GRCE2.

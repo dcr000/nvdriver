@@ -3609,7 +3609,8 @@ fn p100_pcie_gr_topology_uses_fuse_status() {
 /// The controls refuse, the next open reads again, and what a good read gave stays.
 mod failed_attach_reads {
     use super::super::node::{
-        ATTACH_FB, ATTACH_NVENC, ATTACH_REGISTERS, ATTACH_TEMPERATURE, ATTACH_VGX_FUSE,
+        ATTACH_FB, ATTACH_NVENC, ATTACH_NVLINK, ATTACH_REGISTERS, ATTACH_TEMPERATURE,
+        ATTACH_VGX_FUSE,
     };
     use super::*;
 
@@ -4240,6 +4241,44 @@ mod failed_attach_reads {
             assert_eq!((kept.gr_fs, kept.ce), (before.gr_fs, before.ce));
             assert_eq!(kept.display_fuse, before.display_fuse);
             assert_eq!((kept.active_nvlink_mask, kept.ecc_enabled), (0x3f, true));
+        }
+    }
+
+    /// UVM takes the NVLink mask before the first attach reads the link states. It gets the mask that the attach
+    /// then gives the RM, and a link without an answer is down. The PCIe board and other chips read nothing.
+    #[test]
+    fn of_nvlink_give_uvm_the_mask_that_the_attach_gives() {
+        const UP: u32 = 0x890a_0003;
+        const DOWN: u32 = 0x890a_0000;
+        for (links, mask) in [
+            ([UP; 6], 0x3f),
+            ([UP, DOWN, UP, UP, DOWN, DOWN], 0x0d),
+            ([UP, BAD[0], BAD[1], BAD[2], UP, DOWN], 0x11),
+            ([BAD[1]; 6], 0),
+        ] {
+            let mut words = good_words(GP100);
+            words[ATTACH_NVLINK..ATTACH_TEMPERATURE].copy_from_slice(&links);
+            let read = |off: u64| {
+                let at = ATTACH_REGISTERS
+                    .iter()
+                    .position(|&reg| u64::from(reg) == off);
+                Some(words[at.unwrap()]).filter(|&word| word != u32::MAX)
+            };
+            let (mut node, ..) = open(GP100);
+            let gpu = node.gpus.facts_mut(0xb300).unwrap();
+            assert_eq!(gpu.nvlink_mask_for_uvm(read), mask, "{links:x?}");
+            let (mut attached, ..) = open(GP100);
+            for node in [&mut node, &mut attached] {
+                attach_again(node, &words);
+                assert_eq!(facts(node).active_nvlink_mask, mask, "{links:x?}");
+            }
+        }
+        for chip in [P100_PCIE, GP102, GP107, V100] {
+            let (mut node, ..) = open(chip);
+            let gpu = node.gpus.facts_mut(0xb300).unwrap();
+            gpu.active_nvlink_mask = 5;
+            let mask = gpu.nvlink_mask_for_uvm(|off| panic!("{chip:x?} read {off:#x}"));
+            assert_eq!(mask, 5, "{chip:x?}");
         }
     }
 

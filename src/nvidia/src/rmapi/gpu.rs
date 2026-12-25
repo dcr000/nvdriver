@@ -4347,13 +4347,15 @@ impl GpuFacts {
     /// words have their own facts; a chip does not take the copy-engine map from words outside its window, the
     /// NVLink state from a chip without NVLink, or the geometry from the words of the other generation.
     pub(super) fn attach_word_decides(&self, index: usize) -> bool {
-        use super::node::{ATTACH_FB, ATTACH_NVENC, ATTACH_VGX_FUSE};
+        use super::node::{
+            ATTACH_FB, ATTACH_NVENC, ATTACH_NVLINK, ATTACH_TEMPERATURE, ATTACH_VGX_FUSE,
+        };
         let arch = self.arch();
         let maxwell = matches!(arch[0], 0x110 | 0x120);
         match index {
             0..=1 | 13..=21 => false,
             2..13 => CeMapping::words_used(arch) >> (index - 2) & 1 != 0,
-            23..=28 => arch[0] == 0x140 || arch[..2] == [0x130, 0],
+            ATTACH_NVLINK..ATTACH_TEMPERATURE => arch[0] == 0x140 || arch[..2] == [0x130, 0],
             ATTACH_FB..ATTACH_VGX_FUSE => match index - ATTACH_FB {
                 6 | 10 => maxwell,
                 7..=9 => !maxwell,
@@ -4362,6 +4364,33 @@ impl GpuFacts {
             ATTACH_NVENC..47 => false,
             _ => self.has_attach_register(index),
         }
+    }
+    /// Takes the NVLink mask from the state words of links 0 to 5: 3 is ACTIVE. A failed word keeps what an earlier
+    /// read gave the link, which is down without one.
+    pub(super) fn set_nvlink_mask(&mut self, word: impl Fn(usize) -> u32) {
+        let mut mask = 0u32;
+        for link in 0..6 {
+            let val = word(link);
+            if crate::gpu::bar0_poll::is_pri_fault_word(val) {
+                mask |= self.active_nvlink_mask & (1u32 << link);
+            } else if (val & 0xff) == 3 {
+                mask |= 1u32 << link;
+            }
+        }
+        self.active_nvlink_mask = mask;
+    }
+    /// The NVLink mask that a Maxwell or Pascal GPU is registered with for UVM. The first registration comes before
+    /// the attach registers are read, so a GP100 reads its link states here. The PCIe board does not: stock enables
+    /// no link on it.
+    #[inline(never)]
+    pub fn nvlink_mask_for_uvm(&mut self, try_rd: impl Fn(u64) -> Option<u32>) -> u32 {
+        use super::node::{ATTACH_NVLINK, ATTACH_REGISTERS};
+        if false && self.is_gp100() && !is_gp100_recorded_board(self) {
+            self.set_nvlink_mask(|link| {
+                try_rd(u64::from(ATTACH_REGISTERS[ATTACH_NVLINK + link])).unwrap_or(u32::MAX)
+            });
+        }
+        self.active_nvlink_mask
     }
     /// Whether the display engine is known to be unusable: fused off, or its fuse gave a failed read. A
     /// fuse that was not read yet says nothing.
