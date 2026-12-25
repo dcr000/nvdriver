@@ -24,13 +24,14 @@ class RestoreTargetTests(unittest.TestCase):
 
     def run_restore(self, target_driver, peer_driver, peer_class="0x030200", module_loaded=True,
                     dma_pinned=False, pin_survives_unbind=False, bdfs=None, extra=None, fail=(),
-                    rmmod_timeout=False):
+                    rmmod_timeout=False, dirty=None, action="restore"):
         """dma_pinned: rmmod fails while a GPU is still bound to nvidia_rs, as when the driver
         has enabled DMA ("DMA ownership pins nvidia_rs; unbind this GPU before unloading").
         pin_survives_unbind: rmmod fails even after the unbind (retained DMA keeps the pin).
         bdfs: the GPUs named on the command line (default: only the target).
         fail: (driver, "bind" or "unbind", GPU) writes that raise OSError.
-        rmmod_timeout: rmmod does not return in time and the module stays loaded."""
+        rmmod_timeout: rmmod does not return in time and the module stays loaded.
+        dirty: the GPU that a run of dual_gpu_parity.py in this boot has marked."""
         bdfs = bdfs or [self.target]
         self.unbinds = 0
         with tempfile.TemporaryDirectory() as td:
@@ -41,6 +42,8 @@ class RestoreTargetTests(unittest.TestCase):
             module = root / "module/nvidia_rs"
             for path in (devices, stock, replacement):
                 path.mkdir(parents=True)
+            if dirty:
+                (root / f"nv-rs-dirty-{dirty}").touch()
             if module_loaded:
                 module.mkdir(parents=True)
             drivers = {"nvidia": stock, "nvidia_rs": replacement, "vfio-pci": root / "drivers/vfio-pci"}
@@ -90,14 +93,14 @@ class RestoreTargetTests(unittest.TestCase):
                 return subprocess.CompletedProcess(cmd, 0, "", "")
 
             with (mock.patch.multiple(gpu_binding, DEVICES=devices, ORIGINAL=stock,
-                                      REPLACEMENT=module),
+                                      REPLACEMENT=module, RUN_DIR=root, OLD_MARK_DIR=root),
                   mock.patch.object(gpu_binding.os, "geteuid", return_value=0),
                   mock.patch.object(gpu_binding, "blocked_nvidia_task", return_value=None),
                   mock.patch.object(gpu_binding, "smi_row", return_value={"memory_used_mib": 0}),
                   mock.patch.object(gpu_binding.subprocess, "run", side_effect=unload) as rmmod,
                   mock.patch.object(gpu_binding, "write", side_effect=bind) as write,
                   contextlib.redirect_stdout(io.StringIO()) as out):
-                code = gpu_binding.main(["restore", *bdfs])
+                code = gpu_binding.main([action, *bdfs])
             binds = sum(1 for call in write.call_args_list if call.args[0] == stock / "bind")
             return code, json.loads(out.getvalue()), rmmod.call_count, binds
 
@@ -243,6 +246,18 @@ class RestoreTargetTests(unittest.TestCase):
         self.assertIn("No such device", report["error"])
         self.assertEqual(report["restore_steps"][0], "unbound from nvidia_rs")
         self.assertEqual(report["bindings_final"][self.target], None)
+
+    def test_refuses_a_gpu_that_a_parity_run_left_dirty(self):
+        for action, driver, bdfs in (("restore", "nvidia_rs", None), ("restore", None, None), ("cycle", "nvidia", None),
+                                     ("restore", "nvidia_rs", [self.peer, self.target])):
+            with self.subTest(action=action, driver=driver, bdfs=bdfs):
+                code, report, unloads, binds = self.run_restore(driver, "nvidia_rs", bdfs=bdfs, dirty=self.target,
+                                                                action=action)
+                self.assertEqual((code, unloads, binds, self.unbinds), (1, 0, 0, 0))
+                self.assertIn(f"{self.target} had an unclean GR unload in this boot (", report["error"])
+                self.assertEqual(report["bindings_final"][self.target], driver)
+        # The mark of another GPU does not count.
+        self.assertEqual(self.run_restore(None, "nvidia_rs", dirty=self.peer)[0], 0)
 
     def test_only_restore_takes_several_gpus(self):
         with (mock.patch.object(gpu_binding.os, "geteuid", return_value=0),

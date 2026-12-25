@@ -192,7 +192,7 @@ class TestDevLoopScripts(unittest.TestCase):
                         mutate_between_stage=False, vermagic_map=None,
                         elf_modules=None, hide_tools=(),
                         hold_lock=False, lock_symlink=None,
-                        lock_readonly_dir=False, check_lock_mode=False):
+                        lock_readonly_dir=False, check_lock_mode=False, other_gpu=None):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             tools = root / "tools"
@@ -206,6 +206,8 @@ class TestDevLoopScripts(unittest.TestCase):
             tmp_dir.mkdir()
             bdf = "0000:01:00.0"
             (root / "sys/bus/pci/devices" / bdf).mkdir(parents=True)
+            if other_gpu:
+                (root / "sys/bus/pci/drivers/nvidia_rs" / other_gpu).mkdir(parents=True)
             params = root / "sys/module/nvidia_rs/parameters"
             if not fresh:
                 params.mkdir(parents=True)
@@ -427,7 +429,6 @@ class TestDevLoopScripts(unittest.TestCase):
                 test_path = f"{bin_dir}:{os.defpath}"
             env = dict(os.environ, PATH=test_path, TEST_ROOT=td,
                        TMPDIR=str(tmp_dir),
-                       NV_RS_DEV_RELOAD_LOCK=str(lock_path),
                        NV_RS_DEV_RELOAD_BDF=bdf, TEST_PERSISTED=str(int(persisted)),
                        TEST_BIND_STATUS=str(bind_status), TEST_HEALTH_STATUS=str(health_status),
                        TEST_START_STATUS=str(start_status), TEST_VERIFY_STATUS=str(verify_status),
@@ -887,6 +888,19 @@ class TestDevLoopScripts(unittest.TestCase):
                 proc, calls = self.exercise_reload(lock_symlink=target)
                 self.assertEqual(proc.returncode, 1, proc.stderr)
                 self.assertIn("is a symlink", proc.stderr)
+                self.assertEqual(calls, "")
+
+    def test_dev_reload_looks_for_other_gpus_under_the_lock(self):
+        # Whoever has the lock can still leave another GPU bound, so before the lock the answer says nothing.
+        for options, said in (({"hold_lock": True}, "another dev_reload.sh is already running"),
+                              ({}, "nvidia_rs is also bound to 0000:02:00.0"),
+                              ({"lock_readonly_dir": True}, "nvidia_rs is also bound to 0000:02:00.0")):
+            with self.subTest(options=options):
+                proc, calls = self.exercise_reload(other_gpu="0000:02:00.0", persisted=True, **options)
+                self.assertEqual(proc.returncode, 2, proc.stderr)
+                self.assertIn(said, proc.stdout + proc.stderr)
+                for action in ("unbind", "sudo:rmmod", "sudo:insmod"):
+                    self.assertNotIn(action, proc.stdout + proc.stderr)
                 self.assertEqual(calls, "")
 
     def test_display_load_failure_names_bridge_that_failed_to_load(self):

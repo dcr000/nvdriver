@@ -22,6 +22,7 @@ from __future__ import annotations
 import argparse
 import json
 import re
+import signal
 import subprocess
 import sys
 import time
@@ -29,9 +30,9 @@ from pathlib import Path
 from typing import NamedTuple
 
 if __package__:
-    from .gpu_binding import blocked_nvidia_task, normalize_bdf
+    from .gpu_binding import blocked_nvidia_task, dirty_marks, dirty_sentinel, normalize_bdf
 else:
-    from gpu_binding import blocked_nvidia_task, normalize_bdf
+    from gpu_binding import blocked_nvidia_task, dirty_marks, dirty_sentinel, normalize_bdf
 
 ROOT = Path(__file__).resolve().parents[1]
 SUITE_SRC = ROOT / "tools/cuda_parity_suite.c"
@@ -41,10 +42,8 @@ STOCK_BDF = "0000:1a:00.0"
 RUST_BDF = "0000:b3:00.0"
 REPORT_OUT = ROOT / "reports/dual-gpu-parity.json"
 OUT_DIR = ROOT / "target/stage8b"
-# What every checkout on the host has to see. Only root writes here, and a reboot clears it.
-RUN_DIR = Path("/run")
 # The lock of dev_reload.sh, held for the whole run: one at a time per host, because nvidia_rs loads only once.
-HOST_LOCK = RUN_DIR / "nv-rs-dev-reload.lock"
+HOST_LOCK = Path("/run/nv-rs-dev-reload.lock")
 
 
 class Profile(NamedTuple):
@@ -62,21 +61,6 @@ PROFILES = {
     # The cubin is tests/hardware/native_hello.cu built with -arch=sm_60.
     "p100": Profile("", "", CUBIN.with_name("native_hello.sm60.cubin"), None),
 }
-
-
-def dirty_sentinel(bdf: str) -> Path:
-    return RUN_DIR / f"nv-rs-dirty-{bdf}"
-
-
-def dirty_marks(bdf: str) -> list[Path]:
-    """The files which say that a run in this boot left the GPU dirty."""
-    sentinel = dirty_sentinel(bdf)
-    marks = [sentinel] if sentinel.exists() else []
-    # Older versions of this tool kept the mark in the checkout, with the boot id in it.
-    old = OUT_DIR / f"{'b3' if bdf == RUST_BDF else bdf}_dirty_boot_id"
-    if old.exists() and old.read_text().strip() == Path("/proc/sys/kernel/random/boot_id").read_text().strip():
-        marks.append(old)
-    return marks
 
 
 def host_lock() -> subprocess.Popen:
@@ -97,6 +81,18 @@ def pci_device_id(bdf: str) -> str | None:
 
 def sh(cmd: str, check: bool = True, timeout: int = 45) -> subprocess.CompletedProcess:
     return subprocess.run(cmd, shell=True, text=True, capture_output=True, check=check, timeout=timeout)
+
+
+def sh_to_end(cmd: str, check: bool = True) -> subprocess.CompletedProcess:
+    """sh() for a command that changes the driver of a GPU: Ctrl-C waits until the command is over.
+
+    subprocess.run() waits only 0.25 s after Ctrl-C and then kills just the shell. A probe or an unbind that the
+    kernel is still working on would go on, while this tool cleans up and gives the lock back."""
+    before = signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGINT})
+    try:
+        return sh(cmd, check=check)
+    finally:
+        signal.pthread_sigmask(signal.SIG_SETMASK, before)  # A Ctrl-C that waited is raised here.
 
 
 def check_health() -> tuple[int, bool]:
@@ -184,7 +180,7 @@ def compare_suite_results(stock: dict, rust: dict) -> list[dict]:
 def teardown_nvidia_rs(
     bdf: str,
     insmod_done: bool,
-    run_cmd=sh,
+    run_cmd=sh_to_end,
     path_exists=lambda p: Path(p).exists(),
 ) -> list[str]:
     """Attempt every nvidia_rs teardown step and return any failure descriptions.
@@ -313,23 +309,24 @@ def run_parity(args: argparse.Namespace, profile: Profile, stock_bdf: str, rust_
         sh(f"sudo touch {sentinel}")
     if Path(f"/sys/bus/pci/devices/{rust_bdf}/driver").exists():
         try:
-            sh(f"sudo python3 {ROOT}/tools/gpu_binding.py release {rust_bdf}")
+            sh_to_end(f"sudo python3 {ROOT}/tools/gpu_binding.py release {rust_bdf}")
         except BaseException:
             if not already_dirty:  # nvidia_rs was not loaded
                 sh(f"sudo rm {sentinel}", check=False)
             raise
     strace_out = OUT_DIR / "dual-gpu-parity.strace"
     dmesg_out = OUT_DIR / "dual-gpu-parity.dmesg"
-    insmod_done = False
+    # Known before insmod, because that can load the module and still fail or be interrupted. The teardown
+    # must not remove a module that was there before.
+    module_is_ours = not Path("/sys/module/nvidia_rs").exists()
     rust_proc = None
     rust_ms = 0.0
     cleanup_errors: list[str] = []
     try:
-        sh(f"sudo insmod {ROOT}/kernel-open/nvidia_rs.ko pci_target={rust_bdf} runtime_engines=1")
-        insmod_done = True
+        sh_to_end(f"sudo insmod {ROOT}/kernel-open/nvidia_rs.ko pci_target={rust_bdf} runtime_engines=1")
         if not Path(f"/sys/bus/pci/devices/{rust_bdf}/driver").exists():
             sh(f"echo nvidia_rs | sudo tee /sys/bus/pci/devices/{rust_bdf}/driver_override >/dev/null")
-            sh(f"echo {rust_bdf} | sudo tee /sys/bus/pci/drivers/nvidia_rs/bind >/dev/null")
+            sh_to_end(f"echo {rust_bdf} | sudo tee /sys/bus/pci/drivers/nvidia_rs/bind >/dev/null")
 
         t1 = time.monotonic()
         rust_proc = sh(
@@ -342,7 +339,7 @@ def run_parity(args: argparse.Namespace, profile: Profile, stock_bdf: str, rust_
         rust_ms = round((time.monotonic() - t1) * 1000.0, 1)
     finally:
         # Always attempt every cleanup step even if bind or the workload raised, and record any failures.
-        cleanup_errors = teardown_nvidia_rs(rust_bdf, insmod_done)
+        cleanup_errors = teardown_nvidia_rs(rust_bdf, module_is_ours)
 
     cleanup_ok = len(cleanup_errors) == 0
     dmesg_text = filter_dmesg_since(sh("sudo dmesg").stdout, dmesg_ts, rust_bdf)
@@ -365,7 +362,7 @@ def run_parity(args: argparse.Namespace, profile: Profile, stock_bdf: str, rust_
                 print(f"UNSAFE TO REBIND STOCK NVIDIA: teardown failed: {'; '.join(cleanup_errors)}")
             print(f"Marked {sentinel}; reboot before rebinding stock nvidia. See {dmesg_out}")
             return 2
-        sh(f"sudo python3 {ROOT}/tools/gpu_binding.py restore {rust_bdf}")
+        sh_to_end(f"sudo python3 {ROOT}/tools/gpu_binding.py restore {rust_bdf}")
         post_base_out = sh(f"timeout 20 {ROOT}/target/hardware-hello/native-hello {cubin} {rust_bdf} 317866785").stdout.strip()
     taint_after, healthy_after = check_health()
     no_new_oops = not has_new_oops_taint(taint_before, taint_after)

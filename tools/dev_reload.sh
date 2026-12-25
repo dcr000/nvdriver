@@ -31,10 +31,6 @@ case "$NV_RS_DEV_RELOAD_BDF" in
 *) echo "refusing: set NV_RS_DEV_RELOAD_BDF=<lowercase domain:bus:dev.fn> (the one GPU this reload may unbind)" >&2; exit 2 ;;
 esac
 [ -d "/sys/bus/pci/devices/$NV_RS_DEV_RELOAD_BDF" ] || { echo "refusing: PCI device $NV_RS_DEV_RELOAD_BDF does not exist" >&2; exit 2; }
-for d in /sys/bus/pci/drivers/nvidia_rs/*:*:*.*; do
-    [ -e "$d" ] || continue
-    [ "${d##*/}" = "$NV_RS_DEV_RELOAD_BDF" ] || { echo "refusing: nvidia_rs is also bound to ${d##*/}; only $NV_RS_DEV_RELOAD_BDF is allowed"; exit 2; }
-done
 KO=kernel-open/nvidia_rs.ko
 # A leading name=value is a module parameter, not the module path.
 case "${1:-}" in ""|*=*) ;; *) KO=$1; shift ;; esac
@@ -84,8 +80,8 @@ trap 'exit 129' HUP
 trap 'exit 130' INT
 trap 'exit 143' TERM
 
-# NV_RS_DEV_RELOAD_LOCK is for tests only: tools/dual_gpu_parity.py always locks the default path.
-LOCK_FILE=${NV_RS_DEV_RELOAD_LOCK:-/run/nv-rs-dev-reload.lock}
+# tools/dual_gpu_parity.py locks the same file.
+LOCK_FILE=/run/nv-rs-dev-reload.lock
 command -v flock >/dev/null 2>&1 || {
     echo "refusing: flock is needed to serialize reloads; no reload attempted" >&2
     exit 1
@@ -169,6 +165,12 @@ else
         ;;
     esac
 fi
+
+# Only now, under the lock: until then dual_gpu_parity.py could still leave another GPU bound.
+for d in /sys/bus/pci/drivers/nvidia_rs/*:*:*.*; do
+    [ -e "$d" ] || continue
+    [ "${d##*/}" = "$NV_RS_DEV_RELOAD_BDF" ] || { echo "refusing: nvidia_rs is also bound to ${d##*/}; only $NV_RS_DEV_RELOAD_BDF is allowed"; exit 2; }
+done
 
 bridge_ko() {
     # install.sh copies every module flat into its install directory; a source tree builds

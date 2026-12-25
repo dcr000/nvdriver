@@ -9,7 +9,8 @@
 
 `release` refuses a GPU that has compute processes or allocated memory, and
 refuses when nvidia_rs is already loaded. `restore` checks that unloading
-would not remove another GPU, then verifies the target through nvidia-smi. Nothing
+would not remove another GPU, then verifies the target through nvidia-smi. `restore`
+and `cycle` refuse a GPU that dual_gpu_parity.py marked as dirty in this boot. Nothing
 here loads the replacement driver. Run with sudo.
 """
 import argparse
@@ -24,6 +25,10 @@ import time
 DEVICES = Path("/sys/bus/pci/devices")
 ORIGINAL = Path("/sys/bus/pci/drivers/nvidia")
 REPLACEMENT = Path("/sys/module/nvidia_rs")
+# The marks of dual_gpu_parity.py. Every checkout on the host sees them here, only root writes here, and a
+# reboot clears them. Older versions of that tool kept a mark in the checkout, with the boot id in it.
+RUN_DIR = Path("/run")
+OLD_MARK_DIR = Path(__file__).resolve().parents[1] / "target/stage8b"
 
 
 def functions():
@@ -50,6 +55,20 @@ def normalize_bdf(text):
         return None
     dom = int(m.group(1), 16)
     return f"{dom:04x}:{m.group(2).lower()}:{m.group(3).lower()}.{m.group(4)}"
+
+
+def dirty_sentinel(bdf):
+    return RUN_DIR / f"nv-rs-dirty-{bdf}"
+
+
+def dirty_marks(bdf):
+    """The files which say that a run in this boot left the GPU dirty."""
+    sentinel = dirty_sentinel(bdf)
+    marks = [sentinel] if sentinel.exists() else []
+    old = OLD_MARK_DIR / f"{'b3' if bdf == '0000:b3:00.0' else bdf}_dirty_boot_id"
+    if old.exists() and old.read_text().strip() == Path("/proc/sys/kernel/random/boot_id").read_text().strip():
+        marks.append(old)
+    return marks
 
 
 def blocked_nvidia_task():
@@ -279,6 +298,10 @@ def main(argv=None):
         report["bdf"] = bdf if len(arguments.bdf) == 1 else arguments.bdf
         failure = None
         try:
+            for name in arguments.bdf if arguments.action != "release" else ():
+                if marks := dirty_marks(name):
+                    raise SystemExit(f"{name} had an unclean GR unload in this boot ({marks[0]}); "
+                                     "reboot before rebinding stock nvidia")
             if arguments.action in ("release", "cycle"):
                 release(bdf, report)
             if len(arguments.bdf) > 1:
