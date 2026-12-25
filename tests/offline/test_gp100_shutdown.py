@@ -26,18 +26,31 @@ def extract_function(rel_path: str, ret_type: str, name: str) -> str:
 
 FIXTURE = r"""
 #include <assert.h>
+#include <errno.h>
 #include <stdbool.h>
 #include <stddef.h>
+#include <stdint.h>
 #include <string.h>
 
+typedef uint32_t u32;
+
+enum system_states {
+    SYSTEM_BOOTING, SYSTEM_SCHEDULING, SYSTEM_FREEING_INITMEM, SYSTEM_RUNNING,
+    SYSTEM_HALT, SYSTEM_POWER_OFF, SYSTEM_RESTART, SYSTEM_SUSPEND,
+};
 struct device { int dummy; };
-struct pci_dev { struct device dev; };
+struct pci_dev { struct device dev; unsigned short device; };
 struct nv_rs_pci { struct pci_dev pdev; };
 struct nv_rs_gpu_owner { struct nv_rs_pci *pci; };
 
+#define to_pci_dev(d) ((struct pci_dev *)(d))
 #define dev_warn(d, ...) say(d, 'w', __VA_ARGS__)
 #define dev_crit(d, ...) say(d, 'c', __VA_ARGS__)
+#define dev_err_ratelimited(d, ...) say(d, 'e', __VA_ARGS__)
 
+static enum system_states system_state = SYSTEM_RUNNING;
+static bool gp100_signed_gr = true;
+static u32 stop_reason;
 static bool region_held;
 /* The stop call, counted from 1, that ends the runtime worker and that releases the region. 0: none does. */
 static int retires_at, releases_at;
@@ -53,6 +66,7 @@ static void say(struct device *dev, char level, const char *format, ...)
 }
 
 static struct device *nv_rs_pci_device(struct nv_rs_pci *pci) { return &pci->pdev.dev; }
+static u32 nv_rs_gp100_stop_reason(struct nv_rs_pci *pci) { (void)pci; return stop_reason; }
 static bool nv_rs_gp100_region_held(struct nv_rs_pci *pci) { (void)pci; return region_held; }
 
 static bool nv_rs_gpu_owner_runtime_stop_bounded(struct nv_rs_gpu_owner *owner, unsigned int timeout_ms)
@@ -69,7 +83,7 @@ static bool nv_rs_gpu_owner_runtime_stop_bounded(struct nv_rs_gpu_owner *owner, 
 """
 
 CHECKS = r"""
-static struct nv_rs_pci pci;
+static struct nv_rs_pci pci = { .pdev = { .device = 0x15f8 } };
 
 static void shut_down(bool held, int retires, int releases, int want_stops, unsigned int want_ms, const char *want)
 {
@@ -87,8 +101,18 @@ static void shut_down(bool held, int retires, int releases, int want_stops, unsi
     assert(strcmp(lines, want) == 0);
 }
 
+static int open_in(enum system_states state)
+{
+    system_state = state;
+    memset(lines, 0, sizeof(lines));
+    return nv_rs_gp100_check_stopped(&pci);
+}
+
 int main(void)
 {
+    static const enum system_states down[] = { SYSTEM_HALT, SYSTEM_POWER_OFF, SYSTEM_RESTART };
+    size_t i;
+
     /* No protected region, as on every other GPU: one wait of 3 s, whether it helps or not. */
     shut_down(false, 1, 0, 1, 0, "");
     shut_down(false, 0, 0, 1, 3000, "");
@@ -100,6 +124,25 @@ int main(void)
     shut_down(true, 0, 0, 2, 10000, "wc");
     /* The runtime ended but its unload failed: nothing to wait for. */
     shut_down(true, 1, 0, 1, 0, "c");
+
+    /* No open once the machine goes down. A sleep is not that. */
+    for (i = 0; i < sizeof(down) / sizeof(down[0]); i++) {
+        assert(open_in(down[i]) == -ESHUTDOWN);
+        assert(strcmp(lines, "e") == 0);
+    }
+    assert(open_in(SYSTEM_RUNNING) == 0 && lines[0] == 0);
+    assert(open_in(SYSTEM_SUSPEND) == 0 && lines[0] == 0);
+    /* Without the signed firmware, and on another chip, as before. */
+    gp100_signed_gr = false;
+    assert(open_in(SYSTEM_RESTART) == 0 && lines[0] == 0);
+    gp100_signed_gr = true;
+    pci.pdev.device = 0x1b06;
+    assert(open_in(SYSTEM_RESTART) == 0 && lines[0] == 0);
+    pci.pdev.device = 0x15f8;
+    /* The reasons to stop a card still count. */
+    stop_reason = 2;
+    assert(open_in(SYSTEM_RUNNING) == -EIO);
+    assert(strcmp(lines, "e") == 0);
     return 0;
 }
 """
@@ -109,6 +152,8 @@ class Gp100ShutdownTests(unittest.TestCase):
     def test_a_protected_region_gets_more_time_and_is_reported(self) -> None:
         source = "\n".join((
             FIXTURE,
+            extract_function(OWNER, "static bool", "nv_rs_going_down"),
+            extract_function(OWNER, "int", "nv_rs_gp100_check_stopped"),
             extract_function(OWNER, "void", "nv_rs_gpu_owner_runtime_stop_at_shutdown"),
             CHECKS,
         ))
