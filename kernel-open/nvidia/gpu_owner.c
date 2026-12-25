@@ -237,6 +237,10 @@ static bool nv_rs_going_down(void)
 {
     return system_state == SYSTEM_HALT || system_state == SYSTEM_POWER_OFF || system_state == SYSTEM_RESTART;
 }
+static bool gp100_gr_recovery;
+module_param(gp100_gr_recovery, bool, 0400);
+MODULE_PARM_DESC(gp100_gr_recovery, "With gp100_signed_gr: reset the graphics engine of a Tesla P100 after a program error that it does not get over, and log every step; not tested on a card yet (default: 0)");
+bool nv_rs_gp100_gr_recovery(void) { return gp100_signed_gr && gp100_gr_recovery; }
 int nv_rs_gp100_check_stopped(struct nv_rs_pci *pci)
 {
     struct device *dev = pci ? nv_rs_pci_device(pci) : NULL;
@@ -2139,6 +2143,35 @@ void nv_rs_bringup_note(struct nv_rs_pci *pci, u32 code, u32 value)
     if (!pci)
         return;
     dev_info(nv_rs_pci_device(pci), "bringup note %08x %08x\n", code, value);
+}
+/* A step of the recovery of a GP100's graphics engine has ended. `error`: 0, negative an errno,
+ * positive an NvStatus. */
+void nv_rs_gp100_recovery_step(struct nv_rs_pci *pci, u8 step, int error, u64 microseconds)
+{
+    static const char *const names[] = {
+        "faulty group off",
+        "runlist 0 paused",
+        "PFIFO dropped the context",
+        "PFIFO kept out of PGRAPH",
+        "graphics engine reset",
+        "graphics engine set up",
+        "FECS and GPCCS loaded",
+        "FECS and GPCCS run",
+        "voltage compared",
+        "fault state cleared",
+        "earlier preempt ended",
+        "faulty group off the runlist",
+        "error notifiers written",
+        "no reset needed or allowed",
+    };
+    const char *name = "given up";
+
+    if (!pci)
+        return;
+    if (step >= 'a' && step - 'a' < ARRAY_SIZE(names))
+        name = names[step - 'a'];
+    dev_info(nv_rs_pci_device(pci), "gp100_gr_recovery: step %c, %s: %d, %llu us\n", step, name, error,
+             (unsigned long long)microseconds);
 }
 void nv_rs_gsp_falcon_stop_error(struct nv_rs_pci *pci, u32 status)
 {
