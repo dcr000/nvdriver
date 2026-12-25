@@ -20906,6 +20906,7 @@ mod pr10_tests {
         map_sparse_log: Vec<bool>,
         bar1_quarantined: Vec<(u32, u64, u64)>,
         bar1_can_retire: bool,
+        sets_compute_preemption: bool,
         disp_bind_status: Option<nv_rs_abi::NvStatus>,
         disp_bind_calls: Vec<(u32, u32, u32, u32)>,
         /// Values stored at the instance block's address limit (0x208).
@@ -20930,6 +20931,9 @@ mod pr10_tests {
                 log.borrow_mut().push(DmaCleanupEvent::Evict(gpu));
             }
             Ok(())
+        }
+        fn sets_compute_preemption(&self, _: u32) -> bool {
+            self.sets_compute_preemption
         }
         fn kernel_ids(&mut self, _: u32) -> KernelIds {
             KernelIds {
@@ -21394,6 +21398,56 @@ mod pr10_tests {
             top[16..24].copy_from_slice(&0x7ffe_1000u64.to_le_bytes());
         }
         run_escape(node, os, eng, who, escape::RM_ALLOC, &mut top, params)
+    }
+
+    /// `NV2080_CTRL_CMD_GR_SET_CTXSW_PREEMPTION_MODE` changes a group only where the engine writes
+    /// the mode to the context. Elsewhere the reply stays: OK for every mode, whatever the handle.
+    #[test]
+    fn a_compute_preemption_mode_needs_its_group_only_where_it_is_written() {
+        let mut node = Box::new(Node::new());
+        let mut gpu = v100(0);
+        gpu.card.pci_info.device_id = 0x15f8;
+        gpu.facts = Some(GpuFacts::new(0x1300_00a1, 0x15f8_10de, 0x118f_10de, 0xa1));
+        node.gpus.add(gpu).unwrap();
+        node.gpu_open(0).unwrap();
+        let who = caller(1, false, 1);
+        let mut os = TestOs::default();
+        let mut eng = TestEngine::active();
+        let cl = root(&mut node, &who);
+        let (st, dev) = alloc(&mut node, &who, cl, CLASS_DEVICE, &device_block(cl));
+        assert_eq!(st, 0);
+        let (st, sub) = alloc(&mut node, &who, dev, CLASS_SUBDEVICE, &[0; 4]);
+        assert_eq!(st, 0);
+        let put = |block: &mut [u8; 32], at: usize, value: u32| {
+            block[at..at + 4].copy_from_slice(&value.to_le_bytes());
+        };
+        for (written, mode, result) in [
+            (false, 2, status::OK),
+            (false, 3, status::INVALID_ARGUMENT),
+            (true, 2, status::OBJECT_NOT_FOUND),
+        ] {
+            eng.sets_compute_preemption = written;
+            let mut params = [0u8; 32];
+            put(&mut params, 0, 1);
+            put(&mut params, 4, 0xdead);
+            put(&mut params, 12, mode);
+            let mut top = [0u8; 32];
+            put(&mut top, 0, cl);
+            put(&mut top, 4, sub);
+            put(&mut top, 8, CMD_GR_SET_CTXSW_PREEMPTION_MODE);
+            top[16..24].copy_from_slice(&0x2000u64.to_le_bytes());
+            put(&mut top, 24, 32);
+            let reply = run_escape(
+                &mut node,
+                &mut os,
+                &mut eng,
+                who,
+                escape::RM_CONTROL,
+                &mut top,
+                &mut params,
+            );
+            assert_eq!(reply, result.0, "{written} {mode}");
+        }
     }
 
     #[test]
