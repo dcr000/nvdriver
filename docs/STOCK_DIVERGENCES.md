@@ -366,10 +366,11 @@ a new entry starts at SD-26.
 ### SD-130: a Maxwell or Pascal card that nothing initialized is refused, not initialized
 - **Stock:** the first open runs the VBIOS start program (devinit) when the system firmware did not, and then reads the
   memory size. When the start fails, the open fails with `-EIO` (`rm_init_adapter failed` in `nv.c`).
-- **nvdriver:** runs devinit by default only on the GTX 1070, Tesla P4 and Quadro P400, and with
-  `pascal_cold_post_unverified=1` on other GP104 (not GTX 1080), GP106, GP107 and GP108 cards. With
+- **nvdriver:** runs devinit by default only on the GTX 1080 Ti, GTX 1070, Tesla P4 and Quadro P400, and with
+  `pascal_cold_post_unverified=1` on other GP102, GP104 (not GTX 1080), GP106, GP107 and GP108 cards. With
   `gp100_cold_post=1` it runs devinit on a Tesla P100 PCIe 16 GB (`10de:15f8`) too, only from the exact power-on
-  state and once per card and module load; a refusal there fails the open with `-ENODEV`. On any other card
+  state and once per card and module load, and once more after a system sleep that took the power of a card whose
+  last start succeeded; a refusal there fails the open with `-ENODEV`. On any other card
   without a measured size the open fails with `-EIO`, a log line and note `4c470020`. It does not choose a size.
   The start after system sleep, or after D3cold with `rtd3_enable=1`, follows the same rule.
 - **Why:** devinit is not proven on the other cards, and a chosen size (16 GiB before) offers memory that does not exist.
@@ -413,6 +414,23 @@ a new entry starts at SD-26.
   `stock divergence SD-50`), `src/nvidia/kernel/ga10x_scrub.rs` (`encode_scrub_push`).
 - **Status:** open. A readback right after the payload was observed found no uncleared word on TU106 (GSP-RM 580.178.04)
   and AD102 (GSP-RM 620.85.02), 2026-12-22, PR #2165. It sampled `submit_range` pushes; other chips were not tested.
+
+### SD-255: a wait for the copy engine's scrubs ends after 2 s
+
+- **Stock:** `_scrubWaitAndSave`, `_waitForPayload` and `scrubberDestruct` (580.178.04 `mem_scrub.c`) wait
+  `GPU_TIMEOUT_DEFAULT`: 4 s, 30 s in compute mode, 1.8 s on a vGPU host (`osGetTimeoutParams`, `os.c:2005`). An
+  allocation or a free whose wait times out leaves the scrubber up.
+- **nvdriver:** every wait on the scrub channel of a GPU with GSP-RM ends after 2 s (`SCRUB_TIMEOUT_US`). An allocation
+  that waits for a frame, or a free that waits for room in the ring, fails its wait and leaves the channel up, as stock.
+  A zero or a copy that is itself waited for stops the channel. The CPU then zeroes what was pending, and the channel is
+  made anew.
+- **Why:** the waits hold the RM API node's lock. The queue is at most one zero of the video memory, 0.4 s on an RTX
+  4090.
+- **Stock's likely reason:** Guess: one limit for all waits on a GPU, without a scrubber in mind.
+- **Suspect it when:** klog has "CE scrubber timeout/error, retiring" or "CE copy timeout/error, retiring", and
+  allocations are slow or fail for a while after that, on a GPU or a link that needs more than 2 s for the queue.
+- **Code:** `src/nvidia/kernel/ga10x_scrub.rs` (`SCRUB_TIMEOUT_US`, comment `stock divergence SD-255`).
+- **Status:** open.
 
 ### SD-79: a DMA segment that is not made of whole pages below 2^64 is refused
 - **Stock:** `nv_load_dma_map_scatterlist` (580.178.04 `nv-dma.c:298-324`) reads one address per page from every DMA
@@ -1122,7 +1140,73 @@ a new entry starts at SD-26.
   `kernel-open/nvidia/uvm_node.c` (`nv_rs_uvm_fault_work_fn`, `nv_rs_uvm_r620_fault_mutex`).
 - **Status:** open.
 
+### SD-252: the UVM device has no `nvidia-uvm-tools` minor, and a failure to make it does not stop the load
+
+- **Stock:** `uvm_init` takes one major for minor 0 (`nvidia-uvm`) and minor 1 (`nvidia-uvm-tools`, own file
+  operations) and fails the module load when either cannot be made (580.178.04 `uvm.c` `uvm_chardev_create`,
+  `uvm_tools.c` `uvm_tools_init`; the same in 620.73.04).
+- **nvdriver:** reserves both minors under stock's name and serves only minor 0. The commands of the tools node are
+  answered on the UVM file (`TOOLS_NODE_COMMANDS`). When a step fails, `/dev/nvidia-rs-uvm` is a misc device and the
+  load goes on.
+- **Why:** NVML and CUDA only compare the numbers of both nodes with the major in `/proc/devices`; they do not need a
+  tools node that opens. The misc device worked before; the right number saves them a run of `nvidia-modprobe` at every
+  start.
+- **Stock's likely reason:** Guess: a profiler or debugger opens the tools node and passes the UVM file of the process
+  it watches (`uvmFd`), so the two need different file operations.
+- **Suspect it when:** a profiler or debugger gets `ENXIO` from `/dev/nvidia-uvm-tools`, or every start of an NVML or
+  CUDA program runs `nvidia-modprobe` and klog has "no nvidia-uvm character device".
+- **Code:** `kernel-open/nvidia/uvm_node.c` (`nv_rs_uvm_chardev_create`, comment `stock divergence SD-252`),
+  `src/nvidia/src/uvm/ioctl.rs` (`TOOLS_NODE_COMMANDS`).
+- **Status:** open.
+
 ## GSP
+
+### SD-243: mapped CUDA memory moves to system memory when another program needs room
+
+- **Stock**: UVM never moves an external mapping (580.178.04 `uvm_migrate.c`, `uvm_va_block.c`, `uvm_pmm_gpu.c` and
+  `uvm_suspend.c` do not handle external ranges): `cuMemAlloc` memory stays in video memory until freed, and a request
+  that finds no room fails. Stock stops channels around a page directory change only for channels of the UVM session's
+  own client (`nvGpuOpsDisableVaSpaceChannels`, `nv_gpu_ops.c`).
+- **nvdriver**: with `gtt=1 gtt_evict=1 gtt_evict_mapped=1` (all off by default) a request that finds no room first
+  moves the oldest memory of other idle programs whose only users are its handle and its mappings in one GPU VA space. A
+  program is idle when it has channels on the GPU and for 5 s none of them, those of its process and of the RM client
+  that owns the memory, was busy in its status register or got new work (`GP_PUT`). With the option on, all channels are
+  sampled once a second while there are any, and again for each move. A channel that cannot be read, also one whose
+  USERD is in system memory, keeps its program's memory in place. On Ampere and later, whose status register is another
+  one, none can be read: nothing moves there. Nor does memory in a space that another RM client holds, whose channels
+  nobody has judged. All channels of that space stop (`NV2080_CTRL_CMD_FIFO_DISABLE_CHANNELS`),
+  the memory is copied, its page table entries are written again, the channels start. Once a second, memory that moved
+  returns in the same way when a channel of its program was seen in use and its old place in video memory is free. After
+  256 MiB, which the last object may exceed, the rest waits for the next second. Nothing else moves for it, so two
+  programs in use take no memory from each other. It does not return to another place, nor after a failed try or after
+  it got a new user or mapping. No request above 1 GiB moves memory, no object above 1 GiB moves, and one request moves
+  at most 64 objects. A request that could not use system memory instead moves nothing. libcuda's own buffers stay:
+  those with a handle up to the client's highest when it ended its context creation
+  (`NV0080_CTRL_CMD_PERF_CUDA_LIMIT_SET_CONTROL`); nothing of a client moves before that. A later context, also one on
+  another GPU, makes all memory that the program had by then stay too. The rule relies on libcuda counting its handles
+  up. If it is not certain which copy the entries point to, the channels stay stopped and both copies stay allocated
+  until the module is unloaded, and the GPU VA space takes no new mappings. When the
+  firmware refuses to start them (kernel log: `could not stop or start the channels of a VA space`), the start is tried
+  again after 1, 2, 4 to 64 s and then every 64 s, and their memory does not move meanwhile.
+  `nv_rs_p2p_get_pages` and the raw BAR1 export are refused already with `gtt_evict=1`, since nothing would keep their
+  memory in place.
+- **Why**: more than one program can use more video memory than the card has, as on Windows.
+- **Stock's likely reason**: guess: such memory may have been handed to a peer device by its physical address, so stock
+  treats all of it as pinned.
+- **Suspect it when**: a CUDA program becomes much slower after a pause of some seconds in which another one started; a
+  program hangs right after another one allocated (channels that were not started again); a page fault in a program
+  whose memory was moved; short stalls once a second in a program that works again after a pause.
+- **Code**: `src/nvidia/kernel/uvm_node.rs` (`evict_mapped`, `return_mapped`, comment `Stock divergence SD-243`),
+  `src/nvidia/kernel/rmapi_node.rs` (`with_mapped_eviction`), `src/nvidia/src/rmapi/gpu.rs` (`move_mapped`,
+  `return_mapped`), `src/nvidia/src/gpu/channel_idle.rs`.
+- **Status**: Open. Run on an RTX 2080 with 580.178.04 firmware (2026-12-23): two CUDA programs with 11 GiB on the 8 GiB
+  card, 15 blocks of 256 MiB moved from the computing one, all data correct, and neither program stands still. A round
+  over a moved block takes 24 instead of 1.4 ms. The failure paths ran in host tests only. That run was before the idle
+  rule. With it, 14 + 20 blocks: 5 blocks moved from an idle program, none from one in a kernel of 11 s or from one with
+  a short kernel every 0.5 s; there the request spilled. One request of 1 GiB moved four blocks of an idle program in
+  0.2 s. Graphics programs were not tried. The return (2026-12-25): after the second program had freed its memory, all 5
+  blocks came back within 5.6 s of the first one's next kernel, and all 8 after requests of 1 GiB within 8.6 s; a round
+  then took 1.4 ms again.
 
 ### SD-55: DMA buffers never start at an address that looks like a failed register read
 
@@ -1510,8 +1594,9 @@ a new entry starts at SD-26.
   procfs interface nvidia-sleep.sh uses, which nvdriver does not have.
   Once this wait ran out for one GPU, every GPU that closes the gate later in the same attempt refuses too, before it
   is touched. Any other failure of a device that suspends in parallel does not stop them, as in stock.
-  Opening the control or the UVM node does not wait: both are misc devices, so a sleeper would hold the kernel's
-  `misc_mtx`, and these opens set up host memory only. Stock's nodes have their own major numbers.
+  Opening the control or the UVM node does not wait: the control node is a misc device, and so is the UVM node unless
+  it stands in for stock's `nvidia-uvm` (`uvm_sysfs_compat`). A sleeper would hold the kernel's `misc_mtx`, and these
+  opens set up host memory only. Stock's nodes have their own major numbers.
 - **Why:** a GPU reset will close the same gate, and it must be able to give up when a call never returns.
 - **Stock's likely reason:** Guess: its lock is an rwsem, which has no bounded write wait.
 - **Suspect it when:** the machine does not go to sleep and dmesg shows `system sleep refused: a call into the driver
@@ -2290,6 +2375,23 @@ a new entry starts at SD-26.
   `src/nvidia/src/rmapi/gpu.rs` (`lists_displayless_class`).
 - **Status:** open, until the allocator has the stock classes and, for GP100, `0xc0e10101` answers with ECC on.
 
+### SD-253: `GPU_GET_PIDS` lists the processes in the order of nvdriver's object tables, not of the clients
+
+- **Stock:** `gpuGetProcWithObject_IMPL` (580.178.04 `gpu_rmapi.c:699`, the same in 620.73.04) walks the clients in the
+  order they were allocated: `rmclientConstruct_IMPL` appends to the list behind `serverutilGetFirstClientUnderLock`.
+- **nvdriver:** walks the object mirrors on GPUs with GSP-RM and the class entries on others. A new object can take a
+  slot that was freed in front of older ones, so a process that starts after another one ended can come before older
+  processes. Both stop at 950 PIDs (`GET_PIDS_MAX`). nvdriver lists each PID once. Stock looks for duplicates with the
+  global `ProcID`, so a caller in another PID namespace can get a process twice or miss one. The MPS query also asks for
+  a subdevice on the GPU, where stock is content with a device.
+- **Why:** these tables know the GPU of an object, and one pass over them answers the query.
+- **Stock's likely reason:** not applicable (its objects hang below the clients).
+- **Suspect it when:** `nvidia-smi` or a monitor shows the processes in another order than stock, or other ones in a
+  container or with more than 950 processes.
+- **Code:** `src/nvidia/kernel/gsp_route.rs` (`get_pids`) and `src/nvidia/src/rmapi/node.rs` (`CMD_GET_PIDS`), comments
+  `stock divergence SD-253`.
+- **Status:** open.
+
 ## Failed teardown
 
 ### SD-49: memory kept after an unconfirmed GSP-RM stop, freed only by a requested reset
@@ -2407,7 +2509,9 @@ a new entry starts at SD-26.
 ### SD-102: GA10x context buffers that do not fit the kernel-side area come from 32 MiB chunks of the client heap
 - **Stock:** each GR context buffer is its own allocation from the whole FB heap. 580.178.04
   `kgrctxAllocMainCtxBuffer_IMPL` creates it with `ADDR_UNKNOWN` (`kernel_graphics_context.c:1159`) and allocates it
-  through `memdescTagAllocList` (`:1177`); the patch and PM buffers do the same (`:1246`, `:1335`).
+  through `memdescTagAllocList` (`:1177`); the patch and PM buffers do the same (`:1246`, `:1335`). It does not zero
+  them there. A falcon context buffer is zeroed by the CPU (`memmgrMemDescMemSet` with `TRANSFER_FLAGS_NONE`,
+  `kernel_falcon.c:159`; `memmgrGetMemTransferType`, `mem_utils.c:68`).
 - **nvdriver:** before a GR, 2D, inline-to-memory or media object, `rmapi_node::spill_top_up` lends the fixed
   kernel-side area 32 MiB, 2 MiB-aligned chunks of the client heap (at most 8, owned by internal client `KERNEL_SPILL`;
   above the BAR1 window when there is a free chunk there, else anywhere in the heap)
@@ -2417,15 +2521,21 @@ a new entry starts at SD-26.
   `Ga10xMem::alloc_ctx` puts GR and falcon context buffers in a lent chunk first, and in the area only while it keeps
   an eighth free (`ctx_headroom`) for page tables, instance blocks and USERD; with no chunk lent, anywhere in the area.
 - **Why:** the area is sized for a fixed number of contexts (`plan_internal_vram_split`); on a 256 MiB BAR1 it filled and
-  GR objects failed with `NV_ERR_NO_MEMORY` (#2489). Chunks keep the area's own bitmap allocator, and their context buffers are zeroed like the area's (`alloc_ctx_zeroed`).
+  GR objects failed with `NV_ERR_NO_MEMORY` (#2489). Chunks keep the area's own bitmap allocator. `alloc_ctx_zeroed`
+  zeroes every context buffer with the copy engine, since both can hold what an earlier context left. That waits behind
+  queued scrubs, so then the CPU zeroes a buffer of the area through the 1:1 BAR1 window. A lent chunk, or an area above a
+  small BAR1, still waits. So does a buffer whose window cannot be mapped.
 - **Stock's likely reason:** stock has one heap (PMA) for RM and clients, so there is no area to outgrow.
-- **Suspect it when:** free video memory reads up to 256 MiB lower than stock while context-heavy workloads run, a client
-  allocation of nearly all free memory fails while context buffers are live, or dmesg shows `could not lend a client-heap
-  chunk` or `kernel-side video memory full (in use, wanted, lent in use, chunks lent)` with 8 chunks lent, or
+- **Suspect it when:** a context made right after a large free takes up to one zero of the video memory longer (0.4 s
+  on an RTX 4090) while chunks are lent or with the area above a small BAR1, free video memory reads up to 256 MiB lower
+  than stock while context-heavy workloads run, a client allocation of nearly all free memory fails while context
+  buffers are live, or dmesg shows `could not lend a client-heap chunk` or
+  `kernel-side video memory full (in use, wanted, lent in use, chunks lent)` with 8 chunks lent, or
   `kernel-side video memory full (in use, wanted)` (a page table, instance block or USERD) while chunks are lent: the
   headroom was too small.
 - **Code:** `src/nvidia/kernel/ga10x_mem.rs` (`SPILL_CHUNK`, `alloc_ctx`, `ctx_headroom`, `fits`, `spill_wanted`),
-  `src/nvidia/kernel/rmapi_node.rs` (`spill_top_up`, `spill_lend`, `spill_after_free`), comments `stock divergence SD-102`.
+  `src/nvidia/kernel/rmapi_node.rs` (`spill_top_up`, `spill_lend`, `spill_after_free`),
+  `src/nvidia/kernel/ga10x_objects.rs` (`alloc_ctx_zeroed`), comments `stock divergence SD-102`.
 - **Status:** open.
 
 ### SD-116: ACR unload image and PMU mappings kept after an unconfirmed PMU stop on GV100
@@ -2806,6 +2916,21 @@ a new entry starts at SD-26.
 - **Suspect it when:** a tool that reads the policy mask, not the indices, shows no policy on a Maxwell or Pascal board.
 - **Code:** `src/nvidia/src/rmapi/nvml_ctrl.rs` (`pmgr_pwr_policy_without_limit`).
 - **Status:** open.
+
+### SD-268: a Tesla P100 lists the power channels of a GV100
+
+- **Stock:** on a Tesla P100 PCIe 16 GB (`10de:15f8`) 580.178.04 names ten channels in `0x2080a612`: 0 to 7, 10 and 11
+  (mask 0xcff). Observed in replies to `nvidia-smi`.
+- **nvdriver:** still names the three channels of a GV100 there: 0, 1 and 7 (mask 0x83). The policies in `0x2080a618` are
+  those of the P100. The second byte of their type word looks like the channel of the policy: it is 1, 7, 0 and 1 for the
+  policies of a GV100. If so, the policies 3, 4, 7 and 10 of a P100 name the channels 3 and 4, which `0x2080a612` does not
+  have.
+- **Why:** the channels belong with the power reading, and a P100 has none here: `0x2080a613` is refused, and
+  `nvidia-smi` shows the draw as N/A. NVML takes the limits from the policies alone (SD-163).
+- **Stock's likely reason:** guess: it takes both tables from the same VBIOS, so they fit together.
+- **Suspect it when:** a tool that goes from a power policy to its channel finds none on a P100, or lists too few channels.
+- **Code:** `src/nvidia/src/rmapi/nvml_ctrl.rs` (`pmgr_pwr_monitor_info`, `gp100_pcie_pwr_policy_info`).
+- **Status:** open, until the power reading of a P100 brings its own channels.
 
 ## FIFO and PBDMA
 
@@ -3706,12 +3831,12 @@ a new entry starts at SD-26.
 
 ## Pascal `0xc0e1` ECC controls
 
-### SD-148 — Volatile GP100 LTC ECC counts and nonzero ECC fault-address logs fail closed (`NV_ERR_NOT_SUPPORTED`)
+### SD-148 — Volatile GP100 LTC ECC counts, nonzero ECC fault-address logs, and on Pascal the ECC counts of every memory but DRAM fail closed (`NV_ERR_NOT_SUPPORTED`)
 
-- **Stock**: 580.178.04 `nv-kernel.o_binary`: `_nv044860rm` (`0xc0e10101`), `_nv045005rm` (`0xc0e1010a` on GP100), `_nv045111rm`/`_nv044836rm` (`0xc0e10103`/`0xc0e10104`), and `_nv044983rm` (`0xc0e10106`) report volatile GP100 LTC ECC counts and return tracked DRAM ECC fault addresses (`addressCount`, address list) even after SBE/DBE counters become nonzero.
-- **nvdriver**: `fb_c0e1_get_ltc_ecc_counts` (`0xc0e1010a`) returns `NV_ERR_NOT_SUPPORTED` for all volatile queries (including GP100) and `fb_c0e1_get_ecc_counts` (`0xc0e10101`) returns `NV_ERR_NOT_SUPPORTED` when `ltc_ecc_enabled` is true; `fb_c0e1_get_ecc_addresses` (`0xc0e10103`/`0xc0e10104`) and `fb_c0e1_get_latest_ecc_addresses` (`0xc0e10106`) return empty `status::OK` only while live ECC is valid and relevant subpartition SBE/DBE counts are `0`, failing closed with `NV_ERR_NOT_SUPPORTED` when any relevant count is nonzero.
+- **Stock**: 580.178.04 `nv-kernel.o_binary`: `_nv044860rm` (`0xc0e10101`), `_nv045005rm` (`0xc0e1010a` on GP100), `_nv045111rm`/`_nv044836rm` (`0xc0e10103`/`0xc0e10104`), and `_nv044983rm` (`0xc0e10106`) report volatile GP100 LTC ECC counts and return tracked DRAM ECC fault addresses (`addressCount`, address list) even after SBE/DBE counters become nonzero. What stock answers to `0x2080b400`, `0x2080b402` and `0xc3e00101` on a Pascal GPU was never seen: its class lists there have no `0xc3e0` or `0xc3e1` (SD-117), and on a Tesla P40 nvidia-smi sent it `0xc0e10101`, `0xc0e10108` and `0xc0e10105` instead (issue 141).
+- **nvdriver**: `fb_c0e1_get_ltc_ecc_counts` (`0xc0e1010a`) returns `NV_ERR_NOT_SUPPORTED` for all volatile queries (including GP100) and `fb_c0e1_get_ecc_counts` (`0xc0e10101`) returns `NV_ERR_NOT_SUPPORTED` when `ltc_ecc_enabled` is true; `fb_c0e1_get_ecc_addresses` (`0xc0e10103`/`0xc0e10104`) and `fb_c0e1_get_latest_ecc_addresses` (`0xc0e10106`) return empty `status::OK` only while live ECC is valid and relevant subpartition SBE/DBE counts are `0`, failing closed with `NV_ERR_NOT_SUPPORTED` when any relevant count is nonzero. With ECC on, these controls follow the same rule on every Pascal GPU (nvidia-smi asks them where `0xc3e0`/`0xc3e1` are listed, so on all but GP104, SD-117): `0x2080b400` flags only DRAM (unit 9) as valid, and `0x2080b402` for every other unit and `0xc3e00101` return `NV_ERR_NOT_SUPPORTED`. `0xc3e10101` still answers with the DRAM counts; its L2 entries stay 0, as that reply has no flag for them. A GV100 still gets valid zeros for the same units, although nothing reads those counts there either.
 - **Why**: Live GP100 LTC ECC registers and per-page ECC fault-address FIFOs are not yet wired in the kernel runtime, so returning `NV_ERR_NOT_SUPPORTED` avoids fabricating stale zero volatile LTC counts or zero `addressCount` responses once errors occur.
 - **Stock's likely reason**: Guess: stock attaches IRQ-driven LTC ECC and fault-address tracking objects inside `OBJFB` on capable GPUs.
-- **Suspect it when**: A GP100 query hits `0xc0e10101`/`0xc0e1010a` volatile counts with `ltc_ecc_enabled` or any ECC-enabled GPU with nonzero DRAM SBE/DBE counts queries `0xc0e10103`/`0xc0e10104`/`0xc0e10106` and receives `NV_ERR_NOT_SUPPORTED`.
-- **Code**: `src/nvidia/src/rmapi/nvml_ctrl.rs` (`fb_c0e1_get_ecc_counts`, `fb_c0e1_get_ecc_addresses`, `fb_c0e1_get_latest_ecc_addresses`, `fb_c0e1_get_ltc_ecc_counts`, comments `stock divergence SD-148`).
+- **Suspect it when**: A GP100 query hits `0xc0e10101`/`0xc0e1010a` volatile counts with `ltc_ecc_enabled` or any ECC-enabled GPU with nonzero DRAM SBE/DBE counts queries `0xc0e10103`/`0xc0e10104`/`0xc0e10106` and receives `NV_ERR_NOT_SUPPORTED`. Or `nvidia-smi -q -d ECC` on a Tesla P100 shows `N/A` for the register file, or `N/A` or 0 for L2, where stock shows a count.
+- **Code**: `src/nvidia/src/rmapi/nvml_ctrl.rs` (`fb_c0e1_get_ecc_counts`, `fb_c0e1_get_ecc_addresses`, `fb_c0e1_get_latest_ecc_addresses`, `fb_c0e1_get_ltc_ecc_counts`, `ecc_aggregate_keep_dram_only`, comments `stock divergence SD-148`), `src/nvidia/src/rmapi/gpu.rs` (`counts_dram_ecc_only`).
 - **Status**: Open.

@@ -1089,7 +1089,7 @@ const PRAMIN_BASE: u64 = 0x70_0000;
 const BUS_FLUSH_REG: u64 = 0x7_0000;
 const TIMER_LO_REG: u64 = 0x9400;
 const TIMER_HI_REG: u64 = 0x9410;
-const CCSR_BASE: u64 = 0x80_0000;
+pub(crate) const CCSR_BASE: u64 = 0x80_0000;
 const RUNLIST_BASE_REG: u64 = 0x2270;
 const RUNLIST_SUBMIT_REG: u64 = 0x2274;
 const SCHED_DISABLE_REG: u64 = 0x2630;
@@ -11027,13 +11027,8 @@ impl Engine for LiveEngine {
             let tsg_len = (header[1] & 0xff) as u8;
             let ts_scale = ((header[0] >> 16) & 0xf) as u8;
             let ts_timeout = ((header[0] >> 24) & 0xff) as u8;
-            let words = if self.arch_mode.is_pascal() {
-                let Some(words) = legacy_fifo::encode_pascal_runlist_tsg(tsg_id, tsg_len, ts_scale, ts_timeout) else {
-                    return status::INVALID_ARGUMENT;
-                };
-                words
-            } else {
-                legacy_fifo::encode_runlist_tsg_v1(tsg_id, tsg_len, ts_scale, ts_timeout)
+            let Some(words) = legacy_fifo::encode_pascal_runlist_tsg(tsg_id, tsg_len, ts_scale, ts_timeout) else {
+                return status::INVALID_ARGUMENT;
             };
             self.write_runlist_entry(&words)
         } else {
@@ -11047,13 +11042,15 @@ impl Engine for LiveEngine {
 
     fn runlist_channel(&mut self, _gpu: u32, entry: [u32; 4]) -> NvStatus {
         if self.arch_mode.is_legacy_8b_runlist() {
-            let words = if self.arch_mode.is_pascal() {
-                let Some(words) = legacy_fifo::encode_pascal_runlist_channel(entry) else {
-                    return status::INVALID_ARGUMENT;
-                };
-                words
+            // `_nv006009rm` gives GP100 Maxwell's channel entry; the runqueue comes with GP102.
+            let no_runqueue = matches!(self.arch_mode, EngineArchMode::Maxwell(_) | EngineArchMode::Pascal(ChipId::Gp100));
+            let words = if no_runqueue {
+                legacy_fifo::encode_maxwell_runlist_channel(entry)
             } else {
-                legacy_fifo::encode_runlist_channel_v1(entry[2] & 0xfff)
+                legacy_fifo::encode_pascal_runlist_channel(entry)
+            };
+            let Some(words) = words else {
+                return status::INVALID_ARGUMENT;
             };
             self.write_runlist_entry(&words)
         } else {
@@ -13462,6 +13459,16 @@ impl nv_rs_core::rmapi::gpu::EvictionEngine for LiveEnginePool {
         self.eviction_ready(gpu)
     }
 
+    fn set_space_running(
+        &mut self,
+        gpu: u32,
+        space: u64,
+        run: bool,
+        space_of: &dyn Fn(u32, u32, u32) -> u64,
+    ) -> bool {
+        crate::gsp_route::set_space_running(gpu, space, run, space_of)
+    }
+
     fn eviction_retired(&mut self, gpu: u32, runlists: &dyn RunlistOwner) -> bool {
         if let Some(retired) = crate::gsp_route::scrub_copy_retired(gpu) {
             return retired;
@@ -14631,6 +14638,9 @@ pub(crate) const fn default_space_vram_pte(
 }
 
 #[cfg(test)]
+pub(crate) use tests::take_test_notes;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use core::cell::{Cell, RefCell};
@@ -14680,6 +14690,11 @@ mod tests {
     #[unsafe(no_mangle)]
     extern "C" fn nv_rs_bringup_note(_pci: *mut c_void, code: u32, value: u32) {
         NOTES.with_borrow_mut(|notes| notes.push((code, value)));
+    }
+
+    /// The bring-up notes since the last call, as `(code, value)`.
+    pub(crate) fn take_test_notes() -> Vec<(u32, u32)> {
+        NOTES.take()
     }
 
     #[unsafe(no_mangle)]
@@ -16123,6 +16138,30 @@ mod tests {
             assert_eq!(eng.uvm_submit_ce_runlist(0, &[], &runlists), status::OK);
             assert_eq!(mock.with(|m| m.runlist_status_reads), 1 + usize::from(writes != 0));
             assert_eq!(eng.runlist_pending[0], [false; 2]);
+            eng.clear_and_free();
+        }
+    }
+
+    /// The words in the runlist buffer, for a group of eight with its first channel on runqueue 1.
+    #[test]
+    fn maxwell_runlist_entries_have_the_layout_the_host_reads() {
+        for (mode, channel) in [
+            (EngineArchMode::Maxwell(ChipId::Gm107), 0x13),
+            (EngineArchMode::Pascal(ChipId::Gp100), 0x13),
+            (EngineArchMode::Pascal(ChipId::Gp102), 0x4013),
+        ] {
+            let mock = MockPraminGuard::install();
+            let mut eng = LiveEngine::new();
+            (eng.active, eng.gpu_id, eng.pci, eng.arch_mode) = (true, 4, mock.pci(), mode);
+            eng.runlist_bufs[0] = [0x4_0000, 0x6_0000];
+            assert_eq!(eng.runlist_begin(4, 0), status::OK);
+            assert_eq!(eng.runlist_group(4, [0x8003_0001, 8, 5, 0]), status::OK);
+            assert_eq!(eng.runlist_channel(4, [2, 0, 0xfca7_c013, 0]), status::OK);
+            let entry = |at| mock.with(|m| m.read64(at));
+            assert_eq!(entry(0x4_0000), 0x2200_e005, "{mode:?}");
+            assert_eq!(entry(0x4_0008), 0xf_ca7c << 32 | channel, "{mode:?}");
+            // a length the entry cannot hold
+            assert_eq!(eng.runlist_group(4, [0x8003_0001, 64, 5, 0]), status::INVALID_ARGUMENT);
             eng.clear_and_free();
         }
     }
