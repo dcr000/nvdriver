@@ -1,6 +1,6 @@
 //! Cold POST ("cold devinit") of a Tesla P100 (GP100) from the card's own VBIOS, for the
 //! GP100 runtime. Pure decision and sequencing logic over [`Io`]; the kernel supplies the
-//! register access, the PMU reset, the 1 ms wait, the bring-up notes and the latch.
+//! register access, the PMU reset, the 1 ms wait and the bring-up notes.
 //!
 //! Order (Nouveau v6.8 `nvkm/subdev/devinit/gm200.c` `gm200_devinit_post`, with the
 //! `nvkm/subdev/bios/shadowrom.c` PROM source in front of it):
@@ -20,6 +20,7 @@ use super::gp100_cold_devinit::{self as seq, Limits, Phase, PlanError, RunError}
 use super::gp100_cold_devinit_pio::{self as pio, Backend, Io};
 use super::gp100_vbios_devinit as vbios;
 use crate::mmu::vram;
+use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 /// Bring-up notes `0x4c47_0350..0x4c47_035f` (next to the GP100 runtime's `0x4c47_03xx`).
 pub mod note {
@@ -236,7 +237,7 @@ const fn why(code: u32, detail: u32) -> u32 {
     code << 24 | (detail & 0x00ff_ffff)
 }
 
-/// Per-device one-shot latch, kept by the caller for the module's lifetime.
+/// Per-device one-shot latch, kept for the module's lifetime ([`DeviceLatch`]).
 pub trait Latch {
     /// `None`: never attempted. `Some(true)`: an attempt succeeded. `Some(false)`: an
     /// attempt failed or is still in progress.
@@ -244,6 +245,66 @@ pub trait Latch {
     /// Take the latch; false if somebody else holds it.
     fn claim(&mut self) -> bool;
     fn finish(&mut self, ok: bool);
+}
+
+/// One latch slot per PCI domain/bus/device seen in this module lifetime.
+const SLOTS: usize = 16;
+static KEYS: [AtomicU64; SLOTS] = [const { AtomicU64::new(0) }; SLOTS];
+/// 0 free, 1 attempt running (or abandoned), 2 succeeded, 3 failed.
+static STATES: [AtomicU32; SLOTS] = [const { AtomicU32::new(0) }; SLOTS];
+const RUNNING: u32 = 1;
+const SUCCEEDED: u32 = 2;
+const FAILED: u32 = 3;
+
+/// The latch the driver uses, keyed by `domain_bus_device + 1` (never 0). A device whose slot
+/// is taken has had an attempt; there is no way to clear a slot short of reloading the module,
+/// and then the PMU power-on check in `classify` still refuses a card we touched.
+pub struct DeviceLatch {
+    key: u64,
+}
+
+impl DeviceLatch {
+    pub const fn new(domain_bus_device: u64) -> Self {
+        Self {
+            key: domain_bus_device + 1,
+        }
+    }
+
+    fn slot(&self) -> Option<usize> {
+        KEYS.iter()
+            .position(|k| k.load(Ordering::Acquire) == self.key)
+    }
+}
+
+impl Latch for DeviceLatch {
+    fn attempted(&self) -> Option<bool> {
+        match STATES[self.slot()?].load(Ordering::Acquire) {
+            SUCCEEDED => Some(true),
+            _ => Some(false),
+        }
+    }
+
+    fn claim(&mut self) -> bool {
+        if self.slot().is_some() {
+            return false;
+        }
+        for (slot, key) in KEYS.iter().enumerate() {
+            if key
+                .compare_exchange(0, self.key, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+            {
+                STATES[slot].store(RUNNING, Ordering::Release);
+                return true;
+            }
+        }
+        false
+    }
+
+    fn finish(&mut self, ok: bool) {
+        if let Some(slot) = self.slot() {
+            STATES[slot].store(if ok { SUCCEEDED } else { FAILED }, Ordering::Release);
+        }
+    }
 }
 
 fn sentinel(value: u32) -> bool {
