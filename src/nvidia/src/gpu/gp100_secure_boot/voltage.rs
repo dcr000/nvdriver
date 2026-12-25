@@ -6,7 +6,7 @@ use crate::gpu::gp100_voltage::{GPIO_LINE_BASE, VID_PWM_CHANNEL_STRIDE, VID_PWM_
 
 /// The fields of a GPIO line that set its pin: special function, mode, output, output enable and
 /// inverted output. Bit 14 is the level read back.
-const LINE_SETTING: u32 = 0xb0df;
+pub(super) const LINE_SETTING: u32 = 0xb0df;
 /// The duty of a PWM channel. Bit 31 is its update trigger, which clears by itself.
 const PWM_DUTY: u32 = 0x7fff_ffff;
 
@@ -42,15 +42,15 @@ pub const REGISTERS: [(u32, u32); 11] = [
 pub type Voltage = [u32; REGISTERS.len()];
 
 /// Stands for a register that does not read. None can read as this, see [`read_twice`].
-const UNREADABLE: u32 = u32::MAX;
+pub(super) const UNREADABLE: u32 = u32::MAX;
 
-fn words<H: Host>(host: &mut H) -> Voltage {
+pub(super) fn words<H: Host>(host: &mut H) -> Voltage {
     REGISTERS.map(|(register, compared)| {
         read_twice(host, register).map_or(UNREADABLE, |value| value & compared)
     })
 }
 
-fn note_words<H: Host>(host: &mut H, code: u32, words: &Voltage) {
+pub(super) fn note_words<H: Host>(host: &mut H, code: u32, words: &Voltage) {
     for word in words {
         host.note(code, *word);
     }

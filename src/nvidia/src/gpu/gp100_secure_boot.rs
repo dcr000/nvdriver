@@ -33,6 +33,7 @@ pub mod graphics;
 pub mod memory;
 pub mod pmu;
 pub mod voltage;
+pub mod voltage_move;
 
 use checks::{check_idle, devices, protects, regions, Bounds};
 use firmware::PmuFirmware;
@@ -128,6 +129,8 @@ pub mod note {
     pub const PMU_MESSAGES: u32 = 0x4c47_0386;
     /// PMU IRQSTAT at the same time.
     pub const PMU_INTERRUPTS: u32 = 0x4c47_0387;
+    /// Whether the driver has put the voltages back itself: 0 or an errno.
+    pub const VOLTAGE_BACK: u32 = 0x4c47_0388;
 }
 
 /// The steps of [`start`] as `note::STAGE` reports them. `Check` comes first; the gaps are steps of

@@ -488,6 +488,13 @@ impl RegisterIo for Card {
                 }
                 self.pmu_live = false;
             }
+            // The pins of the voltage lines follow at the update.
+            0xd604 => {
+                for (line, _) in &REGISTERS[4..] {
+                    let value = self.get(*line);
+                    self.set(*line, value & !(1 << 14) | (value & 1 << 12) << 2);
+                }
+            }
             // The bind trigger, then its acknowledge.
             0x10_a480 => self.set(PMU + 0x20c, 5 << 12),
             0x10_a058 => self.set(PMU + 0x20c, 0),
