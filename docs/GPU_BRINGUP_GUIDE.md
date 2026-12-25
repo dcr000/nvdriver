@@ -490,6 +490,9 @@ A start with [`gp100_signed_gr=1`](MODULE_PARAMETERS.md) writes these notes, and
 | `474f0001`..`474f0004` | FECS saves the first graphics context: the result as an RM status (`0` is good), the step it ended at (`7` when it worked), FECS's mailbox 0, the status of GR. |
 | `4c470361` | **PFIFO, GR and the copy engines were reset at the end of the runtime**, because channels did not stop: `1` a channel, a group or a runlist, `2` a channel that did not read back unbound, `4` GR is still busy. Plus `100` when the engine enables read back set again. |
 | `4c470308` | The interrupt: `2` MSI. Otherwise there is none, and CUDA waits poll once a second: `1` MSI-X or `4` a shared line was given back, or the error of the registration. |
+| `43490010`, `43490011` | How FECS saved a context, when its channel group goes, for the first 32 contexts. Two halves of 16 bits each: saves inside a kernel (CILP) and between thread blocks, then the mode (`2` is CILP) and idle saves. `ffff`: this many or more, or the word did not read. |
+| `43490012` | A context did not take CILP: `1` it runs with CTA (between thread blocks), `2` that failed too. |
+| `43490015` | The preempt of a channel group ran out of time. Low half: the group. High half: `2` its own wait, `1` another group had to wait for it. |
 
 ---
 

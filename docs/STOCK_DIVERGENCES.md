@@ -201,8 +201,8 @@ a new entry starts at SD-26.
   waits 50 ms from the start (`preempt_faulted_group`): it clears the fault only after this wait,
   and #2037 reports a GP107 on which a channel behind a fault was never preempted.
 - **Why.** GM107 stops compute only when the running grid has ended. Pascal
-  without CILP (nvdriver does not turn it on) stops a kernel between thread blocks only, so a long
-  one also holds its group (#996: a GP100 and two GP102 boards). The teardown releases the group's
+  without CILP (nvdriver turns it on only for a P100 with `gp100_signed_gr=1`) stops a kernel between thread blocks only,
+  so a long one also holds its group (#996: a GP100 and two GP102 boards). The teardown releases the group's
   memory after the wait, so a wait that ends early leaves the grid on freed memory. One teardown
   waits about a dozen times under the RM node lock, so a hung group may use the limit once.
   The end of the runtime preempts every group since the load, 50 ms each. After the first one that
@@ -1742,6 +1742,18 @@ a new entry starts at SD-26.
 - **Suspect it when:** a second CUDA program waits while a long kernel of the first one runs, or a program that was
   killed inside a long kernel keeps the GPU until the kernel ends or its preempt has timed out (4 s).
 - **Code:** `src/nvidia/src/gpu/gr_golden/gp100.rs` (`CLONED_CONTEXT_HEADER`, comment `stock divergence SD-263`).
+- **Status:** Closed by the change that writes the mode a client asks for into the context image of a GP100
+  ("save the CUDA contexts of a GP100 at instruction level"). What is left is SD-266 and SD-267.
+
+### SD-267: a GP100 context that does not take CILP runs with CTA, and the client gets OK
+
+- **Stock:** not examined. The control has no status for another mode than the one that was asked for.
+- **nvdriver:** when the CILP mode does not read back from the context image, the image gets CTA and the control answers
+  OK. Bring-up note `43490012` is 1 then, or 2 when CTA did not read back either; that is an error.
+- **Why:** CUDA works with CTA; an error here would end the program.
+- **Stock's likely reason:** not known.
+- **Suspect it when:** the note comes, and a second CUDA program waits for the end of a thread group of the first one.
+- **Code:** `src/nvidia/kernel/rmapi_engine.rs` (`write_compute_mode`, comment `stock divergence SD-267`).
 - **Status:** open.
 
 ### SD-264: a GP100 channel that does not stop is reset when the runtime ends, not before
