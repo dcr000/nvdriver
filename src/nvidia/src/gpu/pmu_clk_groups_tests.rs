@@ -232,3 +232,77 @@ fn rejects_invalid_falcon_inputs() {
     }
     assert!(parse(&rom).is_none());
 }
+
+/// All six sets of a VBIOS that uses every kind of row, as FNV-1a checksums from before GP100 shared
+/// this code (`gp100_clk_records`). A change made for one chip must not change the other's bytes.
+#[test]
+fn sets_keep_their_bytes() {
+    let mut rom = rom();
+    // The domains that `rom` leaves fixed: slaves of GPC and DISP, and fixed clocks.
+    for (slot, usage, program, master) in [
+        (1, 2, 5, 0),
+        (3, 2, 6, 0),
+        (4, 2, 7, 7),
+        (5, 2, 5, 0),
+        (6, 0, 0xff, 0x1c),
+        (8, 0, 0xff, 0x40),
+        (9, 0, 0xff, 0x03),
+    ] {
+        let row = &mut rom[DOMAIN + 7 + 9 * slot..][..5];
+        row.copy_from_slice(&[usage, program, program, master, u8::from(usage == 0)]);
+    }
+    for slot in 0..10 {
+        rom[DOMAIN + 7 + 9 * slot + 7] = 0x21 + 0x11 * slot as u8;
+        rom[DOMAIN + 7 + 9 * slot + 8] = 1;
+    }
+    for (slot, flags, param) in [(5, 0x22, 1), (6, 0x02, 2), (7, 0x12, 3)] {
+        let row = &mut rom[PROG + 8 + 27 * slot..][..27];
+        row[..5].copy_from_slice(&[flags, 0x40, 0x06, param, 0]);
+    }
+    for (slot, slaves) in [
+        (0, [(1, 99), (3, 90), (5, 80), (0xff, 0)]),
+        (2, [(4, 810), (0xff, 0), (0xff, 0), (0xff, 0)]),
+    ] {
+        for (n, (domain, param)) in slaves.into_iter().enumerate() {
+            let at = PROG + 8 + 27 * slot + 13 + 3 * n;
+            rom[at] = domain;
+            set::u16(&mut rom, at + 1, param);
+        }
+    }
+    for slot in 0..9 {
+        let row = &mut rom[NAFLL + 6 + 15 * slot..][..15];
+        row[3] = 0x28 | (slot as u8 & 1);
+        row[7] = 16 | (slot as u8 & 1) << 5;
+        let row = &mut rom[FC + 7 + 42 * slot..][..42];
+        for (at, value) in (6..).step_by(4).zip([0x10d000, 0x4c00, 9, 0, 100]) {
+            set::u32(row, at, value + slot as u32);
+        }
+        for (at, value) in (34..41).zip([0x35, 0x12, 0x34, 0, 0x46, 0x56, 0x78]) {
+            row[at] = value + slot as u8;
+        }
+    }
+    let sums = [
+        ClkGroup::Domain,
+        ClkGroup::Prog,
+        ClkGroup::Adc,
+        ClkGroup::Nafll,
+        ClkGroup::VfPoint,
+        ClkGroup::FreqController,
+    ]
+    .map(|group| {
+        encode(&rom, group, Some(&CAL))
+            .iter()
+            .fold(0x811c_9dc5u32, |sum, &byte| {
+                (sum ^ u32::from(byte)).wrapping_mul(0x0100_0193)
+            })
+    });
+    let kept = [
+        0x369f_2b08,
+        0xb3c9_3ec1,
+        0x0978_3f22,
+        0xb4ab_1a64,
+        0x2089_893c,
+        0x8bdf_0c7d,
+    ];
+    assert_eq!(sums, kept);
+}
