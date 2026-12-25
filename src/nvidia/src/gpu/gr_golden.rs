@@ -88,7 +88,7 @@ pub(crate) const MAX_POLLS: u32 = 200_000;
 /// golden context generation (`gp102_grctx_generate_attrib`, `gm107_grctx_generate_sm_id`,
 /// `gm200_grctx_generate_dist_skip_table`, `gm200_grctx_generate_tpc_mask`,
 /// `gp100_grctx_generate_smid_config`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct PascalTopology {
     /// Per-GPC per-PPC TPC counts (popcount of `ppc_tpc_masks[gpc][ppc]`).
     pub ppc_tpc_counts: [[u8; 3]; 6],

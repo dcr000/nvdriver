@@ -38,10 +38,11 @@ pub(crate) fn with_working_start<T>(test: impl FnOnce() -> T) -> (T, u32) {
 
 /// What [`start`] returns, without anything behind it on the card.
 pub(super) fn running(firmware: Firmware) -> SignedGr {
-    let sizes = ContextSizes { main: 0xb_0f00, zcull: 0, pm: 0 };
+    let mut graphics = Graphics::new().unwrap();
+    graphics.get().sizes.main = 0xb_0f00;
     SignedGr {
-        ctx_size: sizes.main,
-        sizes,
+        ctx_size: 0xb_0f00,
+        graphics,
         firmware,
         unload_image: HeapBuf::alloc(4).unwrap(),
         session: on_heap().unwrap(),
@@ -275,6 +276,30 @@ fn a_file_of_another_version_or_a_damaged_one_is_refused() {
     ] {
         assert_eq!(files.failure(), Some(failed));
     }
+}
+
+/// The golden context gets the register lists of the netlist, each under its own number.
+#[test]
+fn the_golden_context_gets_the_lists_of_the_netlist() {
+    let lists = [
+        (REGION_BUNDLE_INIT, [1, 2]),
+        (REGION_CTX, [3, 4]),
+        (REGION_NONCTX, [REGISTER, 0]),
+        (REGION_METHOD_INIT, [5, 6]),
+    ];
+    // The version and the count, then number, bytes and offset of each list, then the lists.
+    let mut netlist = vec![0, lists.len() as u32];
+    for (index, (id, _)) in (0..).zip(&lists) {
+        netlist.extend([*id, 8, 8 + 12 * lists.len() as u32 + 8 * index]);
+    }
+    lists.iter().for_each(|(_, list)| netlist.extend(list));
+    let files = Files::with_record(wpr_blob::GP100_NETLIST, words(&netlist));
+    files.with_running(|gr| {
+        let regions = gr.golden_regions();
+        assert_eq!(regions.sw_bundle_init, words(&[1, 2]));
+        assert_eq!(regions.sw_ctx_load, words(&[3, 4]));
+        assert_eq!(regions.sw_method_init, words(&[5, 6]));
+    });
 }
 
 #[test]
