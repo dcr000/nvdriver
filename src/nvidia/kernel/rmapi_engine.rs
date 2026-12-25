@@ -7685,6 +7685,41 @@ impl LiveEngine {
         self.scrub_ce.pending_sched_restore_mask != 0
     }
 
+    /// Resets the copy engine of a Pascal `runlist` if it has stopped on a fault with the group whose
+    /// preempt is pending ([`nv_rs_core::gpu::gv100_ce_scrub::reset_faulted_pascal_ce`]). Returns
+    /// `true` when that preempt is then done. The MMU faults of other channels stay pending: this
+    /// does not touch `0x259c`.
+    ///
+    /// A runlist that the copy engine shares is left alone. On GP100 that is runlist 0, which LCE2
+    /// shares with the graphics engine.
+    #[inline(never)]
+    fn reset_faulted_pascal_ce(&mut self, runlist: u32) -> bool {
+        // That reset writes `NV_PMC_ENABLE` from another thread.
+        if is_gr_reset_in_flight(self.pci) {
+            return false;
+        }
+        let table = (0..64).map(|index| {
+            let offset = mmu_v1::NV_PTOP_DEVICE_INFO_BASE + index * 4;
+            self.pci_read32_checked(u64::from(offset)).unwrap_or(u32::MAX)
+        });
+        let Some(ce) = legacy_fifo::lone_copy_engine(table, runlist) else {
+            return false;
+        };
+        let Some(orig_disabled) = self.pause_runlist_for_rc(runlist) else {
+            return false;
+        };
+        let reset = {
+            let mut io = self.scrub_ce_io(None);
+            nv_rs_core::gpu::gv100_ce_scrub::reset_faulted_pascal_ce(&mut io, runlist, ce)
+        };
+        let restored = self.restore_runlist_after_rc(runlist, orig_disabled);
+        reset
+            && restored
+            && wait_while(MAXWELL_PREEMPT_RETRY_US, || {
+                self.read_pri_register(TSG_PREEMPT_REG as u32).map(|word| word & TSG_PREEMPT_PENDING != 0)
+            }) == status::OK
+    }
+
     /// Bounded single-runlist engine/PFIFO/MMU RC recovery when `preempt_group` times out during
     /// channel teardown (`#1069`, `#994`), resetting only the LCE owned by `runlist` (never
     /// unrelated copy engines) and returning `true` only when hardware confirms preempt/runlist clear.
@@ -7692,6 +7727,10 @@ impl LiveEngine {
     /// `FECS_CURRENT_CTX` and resets GR0 via [`nv_rs_core::gpu::gr_golden::rc_may_reset_shared_gr`]:
     /// either as sole occupant, or in multi-client mode ONLY when hardware proves GR0 is
     /// physically stuck on the faulting TSG and no uncaptured fatal PGRAPH exception is pending.
+    ///
+    /// This is for GV100. On Pascal it only resets a copy engine that has stopped on a fault
+    /// ([`Self::reset_faulted_pascal_ce`]), and with `gp100_gr_recovery=1` the graphics engine
+    /// ([`Self::recover_gp100_preempt`]).
     #[inline(never)]
     fn rc_recover_preempt_timeout_local(
         &mut self,
@@ -7701,10 +7740,16 @@ impl LiveEngine {
     ) -> bool {
         const ERR_EBUSY: i32 = -16;
         const ERR_EINPROGRESS: i32 = -115;
-        if self.gr_recovery && runlist == 0 && !self.pci.is_null() {
+        if self.pci.is_null() {
+            return false;
+        }
+        if self.gr_recovery && runlist == 0 {
             return self.recover_gp100_preempt(allow_shared_gr_reset, is_faulting_context);
         }
-        if self.pci.is_null() || self.arch_mode != EngineArchMode::VoltaGv100 {
+        if self.arch_mode.is_pascal() {
+            return self.reset_faulted_pascal_ce(runlist);
+        }
+        if self.arch_mode != EngineArchMode::VoltaGv100 {
             return false;
         }
         let pmc_mask = if self.ce_topo_hw_dirty {
@@ -17835,6 +17880,117 @@ mod tests {
             assert_eq!(pool.engines[0].preempt_overdue[0], 0);
         }
         pool.clear_and_free();
+    }
+
+    /// Runlist 6 of a GP100 has LCE0 alone. When LCE0 has stopped on a fault, the group of the fault
+    /// does not leave it, and its channel stays bound for ever. After a reset of LCE0 the recovery
+    /// ends. Runlist 0 also has the graphics engine, so there nothing is reset.
+    #[test]
+    fn a_faulted_pascal_copy_engine_is_reset_and_its_channel_unbound() {
+        const PMC_ENABLE: u64 = 0x200;
+        const PMC: u32 = 0x5fec_f1f1;
+        const FAULTED: u32 = 1 << 31 | 1 << 30;
+        // Nonzero PTOP words of the graphics engine and LCE0 of a GP100, as in
+        // `pascal_copy_runlists_match_next_p100_and_p104`.
+        const PTOP: [u32; 6] = [0x8006183e, 0x80000003, 0x400005, 0x98c28c3e, 0x8000004f, 0x1040ad];
+        let _host_time = HostTimeStopped::new();
+        // NV2080_ENGINE_TYPE_COPY0 and _GR0; the PFIFO number of both engines is their runlist.
+        for (engine, runlist, faulted, unread, reset) in [
+            (9, 6u32, FAULTED, 0, true),
+            (9, 6, 1 << 31, 0, false),
+            (9, 6, FAULTED, u32::MAX, false),
+            (1, 0, FAULTED, 0, false),
+        ] {
+            let mock = MockPraminGuard::install();
+            let mut pool = LiveEnginePool::new();
+            let mut table = RmTable::new_in();
+            let gp100 = legacy_hal::chip::profile_for_chip(ChipId::Gp100);
+            let active =
+                pool.activate_legacy(TSG_GPU, mock.pci(), gp100, 0x1000, 0x1_0000_0000, false, None);
+            assert_eq!(active, Ok(()));
+            for (index, word) in PTOP.into_iter().chain([unread]).enumerate() {
+                set_reg(0x2_2700 + 4 * index as u64, word);
+            }
+            pool.engines[0].ptop_copy = legacy_fifo::pascal_copy_runlists(PTOP);
+            let group = open_tsg_on(&mut table, &mut pool, engine, 0x100, 1);
+            assert_eq!(pool.engines[0].tsg_runlist_of(group), Some(runlist as u8));
+            set_reg(0x2640 + 8 * u64::from(runlist), faulted | LOADED | group);
+            set_reg(PMC_ENABLE, PMC);
+            // Another channel's MMU fault.
+            set_reg(0x259c, 1 << 3);
+            // The preempt ends 10 ms after the first wait for it, or never.
+            let end = match reset {
+                true => crate::clock::LinuxClock.monotonic_ns() + 60_000_000,
+                false => u64::MAX,
+            };
+            let pending = 0x0100_0000 | TSG_PREEMPT_PENDING | group;
+            mock.with(|m| {
+                m.latching_regs.push(PMC_ENABLE);
+                m.busy_until.insert(TSG_PREEMPT_REG, (end, pending));
+                m.reg_writes.clear();
+            });
+
+            let instance = table.channel(1, 0x101).unwrap().instance.address;
+            let mut os = nv_rs_core::rmapi::memory::NoOs;
+            let xid = nv_rs_core::gpu::rc_recovery::xid::FIFO_MMU_FAULT;
+            let found = table.rc_recover_by_instance(&mut pool, &mut os, TSG_GPU, instance, xid, 1);
+            assert!(found.is_some());
+            let case = std::format!("engine {engine}, status {faulted:#x}, word {unread:#x}");
+            assert_eq!(table.channel(1, 0x101).unwrap().bound, !reset, "{case}");
+            let pulse: &[u32] = if reset { &[PMC & !(1 << 6), PMC] } else { &[] };
+            assert_eq!(mock_writes_to(PMC_ENABLE), pulse, "{case}");
+            let cleared: &[u32] = if reset { &[1 << 6] } else { &[] };
+            assert_eq!(mock_writes_to(0x262c), cleared, "{case}");
+            assert_eq!(mock_writes_to(0x259c), [], "{case}");
+            assert_eq!(mock.with(|m| m.sched_disabled), 0, "{case}");
+            mock.with(|m| m.busy_until.clear());
+            pool.clear_and_free();
+        }
+    }
+
+    /// `NV_PMC_ENABLE` belongs to the reset of the graphics engine while that runs, and a reset that
+    /// leaves the preempt pending is no recovery.
+    #[test]
+    fn a_pascal_copy_engine_reset_yields_and_is_checked() {
+        unsafe extern "C" {
+            fn nv_rs_test_gr_reset_set_in_flight(in_flight: bool);
+        }
+        const PMC_ENABLE: u64 = 0x200;
+        let _host_time = HostTimeStopped::new();
+        let mock = MockPraminGuard::install();
+        let pending = 0x0100_0000 | TSG_PREEMPT_PENDING | 5;
+        let mut eng = pascal_engine_with_mmu_fault(
+            &mock,
+            &[
+                (0x2_2700, 0x98c28c3e),
+                (0x2_2704, 0x8000004f),
+                (0x2_2708, 0x1040ad),
+                (0x2640 + 8 * 6, 1 << 30 | LOADED | 5),
+                (PMC_ENABLE, 0x5fec_f1f1),
+                (TSG_PREEMPT_REG, pending),
+            ],
+        );
+        mock.with(|m| m.latching_regs.push(PMC_ENABLE));
+        // SAFETY: sets the in-flight flag of the host-test GR reset hook.
+        unsafe { nv_rs_test_gr_reset_set_in_flight(true) };
+        assert!(!eng.rc_recover_preempt_timeout(0x100, 6, true));
+        assert!(mock.with(|m| m.reg_writes.is_empty()));
+        // SAFETY: as above.
+        unsafe { nv_rs_test_gr_reset_set_in_flight(false) };
+
+        assert!(!eng.rc_recover_preempt_timeout(0x100, 6, true));
+        assert_eq!(mock_writes_to(PMC_ENABLE).len(), 2);
+        assert_eq!(mock.with(|m| m.sched_disabled), 0);
+        // The preempt ends between the reset and the check.
+        mock.with(|m| m.read_seq.insert(TSG_PREEMPT_REG, [pending].into()));
+        set_reg(TSG_PREEMPT_REG, pending & !TSG_PREEMPT_PENDING);
+        assert!(eng.rc_recover_preempt_timeout(0x100, 6, true));
+        assert_eq!(mock_writes_to(PMC_ENABLE).len(), 4);
+        // Other chips keep their answer.
+        eng.arch_mode = EngineArchMode::Maxwell(ChipId::Gm200);
+        set_reg(TSG_PREEMPT_REG, pending);
+        assert!(!eng.rc_recover_preempt_timeout(0x100, 6, true));
+        assert_eq!(mock_writes_to(PMC_ENABLE).len(), 4);
     }
 
     /// A preempt request that did not reach a Pascal board is not reported as a stopped group, and

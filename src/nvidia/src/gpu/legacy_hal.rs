@@ -2723,12 +2723,44 @@ pub mod fifo {
                 || (is_maxwell && (copy_runlist_mask & (1u32 << (runlist as u32))) == 0))
     }
 
-    /// Decode the copy-engine records in the Pascal PTOP device-info table.
-    pub fn pascal_copy_runlists(words: impl IntoIterator<Item = u32>) -> Option<[Option<u8>; 9]> {
-        let mut copy = [None; 9];
+    /// One engine of the PTOP device-info table. The fields are those of Nouveau (MIT)
+    /// `gk104_top_parse`.
+    struct PtopEngine {
+        engine_type: u32,
+        instance: Option<usize>,
+        enumeration: Option<u32>,
+    }
+
+    impl PtopEngine {
+        fn runlist(&self) -> Option<u8> {
+            self.enumeration.and_then(ptop_runlist)
+        }
+
+        /// The number of the copy engine, `Some(None)` for another engine.
+        fn copy_engine(&self) -> Option<Option<usize>> {
+            Some(match self.engine_type {
+                ty @ 1..=3 => Some((ty - 1) as usize),
+                0x13 => Some(self.instance?),
+                _ => None,
+            })
+        }
+
+        /// Its number in PFIFO, and its bit in `NV_PMC_ENABLE`.
+        fn fifo_engine_and_reset_bit(&self) -> Option<(u8, u8)> {
+            let word = self.enumeration?;
+            (word & 0x24 == 0x24).then_some(((word >> 26 & 15) as u8, (word >> 9 & 31) as u8))
+        }
+    }
+
+    /// Passes each engine of the PTOP device-info table to `visit`. `None`: a failed read, a chain
+    /// that is malformed, or `visit` gave up.
+    fn visit_ptop_engines(
+        words: impl IntoIterator<Item = u32>,
+        mut visit: impl FnMut(PtopEngine) -> Option<()>,
+    ) -> Option<()> {
         let mut fields = 0u8;
         let mut instance = None;
-        let mut runlist = None;
+        let mut enumeration = None;
         let mut engine_type = None;
 
         for word in words {
@@ -2745,7 +2777,7 @@ pub mod fifo {
             fields |= 1 << tag;
             match tag {
                 1 => instance = Some(((word >> 26) & 15) as usize),
-                2 => runlist = ptop_runlist(word).or(runlist),
+                2 => enumeration = Some(word),
                 3 => engine_type = Some((word & 0x7fff_fffc) >> 2),
                 _ => {}
             }
@@ -2753,24 +2785,63 @@ pub mod fifo {
                 continue;
             }
 
-            let ce = match engine_type? {
-                ty @ 1..=3 => Some((ty - 1) as usize),
-                0x13 => Some(instance?),
-                _ => None,
-            };
-            if let Some(ce) = ce {
+            visit(PtopEngine {
+                engine_type: engine_type.take()?,
+                instance: instance.take(),
+                enumeration: enumeration.take(),
+            })?;
+            fields = 0;
+        }
+
+        (fields == 0).then_some(())
+    }
+
+    /// Decode the copy-engine records in the Pascal PTOP device-info table.
+    pub fn pascal_copy_runlists(words: impl IntoIterator<Item = u32>) -> Option<[Option<u8>; 9]> {
+        let mut copy = [None; 9];
+        visit_ptop_engines(words, |engine| {
+            if let Some(ce) = engine.copy_engine()? {
                 let slot = copy.get_mut(ce)?;
-                if slot.replace(runlist?).is_some() {
+                if slot.replace(engine.runlist()?).is_some() {
                     return None;
                 }
             }
-            fields = 0;
-            instance = None;
-            runlist = None;
-            engine_type = None;
-        }
+            Some(())
+        })?;
+        Some(copy)
+    }
 
-        (fields == 0).then_some(copy)
+    /// A copy engine that shares its runlist with no other engine.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct LoneCopyEngine {
+        /// Its number in PFIFO.
+        pub fifo_engine: u8,
+        /// Its bit in `NV_PMC_ENABLE`.
+        pub reset_bit: u8,
+    }
+
+    /// The copy engine that has `runlist` to itself, from the PTOP device-info table. `None`:
+    /// another engine serves the runlist too or alone, or the table does not say what is needed.
+    pub fn lone_copy_engine(
+        words: impl IntoIterator<Item = u32>,
+        runlist: u32,
+    ) -> Option<LoneCopyEngine> {
+        let mut found = None;
+        visit_ptop_engines(words, |engine| {
+            if engine.runlist().map(u32::from) == Some(runlist) {
+                engine.copy_engine()??;
+                let (fifo_engine, reset_bit) = engine.fifo_engine_and_reset_bit()?;
+                let ce = LoneCopyEngine {
+                    fifo_engine,
+                    reset_bit,
+                };
+                if found.replace(ce).is_some() {
+                    return None;
+                }
+            }
+            Some(())
+        })?;
+        found
     }
 
     /// `copy` without the logical copy engines that have no bit in `present`.
@@ -3031,24 +3102,64 @@ mod tests {
         assert!(fifo::skips_tsg_preempt(false, false, 4, 1 << 4));
     }
 
+    // PR #282 hardware fixtures (7d19fff). Nonzero words from the hardware PTOP table at BAR0 0x22700.
+    const GP100_PTOP: [u32; 39] = [
+        0x8006183e, 0x80000003, 0x400005, 0x98c28c3e, 0x8000004f, 0x1040ad, 0x9ce30e3e, 0x8000004f,
+        0x41040b5, 0xac03aa3e, 0x8000004f, 0x81040dd, 0x84289e3e, 0x80000043, 0x84015, 0x8c679c3e,
+        0x80000037, 0x87095, 0x8848243e, 0x8000003b, 0x1c80cd, 0x9080a63e, 0x8000003b, 0x41cc08d,
+        0xa1052c3e, 0x8000004f, 0xc1040e5, 0xa525ae3e, 0x8000004f, 0x101040ed, 0xa941303e,
+        0x8000004f, 0x141040f5, 0x94a2083e, 0x8000003b, 0x81d00a5, 0x800b320e, 0x8000004b,
+        0xa00001,
+    ];
+    const GP104_PTOP: [u32; 18] = [
+        0x8006183e, 0x80000003, 0x400005, 0x9c028c3e, 0x8000004f, 0x1040ad, 0xa0030e3e, 0x8000004f,
+        0x41040b5, 0x94a3aa3e, 0x8000004f, 0x81040dd, 0x8c679c3e, 0x80000037, 0x87095, 0x98c52c3e,
+        0x8000004f, 0xc1040e5,
+    ];
+
+    #[test]
+    fn only_a_copy_engine_alone_on_its_runlist_is_given_out() {
+        let ce = |fifo_engine, reset_bit| {
+            Some(fifo::LoneCopyEngine {
+                fifo_engine,
+                reset_bit,
+            })
+        };
+        let all = |table: &[u32]| -> Vec<_> {
+            (0..16)
+                .map(|runlist| fifo::lone_copy_engine(table.iter().copied(), runlist))
+                .collect()
+        };
+        // LCE2 of the GP100 shares runlist 0 with the graphics engine, as LCE0 and LCE1 of the
+        // GP104 do. Runlists 1 to 5 of the GP100 have video engines and SEC2.
+        let mut gp100 = vec![None; 16];
+        gp100[6..11].copy_from_slice(&[ce(6, 6), ce(7, 7), ce(8, 22), ce(9, 23), ce(10, 24)]);
+        assert_eq!(all(&GP100_PTOP), gp100);
+        let mut gp104 = vec![None; 16];
+        gp104[5..7].copy_from_slice(&[ce(5, 21), ce(6, 22)]);
+        assert_eq!(all(&GP104_PTOP), gp104);
+
+        // LCE0 of the GP100 alone, then without a valid engine number or reset bit, with a second
+        // engine on its runlist, without the end of its chain, and with a word that did not read.
+        let [engine, ty, data] = [0x98c28c3e, 0x8000004f, 0x1040ad];
+        assert_eq!(fifo::lone_copy_engine([engine, ty, data], 6), ce(6, 6));
+        for bad in [
+            &[engine & !0x20, ty, data][..],
+            &[engine & !4, ty, data],
+            &[engine, ty, data, engine, 0x8000003b, 0x1c80cd],
+            &[engine, 0x8000003b, 0x1c80cd, engine, ty, data],
+            &[engine, ty, data, engine],
+            &[engine, ty, data, u32::MAX],
+            &[engine, ty, data, 0xbadf_1100],
+        ] {
+            assert_eq!(all(bad), vec![None; 16], "{bad:x?}");
+        }
+    }
+
     #[test]
     fn pascal_copy_runlists_match_next_p100_and_p104() {
-        // PR #282 hardware fixtures (7d19fff). Nonzero words from the hardware PTOP table at BAR0 0x22700.
-        let gp100 = [
-            0x8006183e, 0x80000003, 0x400005, 0x98c28c3e, 0x8000004f, 0x1040ad, 0x9ce30e3e,
-            0x8000004f, 0x41040b5, 0xac03aa3e, 0x8000004f, 0x81040dd, 0x84289e3e, 0x80000043,
-            0x84015, 0x8c679c3e, 0x80000037, 0x87095, 0x8848243e, 0x8000003b, 0x1c80cd, 0x9080a63e,
-            0x8000003b, 0x41cc08d, 0xa1052c3e, 0x8000004f, 0xc1040e5, 0xa525ae3e, 0x8000004f,
-            0x101040ed, 0xa941303e, 0x8000004f, 0x141040f5, 0x94a2083e, 0x8000003b, 0x81d00a5,
-            0x800b320e, 0x8000004b, 0xa00001,
-        ];
-        let gp104 = [
-            0x8006183e, 0x80000003, 0x400005, 0x9c028c3e, 0x8000004f, 0x1040ad, 0xa0030e3e,
-            0x8000004f, 0x41040b5, 0x94a3aa3e, 0x8000004f, 0x81040dd, 0x8c679c3e, 0x80000037,
-            0x87095, 0x98c52c3e, 0x8000004f, 0xc1040e5,
-        ];
         assert_eq!(
-            fifo::pascal_copy_runlists(gp100),
+            fifo::pascal_copy_runlists(GP100_PTOP),
             Some([
                 Some(6),
                 Some(7),
@@ -3063,7 +3174,7 @@ mod tests {
         );
         let present = crate::rmapi::providers::kernel_ce::GP100_PCIE_PRESENT;
         assert_eq!(
-            fifo::keep_copy_engines(fifo::pascal_copy_runlists(gp100).unwrap(), present),
+            fifo::keep_copy_engines(fifo::pascal_copy_runlists(GP100_PTOP).unwrap(), present),
             [
                 Some(6),
                 Some(7),
@@ -3077,7 +3188,7 @@ mod tests {
             ]
         );
         assert_eq!(
-            fifo::pascal_copy_runlists(gp104),
+            fifo::pascal_copy_runlists(GP104_PTOP),
             Some([
                 Some(0),
                 Some(0),

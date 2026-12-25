@@ -5,7 +5,8 @@
 //! `uvm_hal_volta_ce_memcopy`, `uvm_hal_volta_ce_semaphore_release`), `clc3b5.h`,
 //! `clc36f.h`, `clb06f.h`, and `cla06fsubch.h` bit-for-bit.
 
-use crate::fifo::init::clear_pending_pbdma_interrupts;
+use crate::fifo::{init::clear_pending_pbdma_interrupts, load::ENGINE_STATUS};
+use crate::gpu::legacy_hal::fifo::LoneCopyEngine;
 
 /// Fixed hardware subchannel for Copy Engine (`NVA06F_SUBCHANNEL_COPY_ENGINE`, `cla06fsubch.h:30`).
 pub const SUBCH_CE: u32 = 4;
@@ -1325,6 +1326,61 @@ pub fn clear_pfifo_pbdma_mmu_intrs<H: ScrubCeHw>(hw: &mut H) {
     }
 }
 
+/// Resets the engines of `mask`: takes their bits out of `NV_PMC_ENABLE` (`0x200`), which read
+/// `pmc`, and puts them back. Returns whether the register showed both.
+fn pulse_pmc_enable<H: ScrubCeHw>(hw: &mut H, pmc: u32, mask: u32) -> bool {
+    hw.wr32(REG_PMC_ENABLE, pmc & !mask);
+    let disabled = hw.rd32(REG_PMC_ENABLE);
+    let disable_ok = disabled != u32::MAX && (disabled & mask) == 0;
+    hw.busy_us(20);
+    hw.wr32(REG_PMC_ENABLE, pmc | mask);
+    let enabled = hw.rd32(REG_PMC_ENABLE);
+    let enable_ok = enabled != u32::MAX && (enabled & mask) == mask;
+    hw.busy_us(20);
+    disable_ok && enable_ok
+}
+
+/// The channel group on an engine that has stopped on a fault, from its status word (`0x2640 + 8 *
+/// engine`). `None`: no fault, no context, or a bare channel. The fields, and which of the two
+/// contexts of a switch counts, are those of Nouveau (MIT) `gk104_engn_status`.
+fn group_on_faulted_engine(status: u32) -> Option<u32> {
+    const FAULTED: u32 = 1 << 30;
+    let switching = status & (1 << 31) != 0 && status & (1 << 15) != 0;
+    let (save, load) = (status & (1 << 14) != 0, status & (1 << 13) != 0);
+    let (group, is_group) = match (switching, save, load) {
+        (true, false, true) => ((status >> 16) & 0xfff, 1 << 28),
+        (true, ..) | (false, _, true) => (status & 0xfff, 1 << 12),
+        _ => return None,
+    };
+    (status & FAULTED != 0 && status & is_group != 0).then_some(group)
+}
+
+/// Resets the copy engine `lce` of a Pascal chip if it has stopped on a fault with the group whose
+/// preempt (`0x2634`) is pending. In every other state it writes nothing and returns `false`: an
+/// engine that is only busy may still finish.
+///
+/// The caller has paused the scheduling of `runlist`. The order is that of Nouveau (MIT)
+/// `nvkm_runl_rc`: runlist paused, engine reset, `0x262c`, runlist released.
+pub fn reset_faulted_pascal_ce<H: ScrubCeHw>(
+    hw: &mut H,
+    runlist: u32,
+    lce: LoneCopyEngine,
+) -> bool {
+    let preempt = hw.rd32(REG_PFIFO_PREEMPT);
+    let status = hw.rd32(u64::from(ENGINE_STATUS) + 8 * u64::from(lce.fifo_engine));
+    let pmc = hw.rd32(REG_PMC_ENABLE);
+    if is_invalid_pri_word(preempt)
+        || is_invalid_pri_word(status)
+        || is_invalid_pri_word(pmc)
+        || preempt & (1 << 20) == 0
+        || group_on_faulted_engine(status) != Some(preempt & 0xfff)
+    {
+        return false;
+    }
+    pulse_pmc_enable(hw, pmc, 1 << (lce.reset_bit & 31))
+        && hw.wr32_checked(REG_PFIFO_FB_IFACE_CLEAR, 1 << (runlist & 31))
+}
+
 /// Bounded GV100 CE / PFIFO / MMU RC recovery sequence (`#1069`, `#994`):
 /// cancels stalled replayable MMU faults, disables scheduling on `runlist`, clears PBDMA/PFIFO/MMU
 /// faults, pulses `pmc_ce_mask` in `NV_PMC_ENABLE` (`0x200`), invalidates TLB + un-cancels
@@ -1377,15 +1433,7 @@ pub fn reset_ce_and_clear_faults<H: ScrubCeHw>(
 
     // 3. Reset CE engine(s) via NV_PMC_ENABLE (0x200) + verified readback barriers.
     let ce_reset_ok = if pmc_ce_mask != 0 {
-        hw.wr32(REG_PMC_ENABLE, pmc & !pmc_ce_mask);
-        let disabled = hw.rd32(REG_PMC_ENABLE);
-        let disable_ok = disabled != u32::MAX && (disabled & pmc_ce_mask) == 0;
-        hw.busy_us(20);
-        hw.wr32(REG_PMC_ENABLE, pmc | pmc_ce_mask);
-        let enabled = hw.rd32(REG_PMC_ENABLE);
-        let enable_ok = enabled != u32::MAX && (enabled & pmc_ce_mask) == pmc_ce_mask;
-        hw.busy_us(20);
-        disable_ok && enable_ok
+        pulse_pmc_enable(hw, pmc, pmc_ce_mask)
     } else {
         true
     };
@@ -2527,6 +2575,75 @@ mod tests {
             "wrote to a PBDMA above the chip's count: {:x?}",
             hw.writes
         );
+    }
+
+    #[test]
+    fn a_pascal_copy_engine_is_reset_only_when_it_faulted_with_the_preempted_group() {
+        // LCE3 of a GP100. Its runlist, its number in PFIFO and its reset bit are not all equal.
+        const CE: LoneCopyEngine = LoneCopyEngine {
+            fifo_engine: 8,
+            reset_bit: 22,
+        };
+        const STATUS: u64 = 0x2640 + 8 * 8;
+        const BUSY: u32 = 1 << 31;
+        const FAULTED: u32 = 1 << 30;
+        const PENDING: u32 = 1 << 24 | 1 << 20 | 5;
+        const PMC: u32 = 0x5fec_f1f1;
+        let run = |preempt: u32, status: u32, pmc: u32| {
+            let mut hw = MockCeHw::new();
+            hw.regs.insert(REG_PFIFO_PREEMPT, preempt);
+            hw.regs.insert(STATUS, status);
+            hw.regs.insert(REG_PMC_ENABLE, pmc);
+            (reset_faulted_pascal_ce(&mut hw, 8, CE), hw.writes)
+        };
+        // Group 5 is loaded, is switched, is saved, is saved while 9 is next, or loads after 9.
+        for context in [
+            1 << 13 | 1 << 12 | 5,
+            4 << 13 | 1 << 12 | 5,
+            6 << 13 | 1 << 12 | 5,
+            7 << 13 | 1 << 12 | 5 | 1 << 28 | 9 << 16,
+            5 << 13 | 1 << 12 | 9 | 1 << 28 | 5 << 16,
+        ] {
+            let reset = std::vec![
+                (REG_PMC_ENABLE, PMC & !(1 << 22)),
+                (REG_PMC_ENABLE, PMC),
+                (0x262c, 1 << 8),
+            ];
+            let status = BUSY | FAULTED | context;
+            assert_eq!(run(PENDING, status, PMC), (true, reset), "{status:#x}");
+            // Busy without a fault, nothing to preempt, or the preempt of another group.
+            for (preempt, status) in [
+                (PENDING, status & !FAULTED),
+                (PENDING & !(1 << 20), status),
+                (PENDING + 1, status),
+            ] {
+                let none = (false, std::vec![]);
+                assert_eq!(run(preempt, status, PMC), none, "{preempt:#x} {status:#x}");
+            }
+        }
+        let loaded = FAULTED | 1 << 13 | 1 << 12 | 5;
+        for (preempt, status, pmc) in [
+            // A bare channel 5, a loading channel 5, no context, 5 only next while 9 is saved, and
+            // bits of a switch on an engine that is not busy.
+            (PENDING, loaded & !(1 << 12), PMC),
+            (PENDING, BUSY | FAULTED | 5 << 13 | 1 << 12 | 5 << 16, PMC),
+            (PENDING, FAULTED | 1 << 12 | 5, PMC),
+            (
+                PENDING,
+                BUSY | FAULTED | 7 << 13 | 1 << 12 | 9 | 1 << 28 | 5 << 16,
+                PMC,
+            ),
+            (PENDING, FAULTED | 6 << 13 | 1 << 12 | 5, PMC),
+            // Words that did not read; all ones would name group 0xfff.
+            (u32::MAX, loaded, PMC),
+            (u32::MAX, u32::MAX, PMC),
+            (PENDING, u32::MAX, PMC),
+            (PENDING, loaded, u32::MAX),
+            (PENDING, loaded, 0xbadf_1100),
+        ] {
+            let none = (false, std::vec![]);
+            assert_eq!(run(preempt, status, pmc), none, "{preempt:#x} {status:#x}");
+        }
     }
 
     #[test]
