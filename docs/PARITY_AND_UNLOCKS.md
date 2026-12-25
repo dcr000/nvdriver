@@ -18,7 +18,7 @@ Comparison of all **43 discrete GPU chip tuples** in NVIDIA **580.178.04** (`src
 | **Pascal** | `0x13` | GP100, GP102, GP104, GP106, GP107, GP108 (Tesla P100/P40/P4, GTX 1050–1080 Ti) | Pre-GSP | V2 | Supported | **Partial hardware coverage.** Tesla P100 has GP100 hardware reports. Pascal CUDA coverage varies by device and branch, including the Tesla P4 draft. See the [per-device matrix](GPU_SUPPORT_MATRIX.md) and [open PR hardware reports](GPU_SUPPORT_MATRIX.md#hardware-results-from-open-pull-requests). [#1](https://github.com/nvdriver/nvdriver/issues/1), [#141](https://github.com/nvdriver/nvdriver/issues/141) |
 | **Volta** | `0x14` | **GV100 (Tesla V100 PCIe / SXM2 16GB & 32GB, Quadro GV100 32GB, Titan V)** | Pre-GSP | V2 | Supported | **LIVE PHYSICAL SILICON VERIFIED (0-diff)** on 8× V100-SXM2-32GB; **live replacement-hardware verified** on 6× Quadro GV100 32GB (`10de:1dba`, VGA class `0x030000`, 256 MiB BAR1, display-aware placement, NVDEC VPR scrub, per-rail boot-voltage NAFLL cap, NVLink 2.0, `nvidia-smi`, `hwmon`, CUDA SAXPY + 27.46 GiB VRAM sweeps, sustained idle soak & clean unload/reload alongside 2× Tesla V100-PCIE-16GB) |
 | **Turing** | `0x16` | TU102, TU104, TU106, TU116, TU117 (Tesla T4, RTX 2060–2080 Ti, GTX 1650–1660 Ti) | GSP-RM (`gsp_tu10x.bin`) | V2 | Supported | **Community-reported `[O]` on RTX 2060 (TU106, [issue #436](https://github.com/nvdriver/nvdriver/issues/436))** — GSP-RM boot + `37/37` CUDA parity checks (`25/25` bit-identical digests vs stock). **CMP 50HX (TU102, [confirming run](https://github.com/nvdriver/nvdriver/issues/1958#issuecomment-7944244474), [64 MiB run](cmp50hx-bar1-64m-confirm-v1-2026-12-22-1032.md), [workloads run](cmp50hx-workloads-confirm-v1-2026-12-22-1041.md), [field report](FIELD-REPORT-cmp-50hx-tu102.md)) `[O]` on master `b2e8705d` at BAR1 16 GiB (ReBAR) and 64 MiB dynamic BAR1 (`enable_resizable_bar=0`; dynamic window active, BAR1 64 MiB; default `enable_resizable_bar=1` auto-expands 64 MiB to 16 GiB at probe)** — GSP-RM 580.178.04 boot, `nvidia-smi`, `hwmon`, temperature/power/clocks, live `nvidia-smi -pl 200->225 W`, clean reload, `37/37` CUDA parity checks with `25/25` digests equal to stock `610.43.03`, mt-stress JSON equal, `cu_bench` HtoD/DtoH/DtoD/memset equal to stock, PyTorch 2.13 CUDA parity 12/12 checks equal (10 digests + 2 booleans), llama.cpp SmolLM2-135M completion/bench parity; open on this card: Addressing Mode/`pageable_memory_access`, `total_mem`, the GPU Shutdown/Memory Max Operating Temp and Retired Pages fields (#1958), and non-CUDA workloads; 40HX/30HX not tested; see the [README GPU Support Matrix](GPU_SUPPORT_MATRIX.md) for per-model status |
-| **Ampere** | `0x17` | GA100 (`gsp_tu10x.bin`), GA102–GA107 (`gsp_ga10x.bin`) (A100, A10/A30/A40, RTX A4500, RTX 3050–3090 Ti) | GSP-RM | V2 | Supported | **Community-reported `[O]` on RTX A4500 (`GA102GL`, [field report](FIELD-REPORT-rtx-a4500-ga102gl.md) / [issue #504](https://github.com/nvdriver/nvdriver/issues/504))** — GSP-RM boot/unload, `nvidia-smi`, `hwmon`, 4 MiB CUDA HtoD/DtoH round trip verified byte-for-byte, and `llama bench` throughput parity (plus RTX 3090 / 3080 Ti / 3050M reports). **GA100 `[O]` on one A100 PCIe 40 GB in a VFIO guest** — GSP-RM 580.178.04 boot and unload, `nvidia-smi`, and the CUDA parity suite: every check and digest equals stock, and both fail only `primary_ctx_ok`; `total_mem` (385 MiB less), `async_engine_count` (7 vs 3) and `pageable_memory_access` (0 vs 1) differ; A800 and A30 not tested; see the [README GPU Support Matrix](GPU_SUPPORT_MATRIX.md) for per-model status |
+| **Ampere** | `0x17` | GA100 (`gsp_tu10x.bin`), GA102–GA107 (`gsp_ga10x.bin`) (A100, A10/A30/A40, RTX A4500, RTX A5000, RTX 3050–3090 Ti) | GSP-RM | V2 | Supported | **Community-reported `[O]` on RTX A4500 (`GA102GL`, [field report](FIELD-REPORT-rtx-a4500-ga102gl.md) / [issue #504](https://github.com/nvdriver/nvdriver/issues/504))** — GSP-RM boot/unload, `nvidia-smi`, `hwmon`, 4 MiB CUDA HtoD/DtoH round trip verified byte-for-byte, and `llama bench` throughput parity (plus RTX 3090 / 3080 Ti / 3050M reports). **Community-reported Core/CUDA on [2× RTX A5000](#head-to-head-performance-benchmark-ga102gl-rtx-a5000) (`GA102GL`, `10de:2231`)** — both cards worked in trial mode on `nvdriver` v0.4.0. **GA100 `[O]` on one A100 PCIe 40 GB in a VFIO guest** — GSP-RM 580.178.04 boot and unload, `nvidia-smi`, and the CUDA parity suite: every check and digest equals stock, and both fail only `primary_ctx_ok`; `total_mem` (385 MiB less), `async_engine_count` (7 vs 3) and `pageable_memory_access` (0 vs 1) differ; A800 and A30 not tested; see the [README GPU Support Matrix](GPU_SUPPORT_MATRIX.md) for per-model status |
 | **Hopper** | `0x18` | GH100 (H100, H200) | GSP-RM (`gsp_ga10x.bin`) | V3 | Supported | **GSP-RM loader + MMU V3 + HALs wired & Unicorn-verified offline** *(untested on physical silicon)* |
 | **Ada Lovelace** | `0x19` | AD102–AD107 (L4, L40/L40S, RTX 4060–4090, RTX 6000 Ada) | GSP-RM (`gsp_ga10x.bin`) | V2 | Supported | **Live physical silicon verified on RTX 4060 (`AD107`, `10de:2882`, [#1026](https://github.com/nvdriver/nvdriver/pull/1026), [#1027](https://github.com/nvdriver/nvdriver/pull/1027), [logs in #1042](https://github.com/nvdriver/nvdriver/pull/1042#issuecomment-7533208463))** — auto `580.196.07` GSP-RM boot, `nvidia-smi`, `hwmon`, `77/77` CUDA parity suite + UVM + H.264/HEVC/AV1 NVENC/NVDEC (bit-identical vs stock `580.196.07`), offscreen Vulkan 1.4 3D `VkGraphicsPipeline` (`0x30de46beb4c76a0d`) & EGL/GBM OpenGL ES 3.2 (`0xc17554c0c8fdbc65`) bit-identical rendering, standalone `nvidia_rs_modeset` + `nvidia_rs_drm` HDMI-A-2 `3440×1440@50Hz` KMS/fbdev (0 `Xid 56`, HW DISP vblanks), Weston 16 DRM Wayland compositor (GL renderer `NVIDIA GeForce RTX 4060/PCIe/SSE2`, HW cursor + explicit sync), and clean 4-module unload. **Community-reported `[O]` on RTX 4090 (AD102, [issue #236](https://github.com/nvdriver/nvdriver/issues/236) / [logs](https://github.com/nvdriver/nvdriver/issues/236#issuecomment-7347513418); not maintainer-verified)** — `nvidia-smi` + `37/37` CUDA parity checks (`25/25` bit-identical digests vs stock) with `ga10x_gsp=1`, manual prerequisite: Resizable BAR / BAR1 >= 512 MiB (`install.sh` does not configure this yet), and AD102 boot ucode extracted from the 580.x `open-gpu-kernel-modules` `kernel-open/nvidia/nv-kernel.o_binary` (not the proprietary `kernel/` object) |
 | **Blackwell 1** | `0x1a` | GB100, GB102, GB10B (B100, B200, GB200) | GSP-RM (`gsp_ga10x.bin`) | V3 | Supported | **GSP-RM loader + MMU V3 + HALs wired & Unicorn-verified offline** *(untested on physical silicon)* |
@@ -91,6 +91,22 @@ Measured on the exact same physical Tesla V100-SXM2-32GB (`0000:b3:00.0`) inside
 
 ---
 
+## Head-to-Head Performance Benchmark (GA102GL RTX A5000)
+
+The test ran in trial mode on one host with two RTX A5000 cards, Ubuntu 26.04 (kernel `7.0.0-30-generic`), pinned NVIDIA `580.196.07` `-server` packages and `nvdriver` v0.4.0 (`84225ab`). Both cards bound to `nvidia_rs` and booted GSP-RM `580.196.07`. `nvidia-smi` detected both cards, and CUDA inference ran on each without Xid errors or GPU faults.
+
+`llama-bench` (`llama.cpp` `41abbfd`) ran `gemma-4-26B-A4B` Q4 on each GPU with `AUTOLOAD=0`, `AUTO_TUNE=0` and `MODPROBE_ARGS="driver_version=580.196.07 pci_target=* runtime_engines=1"`.
+
+| Benchmark | Stock NVIDIA `580.196.07` | `nvidia_rs.ko` | Delta vs. Stock |
+|---|---:|---:|---:|
+| **GPU 0 Token Gen (`tg128`)** | `153.09 tok/s` | **`151.85 tok/s`** | **-0.8%** |
+| **GPU 0 Prompt Eval (`pp512`)** | — | **`3,795 tok/s`** | — |
+| **GPU 1 Token Gen (`tg128`)** | `25.59 tok/s` | **`30.20 tok/s`** | **+18.0%** |
+
+GPU 1 reported **HW Power Brake** with both drivers. The +18.0% gain applies to that hardware-limited card.
+
+---
+
 ## Head-to-Head Performance Benchmark (AD107 GeForce RTX 4060)
 
 Measured on the exact same physical GeForce RTX 4060 (`AD107`, `10de:2882`, `8 GiB` GDDR6) inside identical disposable VFIO VMs against stock NVIDIA **580.196.07** ([#1026](https://github.com/nvdriver/nvdriver/pull/1026), [#1027](https://github.com/nvdriver/nvdriver/pull/1027), [recorded logs](https://github.com/nvdriver/nvdriver/pull/1042#issuecomment-7533208463)):
@@ -142,6 +158,42 @@ Verified live on the same physical **RTX 4060 (`AD107`, `10de:2882`, 115 W board
 *(Note: `nvidia_rs.ko` stays clean-room and does not bundle third-party HS-Falcon payloads; `Zagitta/gpu-unlock` v2.0.0 is an optional host pre-boot step using signed NVIDIA `610.43.03` SEC2/FWSEC firmware that unlocks full-rate FP32-acc Tensor Cores across PCIe/VFIO resets until the next physical GPU power cycle. See [docs/40-series-notes.md](40-series-notes.md) for plain-English usage notes.)*
 
 ---
+
+## Experimental GTT spill (#618)
+
+`gtt=1` lets eligible new `0x0040` allocations use DMA-mapped host pages after
+VRAM allocation fails. It defaults to off. `NVreg_GTTsize` limits these pages
+across GPUs and clients in MiB (0 adds no limit beyond the system-memory budget).
+Aliases and live mappings retain the charge until the backing is destroyed.
+This requires 4 KiB host pages. Fixed, display, explicitly contiguous and
+compression-required requests keep their original failure status.
+
+The host regression `gtt_spills_only_relocatable_local_memory_after_exhaustion`
+exercises RM allocation, CPU and GPU mapping dispatch and release with mock backends.
+The QEMU EDU guest uses a synthetic 64 KiB heap on the INTx pass. It checks
+`0x0040` spill, GPU-file `mmap`, and release of the 1 MiB charge after `munmap`.
+Neither test verifies NVIDIA hardware or GSP behavior. Existing VRAM allocations stay
+resident; this path does not implement eviction or promotion.
+
+On GB203 at `e451436f`, 64 × 32 MiB filled a 2048 MiB client heap. A further
+32 MiB passed CPU page probes and retained its charge until `munmap`.
+
+On the same GB203 with a translating IOMMU and libcuda 580.178.04, two
+passes each at 2080 and 2082 MiB verified all bytes. Each pass had four 64 MiB
+noncontiguous class `0x40` replies with zero offset. CUDA context allocations
+also consume the heap: the capture includes 28 and 166 MiB grants. With the
+same 256 MiB GTT cap, a 2112 MiB target stopped at 2082 MiB (CUDA OOM).
+[AD107 with libcuda 580.196.07](https://github.com/nvdriver/nvdriver/pull/1690#issuecomment-7773217206)
+returned CUDA 801 because ThirdPartyP2P registration rejected the first spill.
+With `7c3eb69a`, registration accepts spilled video handles but still rejects ordinary
+system memory. The tester reported two successful 3840 MiB passes and CUDA OOM
+at 3894 MiB with the 256 MiB cap.
+
+In a dedicated guest with `vram_limit_mb=2048 gtt=1 NVreg_GTTsize=256` and
+the replacement driver selected, run `timeout 90s python3 tools/ioctl_capture/cuda_gtt.py 2080`.
+The target must exceed the effective local heap. Both passes must reach it,
+verify GPU memset and host-copy readback, and free all allocations. Only CUDA
+OOM permits a retry with smaller blocks; `801` fails immediately.
 
 ## NVIDIA Artificial Restrictions Exposed & Unlocked
 

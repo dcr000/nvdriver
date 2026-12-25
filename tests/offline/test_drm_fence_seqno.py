@@ -14,7 +14,7 @@ import unittest
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from test_drm_master_lifecycle import DRM_SOURCE, cc_cmd, extract_function  # noqa: E402
+from test_drm_master_lifecycle import DRM_SOURCE, cc_cmd, extract_function, run_probe  # noqa: E402
 
 STUBS = r"""
 #include <assert.h>
@@ -136,6 +136,18 @@ static enum nv_rs_prime_sem_read nv_rs_prime_fence_read_sem(struct nv_rs_gem_obj
 	*out = 0;
 	return NV_RS_PRIME_SEM_READ;
 }
+
+enum { NV_RS_SEMSURF_FENCE_CREATE };
+static void nv_rs_trace_semsurf(u32 kind, u64 obj, u64 index, u64 a, u64 b, int status)
+{
+	(void)kind; (void)obj; (void)index; (void)a; (void)b; (void)status;
+}
+struct nv_rs_semsurf_fence;
+static void nv_rs_semsurf_force_complete(struct nv_rs_semsurf_fence *nf, bool expired)
+{
+	(void)nf; (void)expired;
+	abort(); /* no waiter registration fails here */
+}
 """
 
 MAIN = r"""
@@ -194,7 +206,7 @@ class DrmFenceSeqnoTest(unittest.TestCase):
                 src.write_text(code, encoding="utf-8")
                 build = [*cc_cmd(), "-std=gnu11", "-Wall", "-Wextra", "-Werror", *define]
                 subprocess.run([*build, str(src), "-o", str(binary)], check=True, timeout=60)
-                subprocess.run([str(binary)], check=True, timeout=60)
+                run_probe(binary, f"drm_fence_seqno ({' '.join(define) or 'default'})", timeout=60)
 
 
 if __name__ == "__main__":

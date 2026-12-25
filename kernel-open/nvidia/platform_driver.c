@@ -1197,6 +1197,7 @@ static const char *nv_rs_gv11b_fw_path(unsigned int idx)
 #define NV_RS_GV11B_SIG_BYTES  108U
 #define NV_RS_GV11B_PMU_BL_MAX (64U * 1024U)
 #define NV_RS_PBUS_BIND_POLL_LIMIT 1000U
+#include "nv_rs_trace_emit.h"
 #define NV_RS_GV11B_BRINGUP_MAX    5U
 #define NV_RS_GV11B_HWMON_POWER_CAP_MW 15000U
 #define NV_RS_GV11B_HWMON_TEMP_MAX_C   95U
@@ -1456,7 +1457,8 @@ static int nv_rs_platform_wait_bar2_bind_raw(struct nv_rs_platform_gpu *g)
             return 0;
         usleep_range(10U, 20U);
     }
-    return -ETIMEDOUT;
+    return NV_RS_FAIL("nvidia_rs", -ETIMEDOUT, "BAR2 bind still pending after %u polls",
+                      NV_RS_PBUS_BIND_POLL_LIMIT);
 }
 
 static int nv_rs_platform_unbind_bar2(struct nv_rs_platform_gpu *g)

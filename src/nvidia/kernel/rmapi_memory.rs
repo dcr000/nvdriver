@@ -21,10 +21,13 @@ use nv_rs_core::rmapi::alloc_registry::{
 use nv_rs_core::rmapi::memory::{Extent, MappingContext, OsMemory, OsToken};
 use nv_rs_core::rmapi::status;
 
-use crate::kernel_vec::{AutoKernelVec, KernelVec};
+#[cfg(not(nv_rs_edu_guest))]
+use crate::kernel_vec::AutoKernelVec;
+use crate::kernel_vec::KernelVec;
 
 unsafe extern "C" {
     fn nv_rs_rmapi_gp104_ce_config(gpu: u32, value: *mut u32) -> bool;
+    fn nv_rs_rmapi_os_alloc_gtt(gpu_id: u32, count: u64, token: *mut u64) -> u32;
     fn nv_rs_rmapi_os_alloc_pages(
         count: u64,
         page: u64,
@@ -55,6 +58,7 @@ unsafe extern "C" {
         token: u64,
         page_index: u64,
         caching: u32,
+        area_size: u64,
     ) -> u32;
     fn nv_rs_rmapi_os_map_register(
         gpu_id: u32,
@@ -100,6 +104,8 @@ unsafe extern "C" {
     ) -> u32;
     #[cfg(not(nv_rs_edu_guest))]
     fn nv_rs_rmapi_os_revoke_bar1_cookie(gpu_id: u32, bar1_cookie: u64);
+    #[cfg(not(nv_rs_edu_guest))]
+    fn nv_rs_current_euid() -> u32;
     fn nv_rs_rmapi_os_kernel_map_va(token: u64, offset: u64, length: u64, address: *mut u64)
         -> u32;
     fn nv_rs_rmapi_os_kernel_map_register(
@@ -183,7 +189,6 @@ unsafe extern "C" {
     ) -> u32;
     fn nv_rs_rmapi_os_page_dma(gpu_id: u32, token: u64, page_index: u64, dma_out: *mut u64) -> u32;
     fn nv_rs_rmapi_os_page_structs(token: u64, out: *mut *mut c_void, count: *mut u32) -> u32;
-    fn nv_rs_rmapi_os_flush_gpu_cache();
     fn nv_rs_rmapi_os_ctl_fd_owner(descriptor: i32) -> u64;
     fn nv_rs_rmapi_os_ns_pid(pid: u32) -> u32;
     fn nv_rs_rmapi_os_acquire_cap(expected_minor: u32, fd: i32, token_out: *mut u64) -> u32;
@@ -353,7 +358,7 @@ fn bar1_window_offset(gpu: u32, offset: u64, length: u64) -> Result<u64, NvStatu
     }
     #[cfg(nv_rs_edu_guest)]
     {
-        let _ = gpu;
+        let _ = (gpu, length);
         Ok(offset)
     }
 }
@@ -543,9 +548,30 @@ fn map_video_user_hybrid(
 }
 
 impl OsMemory for KernelOs {
+    fn current_euid(&self) -> u32 {
+        #[cfg(not(nv_rs_edu_guest))]
+        {
+            // SAFETY: takes no arguments and only reads the current task's credentials.
+            unsafe { nv_rs_current_euid() }
+        }
+        #[cfg(nv_rs_edu_guest)]
+        {
+            nv_rs_core::rmapi::server::NO_EUID
+        }
+    }
+
     fn gp104_ce_config(&mut self, gpu: u32) -> Option<u32> {
         let mut value = 0;
         unsafe { nv_rs_rmapi_gp104_ce_config(gpu, &mut value) }.then_some(value)
+    }
+
+    fn alloc_gtt_pages(&mut self, gpu: u32, count: u64) -> Result<OsToken, NvStatus> {
+        let mut token = 0;
+        // SAFETY: the out pointer is a live local; the caller holds the node mutex.
+        match unsafe { nv_rs_rmapi_os_alloc_gtt(gpu, count, &mut token) } {
+            0 => Ok(token),
+            error => Err(NvStatus(error)),
+        }
     }
 
     /// One zeroed kernel page per 4 KiB page. Big and huge granules and contiguous runs of
@@ -656,6 +682,7 @@ impl OsMemory for KernelOs {
                 context.pages,
                 context.page_index,
                 context.caching,
+                context.area_size,
             )
         })
     }
@@ -685,19 +712,24 @@ impl OsMemory for KernelOs {
     fn reserve_page_tables(&mut self, _: u32, _: u64, _: u64) -> NvStatus {
         status::OK
     }
-    /// The node mutex keeps the published GPU alive until eviction completes.
+    /// `memdescFlushGpuCaches` for a GPU-cacheable system-memory free: GB20x evicts through
+    /// `gb20x_evict_sysmem`; a GSP GPU before Hopper does the sysmembar then the L2 writeback and sysmem
+    /// invalidate of `kmemsysCacheOp_GM200`. Hopper and GB10x do nothing (stock divergence SD-25); the
+    /// native families evict in `Engine::evict_sysmem_from_l2` (SD-70). The node mutex keeps the published GPU alive until eviction completes.
     fn flush_gpu_cache(&mut self, _gpu: u32) {
         #[cfg(not(nv_rs_edu_guest))]
-        if let Some(g) = crate::ga10x::get(_gpu).filter(|g| g.is_gb20x()) {
-            use crate::ga10x_gsp::{GPU_TIMEOUT_US, now_ns};
-            let deadline = now_ns() + GPU_TIMEOUT_US * 1000;
-            nv_rs_core::gpu::ga10x_gsp::gb20x_evict_sysmem(
-                |reg| g.mem.regs.try_rd(reg).ok(),
-                || now_ns() >= deadline,
-            );
+        if let Some(g) = crate::ga10x::get(_gpu) {
+            if g.is_gb20x() {
+                use crate::ga10x_gsp::{GPU_TIMEOUT_US, now_ns};
+                let deadline = now_ns() + GPU_TIMEOUT_US * 1000;
+                nv_rs_core::gpu::ga10x_gsp::gb20x_evict_sysmem(
+                    |reg| g.mem.regs.try_rd(reg).ok(),
+                    || now_ns() >= deadline,
+                );
+            } else {
+                g.evict_sysmem_from_l2();
+            }
         }
-        // SAFETY: no arguments; node mutex held.
-        unsafe { nv_rs_rmapi_os_flush_gpu_cache() }
     }
     fn ctl_fd_owner(&self, fd: i32) -> Option<u64> {
         // SAFETY: node mutex held; C helper validates fd via fget/fput.
@@ -1859,6 +1891,7 @@ pub unsafe extern "C" fn nv_rs_file_map_insert_alloc(
     page_index: u64,
     protection: u32,
     caching: u32,
+    area_size: u64,
 ) -> i32 {
     insert_file_map(|slots| {
         FileMappingLedger::insert_alloc(
@@ -1868,6 +1901,7 @@ pub unsafe extern "C" fn nv_rs_file_map_insert_alloc(
             page_index,
             protection,
             caching,
+            area_size,
         )
     })
 }
@@ -2654,7 +2688,9 @@ mod tests {
             UVM_DMA_EMPTY_KEEP_CAP, UVM_DMA_SHRINK_FLOOR_CAP, UVM_DMA_SHRINK_RETRY_BASE_INSERTS,
         };
         static UVM_DMA_TEST_SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
-        struct UvmDmaTestCleanup(std::sync::MutexGuard<'static, ()>);
+        struct UvmDmaTestCleanup {
+            _guard: std::sync::MutexGuard<'static, ()>,
+        }
         impl Drop for UvmDmaTestCleanup {
             fn drop(&mut self) {
                 // SAFETY: `UVM_DMA_TEST_SERIAL` exclusively serializes test access to the
@@ -2662,11 +2698,11 @@ mod tests {
                 unsafe { nv_rs_uvm_dma_release_storage() };
             }
         }
-        let _cleanup = UvmDmaTestCleanup(
-            UVM_DMA_TEST_SERIAL
+        let _cleanup = UvmDmaTestCleanup {
+            _guard: UVM_DMA_TEST_SERIAL
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner()),
-        );
+        };
         // SAFETY: `_cleanup` holds `UVM_DMA_TEST_SERIAL`, providing exclusive access to
         // `UVM_CPU_DMA_LEDGER` and `UVM_CPU_DMA_SLOTS` (the only test touching them), and
         // every output pointer passed to the `nv_rs_uvm_dma_*` FFI functions points to

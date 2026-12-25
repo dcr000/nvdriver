@@ -11,6 +11,7 @@
 #include <linux/magic.h>
 #include <linux/mm.h>
 #include <linux/module.h>
+#include <linux/mutex.h>
 #include <linux/namei.h>
 #include <linux/pci.h>
 #include <linux/sched.h>
@@ -45,7 +46,7 @@ module_param(uvm_kchan, bool, 0444);
 MODULE_PARM_DESC(uvm_kchan, "GA10x/AD10x on GSP-RM: build the UVM kernel channel (replays and cancels of the replayable fault servicer) once GSP-RM is up (default: 0)");
 static uint uvm_r620_faults;
 module_param(uvm_r620_faults, uint, 0444);
-MODULE_PARM_DESC(uvm_r620_faults, "GA10x/AD10x on GSP-RM: 2 registers the replayable fault buffer with GSP-RM and services it cancel-only on the UVM kernel channel (needs uvm_kchan=1); 0 off (default: 0)");
+MODULE_PARM_DESC(uvm_r620_faults, "GA10x/AD10x on GSP-RM: 2 registers the replayable fault buffer with GSP-RM and services it cancel-only on the UVM kernel channel (needs uvm_kchan=1); 3 also services faults on pageable (HMM) addresses once HMM is on; 0 off (default: 0)");
 static bool gsp_route_trace;
 module_param(gsp_route_trace, bool, 0644);
 MODULE_PARM_DESC(gsp_route_trace, "Log GA10x GSP-RM routing: controls, mirrored allocs and frees, and each cancel the UVM R620 servicer issues, with one representative fault for a cancel that covers several (default: 0)");
@@ -67,6 +68,22 @@ bool nv_rs_uvm_kchan_enabled(void);
 bool nv_rs_uvm_kchan_enabled(void)
 {
     return uvm_kchan;
+}
+
+/* The UVM kernel channel's producer mutex (uvm_kchan.rs): held for each push's submit and wait, and while a channel's
+ * push port is published or withdrawn. A leaf: nothing holding it takes another lock that may wait. */
+static DEFINE_MUTEX(nv_rs_uvm_kchan_mutex);
+
+void nv_rs_uvm_kchan_lock(void);
+void nv_rs_uvm_kchan_lock(void)
+{
+    mutex_lock(&nv_rs_uvm_kchan_mutex);
+}
+
+void nv_rs_uvm_kchan_unlock(void);
+void nv_rs_uvm_kchan_unlock(void)
+{
+    mutex_unlock(&nv_rs_uvm_kchan_mutex);
 }
 
 bool nv_rs_ga10x_gsp_enabled(void);

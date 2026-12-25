@@ -1030,18 +1030,36 @@ pub fn merge_hybrid_bar1_extents(
     chunk_idx == dyn_chunks.len() && chunk_off == 0
 }
 
+/// VF BAR1 bind and PRI MMU fault registers (`tu102/dev_vm.h`, base `0xb8_0000`).
+const VF_BAR1_BLOCK: u32 = 0xb8_0f40;
+const VF_BIND_STATUS: u32 = 0xb8_0f50;
+const VF_MMU_FAULT_ADDR_LO: u32 = 0xb8_3080;
+const VF_MMU_FAULT_ADDR_HI: u32 = 0xb8_3084;
+const VF_MMU_FAULT_INST_LO: u32 = 0xb8_3088;
+const VF_MMU_FAULT_INST_HI: u32 = 0xb8_308c;
+const VF_MMU_FAULT_INFO: u32 = 0xb8_3090;
+const VF_MMU_FAULT_STATUS: u32 = 0xb8_3094;
 pub const VF_MMU_INVALIDATE: u32 = 0xb8_30b0;
 
 #[derive(Clone, Copy)]
 pub enum VfTlbInvalidate {
-    AllPdbs,
-    VideoPdb(u64),
+    /// Every PDB; `true` adds the Turing membar WAR (see [`Self::MEMBAR_WAR`]).
+    AllPdbs(bool),
+    /// One VRAM PDB; `true` adds the Turing membar WAR.
+    VideoPdb(u64, bool),
+    /// One sysmem PDB (zero-FB families).
     SysmemPdb(u64),
     TuringBar1(u64),
     AmpereBar1(u64),
 }
 
 impl VfTlbInvalidate {
+    /// `SYS_MEMBAR_TRUE` (bit 6) and `ACK_GLOBALLY` (bits 8:7 = 1). Stock adds them to every non-BAR2 PTE
+    /// downgrade on Turing (`kgmmuInvalidateTlb_GM107` -> `kgmmuSetTlbInvalidateMembarWarParameters_TU102`),
+    /// so engine writes already translated through a dropped entry land before the pages are freed.
+    /// We set them on every client invalidate, upgrades too: stock divergence SD-24.
+    pub const MEMBAR_WAR: u32 = (1 << 6) | (1 << 7);
+
     /// BAR1 invalidates select the VRAM PDB and HUBTLB. Turing additionally sets
     /// SYSMEMBAR and global ACK for downgrades; Ampere's barrier callback is a no-op.
     /// The normal BAR1 VAS selects NON_LINK_TLBS via gvaspaceInvalidateTlb_IMPL.
@@ -1060,8 +1078,8 @@ impl VfTlbInvalidate {
         const NON_LINK_TLBS: u32 = 2 << 15;
 
         let (pdb, aperture_bit, command) = match self {
-            Self::AllPdbs => (None, 0, TRIGGER_ALL_VA | ALL_PDBS),
-            Self::VideoPdb(pdb) => (Some(pdb), 0, TRIGGER_ALL_VA),
+            Self::AllPdbs(war) => (None, 0, TRIGGER_ALL_VA | ALL_PDBS | Self::war(war)),
+            Self::VideoPdb(pdb, war) => (Some(pdb), 0, TRIGGER_ALL_VA | Self::war(war)),
             Self::SysmemPdb(pdb) => (Some(pdb), PDB_APERTURE_SYS_MEM, TRIGGER_ALL_VA),
             Self::TuringBar1(pdb) => (Some(pdb), 0, crate::mmu::bar1_setup::INVALIDATE_ENTRIES),
             Self::AmpereBar1(pdb) => (Some(pdb), 0, TRIGGER_ALL_VA | HUBTLB_ONLY | NON_LINK_TLBS),
@@ -1074,6 +1092,14 @@ impl VfTlbInvalidate {
         }
         write(VF_MMU_INVALIDATE, command);
         wait()
+    }
+
+    const fn war(on: bool) -> u32 {
+        if on {
+            Self::MEMBAR_WAR
+        } else {
+            0
+        }
     }
 }
 
@@ -1101,6 +1127,47 @@ pub fn gb20x_evict_sysmem(
     }
 }
 
+/// The L2 operations of `kmemsysCacheOp_GM200` for a GPU-cacheable system-memory free (`FB_CACHE_EVICT`),
+/// which stock runs on Turing, Ampere and Ada after `kbusSendSysmembar` (the caller's FB flush):
+/// `NV_UFLUSH_L2_FLUSH_DIRTY` (0x70010), then `NV_VIRTUAL_FUNCTION_PRIV_L2_SYSMEM_INVALIDATE` (VF 0xf00,
+/// `kmemsysWriteL2SysmemInvalidateReg_TU102`). Each is written `PENDING_BUSY` and polled until `PENDING`
+/// and `OUTSTANDING` (bits 1:0) clear (`kmemsysDoCacheOp_GM107`). Both share the one `GPU_TIMEOUT_DEFAULT`
+/// that `kmemsysCacheOp_GM200` sets before the first, and a register is given up only on a busy read after
+/// the timeout was seen expired, so the second still gets a read after its write when the first used the
+/// budget up. A timed-out register does not stop the sequence: stock's `kmemsysDoCacheOp_GM107` logs it and
+/// returns `NV_ERR_TIMEOUT`, and `kmemsysCacheOp_GM200` still writes the sysmem invalidate after a timed-out
+/// dirty flush (`kern_mem_sys_gm107.c:117-128`, `kern_mem_sys_gm200.c:91-110`, 620.85.02). A read of all ones
+/// (GPU lost) ends it. Returns the first register that did not complete.
+pub fn pre_hopper_evict_sysmem(
+    mut read: impl FnMut(u32) -> u32,
+    mut write: impl FnMut(u32, u32),
+    mut expired: impl FnMut() -> bool,
+) -> Option<u32> {
+    const L2_FLUSH_DIRTY: u32 = 0x7_0010;
+    const VF_L2_SYSMEM_INVALIDATE: u32 = 0xb8_0f00;
+    const PENDING_OR_OUTSTANDING: u32 = 0b11;
+    let mut stuck = None;
+    for reg in [L2_FLUSH_DIRTY, VF_L2_SYSMEM_INVALIDATE] {
+        write(reg, 1);
+        let mut timed_out = false;
+        loop {
+            match read(reg) {
+                u32::MAX => return stuck.or(Some(reg)),
+                v if v & PENDING_OR_OUTSTANDING == 0 => break,
+                _ if timed_out => {
+                    stuck = stuck.or(Some(reg));
+                    break;
+                }
+                _ => {
+                    timed_out = expired();
+                    core::hint::spin_loop();
+                }
+            }
+        }
+    }
+    stuck
+}
+
 /// `NV_UFLUSH_FB_FLUSH`: writing 1 starts an FB flush, which is busy while bits 1:0 are set.
 pub const UFLUSH_FB_FLUSH: u32 = 0x7_0000;
 const FB_FLUSH_BUSY: u32 = 0b11;
@@ -1109,26 +1176,41 @@ const FB_FLUSH_FAST_READS: u32 = 1000;
 /// (`kmemsysDoCacheOp_GM107`).
 const FB_FLUSH_TIMEOUT_US: u64 = 100_000;
 
+#[inline]
+const fn is_legacy_flush_pri_error(word: u32) -> bool {
+    (word & 0xfff0_0000) == 0xbad0_0000
+}
+
 /// Waits for an FB flush started by writing 1 to [`UFLUSH_FB_FLUSH`]: [`FB_FLUSH_FAST_READS`] reads without the
 /// clock, then up to [`FB_FLUSH_TIMEOUT_US`] with `pause` between reads. The second loop is the kernel's
-/// `poll_busy`, taken here so host tests can drive the clock. Returns `false` if the flush is still busy.
+/// `poll_busy`, taken here so host tests can drive the clock. Returns `Ok(())` once idle, `Err(EIO)` if
+/// `NV_UFLUSH_FB_FLUSH` returns a PRI error word (`0xbad0_0000..=0xbadf_ffff`), or `Err(ETIMEDOUT)` if
+/// the flush stays busy past the deadline, or at once when the register reads all ones: the GPU is off the bus,
+/// where stock's poll stops too (`kern_mem_sys_gm107.c:130-137`, 620.85.02).
 pub fn fb_flush_wait(
     mut read: impl FnMut() -> u32,
     mut now_ns: impl FnMut() -> u64,
     mut pause: impl FnMut(),
-) -> bool {
+) -> Bar1Result {
+    // The wait's result once a read settles it, `None` while busy.
+    let mut settled = || match read() {
+        u32::MAX => Some(Err(ETIMEDOUT)),
+        v if is_legacy_flush_pri_error(v) => Some(Err(EIO)),
+        v if v & FB_FLUSH_BUSY == 0 => Some(Ok(())),
+        _ => None,
+    };
     for _ in 0..FB_FLUSH_FAST_READS {
-        if read() & FB_FLUSH_BUSY == 0 {
-            return true;
+        if let Some(done) = settled() {
+            return done;
         }
     }
     let end = now_ns() + FB_FLUSH_TIMEOUT_US * 1000;
     loop {
-        if read() & FB_FLUSH_BUSY == 0 {
-            return true;
+        if let Some(done) = settled() {
+            return done;
         }
         if now_ns() > end {
-            return read() & FB_FLUSH_BUSY == 0;
+            return settled().unwrap_or(Err(ETIMEDOUT));
         }
         pause();
     }
@@ -1240,8 +1322,9 @@ pub fn xal_fb_flush_wait(
 ///
 /// Turing uses [`VfTlbInvalidate::TuringBar1`]. GA10x (`ArchFamily::Ampere` with
 /// `implementation != 0`) uses [`VfTlbInvalidate::AmpereBar1`]. GA100 and every other
-/// family stay generic. The root write rebinds only for `Ampere`
-/// (`kbusBar1InstBlkBind_TU102`, 580.178.04: `_nv039291rm`).
+/// family stay generic. Every root write flushes FB before invalidating, and `Turing`
+/// and `Ampere` rebind the BAR1 instance block (`kbusBar1InstBlkVasUpdate_GM107`,
+/// `kbusBar1InstBlkBind_TU102`; 580.178.04: `_nv039291rm`, `gsp_tu10x.bin` 580.196.07).
 #[repr(u8)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Bar1Invalidate {
@@ -1264,12 +1347,18 @@ impl Bar1Invalidate {
         }
     }
 
+    /// Whether client invalidates on this chip need [`VfTlbInvalidate::MEMBAR_WAR`] (Turing only; the
+    /// Ampere callback is a no-op).
+    pub const fn membar_war(self) -> bool {
+        matches!(self, Self::Turing)
+    }
+
     /// Invalidates BAR1 translations without rebinding the instance block.
     pub fn issue(self, io: &impl Bar1RootIo, pdb: u64) -> Bar1Result {
         let command = match self {
             Self::Turing => VfTlbInvalidate::TuringBar1(pdb),
             Self::Ampere => VfTlbInvalidate::AmpereBar1(pdb),
-            Self::AllPdbs => VfTlbInvalidate::AllPdbs,
+            Self::AllPdbs => VfTlbInvalidate::AllPdbs(false),
         };
         command.issue(
             || io.invalidate_wait(),
@@ -1289,39 +1378,43 @@ impl Bar1Invalidate {
 
     fn update_bar1_root(
         self,
-        io: &impl Bar1RootIo,
+        io: &mut impl Bar1RootIo,
         root: u64,
         entry: u64,
         fb_len: u64,
     ) -> Bar1Result {
         io.write_root(root, entry);
-        // Drain the PRAMIN writes before rebinding or invalidating.
+        // Drain PRAMIN writes and flush FB/L2 before rebinding or invalidating.
         if self == Self::AllPdbs {
             let _ = io.read_fb32(root);
         } else if io.read_root(root) != entry {
             return Err(EIO);
         }
-        if matches!(self, Self::Ampere) {
+        io.flush_fb()?;
+        if matches!(self, Self::Turing | Self::Ampere) {
             rebind_bar1(io, root, fb_len)?;
         }
         self.issue(io, root)
     }
 
     /// Restore the old root if either installation or verification fails.
+    /// Run `on_failure` before rollback so diagnostics observe the failed state.
     /// Return the original error and the rollback result separately.
-    pub fn replace_bar1_root(
+    pub fn replace_bar1_root<I: Bar1RootIo>(
         self,
-        io: &impl Bar1RootIo,
+        io: &mut I,
         root: u64,
         old: u64,
         new: u64,
         fb_len: u64,
-        verify: impl FnOnce() -> Bar1Result,
+        verify: impl FnOnce(&mut I) -> Bar1Result,
+        on_failure: impl FnOnce(&I),
     ) -> core::result::Result<(), (i32, Bar1Result)> {
         if let Err(e) = self
             .update_bar1_root(io, root, new, fb_len)
-            .and_then(|()| verify())
+            .and_then(|()| verify(io))
         {
+            on_failure(io);
             return Err((e, self.update_bar1_root(io, root, old, fb_len)));
         }
         Ok(())
@@ -1335,13 +1428,74 @@ impl Bar1Invalidate {
     /// returns an error because the GPU may still walk them.
     pub fn restore_bar1_root(
         self,
-        io: &impl Bar1RootIo,
+        io: &mut impl Bar1RootIo,
         root: u64,
         old: u64,
         fb_len: u64,
     ) -> Bar1Result {
         self.update_bar1_root(io, root, old, fb_len)
     }
+
+    /// Captures BAR1 bind registers (`0xb80f40`/`0xb80f50`, `0x1704`/`0x1710`) and
+    /// VF PRI MMU fault state (`0xb83080..0xb83094`) when Turing or GA10x setup fails.
+    pub fn read_failure_diag(self, io: &impl Bar1RootIo) -> Option<Bar1FailureDiag> {
+        match self {
+            Self::Turing | Self::Ampere => {
+                use crate::mmu::bar1_setup::{BAR1_BLOCK, BIND_STATUS};
+                let vf_bar1_block = io.read_reg(VF_BAR1_BLOCK);
+                let vf_bind_status = io.read_reg(VF_BIND_STATUS);
+                let pbus_bar1_block = io.read_reg(BAR1_BLOCK);
+                let pbus_bind_status = io.read_reg(BIND_STATUS);
+                let fault_status = io.read_reg(VF_MMU_FAULT_STATUS);
+                let fault_info = io.read_reg(VF_MMU_FAULT_INFO);
+                let fault_lo = u64::from(io.read_reg(VF_MMU_FAULT_ADDR_LO));
+                let fault_hi = u64::from(io.read_reg(VF_MMU_FAULT_ADDR_HI));
+                let inst_lo = u64::from(io.read_reg(VF_MMU_FAULT_INST_LO));
+                let inst_hi = u64::from(io.read_reg(VF_MMU_FAULT_INST_HI));
+                Some(Bar1FailureDiag {
+                    vf_bar1_block,
+                    vf_bind_status,
+                    pbus_bar1_block,
+                    pbus_bind_status,
+                    fault_addr: (fault_hi << 32) | fault_lo,
+                    fault_inst: (inst_hi << 32) | inst_lo,
+                    fault_info,
+                    fault_status,
+                })
+            }
+            Self::AllPdbs => None,
+        }
+    }
+}
+
+/// Runs `activate`; on error, invokes `on_failure` (forwarding any inner snapshot captured
+/// before rollback/unmap) before `recover` so failure diagnostics observe the failed BAR1
+/// state prior to teardown or root/static-fallback restoration.
+#[inline(always)]
+pub fn activate_with_failure_diag<C, E, D>(
+    ctx: &mut C,
+    activate: impl FnOnce(&mut C) -> core::result::Result<(), (E, Option<D>)>,
+    on_failure: impl FnOnce(&C, Option<D>),
+    recover: impl FnOnce(&mut C, E) -> core::result::Result<(), E>,
+) -> core::result::Result<(), E> {
+    if let Err((e, diag)) = activate(ctx) {
+        on_failure(ctx, diag);
+        return recover(ctx, e);
+    }
+    Ok(())
+}
+
+/// Snapshot of BAR1 bind and VF PRI MMU fault registers captured on Turing / GA10x failure.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Bar1FailureDiag {
+    pub vf_bar1_block: u32,
+    pub vf_bind_status: u32,
+    pub pbus_bar1_block: u32,
+    pub pbus_bind_status: u32,
+    pub fault_addr: u64,
+    pub fault_inst: u64,
+    pub fault_info: u32,
+    pub fault_status: u32,
 }
 
 const EIO: i32 = -5;
@@ -1349,8 +1503,7 @@ const ETIMEDOUT: i32 = -110;
 
 /// Re-fetch the enabled video-memory instance block, which must name this PDB.
 fn rebind_bar1(io: &impl Bar1RootIo, root: u64, fb_len: u64) -> Bar1Result {
-    const BLOCK: u32 = 0xb8_0f40;
-    let value = io.read_reg(BLOCK);
+    let value = io.read_reg(VF_BAR1_BLOCK);
     let block = u64::from(value & 0x0fff_ffff) << 12;
     if value >> 31 != 1 || (value >> 28) & 3 != 0 || block + 0x208 > fb_len {
         return Err(EIO);
@@ -1362,16 +1515,15 @@ fn rebind_bar1(io: &impl Bar1RootIo, root: u64, fb_len: u64) -> Bar1Result {
     }
     // A prior timed-out bind may still be pending when rollback gets here.
     wait_bind_idle(io)?;
-    io.write_reg(BLOCK, value);
+    io.write_reg(VF_BAR1_BLOCK, value);
     io.flush_writes();
     wait_bind_idle(io)
 }
 
 fn wait_bind_idle(io: &impl Bar1RootIo) -> Bar1Result {
-    const STATUS: u32 = 0xb8_0f50;
     let mut pri = false;
     let done = io.poll_bind(|| {
-        let status = io.read_reg(STATUS);
+        let status = io.read_reg(VF_BIND_STATUS);
         pri = crate::gpu::gr_golden::is_pri_error(status);
         pri || status & 3 == 0
     });
@@ -1390,11 +1542,61 @@ pub trait Bar1RootIo {
     fn write_reg(&self, reg: u32, value: u32);
     /// `osFlushCpuWriteCombineBuffer` after the instance-block write.
     fn flush_writes(&self);
+    /// Architecture-matched FB / sysmembar flush before rebinding or invalidating.
+    fn flush_fb(&mut self) -> Bar1Result;
     fn read_fb32(&self, addr: u64) -> u32;
     fn read_root(&self, addr: u64) -> u64;
     fn write_root(&self, addr: u64, entry: u64);
     fn poll_bind(&self, done: impl FnMut() -> bool) -> bool;
     fn invalidate_wait(&self) -> Bar1Result;
+}
+
+/// Mockable BAR0 / FB-flush / PCI BAR1 transport for [`bar1_roundtrip_probe_with`].
+pub trait Bar1RoundtripIo {
+    fn bar1_map(&mut self, bar1_va: u64, bytes: u64) -> i32;
+    fn bar1_unmap(&mut self);
+    fn bar1_read32(&mut self, offset: u64, value: &mut u32) -> i32;
+    fn bar1_write32(&mut self, offset: u64, value: u32) -> i32;
+    fn bar0_read32(&mut self, phys: u64) -> u32;
+    fn bar0_write32(&mut self, phys: u64, value: u32);
+    fn flush_fb(&mut self) -> Bar1Result;
+}
+
+/// Runs the BAR0 <-> BAR1 round-trip probe at `(phys, bar1_va)`:
+/// maps a 4 KiB BAR1 window, writes `0x6a10_2b1a` to `phys` and clears `phys + 4` via BAR0
+/// before draining PRAMIN and flushing FB, verifies all three BAR1 ops return `0`, always
+/// unmaps BAR1, and zeroes both words before returning.
+pub fn bar1_roundtrip_probe_with(
+    io: &mut impl Bar1RoundtripIo,
+    phys: u64,
+    bar1_va: u64,
+) -> core::result::Result<(u32, u32), i32> {
+    if io.bar1_map(bar1_va, 0x1000) != 0 {
+        return Err(EIO);
+    }
+    io.bar0_write32(phys, 0x6a10_2b1a);
+    io.bar0_write32(phys + 4, 0);
+    let _ = io.bar0_read32(phys);
+    if let Err(e) = io.flush_fb() {
+        io.bar1_unmap();
+        io.bar0_write32(phys, 0);
+        io.bar0_write32(phys + 4, 0);
+        return Err(e);
+    }
+    let (mut got, mut flush) = (0u32, 0u32);
+    let bar1_ok = io.bar1_read32(0, &mut got) == 0
+        && io.bar1_write32(4, 0x51de_0ba1) == 0
+        && io.bar1_read32(4, &mut flush) == 0;
+    io.bar1_unmap();
+    if !bar1_ok {
+        io.bar0_write32(phys, 0);
+        io.bar0_write32(phys + 4, 0);
+        return Err(EIO);
+    }
+    let back = io.bar0_read32(phys + 4);
+    io.bar0_write32(phys, 0);
+    io.bar0_write32(phys + 4, 0);
+    Ok((got, back))
 }
 
 #[cfg(test)]
@@ -2606,8 +2808,9 @@ pub fn rpc_large_dropped(records: usize, k: usize, pushed: bool) -> core::ops::R
     }
 }
 
-/// Most records a large RPC may use: a two-element kernel scratch splits into 3 records of max_rpc_payload.
-pub const RPC_LARGE_MAX_RECORDS: usize = 3;
+/// Most records a large RPC may use: half of the stale ring. A two-element kernel scratch splits into 3 records of
+/// max_rpc_payload; the page list of the memory for a system sleep takes 4.
+pub const RPC_LARGE_MAX_RECORDS: usize = 4;
 /// Slots of the transport's stale ring: (function, sequence) of replies that are dropped when they come.
 pub const RPC_STALE_SLOTS: usize = 8;
 
@@ -2658,13 +2861,20 @@ pub fn route_control_copyback(
     route_control_reply(reply)
 }
 
-/// Returns `true` when GSP-RM populates output fields inside the control parameter struct
-/// even on a non-zero RM status (currently `NV0073_CTRL_CMD_DP_AUXCH_CTRL` `0x0073_1341`,
-/// which returns `retryTimeMs` and `replyType` on `NV_ERR_BUSY_RETRY` / `NV_ERR_TIMEOUT_RETRY`
-/// per `ctrl0073dp.h:140-149`).
+/// Returns `true` when a reply's parameters are copied back although the control failed. Stock does so for the
+/// controls exported with `RMCTRL_FLAGS_COPYOUT_ON_ERROR` (0x800), whatever the status (580.178.04 `rpc.c:11064`;
+/// `control.c:315`). Of those, 580.178.04 and 620.85.02 `g_disp_objs_nvoc.c` list:
+/// - `NV0073_CTRL_CMD_SYSTEM_GET_CONNECT_STATE` (`0x0073_0108`, flags 0x848): `retryTimeMs`;
+/// - `NV0073_CTRL_CMD_DP_AUXCH_CTRL` (`0x0073_1341`, 0x844): `retryTimeMs`, `replyType`, `size`;
+/// - `NV0073_CTRL_CMD_DP_CTRL` (`0x0073_1343`, 0x844) and `NV0073_CTRL_CMD_DP2X_LINK_TRAINING_CTRL`
+///   (`0x0073_1383`, 0x844): `data`, `err`, `retryTimeMs`.
+///
+/// `NOT_SUPPORTED` is left out (stock divergence SD-171): [`route_control_reply`] then lets a native handler answer,
+/// which reads `params` as the request.
 pub const fn control_copies_params_on_error(cmd: u32, st: u32) -> bool {
-    use crate::rmapi::status::{BUSY_RETRY, TIMEOUT_RETRY};
-    cmd == 0x0073_1341 && (st == BUSY_RETRY.0 || st == TIMEOUT_RETRY.0)
+    matches!(cmd, 0x0073_0108 | 0x0073_1341 | 0x0073_1343 | 0x0073_1383)
+        && st != 0
+        && st != crate::rmapi::status::NOT_SUPPORTED.0
 }
 
 /// The transport a large RPC runs on.
@@ -2777,6 +2987,16 @@ pub fn rpc_large_for<T: LargeRpcIo>(
         match io.wait_record(f, seq, &mut buf[slot]) {
             Ok((res, n)) => {
                 result = res;
+                if function == super::gsp_rpc::func::ALLOC_MEMORY {
+                    // `_issuePteDescRpc` sends with `bBidirectional` false: only the first record is answered
+                    for j in rpc_large_dropped(records, k, true) {
+                        io.mark_stale_record(
+                            rpc_record_function(function, j),
+                            first.wrapping_add(j as u32),
+                        );
+                    }
+                    return Ok((result, n.min(buf.len())));
+                }
                 match rpc_large_reply_for(records, tx_len, buf.len(), k, got, n, max_payload) {
                     LargeReply::Next(joined) => {
                         got = joined;
@@ -3981,10 +4201,16 @@ pub mod static_info {
     pub const GC6_RTD3: usize = 0x675;
     pub const GCOFF_RTD3: usize = 0x677;
     pub const GCOFF_LEGACY: usize = 0x678;
+    /// `bIsMigSupported`, the next field of the 580.178.04 header (its compiled `offsetof` is 0x679, with `bIsMobile`
+    /// 0x674 and `bSplitVasBetweenServerClientRm` 0x69d as above).
+    pub const MIG_SUPPORTED: usize = 0x679;
     pub const SPLIT_VAS: usize = 0x69d;
     pub const INTERNAL_CLIENT: usize = 0x6c0;
     pub const INTERNAL_DEVICE: usize = 0x6c4;
     pub const INTERNAL_SUBDEVICE: usize = 0x6c8;
+    /// `fwWprLayoutOffset`: `nonWprHeapOffset`, then `frtsOffset`.
+    pub const NON_WPR_HEAP_OFFSET: usize = 0x6e8;
+    pub const FRTS_OFFSET: usize = 0x6f0;
 }
 
 /// What the kernel side keeps from `GET_GSP_STATIC_INFO`.
@@ -4012,6 +4238,9 @@ pub struct StaticInfo {
     pub is_mobile: bool,
     /// The GC6 / GC-OFF properties of the static config (`_kgspInitGpuProperties`).
     pub gcx: GcxSupport,
+    /// `bIsMigSupported` of the static config: what `gpuValidateMIGSupport_KERNEL` (580.178.04 and 620.73.04 `gpu.c`)
+    /// returns for a chip that has MIG ([`crate::gpu::chip_arch::BootId::may_have_mig`]).
+    pub mig_supported: bool,
 }
 
 /// `PDB_PROP_GPU_RTD3_GC6_SUPPORTED`, `_RTD3_GCOFF_SUPPORTED` and `_LEGACY_GCOFF_SUPPORTED`, as GSP-RM reports them
@@ -4109,6 +4338,7 @@ pub fn parse_static_info_for_zero_fb(b: &[u8], zero_fb_allowed: bool) -> Result<
             gcoff_rtd3: rd8(b, GCOFF_RTD3)? != 0,
             gcoff_legacy: rd8(b, GCOFF_LEGACY)? != 0,
         },
+        mig_supported: rd8(b, MIG_SUPPORTED)? != 0,
         client: rd32(b, INTERNAL_CLIENT)?,
         device: rd32(b, INTERNAL_DEVICE)?,
         subdevice: rd32(b, INTERNAL_SUBDEVICE)?,
@@ -4493,8 +4723,8 @@ mod tests {
     use std::vec::Vec;
 
     /// Runs [`fb_flush_wait`] against a flush that reads `busy` for `busy_reads` reads (`u64::MAX`: never completes),
-    /// with a clock that `pause` advances by 1 us. Returns (completed, reads, elapsed ns).
-    fn run_fb_flush_wait(busy_reads: u64, busy: u32) -> (bool, u64, u64) {
+    /// with a clock that `pause` advances by 1 us. Returns (result, reads, elapsed ns).
+    fn run_fb_flush_wait(busy_reads: u64, busy: u32) -> (Bar1Result, u64, u64) {
         use core::cell::Cell;
         let (reads, now) = (Cell::new(0u64), Cell::new(1_000_000u64));
         let done = fb_flush_wait(
@@ -4551,24 +4781,24 @@ mod tests {
 
     #[test]
     fn fb_flush_wait_idle_completes_on_first_read() {
-        assert_eq!(run_fb_flush_wait(0, 0b01), (true, 1, 0));
+        assert_eq!(run_fb_flush_wait(0, 0b01), (Ok(()), 1, 0));
     }
 
     #[test]
     fn fb_flush_wait_outlasting_the_fast_reads_still_completes() {
         let n = u64::from(FB_FLUSH_FAST_READS);
-        assert_eq!(run_fb_flush_wait(n, 0b01), (true, n + 1, 0));
+        assert_eq!(run_fb_flush_wait(n, 0b01), (Ok(()), n + 1, 0));
         // About 5 ms busy completes inside the time bound.
         assert_eq!(
             run_fb_flush_wait(n + 5000, 0b01),
-            (true, n + 5001, 5_000_000)
+            (Ok(()), n + 5001, 5_000_000)
         );
     }
 
     #[test]
     fn fb_flush_wait_stuck_times_out_after_the_time_bound() {
         let (done, reads, elapsed) = run_fb_flush_wait(u64::MAX, 0b01);
-        assert!(!done);
+        assert_eq!(done, Err(ETIMEDOUT));
         assert!(elapsed > FB_FLUSH_TIMEOUT_US * 1000);
         assert!(elapsed <= FB_FLUSH_TIMEOUT_US * 1000 + 1000);
         assert!(reads > u64::from(FB_FLUSH_FAST_READS) + FB_FLUSH_TIMEOUT_US);
@@ -4576,7 +4806,83 @@ mod tests {
 
     #[test]
     fn fb_flush_wait_treats_bit1_as_busy() {
-        assert_eq!(run_fb_flush_wait(2, 0b10), (true, 3, 0));
+        assert_eq!(run_fb_flush_wait(2, 0b10), (Ok(()), 3, 0));
+    }
+
+    #[test]
+    fn fb_flush_wait_rejects_pri_error_words() {
+        use core::cell::Cell;
+        assert_eq!(run_fb_flush_wait(u64::MAX, 0xbadf_5040), (Err(EIO), 1, 0));
+        assert_eq!(run_fb_flush_wait(u64::MAX, 0xbadf_0000), (Err(EIO), 1, 0));
+        // Timed-loop PRI rejection returns EIO immediately after fast reads.
+        let n = u64::from(FB_FLUSH_FAST_READS);
+        let reads = Cell::new(0u64);
+        let now = Cell::new(1_000_000u64);
+        let timed_pri = fb_flush_wait(
+            || {
+                reads.set(reads.get() + 1);
+                if reads.get() > n {
+                    0xbadf_5040
+                } else {
+                    0b01
+                }
+            },
+            || now.get(),
+            || now.set(now.get() + 1000),
+        );
+        assert_eq!((timed_pri, reads.get()), (Err(EIO), n + 1));
+        // Final post-deadline sample PRI rejection also returns EIO (ordinary timed-loop
+        // reads stay busy; PRI is returned only after `now_ns` observes deadline expiry).
+        let now = Cell::new(1_000_000u64);
+        let reads = Cell::new(0u64);
+        let expired = Cell::new(false);
+        let deadline_pri = fb_flush_wait(
+            || {
+                reads.set(reads.get() + 1);
+                if expired.get() {
+                    0xbadf_5040
+                } else {
+                    0b01
+                }
+            },
+            || {
+                let t = now.get();
+                if t - 1_000_000 > FB_FLUSH_TIMEOUT_US * 1000 {
+                    expired.set(true);
+                }
+                t
+            },
+            || now.set(now.get() + 1000),
+        );
+        assert!(expired.get());
+        assert_eq!(
+            (deadline_pri, reads.get()),
+            (Err(EIO), n + FB_FLUSH_TIMEOUT_US + 3)
+        );
+    }
+
+    #[test]
+    fn fb_flush_wait_stops_at_once_on_bus_loss() {
+        assert_eq!(
+            run_fb_flush_wait(u64::MAX, u32::MAX),
+            (Err(ETIMEDOUT), 1, 0)
+        );
+        // Lost while the timed wait was already running.
+        let mut reads = 0;
+        let done = fb_flush_wait(
+            || {
+                reads += 1;
+                if reads <= FB_FLUSH_FAST_READS {
+                    1
+                } else {
+                    u32::MAX
+                }
+            },
+            || 0,
+            || panic!("paused after bus loss"),
+        );
+        assert_eq!(done, Err(ETIMEDOUT));
+        assert_eq!(reads, FB_FLUSH_FAST_READS + 1);
     }
 
     #[test]
@@ -4824,7 +5130,7 @@ mod tests {
         assert_eq!(sys_writes[0].0, 0xb8_30a0);
         assert_eq!(sys_writes[0].1 & 0x2, 0x2);
         let mut vid_writes = Vec::new();
-        VfTlbInvalidate::VideoPdb(0x1_2345_6000)
+        VfTlbInvalidate::VideoPdb(0x1_2345_6000, false)
             .issue(|| Ok::<(), ()>(()), |r, v| vid_writes.push((r, v)))
             .unwrap();
         assert_eq!(vid_writes[0].0, 0xb8_30a0);
@@ -6308,19 +6614,81 @@ mod tests {
     }
 
     #[test]
+    fn pre_hopper_evict_sysmem_order_and_timeout() {
+        let log = core::cell::RefCell::new(std::vec::Vec::new());
+        let mut reads = [1u32, 2, 0, 0].into_iter();
+        let r = pre_hopper_evict_sysmem(
+            |reg| {
+                log.borrow_mut().push((reg, 0));
+                reads.next().unwrap()
+            },
+            |reg, v| log.borrow_mut().push((reg, v)),
+            || false,
+        );
+        assert_eq!(r, None);
+        assert_eq!(
+            *log.borrow(),
+            [
+                (0x7_0010, 1),
+                (0x7_0010, 0),
+                (0x7_0010, 0),
+                (0x7_0010, 0),
+                (0xb8_0f00, 1),
+                (0xb8_0f00, 0)
+            ]
+        );
+        // A timed-out dirty flush still gets the sysmem invalidate written and polled.
+        let writes = core::cell::RefCell::new(std::vec::Vec::new());
+        assert_eq!(
+            pre_hopper_evict_sysmem(|_| 1, |reg, _| writes.borrow_mut().push(reg), || true),
+            Some(0x7_0010)
+        );
+        assert_eq!(*writes.borrow(), [0x7_0010, 0xb8_0f00]);
+        let mut reads = [1u32, 1, 1, 0].into_iter();
+        assert_eq!(
+            pre_hopper_evict_sysmem(|_| reads.next().unwrap(), |_, _| {}, || true),
+            Some(0x7_0010)
+        );
+        // The first used the shared budget up: the second still gets one read after the expiry is seen.
+        let mut reads = [0u32, 1, 0].into_iter();
+        assert_eq!(
+            pre_hopper_evict_sysmem(|_| reads.next().unwrap(), |_, _| {}, || true),
+            None
+        );
+        assert_eq!(
+            pre_hopper_evict_sysmem(|_| u32::MAX, |_, _| {}, || panic!("polled after bus loss")),
+            Some(0x7_0010)
+        );
+    }
+
+    #[test]
     fn vf_tlb_invalidate_preserves_normal_commands_and_wait_errors() {
         use core::cell::Cell;
 
         let mut writes = std::vec::Vec::new();
-        VfTlbInvalidate::AllPdbs
+        VfTlbInvalidate::AllPdbs(false)
             .issue(|| Ok::<(), ()>(()), |reg, value| writes.push((reg, value)))
             .unwrap();
         assert_eq!(writes, [(0xb8_30b0, 0x8000_0003)]);
         writes.clear();
+        // Turing: the same commands with SYS_MEMBAR and ACK_GLOBALLY, as in the recorded BAR1 0x8000_00c5.
+        VfTlbInvalidate::AllPdbs(true)
+            .issue(|| Ok::<(), ()>(()), |reg, value| writes.push((reg, value)))
+            .unwrap();
+        VfTlbInvalidate::VideoPdb(0x1000, true)
+            .issue(|| Ok::<(), ()>(()), |reg, value| writes.push((reg, value)))
+            .unwrap();
+        assert_eq!(writes[0], (0xb8_30b0, 0x8000_00c3));
+        assert_eq!(writes[3], (0xb8_30b0, 0x8000_00c1));
+        assert_eq!(
+            crate::mmu::bar1_setup::INVALIDATE_ENTRIES & VfTlbInvalidate::MEMBAR_WAR,
+            VfTlbInvalidate::MEMBAR_WAR
+        );
+        writes.clear();
 
         let waits = Cell::new(0);
         assert_eq!(
-            VfTlbInvalidate::VideoPdb(0x1234_5678_9000).issue(
+            VfTlbInvalidate::VideoPdb(0x1234_5678_9000, false).issue(
                 || {
                     waits.set(waits.get() + 1);
                     if waits.get() == 1 {
@@ -7758,19 +8126,31 @@ mod tests {
     }
 
     #[test]
-    fn ga10x_control_aux_retry_preserves_error_copyback_only_for_aux_retry() {
-        let busy = crate::rmapi::status::BUSY_RETRY.0;
-        let timeout_retry = crate::rmapi::status::TIMEOUT_RETRY.0;
-        let invalid = crate::rmapi::status::INVALID_ARGUMENT.0;
-        let unsupported = crate::rmapi::status::NOT_SUPPORTED.0;
-
-        assert!(control_copies_params_on_error(0x0073_1341, busy));
-        assert!(control_copies_params_on_error(0x0073_1341, timeout_retry));
-        assert!(!control_copies_params_on_error(0x0073_1341, 0));
-        assert!(!control_copies_params_on_error(0x0073_1341, invalid));
-        assert!(!control_copies_params_on_error(0x0073_1341, unsupported));
-        assert!(!control_copies_params_on_error(0x0073_1343, busy));
+    fn ga10x_control_aux_retry_copies_error_replies_of_copyout_on_error_controls() {
+        use crate::rmapi::status;
+        let busy = status::BUSY_RETRY.0;
+        let timeout_retry = status::TIMEOUT_RETRY.0;
+        let unsupported = status::NOT_SUPPORTED.0;
+        for cmd in [0x0073_0108, 0x0073_1341, 0x0073_1343, 0x0073_1383] {
+            for st in [
+                busy,
+                timeout_retry,
+                status::NOT_READY.0,
+                status::TIMEOUT.0,
+                status::GENERIC.0,
+                status::INVALID_ARGUMENT.0,
+                0xdead_beef,
+            ] {
+                assert!(control_copies_params_on_error(cmd, st), "{cmd:#x} {st:#x}");
+            }
+            assert!(!control_copies_params_on_error(cmd, 0));
+            assert!(!control_copies_params_on_error(cmd, unsupported));
+        }
         assert!(!control_copies_params_on_error(0x2080_0102, timeout_retry));
+        assert!(!control_copies_params_on_error(
+            0x2080_0102,
+            status::GENERIC.0
+        ));
         // Retry statuses must still propagate back to the caller as RM errors (no native fallback).
         assert_eq!(
             route_control_copyback(Ok((busy, false)), 48),
@@ -7952,11 +8332,30 @@ mod tests {
     }
 
     #[test]
+    fn ga10x_large_alloc_memory_waits_for_one_reply() {
+        const F: u32 = super::super::gsp_rpc::func::ALLOC_MEMORY;
+        const C: u32 = super::super::gsp_rpc::func::CONTINUATION_RECORD;
+        let abi = GspAbiVersion::R580;
+        let max = max_rpc_payload(abi);
+        let tx_len = 3 * max + 10;
+        let mut buf = vec![0u8; tx_len];
+        let mut fake = Fake::new(10, None, vec![(0x1f, max)]);
+
+        assert_eq!(
+            rpc_large(&mut fake, F, &mut buf, tx_len, abi),
+            Ok((0x1f, max))
+        );
+        assert_eq!(fake.pushes.len(), 4);
+        assert_eq!(fake.waits, vec![(F, 10)]);
+        assert_eq!(fake.stale, vec![(C, 11), (C, 12), (C, 13)]);
+    }
+
+    #[test]
     fn ga10x_large_rpc_too_many_records() {
         const F: u32 = 0x2080_0001;
         let abi = GspAbiVersion::R580;
         let max = max_rpc_payload(abi);
-        let tx_len = 3 * max + 1;
+        let tx_len = RPC_LARGE_MAX_RECORDS * max + 1;
         let mut buf = vec![0u8; tx_len];
         let mut fake = Fake::new(10, None, vec![]);
 
@@ -8050,11 +8449,8 @@ mod tests {
     #[test]
     fn ga10x_large_rpc_stale_ring_holds_the_marks() {
         let abi = GspAbiVersion::R580;
-        assert_eq!(
-            rpc_records(2 * MAX_ELEMENT_BYTES, abi),
-            RPC_LARGE_MAX_RECORDS
-        );
-        assert_eq!(RPC_LARGE_MAX_RECORDS, 3);
+        assert_eq!(rpc_records(2 * MAX_ELEMENT_BYTES, abi), 3);
+        assert_eq!(RPC_LARGE_MAX_RECORDS, 4);
         const { assert!(2 * RPC_LARGE_MAX_RECORDS <= RPC_STALE_SLOTS) };
     }
 
@@ -8152,7 +8548,7 @@ mod tests {
             assert_eq!(rpc_records_for(max_payload + 1, max_payload), 2);
             assert_eq!(rpc_records_for(2 * max_payload, max_payload), 2);
             assert_eq!(rpc_records_for(2 * max_payload + 1, max_payload), 3);
-            assert_eq!(rpc_records_for(scratch, max_payload), RPC_LARGE_MAX_RECORDS);
+            assert_eq!(rpc_records_for(scratch, max_payload), 3);
             assert_eq!(rpc_records_for(3 * max_payload, max_payload), 3);
             assert_eq!(rpc_records_for(3 * max_payload + 1, max_payload), 4);
             assert_eq!(
@@ -8216,12 +8612,13 @@ mod tests {
         assert!(fake.pushes.is_empty());
         assert_eq!(fake.seq, 7);
 
-        // 3 records + 1 byte is rejected with TooLarge before sending anything.
+        // The most records + 1 byte is rejected with TooLarge before sending anything.
         let max_payload = max_rpc_payload(GspAbiVersion::R620);
-        let mut big = vec![0u8; 3 * max_payload + 1];
+        let too_long = RPC_LARGE_MAX_RECORDS * max_payload + 1;
+        let mut big = vec![0u8; too_long];
         let mut fake = Fake::new(100, None, vec![]);
         assert_eq!(
-            rpc_large_for(&mut fake, F, &mut big, 3 * max_payload + 1, max_payload),
+            rpc_large_for(&mut fake, F, &mut big, too_long, max_payload),
             Err(LargeRpcErr::TooLarge)
         );
         assert!(fake.pushes.is_empty());
@@ -9599,18 +9996,22 @@ mod tests {
         assert!(!method.contains("Some(0)"));
     }
 
-    /// Modeset `Fallback` frames are zeroed before they can be mapped.
+    /// Modeset (and HMM root) `Fallback` frames are zeroed before they can be mapped: both allocate through
+    /// `kernel_vram_alloc`.
     #[test]
     fn modeset_fallback_frames_are_zeroed() {
         let src = include_str!("../../kernel/rmapi_node.rs");
-        let alloc = src.split_once("fn modeset_vram_alloc(").unwrap().1;
+        let modeset = src.split_once("fn modeset_vram_alloc(").unwrap().1;
+        let modeset = modeset.split_once("fn kernel_vram_alloc(").unwrap().0;
+        assert!(modeset.contains("kernel_vram_alloc("));
+        let alloc = src.split_once("fn kernel_vram_alloc(").unwrap().1;
         let alloc = alloc.split_once("fn modeset_vram_free(").unwrap().0;
         let fallback = alloc.split_once("ScrubGrant::Fallback(video)").unwrap().1;
-        let fallback = fallback.split_once("Err(").unwrap().0;
+        let fallback = fallback.split_once("Err(st)").unwrap().0;
         assert!(fallback.contains("zero_granted_video"));
         assert!(fallback.contains(".is_err()"));
         assert!(fallback.contains("free_scatter_id(video.scatter_id)"));
-        assert!(fallback.contains("return -12; // -ENOMEM"));
+        assert!(fallback.contains("return Err(-12); // -ENOMEM"));
         let zero_pos = alloc.find("zero_granted_video").unwrap();
         let insert_pos = alloc
             .find(".insert(nv_rs_core::rmapi::memory::Object")
@@ -9625,11 +10026,15 @@ mod tests {
         assert!(zero.contains("scrub_video_memory_for_kind"));
     }
 
-    /// A modeset free must not scrub a scanout a dup or an export pin still holds.
+    /// A modeset free must not scrub a scanout a dup or an export pin still holds: it frees through
+    /// `kernel_vram_free`, which releases the frames only when unreferenced.
     #[test]
     fn modeset_free_releases_only_unreferenced_video() {
         let src = include_str!("../../kernel/rmapi_node.rs");
-        let free = src.split_once("fn modeset_vram_free(").unwrap().1;
+        let modeset = src.split_once("fn modeset_vram_free(").unwrap().1;
+        let modeset = modeset.split_once("\n}\n").unwrap().0;
+        assert!(modeset.contains("kernel_vram_free("));
+        let free = src.split_once("fn kernel_vram_free(").unwrap().1;
         let free = free.split_once("\n}\n").unwrap().0;
         assert!(free.contains("channel::release_video_if_unreferenced("));
         assert!(!free.contains("release_video_final"));

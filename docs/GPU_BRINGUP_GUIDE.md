@@ -362,11 +362,85 @@ rmmod nvidia_rs
 > always takes precedence over runtime mode. Stage 3b is passed with **no** `bringup=` at all;
 > a well-meant `bringup=9` here turns this check into a staging run with no runtime to verify.
 
+### Stage 3c — Scanout gate (`scanout-retest.sh`)
+
+Stage 3b ends by unbinding the PCI device and unloading `nvidia_rs`. Stage 3c
+expects the stack loaded and bound again: load it as described in
+[docs/INSTALL.md](INSTALL.md), and keep the display manager stopped for the run.
+On a headless-only host (a 3D controller with no display controller),
+`install.sh` defaults `LOAD_DESKTOP_KMS=0` and loads only `nvidia_rs` and the
+bridges. Rerun it with `LOAD_DESKTOP_KMS=1` (or load `nvidia_rs_modeset` and
+`nvidia_rs_drm modeset=1` yourself) before running this stage.
+
+Stages 3a/3b prove that RM, the engines and the device nodes come up. They say
+nothing about KMS: `validate_all.sh` and the oracles cover RM/UVM controls, not
+whether an atomic commit reaches the display engine. `scanout-retest.sh` is that
+missing check, and it is the only per-tree evidence for the "scanout pending"
+rows in [README.md](../README.md):
+
+```sh
+# Stop whatever owns the display first (display manager, compositor service).
+sudo ./scanout-retest.sh --modeset        # picks the card owned by nvidia_rs_drm
+sudo ./scanout-retest.sh --modeset --connector DP-1 --frames 240 --hold-ms 10000
+sudo ./scanout-retest.sh --probe-only     # read-only: connectors + connector-ID set
+```
+
+It builds `tools/kms-scanout.c` and `tools/nv_conn_probe.c` into an exec-capable
+work directory (default `~/.cache/nvdriver/scanout-gate/run.<random>`). An
+explicit `--work` must be an absolute, empty or missing directory with no
+symlink component; its ancestors must be owned by the caller or root and, unless
+sticky, not group/other-writable, and the work directory itself must not be
+group/other-writable even when sticky. The default cache base goes through the
+same ancestor checks, and the run directory is opened and verified through its
+descriptor before anything is written or executed in it. It refuses to run while
+another process holds the card open, and each time before it opens the card it checks
+for a kernel oops and for nvidia tasks stuck in D state. Every helper has its own
+timeout; a timeout ends the run with `fail-timeout`. With `--modeset` it takes over scanout for the flip stage,
+removes the test pattern again, and reads back a `dmesg` window. The window starts at the first
+occurrence of the last line of its initial read; a missing boundary is treated
+as `incomplete`, never as a complete window. Verdict lines go to stdout and to
+`<work>/verdict.txt`; the helpers and raw logs stay in `<work>`.
+
+During `--modeset`, DPCD/AUX probe failures reported for other `DP-*` connectors
+are ignored once `display.log` maps their dpyIds and the connector being
+exercised is selected; the gate prints `LOG complete errors=N ignored=M`,
+where `ignored` counts those suppressed diagnostics and does not fail the run.
+The raw `dmesg.window` still contains every line, and `--probe-only` counts all
+errors.
+
+The helper classifies a connector `physical` only when it exposes a non-empty EDID
+blob, and `virtual` when its DRM type is `VIRTUAL`. Everything else is `unknown`:
+the headless fallback is typed as DisplayPort, so type alone cannot tell it apart
+from a real output. The driver's headless fallback currently supplies a synthetic
+128-byte EDID, so until the driver exposes an explicit fallback marker such a
+connector can still be classified `physical`; on a host with no physical output,
+do not read a `pass` as scanout evidence. The verdict is taken from the connector
+the helper actually tested, not from the earlier `--list` selection.
+
+Read the verdict narrowly:
+
+| Verdict | Meaning |
+| --- | --- |
+| `pass` | atomic modeset, `--frames` (must be > 0) page flips confirmed by the driver's own page-flip events, disable request accepted, log window complete and free of actionable `nvidia_rs` errors (`errors=0`; suppressed other-DP probe errors appear only as `ignored=N`) |
+| `pass-virtual-only` | same, but the tested connector is classed virtual: the driver fabricated it because it found no physical output, so the KMS path works but no display engine was exercised |
+| `pass-connector-unknown` | same, but the tested connector is not provably physical: it has no EDID and is not typed virtual. The driver's headless fallback is typed as DP, so this is not scanout evidence; the gate prints this named verdict and exits nonzero |
+| `pass-with-log-*` | the flips completed but the log window is `unavailable` (no `dmesg` permission) or `incomplete` (ring-buffer wrap), so nothing can exclude a silently rejected commit; treated as not green |
+| `fail*` | a stage failed. Connector probe: see `<work>/probe.log`. Modeset or flips: see `<work>/stage1.log`, and the log window if the run got that far (a timeout does not). `fail-health`: the verdict text names the reason, and no log may exist |
+
+A pass is not a claim about pixels. A commit the driver rejects while still
+delivering the flip event is only logged as a rate-limited warning
+(`kernel-open/nvidia-drm/nvidia_rs_drm.c`), so the helper cannot see it; that gap
+belongs to the driver, not to this gate, and a report should say "flips
+completed", not "scanout verified". The helper prints `TEARDOWN accepted`, not
+`ok`: a successful disable ioctl means the kernel accepted the request, not that
+the driver proved the head was handed off.
+
 ### Decoding Common `bringup note` & RM Control Logs
 - `4c470001`..`4c470004`: Legacy Maxwell/Pascal pre-GSP bring-up stage milestones (firmware pack, ACR, FECS golden context size, runtime active).
 - `47520001`..`4752001a`: Volta GV100 GR/engine milestones (`4752001a 00000000` confirms clean teardown).
 - `47530001`..`47530003`: GSP-RM boot milestones.
 - `fb_size=0x...` in bring-up logs: **BAR1 aperture size, not total VRAM** (mapped from `gpu.bar1_size` in `rmapi_node.rs`); total VRAM is reported on the `FB length` line in the same `dmesg` output.
+- `4c470020`: A Maxwell or Pascal GPU was not started, because no memory size could be measured. The value is register `0x100ce0`. On Pascal the size comes from this register, and 0 means that nothing initialized the card. On Maxwell the size comes from the FBPA registers and `0x100ce0` is only the second source: a healthy GTX 850M gives a PRI error (`0xbad.....`) there.
 - `RM_CONTROL 0x2080xxxx status 0x56` (`NV_ERR_NOT_SUPPORTED`), `0x57` (`NV_ERR_OBJECT_NOT_FOUND`), or `0x1f` (`NV_ERR_INVALID_ARGUMENT`): Identifies the exact RM control command that `nvidia-smi` or `libcuda.so` expected for your architecture. `0x56` has two distinct causes: the command can be genuinely unimplemented for the addressed class on this chip generation, or the command can simply have been sent to an object whose class does not own it — see below before diagnosing an architecture gap.
 
 To tell the two `0x56` cases apart, resolve who owns the command before blaming silicon. Dispatch looks up the command id against the addressed object's class and then its ancestor classes (the `resControlLookup` walk in `src/nvidia/src/rmapi/server.rs`; legacy v1 converter commands are synthesized separately) and returns `NOT_SUPPORTED` when neither owns it, before any handler executes — leaving the parameter buffer exactly as the caller passed it. Each exported method's owning class is the first field of its row in `src/nvidia/src/rmapi/control_table.rs`; the target object's client-facing class and the internal class those rows key on are both in `src/nvidia/src/resources.rs` (for example: client `0x0080` → internal `0xe0ac20` device, `0x2080` → `0x4b01b3` subdevice, `0x2081` → `0xb7a47c` binary API). Compare through the internal class — including ancestors — and a mismatch localizes the `0x56` to addressing, not to missing hardware support.

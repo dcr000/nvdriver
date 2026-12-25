@@ -105,6 +105,10 @@ struct nv_rs_kms_connector_info {
 	u8  is_dp_mst;
 	u8  internal;
 	u8  display_type;     /* NV0073_CTRL_SPECIFIC_DISPLAY_TYPE_* */
+	u32 physical_location; /* GET_CONNECTOR_DATA data[0].location, or U32_MAX */
+	u32 or_type;          /* OR_GET_INFO type (NV0073_CTRL_SPECIFIC_OR_TYPE_*), 0 if unknown */
+	u32 or_protocol;      /* OR_GET_INFO protocol, U32_MAX if unknown */
+	u32 or_location;      /* OR_GET_INFO location (0 = chip) */
 };
 
 struct nv_rs_kms_mode_timings {
@@ -147,8 +151,9 @@ struct nv_rs_modeset_dma_buf {
 struct sg_table;
 struct device;
 
-/* The host backing of a scanout sysmem entry that a retained session still holds when the modeset
- * module unloads: its pages, the RM page pin and the DMA mapping the firmware may still read through.
+/* The backing of a scanout entry that a retained session still holds when the modeset module unloads:
+ * for sysmem its pages, the RM page pin and the DMA mapping the firmware may still read through, for
+ * video memory the token of its allocation.
  * It is embedded in the entry, so handing it to the core module (nv_rs_modeset_sysmem_park) cannot
  * fail for want of memory, and `owner` is that entry's allocation, freed together with the backing.
  * Must match modeset_iface_exports.c. */
@@ -162,6 +167,7 @@ struct nv_rs_modeset_sysmem_park {
 	struct sg_table *sgt;
 	struct device *dma_dev;
 	void *owner;
+	u64 vram_token;
 };
 
 /* The free opcode of the kernel RM control node (`NVOS00`): six words, the status of the call left
@@ -321,7 +327,9 @@ struct nv_rs_kms_ops {
 						    u64 size);
 	void (*semsurf_destroy)(struct nv_rs_kms_device *dev,
 				struct nv_rs_kms_semsurf *ss);
-	u64 (*semsurf_read)(struct nv_rs_kms_semsurf *ss, u64 index);
+	/* 0 and *value, or a negative errno when the value could not be read.
+	 * RM-backed surfaces return -EBUSY when the RM locks are held. */
+	int (*semsurf_read)(struct nv_rs_kms_semsurf *ss, u64 index, u64 *value);
 	int (*semsurf_signal)(struct nv_rs_kms_semsurf *ss, u64 index, u64 value);
 	int (*semsurf_register_waiter)(struct nv_rs_kms_semsurf *ss,
 				       u64 index, u64 wait_value,
@@ -343,7 +351,7 @@ struct nv_rs_kms_ops {
 void nv_rs_kms_boot_route(struct nv_rs_kms_device *dev, u32 *head,
 			  u32 *dpy, u32 *side_mask);
 
-#define NV_RS_KMS_ABI_VERSION      4U
+#define NV_RS_KMS_ABI_VERSION      6U
 
 int nv_rs_kms_get_ops_v2(struct nv_rs_kms_ops *out_ops, u32 abi_version,
 			 size_t ops_size, size_t head_commit_size);

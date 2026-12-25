@@ -4,15 +4,19 @@
 //   gcc -shared -fPIC -O1 -pthread -o nv_ioctl_capture.so nv_ioctl_capture.c -ldl
 //   NV_CAPTURE_OUT=/path/capture.jsonl LD_PRELOAD=./nv_ioctl_capture.so <workload>
 //
-// Per record: seq, tid, dev, request, nr, rc, errno, "in" (top-level struct before), "out" (after),
+// Per record: seq, tid, t_ns (CLOCK_MONOTONIC when the call started; comparable across the processes of
+// one boot that share a time namespace, since each namespace may offset the clock), dur_ns, dev, request,
+// nr, rc, errno, "in" (top-level struct before), "out" (after),
 // and for RM_CONTROL (0x2a) / RM_ALLOC (0x2b), NVKMS (0x0), and DRM buffer ioctls the nested
-// parameter buffer "pin"/"pout", heap-allocated per call up to MAX_PARAM_BYTES (16 MiB).
+// parameter buffer "pin"/"pout", heap-allocated per call up to MAX_PARAM_BYTES (16 MiB),
+// plus a nested list "pin2"/"pout2" for the RM controls that point at one from their
+// parameter struct (0x801104, 0x801x01 caps tables, 0x20800101).
 // If a requested parameter buffer exceeds MAX_PARAM_BYTES, cannot be allocated, or cannot be read
 // in full, the record sets "param_truncated":true with "param_size", "param_kept_in", and
 // "param_kept_out" instead of silently cutting the payload.
-// Nested pointers inside a parameter buffer are not followed. Set NV_CAPTURE_UVM_ABI
-// to 580 or 620 to capture known UVM blocks and rm_status. Otherwise keep the
-// original 512-byte fallback for unencoded requests.
+// No other nested pointers are followed. Set NV_CAPTURE_UVM_ABI to 580 or 620 for
+// the corresponding RM list limits and known UVM blocks with rm_status. By default
+// use the smaller 580 limits and the 512-byte fallback for unencoded requests.
 #define _GNU_SOURCE
 #include <dlfcn.h>
 #include <errno.h>
@@ -164,6 +168,13 @@ int ioctl(int fd, unsigned long req, ...) {
     size_t top_in_n = 0, plen = 0, pin_n = 0;
     uint64_t pptr = 0, req_plen = 0;
     int param_alloc_failed = 0;
+    /* Nested parameter list: a few RM controls carry a pointer to a small list
+     * inside the parameter struct (GR_GET_INFO 0x801104, the 0x801x01 caps
+     * tables, GPU_GET_INFO 0x20800101). Record that list before/after the ioctl
+     * as pin2/pout2. */
+    unsigned char *nin = NULL, *nout = NULL;
+    size_t nested_len = 0, nin_n = 0, nout_n = 0;
+    uint64_t nested_ptr = 0;
     if (out) {
         top_in_n = safe_read(arg, top_in, cap);
         if (is_rm && (nr == 0x2a || nr == 0x2b)) {
@@ -184,6 +195,9 @@ int ioctl(int fd, unsigned long req, ...) {
                 /* A zero paramsSize lets RM choose the class's fixed layout. */
                 if (class == 0x05 || class == 0x79)
                     l = RM_ALLOC_EVENT_PARAMS;
+                /* CUDA 580 sends NV_MEMORY_ALLOCATION_PARAMS this way. */
+                else if (class == 0x40 && size == 48)
+                    l = 128;
             }
             if (pptr != 0)
                 req_plen = l;
@@ -206,6 +220,35 @@ int ioctl(int fd, unsigned long req, ...) {
             pout = malloc(plen);
             if (pin && pout) {
                 pin_n = safe_read((void *)(uintptr_t)pptr, pin, plen);
+                if (is_rm && nr == 0x2a && req_plen == 16 && pin_n == 16) {
+                    uint32_t ncmd = 0, ncnt = 0;
+                    memcpy(&ncmd, top_in + 8, 4);
+                    memcpy(&ncnt, pin + 0, 4);
+                    memcpy(&nested_ptr, pin + 8, 8);
+                    if (ncmd == 0x801104) {
+                        if (ncnt > 0 && ncnt <= (uvm_abi == 620 ? 0x3fU : 0x3aU))
+                            nested_len = (size_t)ncnt * 8;
+                    } else if (ncmd == 0x801102 || ncmd == 0x801301 ||
+                               ncmd == 0x801401 || ncmd == 0x801701) {
+                        if (ncnt > 0 && ncnt <= 64)
+                            nested_len = ncnt;
+                    } else if (ncmd == 0x20800101) {
+                        if (ncnt > 0 && ncnt <= (uvm_abi == 620 ? 0x49U : 0x46U))
+                            nested_len = (size_t)ncnt * 8;
+                    }
+                    if (nested_len && nested_ptr) {
+                        nin = malloc(nested_len);
+                        nout = malloc(nested_len);
+                        if (nin && nout)
+                            nin_n = safe_read((void *)(uintptr_t)nested_ptr, nin, nested_len);
+                        else {
+                            free(nin);
+                            free(nout);
+                            nin = nout = NULL;
+                            nested_len = 0;
+                        }
+                    }
+                }
             } else {
                 free(pin);
                 free(pout);
@@ -231,8 +274,9 @@ int ioctl(int fd, unsigned long req, ...) {
         int param_truncated = param_alloc_failed ||
             (req_plen > 0 && (req_plen > MAX_PARAM_BYTES || pin_n < req_plen || pout_n < req_plen));
         pthread_mutex_lock(&lock);
-        fprintf(out, "{\"seq\":%lu,\"tid\":%ld,\"dur_ns\":%lld,\"dev\":\"",
-                seq++, (long)syscall(SYS_gettid), dur_ns);
+        long long t_ns = (long long)ts0.tv_sec * 1000000000LL + (long long)ts0.tv_nsec;
+        fprintf(out, "{\"seq\":%lu,\"tid\":%ld,\"t_ns\":%lld,\"dur_ns\":%lld,\"dev\":\"",
+                seq++, (long)syscall(SYS_gettid), t_ns, dur_ns);
         json_str(dev);
         fprintf(out, "\",\"request\":\"0x%lx\",\"nr\":\"0x%x\",\"rc\":%d,\"errno\":%d,\"in\":\"",
                 req, nr, rc, rc < 0 ? err : 0);
@@ -253,6 +297,18 @@ int ioctl(int fd, unsigned long req, ...) {
             if (have)
                 fprintf(out, ",\"rm_status\":%u", status);
         }
+        if (nested_len && nested_ptr && nin && nout) {
+            nout_n = safe_read((void *)(uintptr_t)nested_ptr, nout, nested_len);
+            /* Only a full pair of reads is a snapshot: a failed/partial read is
+             * omitted rather than emitted as a complete record. */
+            if (nin_n == nested_len && nout_n == nested_len) {
+                fprintf(out, ",\"pin2\":\"");
+                hex(nin, nin_n);
+                fprintf(out, "\",\"pout2\":\"");
+                hex(nout, nout_n);
+                fprintf(out, "\"");
+            }
+        }
         if (plen || param_truncated) {
             fprintf(out, ",\"pin\":\"");
             if (pin_n) hex(pin, pin_n);
@@ -272,6 +328,8 @@ int ioctl(int fd, unsigned long req, ...) {
     }
     free(pin);
     free(pout);
+    free(nin);
+    free(nout);
     errno = err;
     return rc;
 }

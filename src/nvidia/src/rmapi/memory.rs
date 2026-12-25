@@ -100,7 +100,44 @@ const VIRTUAL_ONLY: u32 =
 
 pub const PAGE_4K: u64 = 0x1000;
 pub const PAGE_64K: u64 = 0x1_0000;
+pub const PAGE_128K: u64 = 0x2_0000;
 pub const PAGE_2M: u64 = 0x20_0000;
+
+/// Per-GPU MMU page geometry for RM memory allocations (`memmgrDeterminePageSize_IMPL`,
+/// `memmgrAllocDetermineAlignment_GM107`, `kgmmuIsHugePageSupported`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PageGeometry {
+    /// Big page size in bytes (`PAGE_128K` on GM10x, `PAGE_64K` on GM20x and Pascal+).
+    pub big_page: u64,
+    /// Whether 2 MiB huge pages are supported (`false` on MMU v1 / Maxwell, `true` on MMU v2/v3).
+    pub huge_page: bool,
+}
+
+impl PageGeometry {
+    /// MMU v2/v3 default (Pascal+): 64 KiB big pages and 2 MiB huge pages.
+    pub const V2_DEFAULT: Self = Self {
+        big_page: PAGE_64K,
+        huge_page: true,
+    };
+    /// GM10x (Maxwell 1) default: 128 KiB big pages, no 2 MiB huge pages.
+    pub const MAXWELL_128K: Self = Self {
+        big_page: PAGE_128K,
+        huge_page: false,
+    };
+    /// GM20x (Maxwell 2) default: 64 KiB big pages, no 2 MiB huge pages.
+    pub const MAXWELL_64K: Self = Self {
+        big_page: PAGE_64K,
+        huge_page: false,
+    };
+
+    pub fn big_page_bytes(self) -> u64 {
+        if self.big_page == 0 {
+            PAGE_64K
+        } else {
+            self.big_page
+        }
+    }
+}
 const GIB4: u64 = 1 << 32;
 /// Frame size of the physical memory allocator.
 pub const FRAME: u64 = PAGE_64K;
@@ -244,27 +281,40 @@ pub enum Space {
     Virtual,
 }
 
-/// `memmgrDeterminePageSize` for an RM API client on a GV100 (2 MiB pages supported, big
-/// page 64 KiB), with its write-back into the attributes. 0 means no usable page size.
-pub fn page_size(space: Space, size: u64, format: u32, attr: &mut u32, attr2: &mut u32) -> u64 {
+/// `memmgrDeterminePageSize` for an RM API client using the chip's [`PageGeometry`], with
+/// its write-back into the attributes. 0 means no usable page size.
+pub fn page_size_for(
+    geom: PageGeometry,
+    space: Space,
+    size: u64,
+    format: u32,
+    attr: &mut u32,
+    attr2: &mut u32,
+) -> u64 {
     let _ = format;
+    let big = geom.big_page_bytes();
     let page = match *attr >> 23 & 3 {
         1 => PAGE_4K,
-        2 => PAGE_64K,
-        3 => match *attr2 >> 20 & 3 {
-            0 | 1 => PAGE_2M,
-            _ => return 0,
-        },
+        2 => big,
+        3 => {
+            if !geom.huge_page {
+                return 0;
+            }
+            match *attr2 >> 20 & 3 {
+                0 | 1 => PAGE_2M,
+                _ => return 0,
+            }
+        }
         _ => match space {
             Space::System => PAGE_4K,
-            _ if size >= PAGE_2M => PAGE_2M,
-            _ => PAGE_64K,
+            _ if geom.huge_page && size >= PAGE_2M => PAGE_2M,
+            _ => big,
         },
     };
     let field = match page {
         PAGE_4K => 1,
-        PAGE_64K => 2,
-        _ => 3,
+        PAGE_2M => 3,
+        _ => 2,
     };
     *attr = *attr & !(3 << 23) | field << 23;
     if page == PAGE_2M {
@@ -273,14 +323,28 @@ pub fn page_size(space: Space, size: u64, format: u32, attr: &mut u32, attr2: &m
     page
 }
 
-/// `memmgrAllocDetermineAlignment_GM107`: rounds `size` up to the page of the attributes
-/// and returns the alignment of the request (`requested` is 0x1000 unless the request has
-/// one of the two alignment flags). Compression is not modelled (COMPR is NONE here).
-pub fn alignment(size: &mut u64, requested: u64, flags: u32, attr: u32) -> Result<u64, NvStatus> {
+/// `memmgrDeterminePageSize` for an RM API client on a GV100 (2 MiB pages supported, big
+/// page 64 KiB), with its write-back into the attributes. 0 means no usable page size.
+pub fn page_size(space: Space, size: u64, format: u32, attr: &mut u32, attr2: &mut u32) -> u64 {
+    page_size_for(PageGeometry::V2_DEFAULT, space, size, format, attr, attr2)
+}
+
+/// `memmgrAllocDetermineAlignment_GM107` with explicit [`PageGeometry`]: rounds `size` up
+/// to the page of the attributes and returns the alignment of the request (`requested` is
+/// 0x1000 unless the request has one of the two alignment flags). Compression is not
+/// modelled (COMPR is NONE here).
+pub fn alignment_for(
+    geom: PageGeometry,
+    size: &mut u64,
+    requested: u64,
+    flags: u32,
+    attr: u32,
+) -> Result<u64, NvStatus> {
+    let big = geom.big_page_bytes();
     let page = match attr >> 23 & 3 {
         1 => PAGE_4K,
-        2 => PAGE_64K,
-        3 => PAGE_2M,
+        2 => big,
+        3 if geom.huge_page => PAGE_2M,
         _ => return Err(status::INVALID_ARGUMENT),
     };
     // A request with compression (COMPR, attr 13:12) is aligned to the compression page
@@ -303,6 +367,11 @@ pub fn alignment(size: &mut u64, requested: u64, flags: u32, attr: u32) -> Resul
     }
     *size = rounded(*size);
     Ok(page)
+}
+
+/// `memmgrAllocDetermineAlignment_GM107` with [`PageGeometry::V2_DEFAULT`].
+pub fn alignment(size: &mut u64, requested: u64, flags: u32, attr: u32) -> Result<u64, NvStatus> {
+    alignment_for(PageGeometry::V2_DEFAULT, size, requested, flags, attr)
 }
 
 fn requested_alignment(params: &Params) -> u64 {
@@ -355,6 +424,7 @@ fn resources_for_arch(
     params: &mut Params,
     space: Space,
     turing_plus: bool,
+    geom: PageGeometry,
     backing_is_system: bool,
 ) -> Result<(u64, u64), NvStatus> {
     // On pre-Turing (GV100), a depth surface (type 1) needs a valid depth bit-width
@@ -374,7 +444,8 @@ fn resources_for_arch(
         Space::Framebuffer if matches!(params.location(), 1 | 3) => params.set_location(0),
         _ => {}
     }
-    let page = page_size(
+    let page = page_size_for(
+        geom,
         space,
         params.size,
         params.format,
@@ -385,7 +456,8 @@ fn resources_for_arch(
         return Err(status::INVALID_STATE);
     }
     let mut size = params.size;
-    let align = alignment(
+    let align = alignment_for(
+        geom,
         &mut size,
         requested_alignment(params),
         params.flags,
@@ -577,6 +649,227 @@ fn sort_extents_by_base(extents: &mut [Extent]) {
     heapsort_by_key(extents, |extent| extent.base);
 }
 
+/// Most monotone lanes [`sort_extents_for_merge`] deals its input into before it leaves the sort to the heapsort. The
+/// lanes (16 bytes each) are zeroed with stores the compiler keeps inline: past 128 bytes it calls `memset`, which the
+/// kernel object must not.
+const SORT_LANES: usize = 6;
+
+/// One lane of [`sort_extents_for_merge`]: the extents dealt to it so far keep their order and are monotone in `base`.
+#[derive(Clone, Copy)]
+struct SortLane {
+    /// Base of the last extent dealt to it.
+    last: u64,
+    len: u32,
+    /// 0 while it holds one extent, then 1 (non-decreasing) or -1 (non-increasing).
+    dir: i8,
+}
+
+impl SortLane {
+    const EMPTY: Self = Self {
+        last: 0,
+        len: 0,
+        dir: 0,
+    };
+}
+
+/// Deals the extent at `base` to the first of `lanes[..*used]` it keeps monotone, or to a new lane: its index, or
+/// `None` when all [`SORT_LANES`] are taken and none fits.
+#[inline(always)]
+fn deal_extent(lanes: &mut [SortLane; SORT_LANES], used: &mut usize, base: u64) -> Option<usize> {
+    for (i, lane) in lanes[..*used].iter_mut().enumerate() {
+        let fits = match lane.dir {
+            0 => true,
+            1 => base >= lane.last,
+            _ => base <= lane.last,
+        };
+        if fits {
+            if lane.dir == 0 {
+                lane.dir = if base >= lane.last { 1 } else { -1 };
+            }
+            lane.last = base;
+            lane.len += 1;
+            return Some(i);
+        }
+    }
+    if *used == SORT_LANES {
+        return None;
+    }
+    lanes[*used] = SortLane {
+        last: base,
+        len: 1,
+        dir: 0,
+    };
+    *used += 1;
+    Some(*used - 1)
+}
+
+/// Most natural runs [`sort_extents_for_merge`] merges as they come; more go through the lanes.
+const FEW_RUNS: usize = 8;
+
+/// Reverses the falling natural runs of `extents` in place, so all of them ascend, and returns how many there are.
+/// Past [`FEW_RUNS`] it puts back what it reversed and returns `FEW_RUNS + 1`.
+fn rise_extent_runs(extents: &mut [Extent]) -> usize {
+    let n = extents.len();
+    let (mut fall_start, mut fall_end) = ([0usize; FEW_RUNS], [0usize; FEW_RUNS]);
+    let mut falls = 0usize;
+    let mut runs = 0usize;
+    let mut i = 0usize;
+    while i < n {
+        if runs == FEW_RUNS {
+            for k in 0..falls {
+                extents[fall_start[k]..fall_end[k]].reverse();
+            }
+            return FEW_RUNS + 1;
+        }
+        let start = i;
+        i += 1;
+        if i < n && extents[i].base < extents[i - 1].base {
+            while i < n && extents[i].base < extents[i - 1].base {
+                i += 1;
+            }
+            extents[start..i].reverse();
+            fall_start[falls] = start;
+            fall_end[falls] = i;
+            falls += 1;
+        } else {
+            while i < n && extents[i].base >= extents[i - 1].base {
+                i += 1;
+            }
+        }
+        runs += 1;
+    }
+    runs
+}
+
+/// Sorts `extents` by `base` for [`merge_sorted_extents`], whose result does not depend on the order of extents with
+/// the same base (any sort gives it the same extents). The extents of a VA space come from per-space index chains
+/// newest first, so each allocator direction gives one monotone sequence: bottom-up allocations fall, top-down ones
+/// (sparse reservations) rise. Up to [`FEW_RUNS`] natural runs (one index after another) are reversed in place where
+/// they fall and merged pairwise through `buf`. When the two directions interleave in one chain a run ends every few
+/// extents, and a natural merge sort costs O(n log n); the extents are then dealt, in order, into at most
+/// [`SORT_LANES`] monotone lanes laid out one after another in `buf`, the falling ones are reversed and the lanes are
+/// merged pairwise. Either is O(n) for the fixed bounds. [`sort_extents_by_base`]'s heapsort is O(n log n) on every
+/// input, and running it on each allocation of an address space made every allocation cost O(n log n) in the live
+/// ones. It still runs when the extents need more lanes or `buf` cannot grow to `extents.len()`, with the same merged
+/// result. Returns how many merge passes it made (none when one run, or the heapsort, sorted the extents).
+#[inline(never)]
+fn sort_extents_for_merge<A: RmAlloc>(
+    extents: &mut [Extent],
+    buf: &mut DynVec<Extent, A>,
+) -> usize {
+    let n = extents.len();
+    let runs = rise_extent_runs(extents);
+    if runs <= 1 {
+        return 0;
+    }
+    let mut lanes = [SortLane::EMPTY; SORT_LANES];
+    let mut used = 0usize;
+    if runs > FEW_RUNS {
+        if n > u32::MAX as usize {
+            sort_extents_by_base(extents);
+            return 0;
+        }
+        for ext in extents.iter() {
+            if deal_extent(&mut lanes, &mut used, ext.base).is_none() {
+                sort_extents_by_base(extents);
+                return 0;
+            }
+        }
+    }
+    if !buf.reserve_total(n) {
+        sort_extents_by_base(extents);
+        return 0;
+    }
+    while buf.len() < n {
+        if !buf.try_push(Extent { base: 0, last: 0 }) {
+            sort_extents_by_base(extents);
+            return 0;
+        }
+    }
+    let buf = &mut buf.as_mut_slice()[..n];
+    // where the ascending runs are: in `extents`, or one per lane in `buf`
+    let mut in_extents = used == 0;
+    if !in_extents {
+        // Each lane's place in `buf`; dealing again from no lanes (a new lane is written whole) deals every extent to
+        // the same lane.
+        let mut next = [0usize; SORT_LANES];
+        let mut at = 0usize;
+        for i in 0..used {
+            next[i] = at;
+            at += lanes[i].len as usize;
+        }
+        used = 0;
+        for ext in extents.iter() {
+            let Some(i) = deal_extent(&mut lanes, &mut used, ext.base) else {
+                return 0; // not reached: the first deal fitted every extent
+            };
+            buf[next[i]] = *ext;
+            next[i] += 1;
+        }
+        for i in 0..used {
+            let start = next[i] - lanes[i].len as usize;
+            if lanes[i].dir < 0 {
+                buf[start..next[i]].reverse();
+            }
+        }
+    }
+    let mut passes = 0usize;
+    loop {
+        passes += 1;
+        let runs = if in_extents {
+            merge_extent_runs(extents, buf)
+        } else {
+            merge_extent_runs(buf, extents)
+        };
+        in_extents = !in_extents;
+        if runs <= 1 {
+            break;
+        }
+    }
+    if !in_extents {
+        // Per-element copy so LLVM does not emit memcpy (same as the video-cache fill).
+        for k in 0..n {
+            extents[k] = core::hint::black_box(buf[k]);
+        }
+    }
+    passes
+}
+
+/// One pass of [`sort_extents_for_merge`]: merges each pair of adjacent ascending runs of `src` into `dst` (same
+/// length) and returns how many runs `dst` holds.
+fn merge_extent_runs(src: &[Extent], dst: &mut [Extent]) -> usize {
+    let n = src.len();
+    let mut runs = 0usize;
+    let mut a = 0usize;
+    while a < n {
+        let mut mid = a + 1;
+        while mid < n && src[mid].base >= src[mid - 1].base {
+            mid += 1;
+        }
+        let mut end = mid;
+        if end < n {
+            end += 1;
+            while end < n && src[end].base >= src[end - 1].base {
+                end += 1;
+            }
+        }
+        let (mut x, mut y) = (a, mid);
+        for out in &mut dst[a..end] {
+            // One loop with the choice in it (no tail copies) so LLVM does not emit memcpy.
+            if y >= end || (x < mid && src[x].base <= src[y].base) {
+                *out = src[x];
+                x += 1;
+            } else {
+                *out = src[y];
+                y += 1;
+            }
+        }
+        runs += 1;
+        a = end;
+    }
+    runs
+}
+
 /// In-place O(N) merge of adjacent, overlapping, or duplicate sorted `Extent`s.
 /// Guarantees the returned prefix is strictly disjoint and monotonically ordered by both
 /// `base` and `last`, which is required by descending (`FLAG_REVERSE`) walks in `free_blocks_sorted`.
@@ -647,6 +940,156 @@ impl<A: RmAlloc> VirtCacheSlot<A> {
             extents: DynVec::new(),
         }
     }
+}
+
+/// Number of [`SpaceUnionSlot`]s: the address spaces allocated in at the same time.
+const SPACE_UNION_SLOTS: usize = 8;
+
+/// The address space whose occupied extents a [`SpaceUnionSlot`] holds: with `with_objects`, what
+/// [`Table::virtual_alloc_reserved_indexed_for_geom`] collects for it without the reserved ranges it is given, the
+/// objects and reserving mappings [`Table::collect_matching_virtual_extents_indexed`] takes; with `with_dma_maps`, the
+/// DMA maps of the space (`gpu::GpuClasses` reports them through [`Table::space_unions_on_dma_map`]).
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct SpaceQuery {
+    gpu: u32,
+    explicit_new: bool,
+    space_pdb: u64,
+    space_id: u64,
+    with_objects: bool,
+    with_dma_maps: bool,
+}
+
+impl SpaceQuery {
+    const NONE: Self = Self {
+        gpu: 0,
+        explicit_new: false,
+        space_pdb: 0,
+        space_id: 0,
+        with_objects: false,
+        with_dma_maps: false,
+    };
+
+    /// Whether quarantined ranges count (they belong to a hardware root, which an explicit space without one has
+    /// not).
+    fn takes_quarantined(self) -> bool {
+        !(self.explicit_new && self.space_pdb == 0)
+    }
+
+    /// Whether [`Table::collect_matching_virtual_extents_indexed`] takes an object or reserving mapping stamped `st`:
+    /// the union of the index chains it walks for this query and of the conditions it puts on each. The tests check
+    /// every cached answer against a fresh collection.
+    fn takes_stamp(self, st: VirtRootStamp) -> bool {
+        if !(self.with_objects && st.stamped && st.valid && st.gpu == self.gpu) {
+            return false;
+        }
+        let (pdb, sid) = (self.space_pdb, self.space_id);
+        if self.explicit_new && pdb == 0 {
+            sid != 0 && st.space_id == sid
+        } else if pdb != 0 && sid != 0 {
+            st.space_id == sid || (st.space_id == 0 && st.space_pdb == pdb)
+        } else if pdb != 0 {
+            st.space_pdb == pdb
+        } else {
+            (!st.explicit_new && st.space_pdb == 0)
+                || (sid != 0 && st.space_id == sid && (st.explicit_new || st.space_pdb != 0))
+        }
+    }
+}
+
+/// The occupied extents of one [`SpaceQuery`], sorted and merged, kept up to date as objects, reserving mappings and
+/// DMA maps of the space come and go, so an allocation in a space with thousands of them need not collect, sort and
+/// merge them all again. `aliased` once two of them overlapped: a removal then cannot tell what else still covers its
+/// range, and the slot goes invalid until the next allocation collects again.
+struct SpaceUnionSlot<A: RmAlloc = DefaultAlloc> {
+    query: SpaceQuery,
+    valid: bool,
+    aliased: bool,
+    len: usize,
+    tick: u64,
+    extents: DynVec<Extent, A>,
+}
+
+impl<A: RmAlloc> SpaceUnionSlot<A> {
+    const fn new() -> Self {
+        Self {
+            query: SpaceQuery::NONE,
+            valid: false,
+            aliased: false,
+            len: 0,
+            tick: 0,
+            extents: DynVec::new(),
+        }
+    }
+}
+
+/// The occupied range of a virtual object as [`Table::collect_matching_virtual_extents_indexed`] takes it, and
+/// whether it is a quarantined one (taken only by some spaces, [`SpaceQuery::takes_quarantined`]).
+fn virt_object_extent(backing: &Backing) -> Option<(Extent, bool)> {
+    match *backing {
+        Backing::Virtual {
+            range: Some(ext), ..
+        } => Some((ext, false)),
+        Backing::QuarantinedVirtual { range, .. } => Some((range, true)),
+        _ => None,
+    }
+}
+
+/// Whether one of `merged` (sorted, disjoint) meets `[base, last]`.
+fn extents_meet(merged: &[Extent], base: u64, last: u64) -> bool {
+    let i = merged.partition_point(|e| e.last < base);
+    merged.get(i).is_some_and(|e| e.base <= last)
+}
+
+/// Whether two of the extents, sorted by base, overlap.
+fn sorted_extents_alias(extents: &[Extent]) -> bool {
+    let mut max_last = 0u64;
+    for (i, ext) in extents.iter().enumerate() {
+        if i > 0 && ext.base <= max_last {
+            return true;
+        }
+        if i == 0 || ext.last > max_last {
+            max_last = ext.last;
+        }
+    }
+    false
+}
+
+/// Keeps `merged`, the occupied extents of `query` sorted and merged (`aliased`: two of them overlapped before the
+/// merge), in the least recently used of `slots`, at `tick`. Nothing is kept when the slot cannot grow.
+fn space_union_fill<A: RmAlloc>(
+    slots: &mut [SpaceUnionSlot<A>],
+    tick: u64,
+    query: SpaceQuery,
+    aliased: bool,
+    merged: &[Extent],
+) {
+    let mut victim = 0usize;
+    let mut best_tick = u64::MAX;
+    for (i, slot) in slots.iter().enumerate() {
+        if !slot.valid {
+            victim = i;
+            break;
+        }
+        if slot.tick < best_tick {
+            best_tick = slot.tick;
+            victim = i;
+        }
+    }
+    let Some(slot) = slots.get_mut(victim) else {
+        return;
+    };
+    slot.valid = false;
+    slot.extents.clear();
+    for &ext in merged {
+        if !slot.extents.try_push(ext) {
+            return;
+        }
+    }
+    slot.query = query;
+    slot.len = merged.len();
+    slot.aliased = aliased;
+    slot.tick = tick;
+    slot.valid = true;
 }
 
 /// Inserts `ext` into the sorted, maximally-merged `cache[..*len]`.
@@ -1340,7 +1783,16 @@ pub fn video(
     used: &dyn Fn(usize) -> Option<Extent>,
 ) -> Result<Video, NvStatus> {
     let mut params = Params::read(block);
-    let result = video_request::<DefaultAlloc>(&mut params, region, None, Some(used), None, false);
+    let result = video_request::<DefaultAlloc>(
+        &mut params,
+        region,
+        None,
+        Some(used),
+        None,
+        false,
+        PageGeometry::V2_DEFAULT,
+        0,
+    );
     if result.is_ok() {
         params.write(block);
     }
@@ -1364,6 +1816,23 @@ pub fn video_sorted_for_arch(
     sorted_used: &[Extent],
     turing_plus: bool,
 ) -> Result<Video, NvStatus> {
+    video_sorted_for_geom(
+        block,
+        region,
+        sorted_used,
+        turing_plus,
+        PageGeometry::V2_DEFAULT,
+    )
+}
+
+/// Architecture- and page-geometry-aware [`video_sorted`].
+pub fn video_sorted_for_geom(
+    block: &mut [u8],
+    region: &VideoRegion,
+    sorted_used: &[Extent],
+    turing_plus: bool,
+    geom: PageGeometry,
+) -> Result<Video, NvStatus> {
     let mut params = Params::read(block);
     let result = video_request::<DefaultAlloc>(
         &mut params,
@@ -1372,11 +1841,127 @@ pub fn video_sorted_for_arch(
         None,
         None,
         turing_plus,
+        geom,
+        0,
     );
     if result.is_ok() {
         params.write(block);
     }
     result
+}
+
+/// Retry an exhausted local allocation without a VRAM extent source. Keep the
+/// framebuffer reply ABI, but use the system-backed compression policy.
+pub fn gtt_request(
+    block: &mut [u8],
+    region: &VideoRegion,
+    turing_plus: bool,
+    geom: PageGeometry,
+) -> Result<Video, NvStatus> {
+    let mut params = Params::read(block);
+    if params.flags
+        & (FLAG_FIXED
+            | FLAG_USE_BEGIN_END
+            | FLAG_PROTECTED
+            | FLAG_WPR1
+            | FLAG_WPR2
+            | FLAG_VIRTUAL
+            | FLAG_EXTERNALLY_MANAGED
+            | FLAG_KERNEL_PRIVILEGED)
+        != 0
+        || params.physicality() == 2
+        // Only ordinary images, textures, fonts and shader programs.
+        || !matches!(params.kind, 0 | 2 | 4 | 11)
+        // Pre-Turing default sysmem mappings force pitch, losing the block-linear kind.
+        || (!turing_plus && params.attr & 0x2_0000 != 0)
+        || params.attr2 & 0x5_0000 != 0 // ISO or NISO_DISPLAY
+        || (params.attr >> 12) & 3 == 1
+    {
+        return Err(status::NO_MEMORY);
+    }
+    let grant =
+        video_request::<DefaultAlloc>(&mut params, region, None, None, None, turing_plus, geom, 0)?;
+    // The spilled pages are mapped GPU-uncached: GPU_CACHEABLE (attr2 3:2) answers NO.
+    params.attr2 = params.attr2 & !(3 << 2) | 2 << 2;
+    params.write(block);
+    Ok(grant)
+}
+
+/// Largest user VRAM allocation that is kept inside the static BAR1 identity window when one
+/// is smaller than the heap (see [`Table::set_bar1_mappable_end`]): CUDA context buffers, channel
+/// USERDs and other RAM objects it CPU-maps through `RM_MAP_MEMORY` are a few MiB; larger
+/// buffers are placed above the window first so they do not consume its limited VA.
+pub const BAR1_MAPPABLE_SMALL_MAX: u64 = 16 << 20;
+
+/// First/last fit of `bytes` (aligned to `align`) inside the inclusive `[first, last]`.
+fn place_contig(
+    first: u64,
+    last: u64,
+    bytes: u64,
+    align: u64,
+    reverse: bool,
+    sorted_used: Option<&[Extent]>,
+    used: Option<&dyn Fn(usize) -> Option<Extent>>,
+) -> Option<u64> {
+    if first > last {
+        return None;
+    }
+    if let Some(sorted) = sorted_used {
+        free_blocks_sorted(first, last, sorted, reverse, |low, high| {
+            if reverse {
+                let start = (high - low).checked_sub(bytes - 1)?.checked_add(low)? / align * align;
+                (start >= low).then_some(start)
+            } else {
+                let start = low.checked_add(align - 1)? / align * align;
+                let end = start.checked_add(bytes - 1)?;
+                (end <= high).then_some(start)
+            }
+        })
+    } else if let Some(used_fn) = used {
+        if reverse {
+            last_fit(first, last, bytes, align, used_fn)
+        } else {
+            first_fit(first, last, bytes, align, used_fn)
+        }
+    } else {
+        None
+    }
+}
+
+/// A single contiguous span for a NONCONTIGUOUS(1) request inside the inclusive `[first, last]`.
+fn place_single_span(
+    first: u64,
+    last: u64,
+    bytes: u64,
+    frame_page: u64,
+    reverse: bool,
+    sorted_used: Option<&[Extent]>,
+    used: Option<&dyn Fn(usize) -> Option<Extent>>,
+) -> Option<u64> {
+    if first > last {
+        return None;
+    }
+    if let Some(sorted) = sorted_used {
+        free_blocks_sorted(first, last, sorted, reverse, |low, high| {
+            let (start_min, span) = aligned_free_span(low, high, frame_page)?;
+            if span < bytes {
+                return None;
+            }
+            Some(if reverse {
+                start_min + (span - bytes)
+            } else {
+                start_min
+            })
+        })
+    } else if let Some(used_fn) = used {
+        if reverse {
+            last_fit(first, last, bytes, frame_page, used_fn)
+        } else {
+            first_fit(first, last, bytes, frame_page, used_fn)
+        }
+    } else {
+        None
+    }
 }
 
 fn video_request<A: RmAlloc>(
@@ -1386,6 +1971,8 @@ fn video_request<A: RmAlloc>(
     used: Option<&dyn Fn(usize) -> Option<Extent>>,
     mut scatters: Option<&mut Slab<ScatterSegment, 0, A>>,
     turing_plus: bool,
+    geom: PageGeometry,
+    mappable_end: u64,
 ) -> Result<Video, NvStatus> {
     validate(params)?;
     if params.location() != 0 || params.flags & FLAG_VIRTUAL != 0 {
@@ -1412,7 +1999,8 @@ fn video_request<A: RmAlloc>(
     // first; NONCONTIGUOUS(1) goes directly to discontiguous allocation.
     let req_physicality = params.physicality();
     let (mut attr, mut attr2) = (params.attr, params.attr2);
-    let page = page_size(
+    let page = page_size_for(
+        geom,
         Space::Framebuffer,
         params.size,
         params.format,
@@ -1424,7 +2012,13 @@ fn video_request<A: RmAlloc>(
     }
     let frame_page = page.max(FRAME);
     let mut size = params.size;
-    let size_align = alignment(&mut size, requested_alignment(params), params.flags, attr)?;
+    let size_align = alignment_for(
+        geom,
+        &mut size,
+        requested_alignment(params),
+        params.flags,
+        attr,
+    )?;
     let (mut first, mut last) = (region.base, region.last);
     let mut bytes = size;
     if fixed {
@@ -1472,30 +2066,38 @@ fn video_request<A: RmAlloc>(
     let (first, last) = (first.max(region.base), last.min(region.last));
     let reverse = params.flags & FLAG_REVERSE != 0;
     let want_contig = req_physicality != 1;
+    // A static BAR1 identity window smaller than the heap splits the range: allocate small
+    // (CPU-mappable) objects in the low window first, and large ones above it first.
+    let split_window = mappable_end != 0
+        && !fixed
+        && params.flags & FLAG_USE_BEGIN_END == 0
+        && !reverse
+        && first < mappable_end
+        && mappable_end <= last;
+    let (win_last, upper_first) = if split_window {
+        (mappable_end - 1, mappable_end)
+    } else {
+        (last, first)
+    };
     let placed = if !want_contig || first > last {
         None
-    } else if let Some(sorted) = sorted_used {
-        free_blocks_sorted(first, last, sorted, reverse, |low, high| {
-            if reverse {
-                let start = (high - low).checked_sub(bytes - 1)?.checked_add(low)? / align * align;
-                (start >= low).then_some(start)
-            } else {
-                let start = low.checked_add(align - 1)? / align * align;
-                let end = start.checked_add(bytes - 1)?;
-                (end <= high).then_some(start)
-            }
-        })
-    } else if let Some(used_fn) = used {
-        if reverse {
-            last_fit(first, last, bytes, align, used_fn)
-        } else {
-            first_fit(first, last, bytes, align, used_fn)
-        }
+    } else if !split_window {
+        place_contig(first, last, bytes, align, reverse, sorted_used, used)
+    } else if bytes <= BAR1_MAPPABLE_SMALL_MAX {
+        place_contig(first, win_last, bytes, align, reverse, sorted_used, used)
+            .or_else(|| place_contig(first, last, bytes, align, reverse, sorted_used, used))
     } else {
-        None
+        place_contig(upper_first, last, bytes, align, reverse, sorted_used, used)
+            .or_else(|| place_contig(first, last, bytes, align, reverse, sorted_used, used))
     };
 
-    let (offset, scatter_id, granted_physicality) = if let Some(offset) = placed {
+    let spill = sorted_used.is_none() && used.is_none();
+    let (offset, scatter_id, granted_physicality) = if spill {
+        if align > frame_page {
+            return Err(status::NO_MEMORY);
+        }
+        (0, 0, 1)
+    } else if let Some(offset) = placed {
         (offset, 0u32, 2u32)
     } else {
         // Contiguous failed or caller explicitly requested NONCONTIGUOUS(1).
@@ -1510,26 +2112,15 @@ fn video_request<A: RmAlloc>(
         // PMA's contiguous fast-path and allowing 1:1 BAR1 `RM_MAP_MEMORY` without dynamic
         // scatter remapping). Fall back to multi-segment scatter only if fragmented.
         let single_span = if !want_contig && first <= last {
-            if let Some(sorted) = sorted_used {
-                free_blocks_sorted(first, last, sorted, reverse, |low, high| {
-                    let (start_min, span) = aligned_free_span(low, high, frame_page)?;
-                    if span < bytes {
-                        return None;
-                    }
-                    Some(if reverse {
-                        start_min + (span - bytes)
-                    } else {
-                        start_min
-                    })
-                })
-            } else if let Some(used_fn) = used {
-                if reverse {
-                    last_fit(first, last, bytes, frame_page, used_fn)
-                } else {
-                    first_fit(first, last, bytes, frame_page, used_fn)
-                }
+            let place = |lo: u64, hi: u64| {
+                place_single_span(lo, hi, bytes, frame_page, reverse, sorted_used, used)
+            };
+            if !split_window {
+                place(first, last)
+            } else if bytes <= BAR1_MAPPABLE_SMALL_MAX {
+                place(first, win_last).or_else(|| place(first, last))
             } else {
-                None
+                place(upper_first, last).or_else(|| place(first, last))
             }
         } else {
             None
@@ -1566,7 +2157,7 @@ fn video_request<A: RmAlloc>(
             let mut tail_idx: Option<usize> = None;
             let mut next_slot_hint = 0usize;
             let mut alloc_err: Option<NvStatus> = None;
-            free_blocks_sorted(first, last, sorted, reverse, |low, high| -> Option<()> {
+            let mut take_free = |low: u64, high: u64| -> Option<()> {
                 let (start_min, span) = aligned_free_span(low, high, frame_page)?;
                 let take = span.min(remaining);
                 let seg_base = if reverse {
@@ -1611,7 +2202,19 @@ fn video_request<A: RmAlloc>(
                 logical_off += take;
                 remaining -= take;
                 (remaining == 0).then_some(())
-            });
+            };
+            // A large request takes the free space above the static BAR1 window before any
+            // inside it. The split is rounded up to the page, so the two walks together hold
+            // the same whole pages as one walk of the range.
+            let split = if split_window && bytes > BAR1_MAPPABLE_SMALL_MAX {
+                upper_first.next_multiple_of(frame_page)
+            } else {
+                first
+            };
+            let done = free_blocks_sorted(split, last, sorted, reverse, &mut take_free);
+            if done.is_none() && split > first {
+                free_blocks_sorted(first, split - 1, sorted, reverse, &mut take_free);
+            }
             if let Some(err) = alloc_err {
                 free_scatter_chain(scatters_ref, head_id);
                 return Err(err);
@@ -1627,7 +2230,7 @@ fn video_request<A: RmAlloc>(
     params.set_physicality(granted_physicality);
     // memmgrAllocResources and vidmemAllocResources; release scatter segments on any failure.
     let finalize = (|| -> Result<u64, NvStatus> {
-        let (page, _) = resources_for_arch(params, Space::Framebuffer, turing_plus, false)?;
+        let (page, _) = resources_for_arch(params, Space::Framebuffer, turing_plus, geom, spill)?;
         if params.flags & VIRTUAL_ONLY != 0 || params.attr2 & 0x40 != 0 || params.space != 0 {
             return Err(status::INVALID_ARGUMENT);
         }
@@ -1699,6 +2302,15 @@ pub fn system(block: &mut [u8]) -> Result<System, NvStatus> {
 }
 
 pub fn system_for_arch(block: &mut [u8], turing_plus: bool) -> Result<System, NvStatus> {
+    system_for_geom(block, turing_plus, PageGeometry::V2_DEFAULT)
+}
+
+/// Architecture- and page-geometry-aware [`system`].
+pub fn system_for_geom(
+    block: &mut [u8],
+    turing_plus: bool,
+    geom: PageGeometry,
+) -> Result<System, NvStatus> {
     let mut params = Params::read(block);
     validate(&mut params)?;
     if params.location() == 0 || params.flags & FLAG_VIRTUAL != 0 {
@@ -1712,7 +2324,7 @@ pub fn system_for_arch(block: &mut [u8], turing_plus: bool) -> Result<System, Nv
     } else {
         Space::System
     };
-    let (page, _) = resources_for_arch(&mut params, space, turing_plus, true)?;
+    let (page, _) = resources_for_arch(&mut params, space, turing_plus, geom, true)?;
     if params.flags & (VIRTUAL_ONLY | FLAG_FIXED) != 0
         || params.attr2 & 0x40 != 0
         || params.space != 0
@@ -1770,7 +2382,15 @@ pub fn virtual_memory(
     used: &dyn Fn(usize) -> Option<Extent>,
 ) -> Result<Option<Extent>, NvStatus> {
     let mut params = Params::read(block);
-    let result = virtual_request(&mut params, heap, None, Some(used), None, false);
+    let result = virtual_request(
+        &mut params,
+        heap,
+        None,
+        Some(used),
+        None,
+        false,
+        PageGeometry::V2_DEFAULT,
+    );
     if result.is_ok() {
         params.write(block);
     }
@@ -1794,6 +2414,25 @@ pub fn virtual_memory_sorted_for_arch(
     server_reserved: Option<Extent>,
     turing_plus: bool,
 ) -> Result<Option<Extent>, NvStatus> {
+    virtual_memory_sorted_for_geom(
+        block,
+        heap,
+        sorted_used,
+        server_reserved,
+        turing_plus,
+        PageGeometry::V2_DEFAULT,
+    )
+}
+
+/// Architecture-, SplitVAS-, and page-geometry-aware [`virtual_memory_sorted`].
+pub fn virtual_memory_sorted_for_geom(
+    block: &mut [u8],
+    heap: &Heap,
+    sorted_used: &[Extent],
+    server_reserved: Option<Extent>,
+    turing_plus: bool,
+    geom: PageGeometry,
+) -> Result<Option<Extent>, NvStatus> {
     let mut params = Params::read(block);
     let result = virtual_request(
         &mut params,
@@ -1802,6 +2441,7 @@ pub fn virtual_memory_sorted_for_arch(
         None,
         server_reserved,
         turing_plus,
+        geom,
     );
     if result.is_ok() {
         params.write(block);
@@ -1836,6 +2476,7 @@ fn virtual_request(
     used: Option<&dyn Fn(usize) -> Option<Extent>>,
     server_reserved: Option<Extent>,
     turing_plus: bool,
+    geom: PageGeometry,
 ) -> Result<Option<Extent>, NvStatus> {
     validate(params)?;
     if params.flags & FLAG_VIRTUAL == 0 {
@@ -1843,7 +2484,7 @@ fn virtual_request(
     }
     let default_page = params.page_attr() == 0;
     let request_page = params.page_attr();
-    let (page, align) = resources_for_arch(params, Space::Virtual, turing_plus, false)?;
+    let (page, align) = resources_for_arch(params, Space::Virtual, turing_plus, geom, false)?;
     if params.flags & FLAG_KERNEL_PRIVILEGED != 0 {
         return Err(status::INSUFFICIENT_PERMISSIONS);
     }
@@ -1862,16 +2503,17 @@ fn virtual_request(
         }
     }
     // gvaspaceApplyDefaultAlignment: the largest page the range may be mapped with.
+    let big = geom.big_page_bytes();
     let largest = match request_page {
         1 => PAGE_4K,
-        2 => PAGE_64K,
+        2 => big,
         3 => PAGE_2M,
         _ if page == PAGE_2M => PAGE_2M,
-        _ => PAGE_64K,
+        _ => big,
     };
     let size = size.wrapping_add(largest - 1) & !(largest - 1);
     let align = if params.flags & FLAG_ALIGNMENT_FORCE == 0 {
-        align.max(largest).max(PAGE_64K)
+        align.max(largest).max(big)
     } else {
         align
     };
@@ -2060,21 +2702,60 @@ pub struct OsDescPin {
     pub status: u32,
     pub writable: bool,
     pub taken: bool,
+    /// Unique instance of the completed NVOS32 allocation, for failed copyout.
+    pub created_id: u64,
 }
 
 const _: () = {
     use core::mem::{offset_of, size_of};
-    assert!(size_of::<OsDescPin>() == 32);
+    assert!(size_of::<OsDescPin>() == 40);
     assert!(offset_of!(OsDescPin, address) == 0);
     assert!(offset_of!(OsDescPin, pages) == 8);
     assert!(offset_of!(OsDescPin, token) == 16);
     assert!(offset_of!(OsDescPin, status) == 24);
     assert!(offset_of!(OsDescPin, writable) == 28);
     assert!(offset_of!(OsDescPin, taken) == 29);
+    assert!(offset_of!(OsDescPin, created_id) == 32);
 };
 
 /// Decodes the user range from the copied ioctl packet before the node mutex is acquired.
 pub fn os_desc_prepin(escape: u32, top: &[u8]) -> Option<OsDescriptor> {
+    // NVOS32 AllocOsDesc carries an application VA, not an OS page token.
+    // Only accept a complete virtual-address request for cached PCI memory.
+    if escape == super::escape::RM_VID_HEAP_CONTROL {
+        if top.len() != 0xb8 || word(top, 8) != 27 || word(top, 0x50) != 0 {
+            return None;
+        }
+        let attr = word(top, 0x34);
+        let attr2 = word(top, 0x38);
+        let address = quad(top, 0x40);
+        let limit = quad(top, 0x48);
+        if address == 0
+            || address & (PAGE_4K - 1) != 0
+            || limit == 0
+            || (attr >> 25) & 3 != 1
+            || !matches!(attr >> 29, 1 | 5)
+            || (attr >> 27) & 3 == 2
+        {
+            return None;
+        }
+        let pages = 1 + limit / PAGE_4K;
+        address.checked_add(pages.checked_mul(PAGE_4K)?)?;
+        // Pin for writing unless both CPU and GPU access are read-only.
+        let protection = (attr2 >> 22) & 3;
+        if protection == 1 {
+            return None;
+        }
+        return Some(OsDescriptor {
+            address,
+            pages,
+            writable: protection & 1 == 0,
+            gpu_cacheable: (attr2 >> 2) & 3 == 1,
+            unprotected: (attr2 >> 25) & 3 == 2,
+            pages_accepted: true,
+            empty: false,
+        });
+    }
     if escape != super::escape::RM_ALLOC_MEMORY
         || top.len() < 40
         || word(top, 12) != CLASS_OS_DESCRIPTOR
@@ -2130,6 +2811,16 @@ pub const CAP_MINOR_MIG_MONITOR: u32 = 2;
 /// The operating-system side of memory objects: the functions of the open kernel interface
 /// layer the original calls on these paths, plus the two hardware operations of this slice.
 pub trait OsMemory {
+    /// The effective uid of the calling process (`os_get_euid`), [`crate::rmapi::server::NO_EUID`] when not known.
+    fn current_euid(&self) -> u32 {
+        crate::rmapi::server::NO_EUID
+    }
+
+    /// Reserve the shared spill budget and DMA-map all pages before publication.
+    fn alloc_gtt_pages(&mut self, _gpu: u32, _count: u64) -> Result<OsToken, NvStatus> {
+        Err(status::NO_MEMORY)
+    }
+
     /// Current P4 CE shim configuration, via the retained device-node BAR0 reader.
     fn gp104_ce_config(&mut self, _gpu: u32) -> Option<u32> {
         None
@@ -2642,6 +3333,9 @@ pub enum Backing {
         /// PTE kind the allocation chose (`memdescSetPteKind`); 0 or `0xfe` without a depth or
         /// stencil kind.
         pte_kind: u8,
+        /// A class 0x40 allocation that spilled to host memory (`gtt`): the client still sees
+        /// video memory, so it registers like video memory (0x503c0104).
+        spilled: bool,
     },
     /// A range of an address space (the 0x90f1 object `space`); no range when the
     /// original made the object without one. `pte_kind` records the virtual surface's
@@ -3014,6 +3708,8 @@ pub struct Table<A: RmAlloc = DefaultAlloc> {
     /// O(1) chained hash index over live (`handle != 0`) `FLAG_SPARSE` ranged virtual objects.
     sparse_virt_index: HandleIndex<A>,
     sparse_virt_live: usize,
+    /// Live `Backing::QuarantinedVirtual` objects.
+    quarantined_live: usize,
     /// O(1) chained hash index over stamped `reserves_va` `dma_mappings` with `space_id != 0`.
     dma_va_by_sid: HandleIndex<A>,
     dma_va_sid_live: usize,
@@ -3052,6 +3748,8 @@ pub struct Table<A: RmAlloc = DefaultAlloc> {
     /// Physical segment chains for non-contiguous video allocations (`scatter_id != 0`).
     scatter_segments: Slab<ScatterSegment, 0, A>,
     scratch: DynVec<Extent, A>,
+    /// Merge buffer of [`sort_extents_for_merge`] (as long as the longest `scratch` it sorted).
+    sort_buf: DynVec<Extent, A>,
     scatter_id_scratch: DynVec<u32, A>,
     /// Per-GPU retired 4 KiB physical VRAM page byte addresses (from InfoROM `PBL`, #1683).
     retired_pages: DynVec<(u32, u64), A>,
@@ -3071,6 +3769,16 @@ pub struct Table<A: RmAlloc = DefaultAlloc> {
     /// `(client, space)` covering `Backing::Virtual` + `reserves_va` `dma_mappings`.
     virt_caches: [VirtCacheSlot<A>; VIRT_CACHE_SLOTS],
     virt_cache_tick: u64,
+    /// LRU slots of the occupied extents of the spaces allocated in through
+    /// [`Self::virtual_alloc_reserved_indexed_for_geom`].
+    space_unions: [SpaceUnionSlot<A>; SPACE_UNION_SLOTS],
+    space_union_tick: u64,
+    /// Kept occupied extents the tests checked against a fresh collection.
+    #[cfg(test)]
+    space_union_checks: usize,
+    /// Whether tests check kept occupied extents (not when they time allocations).
+    #[cfg(test)]
+    pub(crate) check_space_unions: bool,
     /// GPUs whose frees scrub on the CE. Stays set after the spans drain, so a clean grant
     /// does not fall back to an alloc-time zero.
     scrub_gpus: DynVec<u32, A>,
@@ -3106,6 +3814,9 @@ pub struct Table<A: RmAlloc = DefaultAlloc> {
     /// every placement on that gpu, Clean or Fallback, until the next load replaces them.
     bar1_pins: DynVec<Extent, A>,
     bar1_pins_gpu: u32,
+    /// Per-GPU exclusive end of the static 1:1 BAR1 identity window when it is smaller than
+    /// the client video heap (0: no restriction). See [`Table::set_bar1_mappable_end`].
+    bar1_mappable: DynVec<(u32, u64), A>,
     /// nvidia_rs: the last handle [`Table::pin_object`] gave (low 28 bits).
     next_pin: u32,
     #[cfg(test)]
@@ -3207,6 +3918,7 @@ impl<A: RmAlloc> Table<A> {
             virt_zero_sid_live: 0,
             sparse_virt_index: HandleIndex::new(),
             sparse_virt_live: 0,
+            quarantined_live: 0,
             dma_va_by_sid: HandleIndex::new(),
             dma_va_sid_live: 0,
             dma_va_by_pdb: HandleIndex::new(),
@@ -3228,6 +3940,7 @@ impl<A: RmAlloc> Table<A> {
             export_pins_live: 0,
             scatter_segments: Slab::new(),
             scratch: DynVec::new(),
+            sort_buf: DynVec::new(),
             scatter_id_scratch: DynVec::new(),
             retired_pages: DynVec::new(),
             video_cache_gpu: 0,
@@ -3244,6 +3957,12 @@ impl<A: RmAlloc> Table<A> {
                 VirtCacheSlot::new(),
             ],
             virt_cache_tick: 0,
+            space_unions: [const { SpaceUnionSlot::new() }; SPACE_UNION_SLOTS],
+            space_union_tick: 0,
+            #[cfg(test)]
+            space_union_checks: 0,
+            #[cfg(test)]
+            check_space_unions: true,
             scrub_gpus: DynVec::new(),
             scrub_closed: DynVec::new(),
             scrub_dropped: DynVec::new(),
@@ -3257,6 +3976,7 @@ impl<A: RmAlloc> Table<A> {
             scrub_hide: None,
             bar1_pins: DynVec::new(),
             bar1_pins_gpu: 0,
+            bar1_mappable: DynVec::new(),
             next_pin: 0,
             #[cfg(test)]
             pin_export_calls: 0,
@@ -3788,6 +4508,11 @@ impl<A: RmAlloc> Table<A> {
         Ok(())
     }
 
+    /// The retired pages of all GPUs as `(gpu, byte address)`.
+    pub fn retired_pages(&self) -> &[(u32, u64)] {
+        self.retired_pages.as_slice()
+    }
+
     /// Collects all occupied video extents on `gpu` into `self.scratch`, walking each distinct
     /// `scatter_id` chain at most once across both `self.objects` and `self.export_pins`.
     /// Returns `Ok(true)` if any `scatter_id` was referenced more than once (aliased scatter).
@@ -3929,7 +4654,7 @@ impl<A: RmAlloc> Table<A> {
         }) {
             return Err(status::INSUFFICIENT_RESOURCES);
         }
-        sort_extents_by_base(self.scratch.as_mut_slice());
+        sort_extents_for_merge(self.scratch.as_mut_slice(), &mut self.sort_buf);
         Ok(merge_sorted_extents(self.scratch.as_mut_slice()))
     }
 
@@ -3944,6 +4669,33 @@ impl<A: RmAlloc> Table<A> {
     ) -> Result<Video, NvStatus> {
         self.video_alloc_for_arch(gpu, block, region, false)
     }
+    /// Records the exclusive end of `gpu`'s static 1:1 BAR1 identity window when it is
+    /// smaller than the client video heap (`end == 0`: no restriction, the whole heap is
+    /// mappable or the GPU uses its own dynamic BAR1). While set, video placement keeps
+    /// allocations up to [`BAR1_MAPPABLE_SMALL_MAX`] inside `[region.base, end)` first so
+    /// they stay CPU-mappable through BAR1, and places larger ones above `end` first so they
+    /// do not consume that window.
+    pub fn set_bar1_mappable_end(&mut self, gpu: u32, end: u64) {
+        for entry in self.bar1_mappable.iter_mut() {
+            if entry.0 == gpu {
+                entry.1 = end;
+                return;
+            }
+        }
+        if end != 0 {
+            // Allocation failure only drops the placement preference; placement still works.
+            let _ = self.bar1_mappable.try_push((gpu, end));
+        }
+    }
+
+    #[inline]
+    fn bar1_mappable_end(&self, gpu: u32) -> u64 {
+        self.bar1_mappable
+            .iter()
+            .find(|entry| entry.0 == gpu)
+            .map_or(0, |entry| entry.1)
+    }
+
     /// Allocates a video-memory extent or scatter chain using the architecture's PTE kinds.
     pub fn video_alloc_for_arch(
         &mut self,
@@ -3952,12 +4704,24 @@ impl<A: RmAlloc> Table<A> {
         region: &VideoRegion,
         turing_plus: bool,
     ) -> Result<Video, NvStatus> {
+        self.video_alloc_for_geom(gpu, block, region, turing_plus, PageGeometry::V2_DEFAULT)
+    }
+    /// Allocates a video-memory extent or scatter chain using the GPU's PTE kinds and [`PageGeometry`].
+    pub fn video_alloc_for_geom(
+        &mut self,
+        gpu: u32,
+        block: &mut [u8],
+        region: &VideoRegion,
+        turing_plus: bool,
+        geom: PageGeometry,
+    ) -> Result<Video, NvStatus> {
         if self.video_held(gpu) {
             return Err(status::INSUFFICIENT_RESOURCES);
         }
         self.ensure_video_cache(gpu)?;
         let merged = self.rebuild_scrub_occupied(gpu)?;
         let mut params = Params::read(block);
+        let mappable_end = self.bar1_mappable_end(gpu);
         let result = if merged {
             video_request(
                 &mut params,
@@ -3966,6 +4730,8 @@ impl<A: RmAlloc> Table<A> {
                 None,
                 Some(&mut self.scatter_segments),
                 turing_plus,
+                geom,
+                mappable_end,
             )
         } else {
             video_request(
@@ -3975,6 +4741,8 @@ impl<A: RmAlloc> Table<A> {
                 None,
                 Some(&mut self.scatter_segments),
                 turing_plus,
+                geom,
+                mappable_end,
             )
         };
         if result.is_ok() {
@@ -4450,32 +5218,53 @@ impl<A: RmAlloc> Table<A> {
         turing_plus: bool,
         fence: &mut dyn FnMut(Option<u32>) -> Option<u32>,
     ) -> Result<ScrubGrant, NvStatus> {
+        self.alloc_video_scrubbed_for_geom(
+            gpu,
+            block,
+            region,
+            turing_plus,
+            PageGeometry::V2_DEFAULT,
+            fence,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[inline(never)]
+    pub fn alloc_video_scrubbed_for_geom(
+        &mut self,
+        gpu: u32,
+        block: &mut [u8],
+        region: &VideoRegion,
+        turing_plus: bool,
+        geom: PageGeometry,
+        fence: &mut dyn FnMut(Option<u32>) -> Option<u32>,
+    ) -> Result<ScrubGrant, NvStatus> {
         self.scrub_hide = None;
         if self.video_held(gpu) {
             return Err(status::INSUFFICIENT_RESOURCES);
         }
         // Before the heap zero is queued, a free frame may hold another load's data.
         if !self.scrub_armed(gpu) || !self.heap_zeroed(gpu) {
-            let video = self.video_alloc_for_arch(gpu, block, region, turing_plus)?;
+            let video = self.video_alloc_for_geom(gpu, block, region, turing_plus, geom)?;
             return Ok(ScrubGrant::Fallback(video));
         }
         let Some(done) = fence(None) else {
             return Err(status::INSUFFICIENT_RESOURCES);
         };
         self.collect_scrubbed(gpu, done);
-        let first_err = match self.video_alloc_for_arch(gpu, block, region, turing_plus) {
+        let first_err = match self.video_alloc_for_geom(gpu, block, region, turing_plus, geom) {
             Ok(video) => return Ok(ScrubGrant::Clean(video)),
             Err(st) if self.no_fit_yet(gpu, st) => st,
             Err(st) => return Err(st),
         };
-        let Some(seq) = self.earliest_unblock(gpu, block, region, turing_plus)? else {
+        let Some(seq) = self.earliest_unblock(gpu, block, region, turing_plus, geom)? else {
             return Err(first_err);
         };
         let Some(done) = fence(Some(seq)) else {
             return Err(status::INSUFFICIENT_RESOURCES);
         };
         self.collect_scrubbed(gpu, done);
-        match self.video_alloc_for_arch(gpu, block, region, turing_plus) {
+        match self.video_alloc_for_geom(gpu, block, region, turing_plus, geom) {
             Ok(video) => Ok(ScrubGrant::Clean(video)),
             Err(st) => Err(st),
         }
@@ -4585,6 +5374,7 @@ impl<A: RmAlloc> Table<A> {
         block: &[u8],
         region: &VideoRegion,
         turing_plus: bool,
+        geom: PageGeometry,
     ) -> Result<Option<u32>, NvStatus> {
         let mut after: Option<u32> = None;
         let mut spins = self.scrub_spans.len().saturating_add(1);
@@ -4594,7 +5384,7 @@ impl<A: RmAlloc> Table<A> {
                 return Ok(None);
             };
             self.scrub_hide = Some(seq);
-            let fits = self.probe_fits(gpu, block, region, turing_plus);
+            let fits = self.probe_fits(gpu, block, region, turing_plus, geom);
             self.scrub_hide = None;
             if fits? {
                 return Ok(Some(seq));
@@ -4630,12 +5420,13 @@ impl<A: RmAlloc> Table<A> {
         block: &[u8],
         region: &VideoRegion,
         turing_plus: bool,
+        geom: PageGeometry,
     ) -> Result<bool, NvStatus> {
         let mut scratch = [0u8; PARAMS];
         let n = block.len().min(PARAMS);
         // le::idx::copy stores through black_box. A plain loop of 128 bytes became memcpy.
         crate::le::idx::copy(&mut scratch[..n], &block[..n]);
-        match self.video_alloc_for_arch(gpu, &mut scratch, region, turing_plus) {
+        match self.video_alloc_for_geom(gpu, &mut scratch, region, turing_plus, geom) {
             Ok(video) => {
                 self.free_scatter_id(video.scatter_id);
                 Ok(true)
@@ -4702,7 +5493,7 @@ impl<A: RmAlloc> Table<A> {
             }
             i += 1;
         }
-        sort_extents_by_base(self.scrub_block.as_mut_slice());
+        sort_extents_for_merge(self.scrub_block.as_mut_slice(), &mut self.sort_buf);
         self.scrub_block_len = merge_sorted_extents(self.scrub_block.as_mut_slice());
         Ok(true)
     }
@@ -4716,6 +5507,73 @@ impl<A: RmAlloc> Table<A> {
     ) -> Result<Option<Extent>, NvStatus> {
         self.virtual_alloc_reserved(client, space, block, heap, None)
     }
+    /// Keeps each valid [`SpaceUnionSlot`] whose query `takes` `ext` exact as `ext` joins (`add`) or leaves the
+    /// occupied extents.
+    fn space_unions_on_change(
+        &mut self,
+        ext: Extent,
+        add: bool,
+        takes: impl Fn(SpaceQuery) -> bool,
+    ) {
+        for slot in &mut self.space_unions {
+            if !slot.valid || !takes(slot.query) {
+                continue;
+            }
+            if add {
+                video_cache_insert_extent(
+                    &mut slot.extents,
+                    &mut slot.len,
+                    &mut slot.valid,
+                    &mut slot.aliased,
+                    ext,
+                );
+            } else {
+                video_cache_remove_extent(
+                    &mut slot.extents,
+                    &mut slot.len,
+                    &mut slot.valid,
+                    slot.aliased,
+                    ext,
+                );
+            }
+        }
+    }
+
+    /// An object (`ext` from [`virt_object_extent`]) or reserving mapping stamped `st` joins or leaves the
+    /// per-space indexes.
+    fn space_unions_on_stamp(&mut self, st: VirtRootStamp, ext: Option<(Extent, bool)>, add: bool) {
+        if let Some((ext, quarantined)) = ext {
+            self.space_unions_on_change(ext, add, |q| {
+                q.takes_stamp(st) && (!quarantined || q.takes_quarantined())
+            });
+        }
+    }
+
+    /// A DMA map at `ext` joins (`add`) or leaves the address spaces `(gpu, space_pdb, space_id)` for which
+    /// `in_space` holds.
+    pub(crate) fn space_unions_on_dma_map(
+        &mut self,
+        ext: Extent,
+        add: bool,
+        in_space: impl Fn(u32, u64, u64) -> bool,
+    ) {
+        self.space_unions_on_change(ext, add, |q| {
+            q.with_dma_maps && in_space(q.gpu, q.space_pdb, q.space_id)
+        });
+    }
+
+    /// The valid slot holding `query`'s occupied extents.
+    fn space_union_slot(&mut self, query: SpaceQuery) -> Option<usize> {
+        self.space_union_tick = self.space_union_tick.wrapping_add(1);
+        let tick = self.space_union_tick;
+        let i = self
+            .space_unions
+            .iter()
+            .position(|slot| slot.valid && slot.query == query)?;
+        self.space_unions[i].tick = tick;
+        Some(i)
+    }
+
     fn virt_cache_on_add(&mut self, client: u32, space: u32, ext: Extent) {
         for slot in &mut self.virt_caches {
             if slot.valid && slot.client == client && slot.space == space {
@@ -4794,16 +5652,7 @@ impl<A: RmAlloc> Table<A> {
             }
         }
         sort_extents_by_base(self.scratch.as_mut_slice());
-        let mut aliased = false;
-        let mut max_last = 0u64;
-        for (i, &ext) in self.scratch.as_slice().iter().enumerate() {
-            if i > 0 && ext.base <= max_last {
-                aliased = true;
-            }
-            if i == 0 || ext.last > max_last {
-                max_last = ext.last;
-            }
-        }
+        let aliased = sorted_extents_alias(self.scratch.as_slice());
         let merged_len = merge_sorted_extents(self.scratch.as_mut_slice());
         let slot = &mut self.virt_caches[victim];
         while slot.extents.len() < merged_len {
@@ -4846,7 +5695,13 @@ impl<A: RmAlloc> Table<A> {
         }
     }
 
-    fn link_virt_stamp_indices(&mut self, slot: usize, st: VirtRootStamp) {
+    fn link_virt_stamp_indices(
+        &mut self,
+        slot: usize,
+        st: VirtRootStamp,
+        ext: Option<(Extent, bool)>,
+    ) {
+        self.space_unions_on_stamp(st, ext, true);
         if st.in_sid_index() {
             let (k0, k1) = space_sid_key(st.gpu, st.space_id);
             self.virt_by_sid.insert(k0, k1, slot);
@@ -4865,7 +5720,13 @@ impl<A: RmAlloc> Table<A> {
         }
     }
 
-    fn unlink_virt_stamp_indices(&mut self, slot: usize, st: VirtRootStamp) {
+    fn unlink_virt_stamp_indices(
+        &mut self,
+        slot: usize,
+        st: VirtRootStamp,
+        ext: Option<(Extent, bool)>,
+    ) {
+        self.space_unions_on_stamp(st, ext, false);
         if st.in_sid_index() {
             let (k0, k1) = space_sid_key(st.gpu, st.space_id);
             self.virt_by_sid.remove(k0, k1, slot);
@@ -4884,7 +5745,8 @@ impl<A: RmAlloc> Table<A> {
         }
     }
 
-    fn link_dma_va_stamp_indices(&mut self, slot: usize, st: VirtRootStamp) {
+    fn link_dma_va_stamp_indices(&mut self, slot: usize, st: VirtRootStamp, ext: Extent) {
+        self.space_unions_on_stamp(st, Some((ext, false)), true);
         if st.in_sid_index() {
             let (k0, k1) = space_sid_key(st.gpu, st.space_id);
             self.dma_va_by_sid.insert(k0, k1, slot);
@@ -4903,7 +5765,8 @@ impl<A: RmAlloc> Table<A> {
         }
     }
 
-    fn unlink_dma_va_stamp_indices(&mut self, slot: usize, st: VirtRootStamp) {
+    fn unlink_dma_va_stamp_indices(&mut self, slot: usize, st: VirtRootStamp, ext: Extent) {
+        self.space_unions_on_stamp(st, Some((ext, false)), false);
         if st.in_sid_index() {
             let (k0, k1) = space_sid_key(st.gpu, st.space_id);
             self.dma_va_by_sid.remove(k0, k1, slot);
@@ -4936,12 +5799,15 @@ impl<A: RmAlloc> Table<A> {
         if old == new_stamp {
             return;
         }
+        let ext = self.objects[slot]
+            .as_ref()
+            .and_then(|o| virt_object_extent(&o.backing));
         if old.stamped {
-            self.unlink_virt_stamp_indices(slot, old);
+            self.unlink_virt_stamp_indices(slot, old, ext);
         }
         self.virt_stamps[slot] = new_stamp;
         if new_stamp.stamped {
-            self.link_virt_stamp_indices(slot, new_stamp);
+            self.link_virt_stamp_indices(slot, new_stamp, ext);
         }
     }
 
@@ -4956,8 +5822,12 @@ impl<A: RmAlloc> Table<A> {
         if old == new_stamp {
             return;
         }
+        let ext = Extent {
+            base: m.base,
+            last: m.last,
+        };
         if old.stamped {
-            self.unlink_dma_va_stamp_indices(slot, old);
+            self.unlink_dma_va_stamp_indices(slot, old, ext);
         }
         m.gpu = new_stamp.gpu;
         m.space_id = new_stamp.space_id;
@@ -4967,7 +5837,7 @@ impl<A: RmAlloc> Table<A> {
         m.root_valid = new_stamp.valid;
         self.dma_mappings[slot] = Some(m);
         if new_stamp.stamped {
-            self.link_dma_va_stamp_indices(slot, new_stamp);
+            self.link_dma_va_stamp_indices(slot, new_stamp, ext);
         }
     }
 
@@ -5399,7 +6269,8 @@ impl<A: RmAlloc> Table<A> {
         } = self;
 
         let push_obj = |slot: usize, scratch: &mut DynVec<Extent, A>| -> bool {
-            let Some(obj) = objects[slot] else {
+            // By reference, not a copy of the whole object for each extent of the space.
+            let Some(obj) = &objects[slot] else {
                 return true;
             };
             let ext = match obj.backing {
@@ -5696,7 +6567,11 @@ impl<A: RmAlloc> Table<A> {
         }
         if m.reserves_va {
             if m.root_stamped {
-                self.link_dma_va_stamp_indices(slot, m.root_stamp());
+                let ext = Extent {
+                    base: m.base,
+                    last: m.last,
+                };
+                self.link_dma_va_stamp_indices(slot, m.root_stamp(), ext);
             } else if !self.dma_va_unstamped.try_push(slot as u32) {
                 self.dma_va_unstamped_overflow = true;
             }
@@ -5721,7 +6596,11 @@ impl<A: RmAlloc> Table<A> {
         }
         if m.reserves_va {
             if m.root_stamped {
-                self.unlink_dma_va_stamp_indices(slot, m.root_stamp());
+                let ext = Extent {
+                    base: m.base,
+                    last: m.last,
+                };
+                self.unlink_dma_va_stamp_indices(slot, m.root_stamp(), ext);
             }
             self.virt_cache_on_remove(
                 m.client,
@@ -5841,6 +6720,32 @@ impl<A: RmAlloc> Table<A> {
         turing_plus: bool,
         hw_space: Option<(u32, u64, u64)>,
         same_space: impl Fn(u32, u32, u32, u32) -> bool,
+        push_pending: impl FnMut(&mut dyn FnMut(Extent) -> bool) -> bool,
+    ) -> Result<Option<Extent>, NvStatus> {
+        self.virtual_alloc_reserved_matching_with_pending_for_geom(
+            block,
+            heap,
+            reserved,
+            extra_reserved,
+            turing_plus,
+            PageGeometry::V2_DEFAULT,
+            hw_space,
+            same_space,
+            push_pending,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn virtual_alloc_reserved_matching_with_pending_for_geom(
+        &mut self,
+        block: &mut [u8],
+        heap: &Heap,
+        reserved: Option<Extent>,
+        extra_reserved: Option<Extent>,
+        turing_plus: bool,
+        geom: PageGeometry,
+        hw_space: Option<(u32, u64, u64)>,
+        same_space: impl Fn(u32, u32, u32, u32) -> bool,
         mut push_pending: impl FnMut(&mut dyn FnMut(Extent) -> bool) -> bool,
     ) -> Result<Option<Extent>, NvStatus> {
         self.scratch.clear();
@@ -5897,14 +6802,15 @@ impl<A: RmAlloc> Table<A> {
                 }
             }
         }
-        sort_extents_by_base(self.scratch.as_mut_slice());
+        sort_extents_for_merge(self.scratch.as_mut_slice(), &mut self.sort_buf);
         let merged_len = merge_sorted_extents(self.scratch.as_mut_slice());
-        virtual_memory_sorted_for_arch(
+        virtual_memory_sorted_for_geom(
             block,
             heap,
             &self.scratch.as_slice()[..merged_len],
             reserved,
             turing_plus,
+            geom,
         )
     }
 
@@ -5924,44 +6830,214 @@ impl<A: RmAlloc> Table<A> {
         explicit_new: bool,
         space_pdb: u64,
         space_id: u64,
+        push_pending: impl FnMut(&mut dyn FnMut(Extent) -> bool) -> bool,
+    ) -> Result<Option<Extent>, NvStatus> {
+        self.virtual_alloc_reserved_indexed_for_geom(
+            block,
+            heap,
+            reserved,
+            extra_reserved,
+            turing_plus,
+            PageGeometry::V2_DEFAULT,
+            gpu,
+            explicit_new,
+            space_pdb,
+            space_id,
+            None,
+            push_pending,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[inline(never)]
+    /// `cached`: `Some(with_dma_maps)` when `push_pending` pushes exactly the DMA maps of the space that
+    /// [`Self::space_unions_on_dma_map`] is told about (`with_dma_maps`) or nothing (`false`); the occupied extents of
+    /// the space are then kept between calls ([`SpaceUnionSlot`]). `None`: they are collected on every call.
+    pub fn virtual_alloc_reserved_indexed_for_geom(
+        &mut self,
+        block: &mut [u8],
+        heap: &Heap,
+        reserved: Option<Extent>,
+        extra_reserved: Option<Extent>,
+        turing_plus: bool,
+        geom: PageGeometry,
+        gpu: u32,
+        explicit_new: bool,
+        space_pdb: u64,
+        space_id: u64,
+        cached: Option<bool>,
         mut push_pending: impl FnMut(&mut dyn FnMut(Extent) -> bool) -> bool,
     ) -> Result<Option<Extent>, NvStatus> {
+        let space = SpaceQuery {
+            gpu,
+            explicit_new,
+            space_pdb,
+            space_id,
+            with_objects: true,
+            with_dma_maps: false,
+        };
+        let query = cached.map(|with_dma_maps| SpaceQuery {
+            with_dma_maps,
+            ..space
+        });
+        let hit = query.and_then(|q| self.space_union_slot(q));
+        // The occupied extents of the space, sorted and merged, in `scratch[..len]`. Tests collect them again and check
+        // the kept ones.
+        let mut len = match hit {
+            Some(slot) if !self.checks_space_unions() => {
+                self.scratch.clear();
+                let union = &self.space_unions[slot];
+                for &ext in &union.extents.as_slice()[..union.len] {
+                    if !self.scratch.try_push(ext) {
+                        return Err(status::INSUFFICIENT_RESOURCES);
+                    }
+                }
+                union.len
+            }
+            _ => {
+                let (len, aliased) =
+                    self.collect_space_occupancy(space, query.is_some(), &mut push_pending)?;
+                match (hit, query) {
+                    #[cfg(test)]
+                    (Some(slot), _) => {
+                        self.space_union_checks += 1;
+                        let union = &self.space_unions[slot];
+                        assert_eq!(
+                            &union.extents.as_slice()[..union.len],
+                            &self.scratch.as_slice()[..len],
+                            "the occupied extents kept for gpu {gpu}, explicit {explicit_new}, pdb {space_pdb:#x}, \
+                             space id {space_id}, with DMA maps {cached:?}",
+                        );
+                    }
+                    (None, Some(q)) => space_union_fill(
+                        &mut self.space_unions,
+                        self.space_union_tick,
+                        q,
+                        aliased,
+                        &self.scratch.as_slice()[..len],
+                    ),
+                    _ => {}
+                }
+                len
+            }
+        };
+        // the reserved ranges join them
+        let (mut valid, mut overlap) = (true, false);
+        for ext in [reserved, extra_reserved].into_iter().flatten() {
+            video_cache_insert_extent(&mut self.scratch, &mut len, &mut valid, &mut overlap, ext);
+        }
+        if !valid {
+            return Err(status::INSUFFICIENT_RESOURCES);
+        }
+        virtual_memory_sorted_for_geom(
+            block,
+            heap,
+            &self.scratch.as_slice()[..len],
+            reserved,
+            turing_plus,
+            geom,
+        )
+    }
+
+    /// Whether `[va, end)` may meet a DMA map of the address space `(gpu, space_pdb, space_id)`: `false` only when
+    /// their kept extents show it meets none. `collect` pushes the extents of those maps when they are not kept (what
+    /// [`Self::space_unions_on_dma_map`] is told about the space).
+    pub(crate) fn dma_maps_may_meet(
+        &mut self,
+        gpu: u32,
+        space_pdb: u64,
+        space_id: u64,
+        va: u64,
+        end: u64,
+        collect: impl FnOnce(&mut dyn FnMut(Extent) -> bool) -> bool,
+    ) -> bool {
+        if va >= end {
+            return false;
+        }
+        let query = SpaceQuery {
+            gpu,
+            explicit_new: false,
+            space_pdb,
+            space_id,
+            with_objects: false,
+            with_dma_maps: true,
+        };
+        let hit = self.space_union_slot(query);
+        let len = match hit {
+            Some(slot) if !self.checks_space_unions() => {
+                let union = &self.space_unions[slot];
+                return extents_meet(&union.extents.as_slice()[..union.len], va, end - 1);
+            }
+            _ => {
+                self.scratch.clear();
+                let scratch = &mut self.scratch;
+                if !collect(&mut |ext| scratch.try_push(ext)) {
+                    return true;
+                }
+                sort_extents_for_merge(self.scratch.as_mut_slice(), &mut self.sort_buf);
+                let aliased = sorted_extents_alias(self.scratch.as_slice());
+                let len = merge_sorted_extents(self.scratch.as_mut_slice());
+                match hit {
+                    #[cfg(test)]
+                    Some(slot) => {
+                        self.space_union_checks += 1;
+                        let union = &self.space_unions[slot];
+                        assert_eq!(
+                            &union.extents.as_slice()[..union.len],
+                            &self.scratch.as_slice()[..len],
+                            "the DMA maps kept for gpu {gpu}, pdb {space_pdb:#x}, space id {space_id}",
+                        );
+                    }
+                    _ => space_union_fill(
+                        &mut self.space_unions,
+                        self.space_union_tick,
+                        query,
+                        aliased,
+                        &self.scratch.as_slice()[..len],
+                    ),
+                }
+                len
+            }
+        };
+        extents_meet(&self.scratch.as_slice()[..len], va, end - 1)
+    }
+
+    #[inline(always)]
+    fn checks_space_unions(&self) -> bool {
+        #[cfg(test)]
+        return self.check_space_unions;
+        #[cfg(not(test))]
+        false
+    }
+
+    /// Collects into `scratch` what `push_pending` pushes and the occupied extents of `space`
+    /// ([`Self::collect_matching_virtual_extents_indexed`]), sorted and merged: their number, and with `alias` whether
+    /// two of them overlapped (else `false`).
+    fn collect_space_occupancy(
+        &mut self,
+        space: SpaceQuery,
+        alias: bool,
+        push_pending: &mut impl FnMut(&mut dyn FnMut(Extent) -> bool) -> bool,
+    ) -> Result<(usize, bool), NvStatus> {
         self.scratch.clear();
-        if let Some(res) = reserved {
-            if !self.scratch.try_push(res) {
-                return Err(status::INSUFFICIENT_RESOURCES);
-            }
-        }
-        if let Some(extra) = extra_reserved {
-            if !self.scratch.try_push(extra) {
-                return Err(status::INSUFFICIENT_RESOURCES);
-            }
-        }
         {
             let scratch = &mut self.scratch;
             if !push_pending(&mut |ext| scratch.try_push(ext)) {
                 return Err(status::INSUFFICIENT_RESOURCES);
             }
         }
-        let include_quarantined = !(explicit_new && space_pdb == 0);
         if !self.collect_matching_virtual_extents_indexed(
-            gpu,
-            explicit_new,
-            space_pdb,
-            space_id,
-            include_quarantined,
+            space.gpu,
+            space.explicit_new,
+            space.space_pdb,
+            space.space_id,
+            space.takes_quarantined(),
         ) {
             return Err(status::INSUFFICIENT_RESOURCES);
         }
-        sort_extents_by_base(self.scratch.as_mut_slice());
-        let merged_len = merge_sorted_extents(self.scratch.as_mut_slice());
-        virtual_memory_sorted_for_arch(
-            block,
-            heap,
-            &self.scratch.as_slice()[..merged_len],
-            reserved,
-            turing_plus,
-        )
+        sort_extents_for_merge(self.scratch.as_mut_slice(), &mut self.sort_buf);
+        let aliased = alias && sorted_extents_alias(self.scratch.as_slice());
+        Ok((merge_sorted_extents(self.scratch.as_mut_slice()), aliased))
     }
     /// Allocates a guaranteed non-overlapping GPU VA range for `NV_ESC_RM_MAP_MEMORY_DMA`
     /// (`0x57`) on an un-ranged virtual memory handle (e.g. `0x70` `NV01_MEMORY_VIRTUAL`),
@@ -6075,7 +7151,7 @@ impl<A: RmAlloc> Table<A> {
                 return None;
             }
         }
-        sort_extents_by_base(self.scratch.as_mut_slice());
+        sort_extents_for_merge(self.scratch.as_mut_slice(), &mut self.sort_buf);
         let merged_len = merge_sorted_extents(self.scratch.as_mut_slice());
         let base = free_blocks_sorted(
             DYN_VA_BASE,
@@ -6157,7 +7233,7 @@ impl<A: RmAlloc> Table<A> {
                 return None;
             }
         }
-        sort_extents_by_base(self.scratch.as_mut_slice());
+        sort_extents_for_merge(self.scratch.as_mut_slice(), &mut self.sort_buf);
         let merged_len = merge_sorted_extents(self.scratch.as_mut_slice());
         let base = free_blocks_sorted(
             DYN_VA_BASE,
@@ -6523,6 +7599,7 @@ impl<A: RmAlloc> Table<A> {
                 space_id,
                 ..
             } => {
+                self.quarantined_live += 1;
                 self.set_virt_object_stamp(
                     slot,
                     VirtRootStamp::resolved(object.gpu, false, space_pdb, space_id),
@@ -6538,6 +7615,9 @@ impl<A: RmAlloc> Table<A> {
     }
 
     fn unlink_virt_object_slot(&mut self, slot: usize, removed: &Object) {
+        if matches!(removed.backing, Backing::QuarantinedVirtual { .. }) {
+            self.quarantined_live = self.quarantined_live.saturating_sub(1);
+        }
         if let Backing::Virtual {
             range: Some(ext),
             sparse: true,
@@ -6553,13 +7633,17 @@ impl<A: RmAlloc> Table<A> {
         if !self.virt_stamps_disabled && slot < self.virt_stamps.len() {
             let st = self.virt_stamps[slot];
             if st.stamped {
-                self.unlink_virt_stamp_indices(slot, st);
+                self.unlink_virt_stamp_indices(slot, st, virt_object_extent(&removed.backing));
             }
             self.virt_stamps[slot] = VirtRootStamp::UNSTAMPED;
         }
     }
     pub fn has_room(&self) -> bool {
         self.objects.has_room()
+    }
+    /// Whether a quarantined virtual range is live.
+    pub(crate) fn has_quarantined(&self) -> bool {
+        self.quarantined_live != 0
     }
     pub fn remove(&mut self, client: u32, handle: u32) -> Option<Object> {
         let obj_slot = self.obj_slot(client, handle);
@@ -7328,6 +8412,23 @@ pub fn map_flags_sent(flags: u32) -> u32 {
     flags & 0xfc7f_ffff | 0x300_0000
 }
 
+/// `NVOS33_FLAGS_CACHING_TYPE` (bits 25:23) of the 580 `nvos.h`.
+pub const MAP_FLAGS_CACHING_TYPE: u32 = 7 << 23;
+
+/// The NVOS33 flags `NV_ESC_RM_MAP_MEMORY` returns to an R620 or later caller, from the 580 flags
+/// this module returns (`returned`) and what the caller sent (`sent`).
+///
+/// 580.178.04 has `NVOS33_FLAGS_CACHING_TYPE` at 25:23 (`nvos.h:1823`); its dispatcher forces it to
+/// DEFAULT (`escape.c:529-530`) and a BAR1 map stores the caching type it used (`mapping_cpu.c:588`), so
+/// the caller reads them back. 620.85.02 removed the field (`nvos.h` defines nothing at 25:23), its
+/// dispatcher passes the flags through untouched (`escape.c:583-616`) and `mapping_cpu.c` no longer
+/// sets a caching type: those three bits come back as sent. Every other bit is the 580 answer (the
+/// MAPPING and ACCESS changes are the same in both). The caching type still selects the CPU mapping
+/// here; only the reply changes.
+pub const fn map_flags_returned_r620(returned: u32, sent: u32) -> u32 {
+    returned & !MAP_FLAGS_CACHING_TYPE | sent & MAP_FLAGS_CACHING_TYPE
+}
+
 /// Offset and length of a mapping against the object: an offset at or past the end is
 /// INVALID_BASE, an empty range or one past the end INVALID_LIMIT.
 pub fn map_range(size: u64, offset: u64, length: u64) -> Result<(), NvStatus> {
@@ -7381,18 +8482,29 @@ pub fn map_protection(flags: u32) -> u32 {
 /// (`gvaspaceApplyDefaultAlignment`), preserving explicit 4K/64K/2M requests and
 /// default-page selections whose reply clears `NVOS32_ATTR_PAGE_SIZE`.
 pub fn virtual_selected_page_size(block: &[u8], turing_plus: bool) -> u64 {
+    virtual_selected_page_size_for_geom(block, turing_plus, PageGeometry::V2_DEFAULT)
+}
+
+/// Page-geometry-aware [`virtual_selected_page_size`].
+pub fn virtual_selected_page_size_for_geom(
+    block: &[u8],
+    turing_plus: bool,
+    geom: PageGeometry,
+) -> u64 {
+    let big = geom.big_page_bytes();
     if block.len() < PARAMS {
-        return PAGE_64K;
+        return big;
     }
     let mut params = Params::read(block);
     let request_page = params.page_attr();
     match request_page {
         1 => PAGE_4K,
-        2 => PAGE_64K,
-        3 => PAGE_2M,
-        _ => match resources_for_arch(&mut params, Space::Virtual, turing_plus, false) {
+        2 => big,
+        3 if geom.huge_page => PAGE_2M,
+        3 => big,
+        _ => match resources_for_arch(&mut params, Space::Virtual, turing_plus, geom, false) {
             Ok((PAGE_2M, _)) => PAGE_2M,
-            _ => PAGE_64K,
+            _ => big,
         },
     }
 }
@@ -7634,6 +8746,435 @@ mod tests {
     use crate::rmapi::channel::NoEngine;
     extern crate std;
 
+    /// Extents of `n` 64 KiB ranges in the orders the VA-space indexes yield them, and some others.
+    fn extent_orders(n: u64) -> std::vec::Vec<(&'static str, std::vec::Vec<Extent>)> {
+        let at = |i: u64| Extent {
+            base: 0x400_0000 + i * 0x1_0000,
+            last: 0x400_0000 + i * 0x1_0000 + 0xffff,
+        };
+        let mut seed = 0x2545_f491_4f6c_dd1du64;
+        let mut random = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        let mut orders = std::vec::Vec::new();
+        orders.push(("ascending", (0..n).map(at).collect()));
+        orders.push(("descending", (0..n).rev().map(at).collect()));
+        // two reserved ranges, then one index's extents newest first, then another's oldest first
+        let mut runs = std::vec![at(n * 4), at(n * 4 + 7)];
+        runs.extend((0..n).rev().map(|i| at(2 * i)));
+        runs.extend((0..n).map(|i| at(2 * i + 1)));
+        orders.push(("runs", runs));
+        // newest first, a bottom-up allocation and two top-down ones each time (a Vulkan heap's virtual range and its
+        // sparse reservations): one falling and one rising lane, interleaved
+        let mut interleaved = std::vec![at(n * 4), at(n * 4 + 7)];
+        for i in (0..n).rev() {
+            interleaved.extend([at(3 * n - 2 * i - 1), at(3 * n - 2 * i), at(i)]);
+        }
+        orders.push(("interleaved", interleaved));
+        orders.push(("random", (0..n).map(|_| at(random() % (n + 1))).collect()));
+        // equal bases with different ends, overlaps and duplicates
+        orders.push((
+            "overlapping",
+            (0..n)
+                .map(|_| {
+                    let base = 0x1000 * (random() % 64);
+                    Extent {
+                        base,
+                        last: base + 0xfff + 0x1000 * (random() % 8),
+                    }
+                })
+                .collect(),
+        ));
+        orders
+    }
+
+    fn merged_by(extents: &[Extent], sort: impl FnOnce(&mut [Extent])) -> std::vec::Vec<Extent> {
+        let mut v = extents.to_vec();
+        sort(&mut v);
+        let len = merge_sorted_extents(&mut v);
+        v.truncate(len);
+        v
+    }
+
+    /// Random objects, quarantined ranges and reserving mappings come and go and change stamps in a few address
+    /// spaces, with allocations between them: every allocation that finds kept occupied extents also collects them
+    /// again and checks the two agree (the assertion in `virtual_alloc_reserved_indexed_for_geom`).
+    #[test]
+    fn kept_occupied_extents_follow_every_change_of_their_space() {
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let mut random = move |n: u64| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed % n
+        };
+        const PDBS: [u64; 3] = [0, 0x1_0000_0000, 0x2_0000_0000];
+        const SIDS: [u64; 3] = [0, 10, 11];
+        let stamp = |random: &mut dyn FnMut(u64) -> u64| {
+            let mut st = VirtRootStamp::resolved(
+                1 + random(2) as u32,
+                random(2) == 0,
+                PDBS[random(3) as usize],
+                SIDS[random(3) as usize],
+            );
+            st.valid = random(8) != 0;
+            st
+        };
+        // 64 KiB ranges on a grid of 256 slots, some overlapping two slots
+        let range = |random: &mut dyn FnMut(u64) -> u64| {
+            let base = 0x4000_0000 + random(256) * 0x1_0000;
+            Extent {
+                base,
+                last: base + 0xffff + 0x1_0000 * (random(4) == 0) as u64,
+            }
+        };
+        let heap = Heap {
+            start: 0x4000_0000,
+            limit: 0x4fff_ffff,
+            externally_owned: false,
+        };
+        // `tables[0]` checks kept extents against a fresh collection; `tables[1]` uses them as the driver does, and
+        // must place every range where the first one does
+        let mut tables: [Table; 2] = [Table::new(), Table::new()];
+        tables[1].check_space_unions = false;
+        let mut objects = std::vec::Vec::new();
+        let mut mappings = std::vec::Vec::new();
+        // DMA maps the test keeps for `dma_maps_may_meet`: `(gpu, space_pdb, space_id, extent)`
+        let mut dma_maps: std::vec::Vec<(u32, u64, u64, Extent)> = std::vec::Vec::new();
+        let mut next_handle = 0x100u32;
+        let (mut placed, mut met) = (0usize, 0usize);
+        for step in 0..8000 {
+            match random(13) {
+                0 | 1 => {
+                    let st = stamp(&mut random);
+                    let ext = range(&mut random);
+                    let quarantined = random(5) == 0;
+                    let sparse = random(3) == 0;
+                    let handle = if quarantined { 0 } else { next_handle };
+                    next_handle += 1;
+                    let backing = if quarantined {
+                        Backing::QuarantinedVirtual {
+                            space_pdb: st.space_pdb,
+                            space_id: st.space_id,
+                            range: ext,
+                        }
+                    } else {
+                        Backing::Virtual {
+                            space: 0,
+                            range: Some(ext),
+                            pte_kind: 0,
+                            page_size: PAGE_4K,
+                            sparse,
+                        }
+                    };
+                    let object = Object {
+                        client: if quarantined { 0 } else { 1 },
+                        handle,
+                        gpu: st.gpu,
+                        size: ext.last - ext.base + 1,
+                        backing,
+                        p2p: 0,
+                        device_read_only: false,
+                        duped: false,
+                    };
+                    let mut inserted = [false; 2];
+                    for (t, done) in tables.iter_mut().zip(&mut inserted) {
+                        *done = if quarantined {
+                            t.insert(object).is_ok()
+                        } else {
+                            t.insert_stamped(object, st).is_ok()
+                        };
+                    }
+                    assert_eq!(inserted[0], inserted[1]);
+                    if !quarantined && inserted[0] {
+                        objects.push(handle);
+                    }
+                }
+                2 => {
+                    let st = stamp(&mut random);
+                    let ext = range(&mut random);
+                    let m = DmaMapping {
+                        client: 1,
+                        space: 0,
+                        dma: 0x9000 + step,
+                        memory: 0x9000 + step,
+                        base: ext.base,
+                        last: ext.last,
+                        mapped_size: ext.last - ext.base + 1,
+                        reserves_va: true,
+                        shared_gpu: None,
+                        gpu: st.gpu,
+                        space_id: st.space_id,
+                        space_pdb: st.space_pdb,
+                        explicit_new: st.explicit_new,
+                        root_stamped: true,
+                        root_valid: st.valid,
+                    };
+                    let slots = tables.each_mut().map(|t| t.insert_dma_mapping(m));
+                    assert_eq!(slots[0], slots[1]);
+                    if let Some(slot) = slots[0] {
+                        mappings.push(slot);
+                    }
+                }
+                3 if !objects.is_empty() => {
+                    let handle = objects.swap_remove(random(objects.len() as u64) as usize);
+                    for t in &mut tables {
+                        assert!(t.remove(1, handle).is_some());
+                    }
+                }
+                4 if random(3) == 0 => {
+                    // a quarantined range goes (they all have handle 0)
+                    for t in &mut tables {
+                        let _ = t.remove(0, 0);
+                    }
+                }
+                5 if !mappings.is_empty() => {
+                    let slot = mappings.swap_remove(random(mappings.len() as u64) as usize);
+                    for t in &mut tables {
+                        assert!(t.remove_dma_mapping_at(slot).is_some());
+                    }
+                }
+                6 if !objects.is_empty() => {
+                    let handle = objects[random(objects.len() as u64) as usize];
+                    let st = stamp(&mut random);
+                    for t in &mut tables {
+                        let slot = t.obj_slot(1, handle).unwrap();
+                        t.set_virt_object_stamp(slot, st);
+                    }
+                }
+                7 if !mappings.is_empty() => {
+                    let slot = mappings[random(mappings.len() as u64) as usize];
+                    let st = stamp(&mut random);
+                    for t in &mut tables {
+                        t.set_dma_mapping_stamp(slot, st);
+                    }
+                }
+                8 => {
+                    let st = stamp(&mut random);
+                    let (gpu, pdb, sid) = if random(4) == 0 {
+                        (st.gpu, st.space_pdb, st.space_id)
+                    } else {
+                        (1, PDBS[1], SIDS[1])
+                    };
+                    let map = (gpu, pdb, sid, range(&mut random));
+                    dma_maps.push(map);
+                    for t in &mut tables {
+                        t.space_unions_on_dma_map(map.3, true, |g, p, i| {
+                            (g, p, i) == (map.0, map.1, map.2)
+                        });
+                    }
+                }
+                9 if !dma_maps.is_empty() && random(3) == 0 => {
+                    let map = dma_maps.swap_remove(random(dma_maps.len() as u64) as usize);
+                    for t in &mut tables {
+                        t.space_unions_on_dma_map(map.3, false, |g, p, i| {
+                            (g, p, i) == (map.0, map.1, map.2)
+                        });
+                    }
+                }
+                10 => {
+                    // whether a range meets a DMA map of its space, mostly in one space
+                    let (gpu, pdb, sid) = if random(4) == 0 {
+                        let st = stamp(&mut random);
+                        (st.gpu, st.space_pdb, st.space_id)
+                    } else {
+                        (1, PDBS[1], SIDS[1])
+                    };
+                    let ext = range(&mut random);
+                    let ext = Extent {
+                        base: ext.base + random(2) * 0x8000,
+                        last: ext.last - random(2) * 0x7fff,
+                    };
+                    let of_space =
+                        |&&(g, p, i, _): &&(u32, u64, u64, Extent)| (g, p, i) == (gpu, pdb, sid);
+                    let expected = dma_maps
+                        .iter()
+                        .filter(of_space)
+                        .any(|m| m.3.base <= ext.last && m.3.last >= ext.base);
+                    for t in &mut tables {
+                        let got =
+                            t.dma_maps_may_meet(gpu, pdb, sid, ext.base, ext.last + 1, |push| {
+                                dma_maps.iter().filter(of_space).all(|m| push(m.3))
+                            });
+                        assert_eq!(
+                            got, expected,
+                            "step {step}: {ext:x?} meets a DMA map of its space"
+                        );
+                    }
+                    met += expected as usize;
+                }
+                _ => {
+                    // mostly the same three spaces, so their extents stay kept; one of them (a new space by id alone)
+                    // does not take quarantined ranges
+                    let st = match random(8) {
+                        0 | 1 => stamp(&mut random),
+                        2 => VirtRootStamp::resolved(1, true, 0, SIDS[1]),
+                        _ => VirtRootStamp::resolved(1, random(2) == 0, PDBS[1], SIDS[1]),
+                    };
+                    let got = tables.each_mut().map(|t| {
+                        assert!(t.can_use_virt_root_index());
+                        let mut block = make_video_block(0x1_0000, 0, FLAG_VIRTUAL, 0x1_0000);
+                        t.virtual_alloc_reserved_indexed_for_geom(
+                            &mut block,
+                            &heap,
+                            None,
+                            None,
+                            true,
+                            PageGeometry::V2_DEFAULT,
+                            st.gpu,
+                            st.explicit_new,
+                            st.space_pdb,
+                            st.space_id,
+                            Some(false),
+                            |_| true,
+                        )
+                    });
+                    assert_eq!(got[0], got[1], "step {step}: where the range goes");
+                    placed += matches!(got[0], Ok(Some(_))) as usize;
+                }
+            }
+        }
+        assert!(
+            tables[0].space_union_checks > 500,
+            "{} checks",
+            tables[0].space_union_checks
+        );
+        assert!(placed > 500 && met > 100, "{placed} placed, {met} met");
+    }
+
+    /// `extents_meet` on a merged list: a range meets an extent that shares one byte with it.
+    #[test]
+    fn a_range_meets_the_merged_extents_it_shares_a_byte_with() {
+        let merged = [
+            Extent {
+                base: 0x1000,
+                last: 0x1fff,
+            },
+            Extent {
+                base: 0x4000,
+                last: 0x4fff,
+            },
+        ];
+        for (base, last, meets) in [
+            (0, 0xfff, false),
+            (0, 0x1000, true),
+            (0x1fff, 0x3fff, true),
+            (0x2000, 0x3fff, false),
+            (0x2000, 0x4000, true),
+            (0x4fff, 0x5000, true),
+            (0x5000, u64::MAX, false),
+            (0, u64::MAX, true),
+        ] {
+            assert_eq!(
+                extents_meet(&merged, base, last),
+                meets,
+                "{base:#x}..={last:#x}"
+            );
+        }
+        assert!(!extents_meet(&[], 0, u64::MAX));
+    }
+
+    #[test]
+    fn the_lane_sort_merges_to_what_the_heapsort_does() {
+        for n in [0u64, 1, 2, 3, 7, 64, 1000] {
+            for (name, extents) in extent_orders(n) {
+                let expected = merged_by(&extents, sort_extents_by_base);
+                let mut buf: DynVec<Extent> = DynVec::new();
+                let got = merged_by(&extents, |v| {
+                    sort_extents_for_merge(v, &mut buf);
+                });
+                assert_eq!(got, expected, "{name}, {n} extents");
+                let mut v = extents.clone();
+                // a pass merges pairs of ascending runs: the natural ones, up to FEW_RUNS, or one per lane
+                let runs = rise_extent_runs(&mut extents.clone());
+                let (mut lanes, mut used) = ([SortLane::EMPTY; SORT_LANES], 0usize);
+                let dealt = extents
+                    .iter()
+                    .all(|e| deal_extent(&mut lanes, &mut used, e.base).is_some());
+                let ascending = match runs {
+                    0 | 1 => 1,
+                    r if r <= FEW_RUNS => r,
+                    _ if dealt => used,
+                    _ => 1, // the heapsort
+                };
+                let passes = sort_extents_for_merge(&mut v, &mut buf);
+                assert_eq!(
+                    passes,
+                    ascending.next_power_of_two().trailing_zeros() as usize,
+                    "{name}, {n}: merge passes for {ascending} ascending runs"
+                );
+                assert!(
+                    v.windows(2).all(|w| w[0].base <= w[1].base),
+                    "{name}, {n}: sorted"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn the_lane_sort_falls_back_to_the_heapsort_without_a_buffer() {
+        for (name, extents) in extent_orders(300) {
+            let expected = merged_by(&extents, sort_extents_by_base);
+            let mut buf: DynVec<Extent> = DynVec::new();
+            crate::rmapi::slab::fail::set(Some("Extent"));
+            let got = merged_by(&extents, |v| {
+                sort_extents_for_merge(v, &mut buf);
+            });
+            let refused = crate::rmapi::slab::fail::hits();
+            crate::rmapi::slab::fail::set(None);
+            assert_eq!(got, expected, "{name}");
+            // the buffer is asked for when the extents come in two to FEW_RUNS runs, or in more that fit the lanes
+            let runs = rise_extent_runs(&mut extents.clone());
+            let (mut lanes, mut used) = ([SortLane::EMPTY; SORT_LANES], 0usize);
+            let dealt = extents
+                .iter()
+                .all(|e| deal_extent(&mut lanes, &mut used, e.base).is_some());
+            match name {
+                "runs" => assert!(runs > 1 && runs <= FEW_RUNS, "{name}: {runs} runs"),
+                "interleaved" => {
+                    assert!(runs > FEW_RUNS && dealt && used > 1, "{name}: {used} lanes")
+                }
+                "random" => assert!(runs > FEW_RUNS && !dealt, "{name}: {used} lanes"),
+                _ => {}
+            }
+            assert_eq!(
+                refused > 0,
+                runs > 1 && (runs <= FEW_RUNS || dealt),
+                "{name}: the buffer was asked for"
+            );
+            assert_eq!(buf.len(), 0, "{name}");
+        }
+    }
+
+    /// Up to FEW_RUNS runs all ascend afterwards; past that the extents are left as they came (the lanes deal them in
+    /// that order).
+    #[test]
+    fn rising_the_runs_puts_them_back_past_few_runs() {
+        let at = |base: u64| Extent {
+            base,
+            last: base + 0xfff,
+        };
+        for runs in 1..=FEW_RUNS + 3 {
+            // falling runs of three, each above the last
+            let extents: std::vec::Vec<Extent> = (0..runs as u64)
+                .flat_map(|r| (0..3u64).rev().map(move |k| at(0x1_0000 * (r * 3 + k))))
+                .collect();
+            let mut v = extents.clone();
+            let got = rise_extent_runs(&mut v);
+            if runs <= FEW_RUNS {
+                // the runs join into one ascending sequence
+                assert_eq!(got, runs, "{runs} runs");
+                assert!(v.windows(2).all(|w| w[0].base <= w[1].base), "{runs} runs");
+            } else {
+                assert_eq!(got, FEW_RUNS + 1, "{runs} runs");
+                assert_eq!(v, extents, "{runs} runs: put back");
+            }
+        }
+    }
+
     #[test]
     fn sysmem_mapping_takes_the_kind_a_depth_or_stencil_surface_resolves_to() {
         // PAGE_KIND_VIRTUAL (0x8) over system memory: Z/S kinds, plain or compressible, map plain
@@ -7773,6 +9314,7 @@ mod tests {
                 kernel_mapped: false,
                 shared: false,
                 pte_kind: 0,
+                spilled: false,
             }
         ));
     }
@@ -7997,6 +9539,196 @@ mod tests {
             table.video_heap_stats(7, region),
             Ok((0x2400_0000, 0x0c00_0000))
         );
+    }
+
+    #[test]
+    fn bar1_mappable_window_keeps_small_allocations_below_and_large_above() {
+        let region = VideoRegion {
+            base: 0x8f4_0000,
+            last: 0x5ec3_ffff,
+        };
+        let request = |size: u64| {
+            let mut block = [0u8; PARAMS];
+            put(&mut block, 0, 0xc1d0_0001);
+            put(&mut block, 8, 0x1_c101);
+            put(&mut block, 24, 0x1800_0000);
+            put_quad(&mut block, 64, size);
+            put_quad(&mut block, 72, 0x20_0000);
+            block
+        };
+        let mut handle = 0x100u32;
+        let mut insert = |table: &mut Table, granted: &Video| {
+            handle += 1;
+            table
+                .insert(Object {
+                    client: 0xc1d0_0001,
+                    handle,
+                    gpu: 5,
+                    size: granted.size,
+                    backing: Backing::Video {
+                        offset: granted.offset,
+                        bytes: granted.size,
+                        page: granted.page,
+                        pte_kind: 0,
+                        scatter_id: 0,
+                    },
+                    p2p: 0,
+                    device_read_only: false,
+                    duped: false,
+                })
+                .unwrap();
+        };
+
+        // Without a BAR1 window limit the first 64 MiB request takes the bottom of the heap.
+        let mut plain: Table = Table::new();
+        let mut block = request(0x400_0000);
+        let g = plain
+            .video_alloc_for_arch(5, &mut block, &region, true)
+            .unwrap();
+        assert_eq!((g.offset, g.size), (0x900_0000, 0x400_0000));
+
+        // With the 256 MiB static BAR1 identity window active: a large request goes above it,
+        // small (CPU-mappable) requests stay inside it.
+        let mut table: Table = Table::new();
+        table.set_bar1_mappable_end(5, 0x1000_0000);
+        let mut block = request(0x400_0000);
+        let g = table
+            .video_alloc_for_arch(5, &mut block, &region, true)
+            .unwrap();
+        assert_eq!((g.offset, g.size), (0x1000_0000, 0x400_0000));
+        insert(&mut table, &g);
+        let mut block = request(0x20_0000);
+        let g = table
+            .video_alloc_for_arch(5, &mut block, &region, true)
+            .unwrap();
+        assert_eq!((g.offset, g.size), (0x900_0000, 0x20_0000));
+        insert(&mut table, &g);
+
+        // Fill the remaining low window with 2 MiB requests; once it is full, small requests
+        // fall back above the window instead of failing.
+        let low_slots = (0x1000_0000u64 - 0x920_0000) / 0x20_0000;
+        for _ in 0..low_slots {
+            let mut block = request(0x20_0000);
+            let g = table
+                .video_alloc_for_arch(5, &mut block, &region, true)
+                .unwrap();
+            assert!(g.offset >= 0x920_0000 && g.offset + g.size <= 0x1000_0000);
+            insert(&mut table, &g);
+        }
+        let mut block = request(0x20_0000);
+        let g = table
+            .video_alloc_for_arch(5, &mut block, &region, true)
+            .unwrap();
+        assert_eq!(g.offset, 0x1400_0000);
+
+        // Clearing the limit restores plain first-fit placement: on an empty heap a large
+        // request takes the bottom again (with the window still set it would go above it).
+        let mut cleared: Table = Table::new();
+        cleared.set_bar1_mappable_end(5, 0x1000_0000);
+        cleared.set_bar1_mappable_end(5, 0);
+        let mut block = request(0x400_0000);
+        let g = cleared
+            .video_alloc_for_arch(5, &mut block, &region, true)
+            .unwrap();
+        assert_eq!((g.offset, g.size), (0x900_0000, 0x400_0000));
+    }
+
+    #[test]
+    fn bar1_mappable_window_scatter_takes_free_space_above_the_window_first() {
+        let region = VideoRegion {
+            base: 0x8f4_0000,
+            last: 0x5ec3_ffff,
+        };
+        // A heap whose only free space is `holes` (ascending `[base, end)`).
+        let heap = |window_end: u64, holes: &[(u64, u64)]| {
+            let mut table: Table = Table::new();
+            table.set_bar1_mappable_end(5, window_end);
+            let mut cursor = region.base;
+            let end = region.last + 1;
+            for (handle, &(base, limit)) in (0x100u32..).zip(holes.iter().chain(&[(end, end)])) {
+                table
+                    .insert(Object {
+                        client: 0xc1d0_0001,
+                        handle,
+                        gpu: 5,
+                        size: base - cursor,
+                        backing: Backing::Video {
+                            offset: cursor,
+                            bytes: base - cursor,
+                            page: PAGE_4K,
+                            pte_kind: 0,
+                            scatter_id: 0,
+                        },
+                        p2p: 0,
+                        device_read_only: false,
+                        duped: false,
+                    })
+                    .unwrap();
+                cursor = limit;
+            }
+            table
+        };
+        let alloc = |table: &mut Table, size: u64| {
+            let mut block = make_video_block(size, 3, 0, 0);
+            table
+                .video_alloc_for_arch(5, &mut block, &region, true)
+                .unwrap()
+        };
+        let phys = |table: &Table, granted: &Video, off: u64| {
+            let object = Object {
+                client: 0xc1d0_0001,
+                handle: 1,
+                gpu: 5,
+                size: granted.size,
+                backing: Backing::Video {
+                    offset: granted.offset,
+                    bytes: granted.size,
+                    page: granted.page,
+                    pte_kind: 0,
+                    scatter_id: granted.scatter_id,
+                },
+                p2p: 0,
+                device_read_only: false,
+                duped: false,
+            };
+            table.video_phys_at(&object, off)
+        };
+
+        // 32 MiB free inside the window and two 32 MiB holes above it: 64 MiB fits no single
+        // hole and takes both upper ones, leaving the window free.
+        let holes = [
+            (0x0900_0000, 0x0b00_0000),
+            (0x1000_0000, 0x1200_0000),
+            (0x1400_0000, 0x1600_0000),
+        ];
+        let mut table = heap(0x1000_0000, &holes);
+        let g = alloc(&mut table, 0x400_0000);
+        assert_eq!(phys(&table, &g, 0), Some((0x1000_0000, 0x200_0000)));
+        assert_eq!(
+            phys(&table, &g, 0x200_0000),
+            Some((0x1400_0000, 0x200_0000))
+        );
+
+        // What the upper holes cannot hold still comes from inside the window.
+        let mut table = heap(0x1000_0000, &holes);
+        let g = alloc(&mut table, 0x600_0000);
+        assert_eq!(phys(&table, &g, 0), Some((0x1000_0000, 0x200_0000)));
+        assert_eq!(
+            phys(&table, &g, 0x200_0000),
+            Some((0x1400_0000, 0x200_0000))
+        );
+        assert_eq!(
+            phys(&table, &g, 0x400_0000),
+            Some((0x0900_0000, 0x200_0000))
+        );
+
+        // A window end inside a 2 MiB page must not lose the free page that holds it: the
+        // request needs every free page.
+        let holes = [(0x0f00_0000, 0x1100_0000), (0x1400_0000, 0x1600_0000)];
+        let mut table = heap(0x1000_1000, &holes);
+        let g = alloc(&mut table, 0x400_0000);
+        assert_eq!(g.size, 0x400_0000);
+        assert_eq!(table.scatter_segment_count(), 3);
     }
 
     #[test]
@@ -8998,7 +10730,14 @@ mod tests {
         let mut virt_req = make_video_block(PAGE_64K, 1, FLAG_VIRTUAL, 0);
         let mut virt_params = Params::read(&virt_req);
         virt_params.attr = (2 << 23) | (1 << 12); // PAGE_64K + COMPR_REQUIRED (1)
-        let _ = resources_for_arch(&mut virt_params, Space::Virtual, true, false).unwrap();
+        let _ = resources_for_arch(
+            &mut virt_params,
+            Space::Virtual,
+            true,
+            PageGeometry::V2_DEFAULT,
+            false,
+        )
+        .unwrap();
         assert_eq!((virt_params.attr >> 12) & 3, 1);
         assert_eq!(virt_params.format, 0x08);
         virt_params.write(&mut virt_req);
@@ -9840,6 +11579,7 @@ mod tests {
                 kernel_mapped: false,
                 shared: false,
                 pte_kind: 0,
+                spilled: false,
             },
             p2p: 0,
             device_read_only: false,
@@ -10002,8 +11742,14 @@ mod tests {
             params.size = 0x0040_0000;
             params.kind = 1; // NVOS32_TYPE_DEPTH
             params.attr = attr;
-            resources_for_arch(&mut params, space, turing_plus, space == Space::System)
-                .map(|_| (params.format, params.attr & 0x007f_ffff))
+            resources_for_arch(
+                &mut params,
+                space,
+                turing_plus,
+                PageGeometry::V2_DEFAULT,
+                space == Space::System,
+            )
+            .map(|_| (params.format, params.attr & 0x007f_ffff))
         };
         // (ZS_PACKING and Z_TYPE bits, plain kind, compressible kind)
         let layouts = [
@@ -10067,21 +11813,42 @@ mod tests {
         depth_bl.size = 0x0040_0000;
         depth_bl.kind = 1;
         depth_bl.attr = 0x0022_2004;
-        assert!(resources_for_arch(&mut depth_bl, Space::Framebuffer, false, false).is_ok());
+        assert!(resources_for_arch(
+            &mut depth_bl,
+            Space::Framebuffer,
+            false,
+            PageGeometry::V2_DEFAULT,
+            false
+        )
+        .is_ok());
         assert_eq!(depth_bl.format, 0x11);
 
         let mut depth_pitch = Params::read(&[0u8; 0x90]);
         depth_pitch.size = 0x0040_0000;
         depth_pitch.kind = 1;
         depth_pitch.attr = 0x0020_2004;
-        assert!(resources_for_arch(&mut depth_pitch, Space::Framebuffer, false, false).is_ok());
+        assert!(resources_for_arch(
+            &mut depth_pitch,
+            Space::Framebuffer,
+            false,
+            PageGeometry::V2_DEFAULT,
+            false
+        )
+        .is_ok());
         assert_eq!(depth_pitch.format, 0);
 
         let mut color_bl = Params::read(&[0u8; 0x90]);
         color_bl.size = 0x0040_0000;
         color_bl.kind = 0;
         color_bl.attr = 0x0002_0004;
-        assert!(resources_for_arch(&mut color_bl, Space::Framebuffer, false, false).is_ok());
+        assert!(resources_for_arch(
+            &mut color_bl,
+            Space::Framebuffer,
+            false,
+            PageGeometry::V2_DEFAULT,
+            false
+        )
+        .is_ok());
         assert_eq!(color_bl.format, 0xfe);
 
         let mut depth_bad = Params::read(&[0u8; 0x90]);
@@ -10089,7 +11856,13 @@ mod tests {
         depth_bad.kind = 1;
         depth_bad.attr = 0x0012_0004;
         assert_eq!(
-            resources_for_arch(&mut depth_bad, Space::Framebuffer, false, false),
+            resources_for_arch(
+                &mut depth_bad,
+                Space::Framebuffer,
+                false,
+                PageGeometry::V2_DEFAULT,
+                false
+            ),
             Err(status::INVALID_ARGUMENT)
         );
     }
@@ -10107,6 +11880,7 @@ mod tests {
         };
         let sys_a = Backing::System {
             pages: 0xdead_beef,
+            spilled: false,
             contiguous: false,
             cache: 0,
             gpu_cacheable: false,
@@ -10721,5 +12495,338 @@ mod tests {
         // Unrelated GPU 8 sees no retired pages from GPU 7.
         table.ensure_video_cache(8).unwrap();
         assert_eq!(table.video_cache_len, 0);
+    }
+
+    /// Pages that a client holds when a list names them stay with that client. After the free they
+    /// are not handed out again.
+    #[test]
+    fn held_pages_that_become_retired_are_not_handed_out_after_the_free() {
+        let region = VideoRegion {
+            base: 0,
+            last: 0x3f_ffff,
+        };
+        let whole = Extent {
+            base: 0,
+            last: region.last,
+        };
+        // The retired page is all of the client's memory, its first page, one inside or its last.
+        for (bytes, retired) in [
+            (0x1000, 0),
+            (0x20_0000, 0),
+            (0x20_0000, 0x1_2000),
+            (0x20_0000, 0x1f_f000),
+        ] {
+            let mut table: Table = Table::new();
+            table.set_retired_pfns(7, &[]).unwrap();
+            let object = video_object(7, 1, 0, bytes, 0);
+            table.insert(object).unwrap();
+            assert_eq!(table.video_heap_stats(7, whole).unwrap().0, bytes);
+            table
+                .set_retired_pfns(7, &[(retired >> 12) as u32])
+                .unwrap();
+            assert_eq!(table.video_heap_stats(7, whole).unwrap().0, bytes);
+            assert_eq!(table.remove(1, 1), Some(object));
+            assert_eq!(table.video_heap_stats(7, whole).unwrap().0, 0x1000);
+            // Take everything that is left, in the 64 KiB blocks that a small request gets.
+            let mut handle = 2;
+            while let Ok(granted) =
+                table.video_alloc(7, &mut make_video_block(0x1000, 0, 0, 0), &region)
+            {
+                assert_ne!(granted.offset >> 16, retired >> 16);
+                let object = video_object(7, handle, granted.offset, granted.size, 0);
+                table.insert(object).unwrap();
+                handle += 1;
+            }
+            assert_eq!(handle, 2 + 63);
+        }
+    }
+
+    #[test]
+    fn maxwell_page_geometry_selects_chip_big_page_and_rejects_huge() {
+        // GM10x (128 KiB big page, no 2 MiB huge pages): a default 64 MiB VRAM request
+        // (what libcuda sends on cuMemAlloc) gets BIG (2), attr2 huge cleared, 128 KiB align.
+        let mut attr = 0u32;
+        let mut attr2 = 0u32;
+        assert_eq!(
+            page_size_for(
+                PageGeometry::MAXWELL_128K,
+                Space::Framebuffer,
+                0x400_0000,
+                0,
+                &mut attr,
+                &mut attr2,
+            ),
+            PAGE_128K
+        );
+        assert_eq!((attr >> 23) & 3, 2);
+        assert_eq!((attr2 >> 20) & 3, 0);
+        let mut sz = 0x10_0000u64;
+        assert_eq!(
+            alignment_for(PageGeometry::MAXWELL_128K, &mut sz, PAGE_4K, 0, attr),
+            Ok(PAGE_128K)
+        );
+        assert_eq!(sz, 0x10_0000);
+        let mut odd = 0x1_0000u64;
+        assert_eq!(
+            alignment_for(PageGeometry::MAXWELL_128K, &mut odd, PAGE_4K, 0, attr),
+            Ok(PAGE_128K)
+        );
+        assert_eq!(odd, PAGE_128K);
+
+        // GM20x (64 KiB big page, no 2 MiB huge pages): default 64 MiB gets BIG (64 KiB), no HUGE.
+        let (mut attr_gm20, mut attr2_gm20) = (0u32, 0u32);
+        assert_eq!(
+            page_size_for(
+                PageGeometry::MAXWELL_64K,
+                Space::Framebuffer,
+                0x400_0000,
+                0,
+                &mut attr_gm20,
+                &mut attr2_gm20,
+            ),
+            PAGE_64K
+        );
+        assert_eq!((attr_gm20 >> 23) & 3, 2);
+        assert_eq!((attr2_gm20 >> 20) & 3, 0);
+
+        // Explicit HUGE (3) is rejected on MMU v1 (kgmmuIsHugePageSupported == false).
+        let (mut huge_attr, mut huge_attr2) = (3u32 << 23, 1u32 << 20);
+        assert_eq!(
+            page_size_for(
+                PageGeometry::MAXWELL_128K,
+                Space::Framebuffer,
+                0x20_0000,
+                0,
+                &mut huge_attr,
+                &mut huge_attr2,
+            ),
+            0
+        );
+        let mut huge_sz = 0x20_0000u64;
+        assert_eq!(
+            alignment_for(
+                PageGeometry::MAXWELL_128K,
+                &mut huge_sz,
+                PAGE_4K,
+                0,
+                3u32 << 23,
+            ),
+            Err(status::INVALID_ARGUMENT)
+        );
+
+        // System memory default stays 4 KiB; explicit 4 KiB VRAM stays 4 KiB.
+        let (mut sa, mut sa2) = (0u32, 0u32);
+        assert_eq!(
+            page_size_for(
+                PageGeometry::MAXWELL_128K,
+                Space::System,
+                0x400_0000,
+                0,
+                &mut sa,
+                &mut sa2,
+            ),
+            PAGE_4K
+        );
+        let (mut va4, mut va42) = (1u32 << 23, 0u32);
+        assert_eq!(
+            page_size_for(
+                PageGeometry::MAXWELL_128K,
+                Space::Framebuffer,
+                0x400_0000,
+                0,
+                &mut va4,
+                &mut va42,
+            ),
+            PAGE_4K
+        );
+
+        // Video and virtual allocations on GM10x write BIG + 128 KiB alignment into the reply.
+        let region = VideoRegion {
+            base: 0x0010_0000,
+            last: 0x0fff_ffff,
+        };
+        let mut blk = make_video_block(0x400_0000, 0, 0, 0);
+        let granted =
+            video_sorted_for_geom(&mut blk, &region, &[], false, PageGeometry::MAXWELL_128K)
+                .expect("GM10x 64 MiB default video alloc");
+        assert_eq!(granted.page, PAGE_128K);
+        assert_eq!(granted.offset % PAGE_128K, 0);
+        let rep = Params::read(&blk);
+        assert_eq!((rep.attr >> 23) & 3, 2);
+        assert_eq!((rep.attr2 >> 20) & 3, 0);
+        assert_eq!(rep.alignment, PAGE_128K);
+
+        let mut huge_blk = make_video_block(0x20_0000, 2, 0, 0);
+        put(&mut huge_blk, 24, (2u32 << 27) | (3u32 << 23));
+        put(&mut huge_blk, 28, 1u32 << 20);
+        assert_eq!(
+            video_sorted_for_geom(
+                &mut huge_blk,
+                &region,
+                &[],
+                false,
+                PageGeometry::MAXWELL_128K,
+            ),
+            Err(status::INVALID_STATE)
+        );
+
+        let heap = Heap {
+            start: 0x10_0000,
+            limit: 0xff_ffff_ffff,
+            externally_owned: false,
+        };
+        let mut vblk = make_video_block(0x400_0000, 0, FLAG_VIRTUAL, 0);
+        assert_eq!(
+            virtual_selected_page_size_for_geom(&vblk, false, PageGeometry::MAXWELL_128K),
+            PAGE_128K
+        );
+        let ext = virtual_memory_sorted_for_geom(
+            &mut vblk,
+            &heap,
+            &[],
+            None,
+            false,
+            PageGeometry::MAXWELL_128K,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(ext.base % PAGE_128K, 0);
+        assert_eq!(Params::read(&vblk).alignment, PAGE_128K);
+    }
+
+    #[test]
+    fn virt_root_indexed_for_geom_gm107_aligns_128k_and_refuses_huge() {
+        assert_eq!(
+            PageGeometry {
+                big_page: 0,
+                huge_page: false,
+            }
+            .big_page_bytes(),
+            PAGE_64K
+        );
+        let mut table: Table = Table::new();
+        let heap = Heap {
+            start: 0x1_0000_0000,
+            limit: 0x0000_00ff_ffff_ffff,
+            externally_owned: false,
+        };
+        // Seed one stamped 64 KiB ranged virtual object at [0x1_0000_0000, 0x1_0000_ffff].
+        let seed_ext = Extent {
+            base: 0x1_0000_0000,
+            last: 0x1_0000_ffff,
+        };
+        table
+            .insert_stamped(
+                Object {
+                    client: 1,
+                    handle: 0x200,
+                    gpu: 1,
+                    size: PAGE_64K,
+                    backing: Backing::Virtual {
+                        space: 0,
+                        range: Some(seed_ext),
+                        pte_kind: 0,
+                        page_size: PAGE_4K,
+                        sparse: false,
+                    },
+                    p2p: 0,
+                    device_read_only: false,
+                    duped: false,
+                },
+                VirtRootStamp::resolved(1, false, 0x1_0000_0000, 10),
+            )
+            .unwrap();
+        assert!(table.can_use_virt_root_index());
+
+        let mut req = [0u8; PARAMS];
+        put(&mut req, 0, 1);
+        put(&mut req, 8, FLAG_VIRTUAL | FLAG_USE_BEGIN_END);
+        put(&mut req, 24, 2u32 << 23); // PAGE_SIZE_BIG
+        put_quad(&mut req, 48, 0x1_0000_0000);
+        put_quad(&mut req, 56, 0x1_0005_ffff);
+        put_quad(&mut req, 64, PAGE_64K);
+
+        // GM107 (128 KiB big page): must skip 0x1_0001_0000 and align at 0x1_0002_0000.
+        let mut gm107 = req;
+        let r_gm107 = table
+            .virtual_alloc_reserved_indexed_for_geom(
+                &mut gm107,
+                &heap,
+                None,
+                None,
+                false,
+                PageGeometry::MAXWELL_128K,
+                1,
+                false,
+                0x1_0000_0000,
+                10,
+                None,
+                |_| true,
+            )
+            .unwrap()
+            .expect("GM107 indexed range");
+        assert_eq!(
+            r_gm107,
+            Extent {
+                base: 0x1_0002_0000,
+                last: 0x1_0003_ffff,
+            }
+        );
+        assert_eq!(quad(&gm107, 64), PAGE_128K);
+        assert_eq!(quad(&gm107, 72), PAGE_128K);
+
+        // Pascal+ default (64 KiB big page): places immediately at 0x1_0001_0000.
+        let mut v2 = req;
+        let r_v2 = table
+            .virtual_alloc_reserved_indexed_for_geom(
+                &mut v2,
+                &heap,
+                None,
+                None,
+                false,
+                PageGeometry::V2_DEFAULT,
+                1,
+                false,
+                0x1_0000_0000,
+                10,
+                None,
+                |_| true,
+            )
+            .unwrap()
+            .expect("V2 indexed range");
+        assert_eq!(
+            r_v2,
+            Extent {
+                base: 0x1_0001_0000,
+                last: 0x1_0001_ffff,
+            }
+        );
+
+        // GM107 refuses PAGE_SIZE_HUGE via the indexed path.
+        let mut huge = [0u8; PARAMS];
+        put(&mut huge, 0, 1);
+        put(&mut huge, 8, FLAG_VIRTUAL | FLAG_USE_BEGIN_END);
+        put(&mut huge, 24, 3u32 << 23);
+        put(&mut huge, 28, 1u32 << 20);
+        put_quad(&mut huge, 48, 0x1_0000_0000);
+        put_quad(&mut huge, 56, 0x1_0fff_ffff);
+        put_quad(&mut huge, 64, PAGE_2M);
+        assert_eq!(
+            table.virtual_alloc_reserved_indexed_for_geom(
+                &mut huge,
+                &heap,
+                None,
+                None,
+                false,
+                PageGeometry::MAXWELL_128K,
+                1,
+                false,
+                0x1_0000_0000,
+                10,
+                None,
+                |_| true,
+            ),
+            Err(status::INVALID_STATE)
+        );
     }
 }

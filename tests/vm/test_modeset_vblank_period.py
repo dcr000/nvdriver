@@ -6,6 +6,11 @@ import subprocess
 import tempfile
 import unittest
 
+if __package__:
+    from .cc_helper import cc_cmd, run_probe
+else:
+    from cc_helper import cc_cmd, run_probe
+
 SOURCE = Path(__file__).resolve().parents[2] / "kernel-open/nvidia-modeset/nvidia_rs_modeset.c"
 
 MOCK = r"""
@@ -61,6 +66,7 @@ static int work;
 static unsigned int test_hz;
 #define HZ test_hz
 #define READ_ONCE(v) (v)
+static bool kms_vblank_sem_active(struct nv_rs_kms_head_state *hs) { (void)hs; return false; }
 #define DRM_MODE_FLAG_INTERLACE (1U << 4)
 #define DRM_MODE_FLAG_DBLSCAN (1U << 5)
 #define max_t(t, a, b) ((t)(a) > (t)(b) ? (t)(a) : (t)(b))
@@ -177,19 +183,27 @@ class VblankPeriodTests(unittest.TestCase):
     def test_cta_fields_and_kernel_timer_resolution(self):
         source = SOURCE.read_text()
         start = source.index("static u64 kms_vblank_ticks(")
-        end = source.index("static void nv_rs_modeset_signal_unicast_file(", start)
+        # vblank-sem helpers sit between the virtual clock and the unicast signal
+        end = source.index("struct nv_rs_kms_vblank_sem_data_one_head {", start)
         enable = source.index("static int kms_enable_vblank(", end)
         disable = source.index("static int kms_get_crc32(", enable)
         program = MOCK + source[start:end] + source[enable:disable] + WRAPPER
         with tempfile.TemporaryDirectory() as tmp:
             probe = Path(tmp) / "period"
             for flags in ([], ["-DNV_RS_HAVE_HRTIMER_SETUP"]):
-                subprocess.run(["cc", "-Wall", "-Werror", *flags, "-x", "c", "-", "-o", probe],
+                subprocess.run([*cc_cmd(), "-Wall", "-Werror", *flags, "-x", "c", "-", "-o", str(probe)],
                                input=program, text=True, check=True)
-                subprocess.run([probe], check=True)
+                case = f"modeset_vblank_period{''.join(flags)}"
+                run_probe(probe, case, cwd=tmp)
 
             def run(*args):
-                return int(subprocess.check_output([probe, *map(str, args)]))
+                try:
+                    out = subprocess.check_output([str(probe), *map(str, args)], cwd=tmp, timeout=15)
+                except subprocess.TimeoutExpired as exc:
+                    raise AssertionError(
+                        f"modeset_vblank_period({', '.join(map(str, args))}) probe timed out after 15s"
+                    ) from exc
+                return int(out)
 
             # CTA VIC 32, 33, 16, 5, 63, 1, plus double-scan and sub-tick periods.
             modes = [(2750, 1125, 74250, 0, 24), (2640, 1125, 74250, 0, 25),

@@ -29,6 +29,7 @@
 #endif
 #endif
 #include "pci_adapter.h"
+#include "nv_rs_trace_emit.h"
 
 /* Linux resource index of GPU BAR `bar`: 0 is BAR0 (registers), 1 is BAR1 (the video memory
  * aperture), 2 is BAR3 (the instance memory window). A 64-bit BAR takes two resource slots, so the
@@ -242,6 +243,11 @@ struct nv_rs_pci {
     raw_spinlock_t fifo_context_irq;
     raw_spinlock_t pmu_mutex_irq;
     raw_spinlock_t pmu_dmem_irq;
+    /* Serializes the NV_VIRTUAL_FUNCTION_PRIV_MMU_INVALIDATE(_PDB) command issuer (CPU-RM's
+     * kgmmuCommitTlbInvalidate under its GPU lock, and the HMM invalidation callback without the RM API lock).
+     * A mutex, not an IRQ-saving spinlock: the wait for the busy bit can last the 200 ms hardware timeout, and
+     * local interrupts must not stay masked that long. All callers run in process context. */
+    struct mutex mmu_invalidate_lock;
     struct kref refs;
     bool removed;
     bool suspend_dma_revoked;
@@ -1566,6 +1572,7 @@ int nv_rs_pci_open(struct pci_dev *pdev, struct nv_rs_pci **out)
     raw_spin_lock_init(&p->fifo_context_irq);
     raw_spin_lock_init(&p->pmu_mutex_irq);
     raw_spin_lock_init(&p->pmu_dmem_irq);
+    mutex_init(&p->mmu_invalidate_lock);
     kref_init(&p->refs);
 #ifndef NV_RS_PCI_HOST_FIXTURE
     {
@@ -1801,7 +1808,7 @@ static int nv_rs_pci_quiesce_function(struct pci_dev *pdev)
         command == U16_MAX || (command & PCI_COMMAND_MASTER))
         return -EIO;
     if (!pci_wait_for_pending_transaction(pdev))
-        return -ETIMEDOUT;
+        return NV_RS_FAIL("nvidia_rs", -ETIMEDOUT, "DMA transactions still pending after bus mastering was cleared");
     if (pcie_capability_read_word(pdev, PCI_EXP_DEVSTA, &status) ||
         status == U16_MAX || (status & PCI_EXP_DEVSTA_TRPND))
         return -EIO;
@@ -2095,13 +2102,12 @@ static int nv_rs_pci_access(struct nv_rs_pci *p, u64 offset, u32 *value, bool wr
  * needed after a store. The mapping is dropped by unmap or with the lease. */
 int nv_rs_pci_bar2_map(struct nv_rs_pci *p, u64 bytes)
 {
-    int error = 0;
-    int bar3;
     if (!p || !bytes || (bytes & 0xfff)) return -EINVAL;
 #ifdef NV_RS_PCI_TEST_EDU
     return -ENODEV;
 #else
-    bar3 = nv_rs_pci_bar_index(p->pdev, 2);
+    int error = 0;
+    int bar3 = nv_rs_pci_bar_index(p->pdev, 2);
     mutex_lock(&p->access);
     if (nv_rs_pci_is_removed(p)) error = -ENODEV;
     else if (p->bar2) error = -EBUSY;
@@ -2166,11 +2172,11 @@ int nv_rs_pci_bar1_bytes(struct nv_rs_pci *p, u64 *bytes)
 }
 int nv_rs_pci_bar1_map(struct nv_rs_pci *p, u64 offset, u64 bytes)
 {
-    int error = 0;
     if (!p || !bytes || ((offset | bytes) & 0xfff)) return -EINVAL;
 #ifdef NV_RS_PCI_TEST_EDU
     return -ENODEV;
 #else
+    int error = 0;
     mutex_lock(&p->access);
     if (nv_rs_pci_is_removed(p)) error = -ENODEV;
     else if (p->bar1) error = -EBUSY;
@@ -2373,6 +2379,30 @@ int nv_rs_pci_bar1_wc_read64(struct nv_rs_pci *p, u64 rel_off, u64 *value)
         u32 hi = readl(src + 4);
         *value = (u64)lo | ((u64)hi << 32);
     }
+    return 0;
+}
+/*
+ * `count` consecutive 64-bit words of the BAR1 WC window into `vals`, in one copy. Over PCIe a copy costs about one
+ * uncached read per 64-byte line rather than one per word. Words are not read atomically; the caller is the only
+ * writer of what it reads.
+ */
+int nv_rs_pci_bar1_wc_read_block(struct nv_rs_pci *p, u64 rel_off, u64 *vals, u32 count)
+{
+    if (!p || !vals || (rel_off & 7)) return -EINVAL;
+    if (nv_rs_pci_is_removed(p) || !p->bar1_wc) return -ENODEV;
+    if (!count) return 0;
+    if (rel_off > p->bar1_wc_length || (u64)count * 8 > p->bar1_wc_length - rel_off)
+        return -ERANGE;
+#ifdef NV_RS_PCI_HOST_FIXTURE
+    {
+        u32 i;
+        char __iomem *src = (char __iomem *)p->bar1_wc + rel_off;
+        for (i = 0; i < count; i++)
+            vals[i] = (u64)readl(src + (u64)i * 8) | ((u64)readl(src + (u64)i * 8 + 4) << 32);
+    }
+#else
+    memcpy_fromio(vals, (char __iomem *)p->bar1_wc + rel_off, (size_t)count * 8);
+#endif
     return 0;
 }
 static inline void nv_rs_pci_write_pte64(u64 pte, void __iomem *dst)
@@ -2788,4 +2818,14 @@ unsigned long nv_rs_pci_pmu_dmem_lock(struct nv_rs_pci *p)
 void nv_rs_pci_pmu_dmem_unlock(struct nv_rs_pci *p, unsigned long flags)
 {
     raw_spin_unlock_irqrestore(&p->pmu_dmem_irq, flags);
+}
+
+void nv_rs_pci_mmu_invalidate_lock(struct nv_rs_pci *p)
+{
+    mutex_lock(&p->mmu_invalidate_lock);
+}
+
+void nv_rs_pci_mmu_invalidate_unlock(struct nv_rs_pci *p)
+{
+    mutex_unlock(&p->mmu_invalidate_lock);
 }

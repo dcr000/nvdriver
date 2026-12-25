@@ -14,7 +14,9 @@
 #include <string.h>
 #include <sys/ioctl.h>
 #include <poll.h>
+#include <signal.h>
 #include <sys/mman.h>
+#include <sys/time.h>
 #include <sys/wait.h>
 #include <time.h>
 #include <termios.h>
@@ -79,14 +81,18 @@ static uint32_t make(int fd, uint32_t client, uint32_t parent, uint32_t handle, 
     return a.status;
 }
 /* NV_ESC_RM_MAP_MEMORY of [offset, offset + length) with the mapping context on `target`. */
-static uint32_t map(int fd, uint32_t client, uint32_t device, uint32_t memory, uint64_t offset, uint64_t length, int target, struct nvos33 *m)
+static uint32_t map_flags(int fd, uint32_t client, uint32_t device, uint32_t memory, uint64_t offset, uint64_t length, int target, struct nvos33 *m, uint32_t flags)
 {
     memset(m, 0, sizeof *m);
     m->client = client; m->device = device; m->memory = memory; m->offset = offset; m->length = length;
-    m->status = 0xdddddddd; m->fd = target;
+    m->status = 0xdddddddd; m->fd = target; m->flags = flags;
     if (ioctl(fd, ESC(0x4e, sizeof *m), m) != 0)
         return 0xffffffff;
     return m->status;
+}
+static uint32_t map(int fd, uint32_t client, uint32_t device, uint32_t memory, uint64_t offset, uint64_t length, int target, struct nvos33 *m)
+{
+    return map_flags(fd, client, device, memory, offset, length, target, m, 0);
 }
 static uint32_t unmap(int fd, uint32_t client, uint32_t device, uint32_t memory, uint64_t address)
 {
@@ -101,6 +107,136 @@ static uint32_t sysmem(int fd, uint32_t client, uint32_t device, uint32_t handle
     memset(m, 0, sizeof *m);
     m->owner = owner; m->type = type; m->flags = 0xc001; m->attr = 0x3a000000; m->size = size;
     return make(fd, client, device, handle, 0x3e, m);
+}
+static int gate(int closed)
+{
+    int fd = open("/sys/module/nv_rs_edu_test/parameters/entry_gate_closed", O_WRONLY | O_CLOEXEC);
+    if (fd < 0)
+        return -1;
+    ssize_t written = write(fd, closed ? "1\n" : "0\n", 2);
+    int saved = errno;
+    close(fd);
+    errno = saved;
+    return written == 2 ? 0 : -1;
+}
+static int asleep(pid_t pid)
+{
+    char path[64], stat[256], *p;
+    snprintf(path, sizeof path, "/proc/%d/stat", (int)pid);
+    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    ssize_t n = fd < 0 ? -1 : read(fd, stat, sizeof stat - 1);
+    if (fd >= 0)
+        close(fd);
+    if (n <= 0)
+        return -1;
+    stat[n] = 0;
+    p = strrchr(stat, ')');
+    return p && p[1] == ' ' && (p[2] == 'S' || p[2] == 'D');
+}
+static pid_t gate_children[8]; /* started and not reaped; 0: none */
+/* Its exit status, -1 if it did not exit by itself. */
+static int reap(pid_t *child)
+{
+    int status;
+    if (waitpid(*child, &status, 0) != *child)
+        return -1;
+    *child = 0;
+    return WIFEXITED(status) ? WEXITSTATUS(status) : -1;
+}
+static void on_alarm(int number) { (void)number; }
+/* The entry gate (entry_gate.h): while it is closed an open of the GPU node, an ioctl and a close sleep, a signal ends
+ * an ioctl with EINTR, and all of them go through once it opens. An open of the control node does not wait. Not counted
+ * in `checks`: the recorded results keep their number. */
+static int gate_checks(int fd)
+{
+    struct sigaction interrupt = { .sa_handler = on_alarm }; /* no SA_RESTART */
+    const struct timespec tick = { 0, 5000000 };
+    const struct itimerval every = { { 0, 100000 }, { 0, 100000 } }, off = { { 0, 0 }, { 0, 0 } };
+    struct version v;
+    int result, error;
+
+    CHECK(fd >= 0 && gate(1) == 0);
+    CHECK(sigaction(SIGALRM, &interrupt, NULL) == 0);
+    memset(&v, 0, sizeof v);
+    strcpy(v.text, "580.178.04");
+    /* repeated: a single alarm could come before the ioctl sleeps */
+    CHECK(setitimer(ITIMER_REAL, &every, NULL) == 0);
+    result = ioctl(fd, ESC(0xd2, sizeof v), &v);
+    error = errno;
+    CHECK(setitimer(ITIMER_REAL, &off, NULL) == 0);
+    CHECK(result == -1 && error == EINTR);
+    for (int what = 0; what < 3; what++) {
+        int ready[2];
+        char byte;
+        CHECK(pipe(ready) == 0);
+        pid_t pid = gate_children[0] = fork();
+        CHECK(pid >= 0);
+        if (!pid) {
+            /* one byte right before the call and one when it returned */
+            int own = -1, ok = 0;
+            if (what == 2 && (own = open(NODE, O_RDWR | O_CLOEXEC)) < 0) /* the gate is closed: must not wait */
+                _exit(1);
+            if (write(ready[1], "", 1) != 1)
+                _exit(1);
+            if (what == 0)
+                ok = open(GPU_NODE, O_RDWR | O_CLOEXEC) >= 0;
+            else if (what == 1)
+                ok = ioctl(fd, ESC(0xd2, sizeof v), &v) == 0;
+            else
+                ok = close(own) == 0;
+            _exit(ok && write(ready[1], "", 1) == 1 ? 0 : 1);
+        }
+        /* it must go to sleep in that call: asleep alone does not say so, an open that got through would sleep in the
+         * close at its exit */
+        CHECK(close(ready[1]) == 0 && read(ready[0], &byte, 1) == 1);
+        for (int n = 0; n < 1000 && asleep(pid) != 1; n++)
+            nanosleep(&tick, NULL);
+        nanosleep(&tick, NULL);
+        CHECK(asleep(pid) == 1);
+        CHECK(fcntl(ready[0], F_SETFL, O_NONBLOCK) == 0);
+        CHECK(read(ready[0], &byte, 1) == -1 && errno == EAGAIN);
+        CHECK(close(ready[0]) == 0);
+        CHECK(gate(0) == 0);
+        CHECK(reap(&gate_children[0]) == 0);
+        CHECK(gate(1) == 0);
+    }
+    CHECK(gate(0) == 0);
+    /* eight processes call while the gate closes and opens: no call may fail and no close may time out */
+    for (int i = 0; i < 8; i++) {
+        CHECK((gate_children[i] = fork()) >= 0);
+        if (!gate_children[i]) {
+            for (int n = 0; n < 4000; n++)
+                if (ioctl(fd, ESC(0xd2, sizeof v), &v) != 0)
+                    _exit(1);
+            _exit(0);
+        }
+    }
+    for (int n = 0; n < 200; n++)
+        CHECK(gate(1) == 0 && gate(0) == 0);
+    for (int i = 0; i < 8; i++)
+        CHECK(reap(&gate_children[i]) == 0);
+    return 0;
+}
+static int gate_check(void)
+{
+    const unsigned counted = checks;
+    int fd = open(NODE, O_RDWR | O_CLOEXEC), failed = gate_checks(fd);
+
+    /* after a failed check the gate may be closed and children may run, whose files keep the module loaded; with the
+     * gate closed their exit and the close() here would sleep */
+    if (gate(0) != 0) {
+        failed = 1;
+    } else {
+        for (int i = 0; i < 8; i++)
+            if (gate_children[i] > 0) {
+                kill(gate_children[i], SIGKILL);
+                reap(&gate_children[i]);
+            }
+        if (fd >= 0 && close(fd) != 0)
+            failed = 1;
+    }
+    checks = counted;
+    return failed;
 }
 static uint8_t pattern(unsigned page) { return (uint8_t)(page * 7 + 1); }
 /* Compare the same native mapping context and pages within the same guest.
@@ -248,7 +384,7 @@ static int root(int fd, uint32_t *handle, uint32_t *status)
     return r == 0 && a.klass == 0x41 && a.root == 0 ? 0 : -1;
 }
 
-int main(void)
+int main(int argc, char **argv)
 {
     static uint8_t block[16384];
     static uint32_t list[201];
@@ -293,6 +429,8 @@ int main(void)
         emit("NV_RS_VM_RMAPI_FAIL expected a KVM or TCG CPU");
         return 1;
     }
+    if (gate_check())
+        return 1;
 
     CHECK(sizeof(struct nvos64) == 48 && sizeof(struct nvos21) == 32 && sizeof(struct nvos54) == 32);
     CHECK(sizeof(struct card) == 72 && sizeof(struct version) == 72 && sizeof build == 40);
@@ -828,9 +966,42 @@ int main(void)
     words[0] = hvirt; words[1] = 0; words[2] = 0xa5a5a5a5;
     CHECK(control(fd, client, client, 0xd01, words, 12, &status) == 0 && status == 0x1f);
     CHECK(map(fd, client, hdev, hvirt, 0, 0x1000, mfd3, &m2) == 0x56);
-    /* Video memory (0x40): this driver's first open builds no framebuffer heap. */
-    memset(&mem, 0, sizeof mem); mem.owner = client; mem.flags = 0x1c101; mem.attr = 0x18000000; mem.size = 0x280000; mem.alignment = 0x200000;
-    CHECK(make(fd, client, hdev, 0x5c000024, 0x40, &mem) == 0x56);
+    if (argc == 2 && !strcmp(argv[1], "4")) {
+        /* A 64 KiB heap cannot satisfy this request. The VMA keeps the whole
+         * 1 MiB GTT budget charged even after the RM handle is gone. */
+        const uint32_t spill = 0x5c000024;
+        struct memory request = { .owner = client, .size = 0x100000 };
+        mem = request;
+        CHECK(make(fd, client, hdev, spill, 0x40, &mem) == 0);
+        CHECK(map(fd, client, hdev, spill, 0, request.size, fd, &m) == 0x1f);
+        mfd = open(GPU_NODE, O_RDWR | O_CLOEXEC);
+        CHECK(mfd >= 0);
+        CHECK(map_flags(fd, client, hdev, spill, 4096, 4096, mfd, &m, 1) == 0);
+        CHECK(mmap(NULL, 8192, PROT_READ, MAP_SHARED, mfd, 0) == MAP_FAILED && errno == ERANGE);
+        big = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, mfd, 0);
+        CHECK(big != MAP_FAILED && big[0] == 0);
+        CHECK(mprotect((void *)big, 4096, PROT_READ | PROT_WRITE) == -1 && errno == EACCES);
+        CHECK(munmap((void *)big, 4096) == 0 && close(mfd) == 0);
+        CHECK(unmap(fd, client, hdev, spill, m.address) == 0);
+        mfd = open(GPU_NODE, O_RDWR | O_CLOEXEC);
+        CHECK(mfd >= 0);
+        CHECK(map(fd, client, hdev, spill, 0, request.size, mfd, &m) == 0);
+        big = mmap(NULL, request.size, PROT_READ | PROT_WRITE, MAP_SHARED, mfd, 0);
+        CHECK(big != MAP_FAILED && close(mfd) == 0);
+        big[request.size - 1] = 0x73;
+        CHECK(unmap(fd, client, hdev, spill, m.address) == 0);
+        f.root = client; f.parent = 0; f.object = spill; f.status = 0xdddddddd;
+        CHECK(ioctl(fd, ESC(0x29, sizeof f), &f) == 0 && f.status == 0);
+        mem = request;
+        CHECK(make(fd, client, hdev, spill, 0x40, &mem) == 0x51);
+        CHECK(big[request.size - 1] == 0x73 && munmap((void *)big, request.size) == 0);
+        mem = request;
+        CHECK(make(fd, client, hdev, spill, 0x40, &mem) == 0);
+    } else {
+        /* No framebuffer heap: spill must not mask NOT_SUPPORTED. */
+        memset(&mem, 0, sizeof mem); mem.owner = client; mem.flags = 0x1c101; mem.attr = 0x18000000; mem.size = 0x280000; mem.alignment = 0x200000;
+        CHECK(make(fd, client, hdev, 0x5c000024, 0x40, &mem) == 0x56);
+    }
     /* The last close of the device node detaches the GPU and frees its devices, and with
      * them the notifier object; its mapping stays readable. */
     CHECK(close(gfd2) == 0);

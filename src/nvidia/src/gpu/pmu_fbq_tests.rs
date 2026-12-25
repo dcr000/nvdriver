@@ -3268,6 +3268,86 @@ fn fixed_surface_all_four_variants_retire_independently_and_clear_on_shut_down()
 }
 
 #[test]
+fn therm_and_fan_group_sets_hold_their_own_area_until_a_clean_late_reply() {
+    use FixedSurface as Fs;
+    let groups = [
+        (0x14, 0x22, Fs::ThermDeviceSet),
+        (0x14, 0x23, Fs::ThermChannelSet),
+        (0x12, 0x16, Fs::FanCoolerSet),
+        (0x12, 0x17, Fs::FanPolicySet),
+    ];
+    assert_eq!(Fs::of_group_set(0x0e, 0x12), Some(Fs::VoltRailSet));
+    for (unit, class) in [(0x0e, 0x11), (0x0e, 0x13), (0x12, 0x22), (0x14, 0x16)] {
+        assert_eq!(Fs::of_group_set(unit, class), None);
+    }
+    for (unit, class, surface) in groups {
+        assert_eq!(Fs::of_group_set(unit, class), Some(surface));
+        let (mut m, mut t) = roomy_transport();
+        let set = |m: &mut Model, t: &mut Transport| {
+            let mut rpc = crate::gpu::pmu_volt::build_unit_boardobjgrp_rpc(unit, class, false);
+            t.execute_with_scratch_outcome(m, Queue::Low, &mut rpc, 0x30, Some(surface))
+        };
+        m.checks = vec![TIMEOUT.0];
+        let out = set(&mut m, &mut t);
+        assert_eq!(out, outcome_of(Ok(TIMEOUT), true, ReplyCopy::None, false));
+        let areas = Fs::RELEASE_BEFORE_RETIRE.into_iter();
+        for area in areas.chain(Fs::RELEASE_AFTER_RETIRE) {
+            assert_eq!(t.is_fixed_surface_held(area), area == surface);
+        }
+        // The area is refused before a second command is posted.
+        let out = set(&mut m, &mut t);
+        let refused = outcome_of(Ok(STATE_IN_USE), false, ReplyCopy::None, false);
+        assert_eq!(out, refused);
+
+        // A late reply with a wrong number is not an answer to this SET.
+        inject_reply(&mut m, 1, 9);
+        assert_eq!(t.receive(&mut m, &mut []), Err(INVALID_STATE));
+        assert!(t.is_fixed_surface_held(surface) && t.sequence_in_use(1));
+        inject_reply(&mut m, 1, 10);
+        assert_eq!(t.receive(&mut m, &mut []), Ok(()));
+        assert!(!t.is_fixed_surface_held(surface) && !t.sequence_in_use(1));
+    }
+}
+
+#[test]
+fn damaged_late_group_set_reply_during_another_wait_keeps_the_area() {
+    use FixedSurface as Fs;
+    // (number of the late reply, its checksum error, number of the waiter's reply, freed)
+    let cases = [(7, 0, 8, false), (1, 1, 2, false), (1, 0, 2, true)];
+    for (unit, class, surface) in [
+        (0x14, 0x22, Fs::ThermDeviceSet),
+        (0x12, 0x17, Fs::FanPolicySet),
+    ] {
+        for (late, bad, own, freed) in cases {
+            let (mut m, mut t) = roomy_transport();
+            let mut rpc = crate::gpu::pmu_volt::build_unit_boardobjgrp_rpc(unit, class, false);
+            m.checks = vec![TIMEOUT.0];
+            let out =
+                t.execute_with_scratch_outcome(&mut m, Queue::Low, &mut rpc, 0x30, Some(surface));
+            assert_eq!(out.status, Ok(TIMEOUT));
+            assert!(t.is_fixed_surface_held(surface));
+
+            // The late reply arrives while the next command waits for its own.
+            (m.passes, m.reply_sequence) = (0, Some(1));
+            m.replies = vec![(1, 1, late, 0, 0, bad, 4), (2, 2, own, 0, 0, 0, 4)];
+            let mut next = hshub_update();
+            let out = t.execute_outcome(&mut m, &mut next);
+            assert_eq!(out.status, Ok(NvStatus::OK), "{surface:?} {late} {bad}");
+            assert_eq!(out.irregular, !freed, "{surface:?} {late} {bad}");
+            assert_eq!(
+                t.is_fixed_surface_held(surface),
+                !freed,
+                "{surface:?} {late} {bad}"
+            );
+            assert_eq!(t.sequence_in_use(1), !freed, "{surface:?} {late} {bad}");
+            // The end of the PMU session frees what never got a clean reply.
+            t.shut_down();
+            assert!(!t.is_fixed_surface_held(surface) && !t.sequence_in_use(1));
+        }
+    }
+}
+
+#[test]
 fn late_retirement_error_preserves_only_the_rail_status_owner() {
     use FixedSurface as Fs;
     let (mut io, mut transport) = roomy_transport();
@@ -3507,22 +3587,56 @@ fn gv100_vf_output_timeout_waits_for_clean_matching_late_retirement() {
         Err(STATE_IN_USE)
     );
     assert_eq!(model.published_lpq.len(), status_count);
-    for (sequence, checksum_error, result) in [
-        (2, 0, Err(NOT_SUPPORTED)),
-        (1, 1, Err(INVALID_STATE)),
-        (1, 0, Ok(())),
+    for (sequence, skipped, checksum_error, result) in [
+        (2, 0, 0, Err(NOT_SUPPORTED)),
+        (1, 0, 1, Err(INVALID_STATE)),
+        (1, 1, 0, Err(INVALID_STATE)),
+        (1, 0, 0, Ok(())),
     ] {
+        let number = transport.next_number + skipped;
         enqueue_raw(
             &mut model,
-            &reply_message(
-                sequence,
-                (0, 0, transport.next_number, 0, 0, checksum_error, 4),
-            ),
+            &reply_message(sequence, (0, 0, number, 0, 0, checksum_error, 4)),
         );
-        assert_eq!(transport.receive(&mut model, &mut []), result);
+        assert_eq!(
+            transport.receive(&mut model, &mut []),
+            result,
+            "sequence {sequence}, {skipped} numbers skipped, checksum error {checksum_error}"
+        );
         assert_eq!(transport.is_fixed_surface_held(surface), result.is_err());
+        assert_eq!(transport.cancelled_offset(1).is_some(), result.is_err());
     }
     assert_eq!(command_free(&transport), heap_before);
+
+    // A clean late reply whose retirement fails ends the cancelled sequence,
+    // but the window stays held until teardown (SD-107), also when the reply
+    // is repeated.
+    model.checks = vec![0x65];
+    assert_eq!(
+        transport.read_gv100_vf_status(&mut model, out),
+        Err(TIMEOUT)
+    );
+    assert_eq!(transport.fixed_surface_owner(surface), Some(2));
+    model.fail_head_after_successful_copy = true;
+    model.reply_copy_succeeded = true;
+    for result in [Err(NvStatus(0x999)), Err(NOT_SUPPORTED)] {
+        inject_reply(&mut model, 2, transport.next_number);
+        assert_eq!(transport.receive(&mut model, &mut []), result);
+        assert_eq!(
+            transport.fixed_surface_owner(surface),
+            Some(2),
+            "VF owner after a late reply that returned {result:?}"
+        );
+        assert_eq!(transport.cancelled_offset(2), None);
+    }
+    let status_count = model.published_lpq.len();
+    assert_eq!(
+        transport.read_gv100_vf_status(&mut model, out),
+        Err(STATE_IN_USE)
+    );
+    assert_eq!(model.published_lpq.len(), status_count);
+    transport.shut_down();
+    assert!(!transport.is_fixed_surface_held(surface));
     assert!(out.iter().all(|&byte| byte == 0));
 
     let output_read = format!(

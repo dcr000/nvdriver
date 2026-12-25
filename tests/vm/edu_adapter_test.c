@@ -20,6 +20,7 @@
 #include <asm/memtype.h>
 #endif
 #include "rmapi_node.h"
+#include "entry_gate.h"
 #include "pci_adapter.h"
 #include "dma_adapter.h"
 #include "irq_adapter.h"
@@ -69,6 +70,7 @@ extern int vm_nano_timer(void *);
 extern int vm_os_event(void *);
 extern int vm_device_software(void *, struct nv_rs_pci *);
 extern int vm_first_open_cpu_state(void *);
+int vm_pci_power_usage(struct nv_rs_pci *pci);
 int vm_pci_power_usage(struct nv_rs_pci *pci)
 {
 #ifdef CONFIG_PM
@@ -84,6 +86,7 @@ extern int vm_nano_hold(void *,void *);
 extern int vm_nano_removed(void *);
 extern int vm_gpu_registry_probe(void *,struct nv_rs_gpu_key *,u32,u32,u32,u32,u64,u64);
 extern int vm_gpu_registry_removed(const struct nv_rs_gpu_key *);
+int vm_nano_call_irqoff(void *timer, int (*call)(void *));
 int vm_nano_call_irqoff(void *timer,int (*call)(void *))
 {
  unsigned long flags;int result;
@@ -104,6 +107,8 @@ static unsigned int host_os_checks,host_irq_checks,thread_state_checks,nano_time
 static bool passed;
 static unsigned int irq_allowed = NV_RS_IRQ_MSI;
 module_param(irq_allowed, uint, 0400);
+bool vm_small_video_heap(void);
+bool vm_small_video_heap(void){return irq_allowed==NV_RS_IRQ_INTX;}
 #define CHECK(x) do { if (!(x)) panic("NV_RS_VM_FAIL line %d",__LINE__); checks++; } while(0)
 #define REGISTER_CHECK(x) do { CHECK(x); gpu_register_checks++; } while(0)
 #define OPERATION_CHECK(x) do { CHECK(x); gpu_operation_checks++; } while(0)
@@ -130,6 +135,7 @@ static int open_fixture_node(const char *name)
  filp_close(file,NULL);
  return 0;
 }
+int vm_verify_open_irq(struct nv_rs_pci *pci, u32 mode);
 int vm_verify_open_irq(struct nv_rs_pci *pci, u32 mode)
 {
  struct pci_dev *pdev=to_pci_dev(nv_rs_pci_device(pci));
@@ -388,6 +394,8 @@ static int rmapi_read32(void *cookie,u64 offset,u32 *value)
  * allocation (cache type 1) has a UC- kernel mapping; a write-combined allocation (cache type 2) has a WC kernel
  * mapping when x86 PAT is active (falling back to UC- otherwise), until it is freed or pooled. */
 u32 nv_rs_rmapi_os_alloc_pages(u64 count,u64 page,bool contiguous,u32 cache,u64 *token);
+u32 nv_rs_rmapi_os_alloc_gtt(u32 gpu_id,u64 count,u64 *token);
+bool nv_rs_rmapi_gtt_coherent(u32 gpu_id,u64 token);
 void nv_rs_rmapi_os_free_pages(u64 token);
 u32 nv_rs_rmapi_os_page_phys(u64 token,u64 page_index,u64 *phys);
 u32 nv_rs_rmapi_os_page_dma(u32 gpu_id,u64 token,u64 page_index,u64 *dma_out);
@@ -448,6 +456,26 @@ static bool rmapi_page_cache_is(u64 phys,u32 cache)
 {
  return rmapi_pte_cache_is((unsigned long)page_address(pfn_to_page(phys>>PAGE_SHIFT)),rmapi_expected_linear_mode(cache));
 }
+/* The guest sets a 1 MiB cap. Cross multiple DMA batches and exhaust it across two records. */
+static int rmapi_gtt_check(u32 gpu_id)
+{
+ const u64 half=0x80000/PAGE_SIZE;
+ u64 first=0,second=0,extra=0,dma;
+ int e=0;
+ if(nv_rs_rmapi_os_alloc_gtt(gpu_id,half,&first)||
+    nv_rs_rmapi_os_alloc_gtt(gpu_id,half,&second))e=-ENOMEM;
+ if(!e&&nv_rs_rmapi_os_page_dma(gpu_id,second,half-1,&dma))e=-EIO;
+ if(!e&&!nv_rs_rmapi_gtt_coherent(gpu_id,second))e=-EIO;
+ if(!e&&nv_rs_rmapi_os_alloc_gtt(gpu_id,1,&extra)!=0x51)e=-EINVAL;
+ if(first)nv_rs_rmapi_os_free_pages(first);
+ if(!e&&nv_rs_rmapi_gtt_coherent(gpu_id,first))e=-EINVAL;
+ if(!e&&nv_rs_rmapi_os_alloc_gtt(gpu_id,half,&extra))e=-ENOMEM;
+ if(extra)nv_rs_rmapi_os_free_pages(extra);
+ if(second)nv_rs_rmapi_os_free_pages(second);
+ if(e)pr_err("NV_RS_VM_FAIL rmapi GTT cap and release: %d\n",e);
+ else pr_info("rmapi GTT DMA, cap and release passed\n");
+ return e;
+}
 static int rmapi_sysmem_check(struct pci_dev *pdev,u32 cache)
 {
  struct iommu_domain *domain=iommu_get_domain_for_dev(&pdev->dev);
@@ -469,6 +497,7 @@ static int rmapi_sysmem_check(struct pci_dev *pdev,u32 cache)
  if(e)pr_err("NV_RS_VM_FAIL rmapi system memory (cache type %u): %d\n",cache,e);
  if(!e)e=rmapi_dma_batch_check(gpu_id,translated,false,cache);
  if(!e)e=rmapi_dma_batch_check(gpu_id,translated,true,cache);
+ if(!e&&!cache)e=rmapi_gtt_check(gpu_id);
  return e;
 }
 /* Pinned user pages (class 0x71) of anonymous memory, pinned under the mmap lock as os_lock_user_pages does: the
@@ -510,7 +539,7 @@ static int rmapi_user_pages_check(void)
  * - with the RM objects freed, the mappings removed and their files released, the pinned record still holds the
  *   source: its pages stay UC- in the linear map, and become write-back only when the record goes. The other
  *   allocation, which no refused range kept, is write-back as soon as its file is released. */
-u32 nv_rs_rmapi_os_add_context(s32 descriptor,u32 protection,u64 token,u64 page_index,u32 caching);
+u32 nv_rs_rmapi_os_add_context(s32 descriptor,u32 protection,u64 token,u64 page_index,u32 caching,u64 area_size);
 u32 nv_rs_rmapi_os_kernel_map(u64 token,u64 size);
 void *nv_rs_rmapi_os_kernel_address(u64 token);
 /* The cache mode of the user area at `address` of the insmod process: the protection nv_rs_rmapi_mmap gave the area,
@@ -558,7 +587,7 @@ static int rmapi_user_pages_memtype_check(u32 cache)
  if(!e&&nv_rs_rmapi_os_kernel_map(source,16*PAGE_SIZE))e=-ENOMEM;
  if(!e&&!rmapi_kernel_map_cache_is(source,rmapi_expected_vmap_mode(cache)))e=-EBADMSG;
  /* read-write contexts of the whole allocations (as RmMapMemory hands them to the control file) */
- if(!e&&(nv_rs_rmapi_os_add_context(fd[0],3,source,0,cache)||nv_rs_rmapi_os_add_context(fd[1],3,other,0,other_cache)))e=-EINVAL;
+ if(!e&&(nv_rs_rmapi_os_add_context(fd[0],3,source,0,cache,16*PAGE_SIZE)||nv_rs_rmapi_os_add_context(fd[1],3,other,0,other_cache,16*PAGE_SIZE)))e=-EINVAL;
  if(!e){base=vm_mmap(NULL,0,48*PAGE_SIZE,PROT_READ|PROT_WRITE,MAP_PRIVATE|MAP_ANONYMOUS,0);if(IS_ERR_VALUE(base)){e=(int)(long)base;base=0;}}
  if(!e){mapped=vm_mmap(node[0],base+16*PAGE_SIZE,16*PAGE_SIZE,PROT_READ|PROT_WRITE,MAP_SHARED|MAP_FIXED,0);if(mapped!=base+16*PAGE_SIZE)e=IS_ERR_VALUE(mapped)?(int)(long)mapped:-EFAULT;}
  if(!e){mapped=vm_mmap(node[1],base+32*PAGE_SIZE,16*PAGE_SIZE,PROT_READ|PROT_WRITE,MAP_SHARED|MAP_FIXED,0);if(mapped!=base+32*PAGE_SIZE)e=IS_ERR_VALUE(mapped)?(int)(long)mapped:-EFAULT;}
@@ -573,7 +602,7 @@ static int rmapi_user_pages_memtype_check(u32 cache)
  if(!e&&nv_rs_rmapi_os_kernel_write(0,pin,3*PAGE_SIZE+5,&byte,1))e=-EIO;
  if(!e&&!rmapi_kernel_map_cache_is(pin,kernel_mode))e=-EBADSLT;
  /* a user mapping of the pinned record, and a range pinned through it */
- if(!e&&nv_rs_rmapi_os_add_context(fd[2],3,pin,0,cache))e=-EINVAL;
+ if(!e&&nv_rs_rmapi_os_add_context(fd[2],3,pin,0,cache,16*PAGE_SIZE))e=-EINVAL;
  if(!e){record=vm_mmap(node[2],0,16*PAGE_SIZE,PROT_READ|PROT_WRITE,MAP_SHARED,0);if(IS_ERR_VALUE(record)){e=(int)(long)record;record=0;}}
  if(!e&&!rmapi_user_cache_is(record,mode))e=-EBADRQC;
  byte=0;
@@ -655,7 +684,7 @@ static int rmapi_user_pages_split_check(void)
  for(i=0;i<4&&!e;i++)e=rmapi_ctl_open(&node[i],&fd[i]);
  if(!e&&nv_rs_rmapi_os_alloc_pages(16,PAGE_SIZE,false,1,&source))e=-ENOMEM;
  for(i=0;i<16&&!e;i++)if(nv_rs_rmapi_os_page_phys(source,i,&phys[i]))e=-EPROTO;
- if(!e&&(nv_rs_rmapi_os_add_context(fd[0],3,source,0,1)||nv_rs_rmapi_os_add_context(fd[1],3,source,8,1)))e=-EINVAL;
+ if(!e&&(nv_rs_rmapi_os_add_context(fd[0],3,source,0,1,16*PAGE_SIZE)||nv_rs_rmapi_os_add_context(fd[1],3,source,8,1,8*PAGE_SIZE)))e=-EINVAL;
  if(!e){base=vm_mmap(NULL,0,32*PAGE_SIZE,PROT_READ|PROT_WRITE,MAP_PRIVATE|MAP_ANONYMOUS,0);if(IS_ERR_VALUE(base)){e=(int)(long)base;base=0;}}
  if(!e)e=rmapi_map_fixed(node[0],base,16);
  if(!e)e=rmapi_map_fixed(node[1],base+8*PAGE_SIZE,8);
@@ -663,7 +692,7 @@ static int rmapi_user_pages_split_check(void)
  if(!e&&nv_rs_rmapi_os_lock_user_pages(base,16,true,&pin[0]))e=-ENOMEM;
  if(!e)e=rmapi_holds_once(pin[0],source,1);
  /* record 1's mapping, split the same way, pinned across both of its areas */
- if(!e&&(nv_rs_rmapi_os_add_context(fd[2],3,pin[0],0,1)||nv_rs_rmapi_os_add_context(fd[3],3,pin[0],8,1)))e=-EINVAL;
+ if(!e&&(nv_rs_rmapi_os_add_context(fd[2],3,pin[0],0,1,16*PAGE_SIZE)||nv_rs_rmapi_os_add_context(fd[3],3,pin[0],8,1,8*PAGE_SIZE)))e=-EINVAL;
  if(!e)e=rmapi_map_fixed(node[2],base+16*PAGE_SIZE,16);
  if(!e)e=rmapi_map_fixed(node[3],base+24*PAGE_SIZE,8);
  if(!e&&!rmapi_split_at(base+24*PAGE_SIZE))e=-ENOTUNIQ;
@@ -745,6 +774,18 @@ static int rmapi_pat_pool_check(u32 gpu_id)
  if(e)pr_err("NV_RS_VM_FAIL rmapi PAT pool WC reuse/scrub: %d\n",e);
  return e;
 }
+/* Writing 1 closes the entry gate and 0 opens it, so the user test sees what its calls do meanwhile. */
+static int entry_gate_set(const char *value,const struct kernel_param *kp)
+{
+ bool closed;int e=kstrtobool(value,&closed);
+ if(e)return e;
+ if(kp->mod->state!=MODULE_STATE_LIVE)return -ENODEV; /* given at load: start() has not made the gate yet */
+ if(closed)return nv_rs_gate_close(kp,1000);
+ nv_rs_gate_open(kp);
+ return 0;
+}
+static const struct kernel_param_ops entry_gate_ops={.set=entry_gate_set};
+module_param_cb(entry_gate_closed,&entry_gate_ops,NULL,0200);
 static int rmapi_start(void)
 {
  int e=nv_rs_rmapi_node_init();
