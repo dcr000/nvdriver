@@ -21,14 +21,19 @@
 //!   (`gpmuifvolt.h`, MIT). The numbers of the two rails are in its `ctrlvolt.h`.
 //! - [O] NVIDIA's 580 driver sends these five groups to a P100 with these sizes, at these offsets and
 //!   in this order (`gp100_replay` in #2277). The ignored test `gp100_volt_records_match_recording`
-//!   compares every byte. On two P100s the rails, the policy and the temperature channels are equal,
-//!   and so are the regulators but for the byte below.
+//!   compares them. On two P100s the regulators, the rails, the policy and the temperature channels
+//!   are equal.
+//! - [O] The type of a GPIO regulator: NVIDIA's driver writes 1 in all eight recorded starts of two
+//!   P100s. We found no public header that names the value: nvgpu has the field
+//!   (`nv_pmu_boardobj.type`) and a number for the PWM type only.
 //!
-//! What is not known, so nothing may be sent to a card yet:
-//! - The type of a GPIO regulator, byte 0 of its row. nvgpu has a number for the PWM type only.
-//!   `VoltRecords::write` refuses the regulators until it is known.
-//! - Some bytes in the row of the temperature sensor, which are 0 here and not 0 in the recordings.
-//!   They are in the part of the row that NVIDIA's driver leaves uninitialised on GP107 (#332).
+//! **Known to differ** (stock divergence SD-269): eleven bytes in the row of the temperature sensor.
+//! [O] NVIDIA's driver writes them, not 0 and the same in all eight starts. They are 0 here, because
+//! nothing public says what they mean. In nvgpu (`gpmuifthermsensor.h`, MIT) the record of a GPU
+//! sensor ends after its type and its index; further fields belong to other types of sensor only.
+//! #332 says that NVIDIA's driver leaves this part of the row uninitialised on GP107. That can be so
+//! here too, because a leftover can repeat, but it is not shown. Nothing may be sent to a card before
+//! this is settled.
 
 use super::{
     gp100_clock_tables::FIXED,
@@ -39,9 +44,8 @@ use super::{
 };
 use crate::le;
 
-/// No type (nvgpu `CTRL_VOLT_DEVICE_TYPE_INVALID`). It stands where the type of a GPIO regulator
-/// belongs, see the module's text.
-const DEVICE_TYPE_INVALID: u8 = 0;
+/// The type of a GPIO regulator. [O] As in NVIDIA's record of two P100s, see the module's text.
+const DEVICE_TYPE_GPIO_VID: u8 = 1;
 /// A GPIO line that is not there. [O] As in NVIDIA's record.
 const NO_LINE: u8 = 0xff;
 /// The PWM of the SRAM rail, channel 1 of the voltage PWMs (`VoltageDevice::pwm_registers`).
@@ -51,14 +55,14 @@ const PWM_SOURCE_THERM_VID_1: u32 = volt::PWM_SOURCE_THERM_VID_0 + 1;
 const THERM_HEADER_BYTE_1: u8 = 1;
 /// Where BIT `P` has the pointer of the power equation table (`pwr_equation` of GV100).
 const POWER_EQUATIONS_POINTER: usize = 0x40;
+/// The version of that table in the VBIOS of two P100s. No other one was seen.
+const POWER_EQUATIONS_VERSION: u8 = 0x10;
 
 /// Why the tables give no records.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Refused {
     /// The regulator of this VBIOS voltage domain has another type, or voltages that do not fit.
     Regulator(u8),
-    /// The firmware's number for the type of a GPIO regulator is not known.
-    RegulatorType,
     /// The regulator and the GPIO table do not name the same VID lines.
     VidLines,
     /// The table of power equations cannot be read, or this rail names a row that is not in it.
@@ -144,7 +148,8 @@ impl Group {
     }
 }
 
-/// The checked tables of one card. All checks of the tables are in `from_tables`.
+/// The checked tables of one card. All checks are in `from_tables`, so there are records for all five
+/// groups or for none.
 pub struct VoltRecords<'t, 'rom> {
     tables: &'t Gp100Tables<'rom>,
     logic: &'t VoltageDevice,
@@ -230,15 +235,6 @@ impl<'t, 'rom> VoltRecords<'t, 'rom> {
 
     /// Writes a group. `out` has exactly the size of its region.
     pub fn write(&self, group: Group, out: &mut [u8]) -> Result<(), Refused> {
-        if group == Group::VoltDevices {
-            return Err(Refused::RegulatorType);
-        }
-        self.fill(group, out)
-    }
-
-    /// `write`, also for the regulators, with no type in the row of the GPIO regulator. The tests
-    /// compare its other bytes.
-    fn fill(&self, group: Group, out: &mut [u8]) -> Result<(), Refused> {
         if out.len() != group.region().size as usize {
             return Err(Refused::Size);
         }
@@ -260,7 +256,7 @@ impl<'t, 'rom> VoltRecords<'t, 'rom> {
         // nvgpu `nv_pmu_volt_volt_device_vid_boardobj_set`: base, scale, the lines and the mask of
         // the lines that are there.
         let row = slot(rows, logic.index)?;
-        device_row(logic, logic.scale_uv.unsigned_abs()).write(row, DEVICE_TYPE_INVALID);
+        device_row(logic, logic.scale_uv.unsigned_abs()).write(row, DEVICE_TYPE_GPIO_VID);
         le::set::u32(row, 0x1c, logic.base_uv);
         le::set::u32(row, 0x20, logic.scale_uv as u32);
         for (line, vid) in row[0x24..0x2c].iter_mut().zip(&self.tables.gpio.vids) {
@@ -324,6 +320,7 @@ impl<'t, 'rom> VoltRecords<'t, 'rom> {
         Ok(())
     }
 
+    /// Eleven bytes of the sensor's row stay 0, stock divergence SD-269. See the module's text.
     fn write_therm_devices(&self, out: &mut [u8]) -> Result<(), Refused> {
         let (header, rows) = split(out)?;
         let devices = self.tables.thermal.devices();
@@ -372,11 +369,11 @@ impl<'t, 'rom> VoltRecords<'t, 'rom> {
 }
 
 /// Whether each rail names a row of the power equation table that is in use (type not 0). Only that
-/// is read. The table has the shape GV100's reader accepts, which also does not look at the version.
+/// is read. The sizes are those GV100's reader accepts, which does not look at the version.
 fn check_power_equations(rom: &Gp100Rom<'_>, tables: &Gp100Tables<'_>) -> Result<(), Error> {
     const TABLE: Table = Table::PowerEquations;
     let data = rom.perf_table(TABLE, POWER_EQUATIONS_POINTER)?;
-    let &[_, header, stride, count @ 1..=32, ..] = data else {
+    let &[POWER_EQUATIONS_VERSION, header, stride, count @ 1..=32, ..] = data else {
         return Err(Error::Header(TABLE));
     };
     if header < 4 || stride < 25 {

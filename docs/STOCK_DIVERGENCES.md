@@ -256,6 +256,16 @@ a new entry starts at SD-26.
 - **Code:** `src/nvidia/kernel/pmu_bringup.rs` (`run_pmu_sequence`, `runtime_hbm_precharge`),
   `src/nvidia/src/gpu/hbm_precharge.rs`. **Status:** open.
 
+### SD-269: Eleven bytes in the PMU record of a P100's temperature sensor are 0
+
+- **Stock**: 580.178.04, observed in recordings of its register and memory writes on two Tesla P100s, eight starts. In the group of temperature sensors (unit `0x14`, class `0x22`) it writes values that are not 0 at `+0x16`, `+0x1a`, `+0x1e` to `+0x24`, `+0x26` and `+0x27`. All are in the row of the only sensor. They are the same in all eight starts.
+- **nvdriver**: Writes 0 there. The rest of the group is as stock writes it.
+- **Why**: Nothing public says what they mean. In nvgpu (`gpmuifthermsensor.h`, MIT) the record of a GPU sensor ends after its type and its index.
+- **Stock's likely reason**: Guess: none, they are leftovers in a row that has room for larger types of sensor. #332 says so for GP107. That they repeat does not rule it out, and does not show it.
+- **Suspect it when**: The PMU refuses the group of temperature sensors on a P100, or a voltage that depends on the temperature is not the one stock sets.
+- **Code**: `src/nvidia/src/gpu/gp100_volt_records.rs` (`write_therm_devices`, comment `stock divergence SD-269`).
+- **Status**: Open. Nothing calls this code yet. To settle before a request uses it.
+
 ## GSP-RM events and RC
 
 ### SD-196 — No RC watchdog channel: GET_WATCHDOG_INFO never reports INITIALIZED or RUNNING
