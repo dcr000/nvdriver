@@ -2498,6 +2498,10 @@ impl LiveEngine {
         if !self.active || self.pci.is_null() || !unsafe { nv_rs_live_pci_irq() } {
             return;
         }
+        // A GP100 without an MSI has no handler for the sources that the service below enables.
+        if self.signed_gr && lookup_cold_irq_handle(self.pci).0.is_null() {
+            return;
+        }
         self.disarm_pgraph_irq();
         let mut servicer = StormGuardedServicer::new(PMC_BIT_PFIFO | PMC_BIT_PGRAPH);
         let _ = StormGuardedServicer::mask_all(self);
@@ -9547,6 +9551,9 @@ impl LiveEngine {
         }
         self.active = true;
         self.start_pex_util_counters();
+        if self.signed_gr && !lookup_cold_irq_handle(self.pci).0.is_null() {
+            self.arm_pgraph_irq();
+        }
         Ok(())
     }
 
@@ -28797,7 +28804,8 @@ mod tests {
         // The RC reset path of GV100 must not take the scratch context of a GP100.
         assert_eq!(GOLDEN_SCRATCH_INST.load(Ordering::Acquire), scratch);
         mock.with(|m| {
-            // GR stays enabled (a reset would stop FECS and GPCCS), and no interrupt is enabled.
+            // GR stays enabled (a reset would stop FECS and GPCCS), and without a registered
+            // IRQ no interrupt is enabled.
             assert!(m.reg_writes.iter().all(|&(offset, _)| !matches!(offset, 0x200 | 0x160 | 0x164)));
         });
         let sizes: std::vec::Vec<u64> = eng.gr_ctx_sizes[..eng.gr_ctx_count]
@@ -28988,6 +28996,17 @@ mod tests {
         assert_eq!(evict(TSG_PREEMPT_PENDING, 1), (status::TIMEOUT, 0x1234_5004, 0));
         // The channel could not be disabled.
         assert_eq!(evict(0, u32::MAX), (status::INVALID_STATE, 0x1234_5004, 1));
+    }
+
+    #[test]
+    fn a_gp100_without_a_registered_interrupt_enables_no_source() {
+        let mock = MockPraminGuard::install();
+        LIVE_PCI_IRQ.with(|on| on.set(true));
+        let mut eng = signed_gp100_engine(&mock);
+        eng.arm_pgraph_irq();
+        LIVE_PCI_IRQ.with(|on| on.set(false));
+        assert!(mock_writes_to(u64::from(PMC_INTR_EN_SET_0)).is_empty());
+        eng.clear_and_free();
     }
 
     #[test]
