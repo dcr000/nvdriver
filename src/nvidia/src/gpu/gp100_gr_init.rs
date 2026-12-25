@@ -23,7 +23,7 @@ const FIFO_ACCESS_ENABLE: u32 = 0x0001_0001;
 const MAX_RECORDS: usize = 4096;
 
 /// The active graphics units of one GP100.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Topology {
     pub pascal: PascalTopology,
     pub tpcs: [u8; MAX_GPCS],
