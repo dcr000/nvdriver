@@ -242,6 +242,7 @@ pub const CMD_FB_CAPS_V2: u32 = 0x80_1307;
 pub const CMD_FB_SET_ZBC_REFERENCED: u32 = 0x80_1308;
 pub const CMD_PERF_SET_CUDA_LIMIT: u32 = 0x80_1909;
 pub const CMD_GPU_INFO_V2: u32 = 0x2080_0102;
+pub const CMD_GPU_CACHED_INFO: u32 = 0x2080_0182;
 pub const CMD_GPU_NAME_STRING: u32 = 0x2080_0110;
 pub const CMD_GPU_SHORT_NAME_STRING: u32 = 0x2080_0111;
 pub const CMD_GPU_ECC_STATUS: u32 = 0x2080_012f;
@@ -828,7 +829,7 @@ pub const IMPLEMENTED: [u32; 2075] = [
     ctrl_ext3::CMD_GPU_0164,
     ctrl_ext3::CMD_GPU_016E,
     ctrl_ext3::CMD_GPU_017C,
-    ctrl_ext3::CMD_GPU_0182,
+    CMD_GPU_CACHED_INFO,
     ctrl_ext3::CMD_GPU_0185,
     ctrl_ext3::CMD_GPU_0186,
     ctrl_ext3::CMD_GPU_0187,
@@ -5208,14 +5209,16 @@ pub fn gpu_info_v2_with_pdi_and_gemini(
     gemini_board: bool,
     params: &mut [u8],
 ) -> NvStatus {
-    gpu_info_v2_for_gpu(Some(pdi), gemini_board, None, true, params)
+    gpu_info_v2_for_gpu(CMD_GPU_INFO_V2, None, Some(pdi), gemini_board, params)
 }
 
+/// The one table of [`CMD_GPU_INFO_V2`] and [`CMD_GPU_CACHED_INFO`], as `getGpuInfos` (580.178.04
+/// `subdevice_ctrl_gpu_kernel.c`) is for both. The second one does not touch the GPU and refuses a few indexes.
 pub(super) fn gpu_info_v2_for_gpu(
+    cmd: u32,
+    gpu: Option<&GpuFacts>,
     pdi: Option<u64>,
     gemini_board: bool,
-    props: Option<&GpuProps>,
-    tesla_brand: bool,
     params: &mut [u8],
 ) -> NvStatus {
     let max_count = params.len().saturating_sub(4) / 8;
@@ -5226,11 +5229,45 @@ pub(super) fn gpu_info_v2_for_gpu(
     for i in 0..count {
         let idx = get(params, 4 + 8 * i) & 0x7fff_ffff;
         let val = match idx {
+            // 0x28: `getGpuInfos` refuses it without the hardware [S], and so does stock on a P100 [O]. The source does not
+            // name 0x11, 0x23, 0x24 and 0x3e, and refuses then what it does not name; no card was asked for these four [I].
+            0x11 | 0x23 | 0x24 | 0x28 | 0x3e if cmd == CMD_GPU_CACHED_INFO => {
+                return status::INVALID_ARGUMENT;
+            }
+            // Here stock 580.178.04 on a P100 is not as the source: without the hardware it refuses NETLIST_REV1 (0x13)
+            // and answers GPU_SMC_MODE (0x2a) [O]. The GPUs with GSP-RM get what the source says [S].
+            0x13 | 0x2a
+                if cmd == CMD_GPU_CACHED_INFO
+                    && (idx == 0x13) == gpu.is_some_and(GpuFacts::is_pre_gsp) =>
+            {
+                return status::INVALID_ARGUMENT;
+            }
+            // NETLIST_REV0 and NETLIST_REV1: 0. SYSMEM_ACCESS and GPU_PROFILING_CAPABILITY: YES (for a virtual GPU the
+            // open source takes the second one from its profile).
+            0x12 | 0x13 => 0,
+            0x1f | 0x36 => 1,
+            // GPU_SM_VERSION: the word of GR_GET_INFO. The open source says INVALID_STATE until graphics is loaded.
+            0x2c if let Some(gpu) = gpu.filter(|gpu| gpu.is_pre_gsp()) => {
+                gr_arch_sm_params(gpu.arch()).1
+            }
+            // What these chips do not have: NVSWITCH_PROXY_DETECTED, SPLIT_VAS_MGMT_SERVER_CLIENT_RM,
+            // PER_RUNLIST_CHANNEL_RAM, GPU_ATS_CAPABILITY, IS_RESETLESS_MIG_SUPPORTED, IS_LOCALIZATION_SUPPORTED,
+            // GPU_NON_PASID_ATS_CAPABILITY.
+            0x28 | 0x2b | 0x2f | 0x30 | 0x3f | 0x41 | 0x42
+                if gpu.is_some_and(GpuFacts::is_pre_gsp) =>
+            {
+                0
+            }
+            // 4K_PAGE_ISOLATION_REQUIRED: YES on a P100 [O]. No other chip was asked.
+            0x33 if gpu.is_some_and(GpuFacts::is_gp100) => 1,
+            // MINOR_REVISION_EXT, SURPRISE_REMOVAL_POSSIBLE, GPU_SR_SUPPORT, DISPLAY_ENABLED and MOBILE_CONFIG_ENABLED
+            // depend on the board: 0 on the P100 PCIe 16 GB [O] (GPU_SR_SUPPORT was asked in the cached form only).
+            0x04 | 0x25 | 0x29 | 0x34 | 0x35 if gpu.is_some_and(is_gp100_recorded_board) => 0,
             // 0x3d DMABUF_CAPABILITY: nvdriver exports dma-bufs (NV_ESC_EXPORT_TO_DMABUF_FD),
             // as the kernel-side RM answers when the OS supports them.
             // 0x11 TESLA_GRID_VWS_CAPABILITY follows the board's Tesla brand flag;
             // unconditionally answering 1 made libnvidia-ml report GeForce boards as Tesla.
-            0x11 => u32::from(tesla_brand),
+            0x11 => u32::from(gpu.is_none_or(GpuFacts::is_tesla_brand)),
             0x31 | 0x37 | 0x3d => 1,
             0x22 => u32::from(gemini_board),
             // `_nv029324rm` ends the list with 0x56 when the chip has no PDI fuse words.
@@ -5243,7 +5280,7 @@ pub(super) fn gpu_info_v2_for_gpu(
             // _nv029324rm [D/E], COMPR_BIT_BACKING_COPY_TYPE. A virtual GPU
             // always uses a virtual copy, otherwise the memory manager decides.
             0x45 => {
-                let Some(props) = props else {
+                let Some(GpuFacts { props, .. }) = gpu else {
                     return status::INVALID_ARGUMENT;
                 };
                 u32::from(props.is_virtual || props.use_virtual_copy_on_suspend)
@@ -15890,16 +15927,18 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 None => status::NOT_SUPPORTED,
             },
             // Pascal (GP100..GP108) and Volta (GV100): the fuse PDI stock prints, when the words were read.
-            CMD_GPU_INFO_V2 if pdi_fuse_offsets(gpu).is_some() && gpu.gp100_pdi.is_some() => {
+            CMD_GPU_INFO_V2 | CMD_GPU_CACHED_INFO
+                if pdi_fuse_offsets(gpu).is_some() && gpu.gp100_pdi.is_some() =>
+            {
                 gpu_info_v2_for_gpu(
+                    method.id,
+                    Some(&*gpu),
                     gpu.gp100_pdi,
                     is_multi_gpu_board(gpu.pci_device_id, gpu.pci_subsystem_id),
-                    Some(&gpu.props),
-                    gpu.is_tesla_brand(),
                     params,
                 )
             }
-            CMD_GPU_INFO_V2 => {
+            CMD_GPU_INFO_V2 | CMD_GPU_CACHED_INFO => {
                 let pdi = if gpu.uuid.iter().any(|&b| b != 0) {
                     u64::from_le_bytes([
                         gpu.uuid[0],
@@ -15918,10 +15957,10 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 // stock: GSP-RM and virtual GPUs keep the bytes of the UUID.
                 let pdi = (gpu.uses_gsp_rm() || gpu.props.is_virtual).then_some(pdi);
                 gpu_info_v2_for_gpu(
+                    method.id,
+                    Some(&*gpu),
                     pdi,
                     is_multi_gpu_board(gpu.pci_device_id, gpu.pci_subsystem_id),
-                    Some(&gpu.props),
-                    gpu.is_tesla_brand(),
                     params,
                 )
             }

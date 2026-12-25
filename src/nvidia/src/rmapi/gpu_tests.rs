@@ -21317,6 +21317,64 @@ fn gm107_throttle_reason_words_come_from_the_board() {
     assert_eq!(params[..4], [0x68, 0, 0, 0]);
 }
 
+/// `0x20800102` (GET_INFO_V2) and `0x20800182` (GET_CACHED_INFO) answer from one table, as `getGpuInfos` of NVIDIA's
+/// open source does. The cached one refuses NETLIST_REV1 (0x13) and NVSWITCH_PROXY_DETECTED (0x28), as stock 580.178.04
+/// does on a Tesla P100 PCIe 16 GB, and the indexes that the source does not name (0x11, the PDI at 0x23 and 0x24, 0x3e).
+/// Those four are inferred: no card was asked. The values of a P100 are stock's.
+#[test]
+fn gpu_cached_info_answers_from_the_table_of_gpu_info() {
+    let refused = (status::INVALID_ARGUMENT.0, 0);
+    for (boot0, pci, sm_version) in [
+        (0x1300_00a1, 0x15f8_10de, 0x600),
+        (0x1400_00a1, 0x1db5_10de, 0x700),
+    ] {
+        let mut gpu = Gp100Subdevice::with_chip(boot0, pci);
+        gpu.facts().gp100_pdi = Some(0x4567_89ab_cdef);
+        let mut ask = |cmd: u32, index: u32| {
+            let mut query = std::vec![0u8; 564];
+            query[..4].copy_from_slice(&1u32.to_le_bytes());
+            query[4..8].copy_from_slice(&index.to_le_bytes());
+            (gpu.control(cmd, &mut query), word(&query, 8))
+        };
+        for index in 0..0x46 {
+            let info = ask(CMD_GPU_INFO_V2, index);
+            let cached = ask(CMD_GPU_CACHED_INFO, index);
+            if matches!(index, 0x11 | 0x13 | 0x23 | 0x24 | 0x28 | 0x3e) {
+                assert_eq!((info.0, cached), (status::OK.0, refused), "{index:#x}");
+            } else {
+                assert_eq!(info, cached, "{index:#x}");
+            }
+        }
+        for (index, value) in [
+            (0x12, 0),
+            (0x1f, 1),
+            (0x2a, 0),
+            (0x2b, 0),
+            (0x2c, sm_version),
+            (0x2f, 0),
+            (0x30, 0),
+            (0x36, 1),
+            (0x3f, 0),
+            (0x41, 0),
+            (0x42, 0),
+        ] {
+            assert_eq!(ask(CMD_GPU_CACHED_INFO, index), (0, value), "{index:#x}");
+        }
+        // What depends on the board, and 4K_PAGE_ISOLATION_REQUIRED: only a P100 was asked.
+        for index in [0x04, 0x25, 0x29, 0x33, 0x34, 0x35] {
+            let expected = match sm_version {
+                0x600 => (0, u32::from(index == 0x33)),
+                _ => refused,
+            };
+            assert_eq!(ask(CMD_GPU_CACHED_INFO, index), expected, "{index:#x}");
+        }
+        // The three ECID words name one card: neither answers them.
+        for index in [1, 2, 0x1b] {
+            assert_eq!(ask(CMD_GPU_CACHED_INFO, index), refused, "{index:#x}");
+        }
+    }
+}
+
 /// `0x20800102` index `0x11` (TESLA_GRID_VWS_CAPABILITY) is 0 on GeForce products and 1 on
 /// Tesla products, which is what makes unmodified `libnvidia-ml` report the board's Product
 /// Brand instead of branding every GPU as Tesla.
@@ -21337,10 +21395,10 @@ fn gpu_info_v2_tesla_capability_follows_product_brand() {
         query[4..8].copy_from_slice(&0x11u32.to_le_bytes());
         assert_eq!(
             super::gpu::gpu_info_v2_for_gpu(
+                CMD_GPU_INFO_V2,
+                Some(&facts),
                 Some(0),
                 false,
-                Some(&facts.props),
-                facts.is_tesla_brand(),
                 &mut query,
             ),
             status::OK
