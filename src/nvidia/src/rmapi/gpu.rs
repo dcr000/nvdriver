@@ -314,6 +314,8 @@ pub const CMD_GR_ECC_GET_ERRORS: u32 = 0xc3e0_0101;
 pub const CMD_FB_ECC_GET_ERRORS: u32 = 0xc3e1_0101;
 pub const CMD_BUS_SET_KBIF_PCIE_GEN: u32 = 0x2080_182c;
 pub const CMD_PERF_BOOST: u32 = 0x2080_200a;
+pub const CMD_CE_CAPS: u32 = 0x2080_2a01;
+pub const CMD_CE_CAPS_V2: u32 = 0x2080_2a03;
 pub const CMD_CE_ALL_CAPS: u32 = 0x2080_2a0a;
 pub const CMD_TIMER_GET_GPU_CPU_TIME_CORRELATION_INFO: u32 = 0x2080_0406;
 pub const CMD_GPU_GET_ENCODER_STATS: u32 = 0x2080_016d;
@@ -1401,8 +1403,8 @@ pub const IMPLEMENTED: [u32; 2075] = [
     ctrl_ext6::CMD_NVD_2409,
     ctrl_ext6::CMD_PMGR26_2608,
     ctrl_ext6::CMD_PMGR26_2621,
-    ctrl_ext6::CMD_CE_2A01,
-    ctrl_ext6::CMD_CE_2A03,
+    CMD_CE_CAPS,
+    CMD_CE_CAPS_V2,
     ctrl_ext6::CMD_NVLINK_3014,
     ctrl_ext6::CMD_NVLINK_3028,
     ctrl_ext6::CMD_NVLINK_3029,
@@ -6839,6 +6841,75 @@ pub fn gr_sm_to_gpc_tpc(gpu: &GpuFacts, params: &mut [u8]) -> NvStatus {
     status::OK
 }
 
+/// The answer of `gpu` to 0x20802a0a, which 0x20802a01 and 0x20802a03 give for one copy engine.
+#[inline(never)]
+fn ce_all_caps_of_gpu(
+    os: &mut dyn OsMemory,
+    gpu_id: u32,
+    gpu: &GpuFacts,
+    params: &mut [u8],
+) -> NvStatus {
+    if let Some(topology) = gpu.gp104_topology {
+        let Some(reply) = params.get_mut(..136) else {
+            return status::INVALID_PARAM_STRUCT;
+        };
+        // Stock reads 0x104034 for each present CE. Publish after all reads succeed.
+        let mut caps = [0u8; 12];
+        for instance in (0..6).filter(|instance| topology.present & (1 << instance) != 0) {
+            let Some(config) = os
+                .gp104_ce_config(gpu_id)
+                .filter(|&word| !kernel_ce::register_unreadable(word))
+            else {
+                return status::NOT_SUPPORTED;
+            };
+            crate::le::idx::put_u16(
+                &mut caps,
+                2 * instance,
+                topology.caps(instance as u32, config),
+            );
+        }
+        clear(&mut reply[caps.len()..]);
+        crate::le::idx::copy(reply, &caps);
+        reply[0x80] = topology.present;
+        return status::OK;
+    }
+    ce_all_caps_loaded(gpu, params)
+}
+
+/// The answer of `gpu` to 0x20802a01 and 0x20802a03: one copy engine of 0x20802a0a, for the two bytes of `table`. That is
+/// `None` for a request with another table size or a null pointer, which the open source refuses before it looks at the
+/// engine.
+#[inline(never)]
+fn ce_caps_of_gpu(
+    os: &mut dyn OsMemory,
+    gpu_id: u32,
+    gpu: &GpuFacts,
+    engine: u32,
+    table: Option<&mut [u8]>,
+) -> NvStatus {
+    let Some(table) = table else {
+        return status::INVALID_ARGUMENT;
+    };
+    // Stock knows a copy engine by two numbers: NV2080_ENGINE_TYPE_COPY0 to COPY9, and COMP_DECOMP_COPY0 and on.
+    let instance = match engine {
+        9..=18 => engine - 9,
+        0x40..0x54 => engine - 0x40,
+        _ => return status::NOT_SUPPORTED,
+    };
+    // Words that the compiler does not know: 136 plain zero bytes would be a call of memset.
+    let mut words = [core::hint::black_box([0u8; 8]); 17];
+    let all = words.as_flattened_mut();
+    let result = ce_all_caps_of_gpu(os, gpu_id, gpu, all);
+    if result != status::OK {
+        return result;
+    }
+    if get(all, 0x80) & (1 << instance) == 0 {
+        return status::NOT_SUPPORTED;
+    }
+    crate::le::idx::copy(table, &all[2 * instance as usize..][..2]);
+    status::OK
+}
+
 /// 0x20802a0a `NV2080_CTRL_CMD_CE_GET_ALL_CAPS` (`_nv057478rm`, 136 bytes).
 ///
 /// Matches GV100 PCE-LCE auto-config table (`DAT_00f8f4a0` in `_nv039739rm`):
@@ -7059,28 +7130,6 @@ fn ce_all_caps_loaded(gpu: &GpuFacts, params: &mut [u8]) -> NvStatus {
         Some(mapping) => ce_all_caps_for_arch(gpu.arch(), gpu.active_nvlink_mask, &mapping, params),
         None => status::NOT_SUPPORTED,
     }
-}
-
-/// `NV2080_CTRL_CMD_CE_GET_CAPS_V2` (0x20802a03): `ceEngineType` at 0, `capsTbl[2]` at 4, taken
-/// from `all`, the `GET_ALL_CAPS` reply. Stock 580.178.04 takes COPY0.. (9) and
-/// COMP_DECOMP_COPY0.. (0x40); any other type, and an engine that is not present, is
-/// NOT_SUPPORTED with nothing written.
-fn ce_caps_v2(all: &[u8], params: &mut [u8]) -> NvStatus {
-    if params.len() < 8 {
-        return status::INVALID_PARAM_STRUCT;
-    }
-    let lce = match get(params, 0) {
-        engine @ 9..29 => engine - 9,
-        engine @ 0x40..0x54 => engine - 0x40,
-        _ => return status::NOT_SUPPORTED,
-    };
-    if lce >= 8 || all[0x80] & (1 << lce) == 0 {
-        return status::NOT_SUPPORTED;
-    }
-    // two bytes: stock leaves the two bytes after `capsTbl` as they were
-    params[4] = all[2 * lce as usize];
-    params[5] = all[2 * lce as usize + 1];
-    status::OK
 }
 
 /// GV100 `NV2080_CTRL_CMD_CE_GET_ALL_CAPS` facts: the present mask and the cap word of each
@@ -17085,28 +17134,19 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 );
                 status::OK
             }
-            CMD_CE_ALL_CAPS if let Some(topology) = gpu.gp104_topology => {
-                let Some(reply) = params.get_mut(..136) else {
-                    return status::INVALID_PARAM_STRUCT;
+            CMD_CE_ALL_CAPS => ce_all_caps_of_gpu(&mut *self.os, entry.gpu_id, gpu, params),
+            // One copy engine of CE_GET_ALL_CAPS. The first form has the table at a pointer: { ceEngineType,
+            // capsTblSize, capsTbl }.
+            CMD_CE_CAPS | CMD_CE_CAPS_V2 => {
+                let engine = get(params, 0);
+                let table = if method.id == CMD_CE_CAPS_V2 {
+                    params.get_mut(4..6)
+                } else if get(params, 4) == 2 {
+                    self.nested.get_mut(..2)
+                } else {
+                    None
                 };
-                // Stock reads 0x104034 for each present CE. Publish after all reads succeed.
-                let mut caps = [0u8; 12];
-                for (instance, slot) in caps.as_chunks_mut::<2>().0.iter_mut().enumerate() {
-                    if topology.present & (1 << instance) != 0 {
-                        let Some(config) = self
-                            .os
-                            .gp104_ce_config(entry.gpu_id)
-                            .filter(|&word| !kernel_ce::register_unreadable(word))
-                        else {
-                            return status::NOT_SUPPORTED;
-                        };
-                        crate::le::idx::put_u16(slot, 0, topology.caps(instance as u32, config));
-                    }
-                }
-                clear(&mut reply[caps.len()..]);
-                crate::le::idx::copy(&mut reply[..caps.len()], &caps);
-                reply[0x80] = topology.present;
-                status::OK
+                ce_caps_of_gpu(&mut *self.os, entry.gpu_id, gpu, engine, table)
             }
             ctrl_ext3::CMD_CE_2A02 if gpu.ce == CeState::Invalidated => status::INVALID_STATE,
             ctrl_ext3::CMD_CE_2A02 if let CeState::Loaded(mapping) = gpu.ce => {
@@ -17124,19 +17164,6 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 }
                 put(params, 4, mask);
                 status::OK
-            }
-            CMD_CE_ALL_CAPS => ce_all_caps_loaded(gpu, params),
-            // NV2080_CTRL_CMD_CE_GET_CAPS_V2: one copy engine of the reply above. Stock 580.178.04
-            // run offline on GM107, GP102 and GV100; other chips keep the refusal of `ctrl_ext6`.
-            ctrl_ext6::CMD_CE_2A03
-                if matches!(gpu.arch(), [0x110, 7, _] | [0x130, 2, _] | [0x140, 0, _]) =>
-            {
-                // hygiene-allow: black_box (136 bytes of zero would become a memset call)
-                let mut all = [core::hint::black_box([0u8; 8]); 17];
-                match ce_all_caps_loaded(gpu, all.as_flattened_mut()) {
-                    status::OK => ce_caps_v2(all.as_flattened(), params),
-                    refused => refused,
-                }
             }
             // NV2080_CTRL_CMD_EVENT_SET_NOTIFICATION for NV2080_NOTIFIERS_FIFO_EVENT_MTHD, in the
             // order of stock's `_nv057625rm`: no event on the subdevice, then the action. No state
