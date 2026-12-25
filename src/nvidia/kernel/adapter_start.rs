@@ -34,6 +34,7 @@ unsafe extern "C" {
     fn nv_rs_runtime_engines() -> bool;
     fn nv_rs_pascal_cold_post_unverified() -> bool;
     fn nv_rs_gp100_cold_post() -> bool;
+    fn nv_rs_gp100_check_stopped(pci: *mut core::ffi::c_void) -> i32;
     fn nv_rs_nvlink_enabled() -> bool;
     fn nv_rs_bringup_note(pci: *mut core::ffi::c_void, code: u32, value: u32);
     fn nv_rs_legacy_fw_log(pci: *mut core::ffi::c_void, what: *const u8, err: i32);
@@ -2270,6 +2271,14 @@ fn boot_maxwell_pascal_pre_gsp(
     runtime: bool,
 ) -> Result<(), i32> {
     use nv_rs_core::gpu::legacy_hal::chip::ChipId;
+    if profile.id == ChipId::Gp100 {
+        // Before any register write, and without the start of the parameter's value 0.
+        // SAFETY: the lease's live token.
+        match unsafe { nv_rs_gp100_check_stopped(lease.pci_token()) } {
+            0 => {}
+            error => return Err(error),
+        }
+    }
     if !runtime || level == 0 || profile.id != ChipId::Gp100 {
         return boot_maxwell_pascal_pre_gsp_inner(lease, profile, level, runtime);
     }
@@ -2955,6 +2964,27 @@ fn boot_maxwell_pascal_pre_gsp_inner(
         crate::gp104_pmu_i2c::reconcile_recovery(lease, gp104_runtime_fw.as_ref())?;
     }
 
+    // The signed start of a GP100's FECS and GPCCS (`gp100_signed_gr`). Its files are requested
+    // here for the same reason; a missing one fails the open. A board nobody has tested it on
+    // starts as without the parameter.
+    #[cfg(not(nv_rs_edu_guest))]
+    let mut signed_firmware = if runtime
+        && profile.id == ChipId::Gp100
+        && crate::gp100_signed_gr::enabled()
+        && crate::gp100_signed_gr::board_tested(pci, lease.device()?)
+    {
+        // SAFETY: the lease keeps `pci` alive and no spinlock is held here.
+        Some(unsafe { crate::gp100_signed_gr::request(pci, legacy_fw.as_ref().ok()) }?)
+    } else {
+        None
+    };
+    #[cfg(not(nv_rs_edu_guest))]
+    let mut signed_gr = None;
+    #[cfg(not(nv_rs_edu_guest))]
+    let legacy_acr = signed_firmware.is_none();
+    #[cfg(nv_rs_edu_guest)]
+    let legacy_acr = true;
+
     let mut guard = unsafe { lease.lock_register_io() }?;
 
     // Opt-in cold POST of a never-started Tesla P100 (GP100) from its own VBIOS DEVINIT
@@ -3159,7 +3189,8 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                 unsafe { nv_rs_bringup_note(pci, NOTE_LEGACY_ACR, plan.falcon_base) };
                 let wpr_ops = pre_gsp_boot::encode_wpr_query_mmio();
                 let _ = exec_legacy_mmio_ops(&mut guard, &wpr_ops)?;
-                if let Ok(loaded) = &legacy_fw {
+                // The signed start runs its own ACR on the PMU.
+                if let (true, Ok(loaded)) = (legacy_acr, &legacy_fw) {
                     if let Ok(pack) = loaded.pack() {
                         let result = run_legacy_acr_hs_falcon(
                             &mut guard,
@@ -3197,6 +3228,21 @@ fn boot_maxwell_pascal_pre_gsp_inner(
             }
         }
 
+        #[cfg(not(nv_rs_edu_guest))]
+        if let Some(firmware) = signed_firmware.take() {
+            // The last step that can fail here: on an error `start` holds nothing.
+            let pack = legacy_fw.as_ref().ok();
+            let vram_bytes = vram_bytes.ok_or(-5)?;
+            let started = crate::gp100_signed_gr::start(&mut guard, firmware, pack, vram_bytes)?;
+            let main_ctx_size = started.ctx_size;
+            signed_gr = Some(started);
+            // SAFETY: `pci` is the lease's live token.
+            unsafe {
+                nv_rs_bringup_note(pci, NOTE_LEGACY_FECS_SZ, main_ctx_size);
+                nv_rs_bringup_note(pci, NOTE_LEGACY_STAGE, 2);
+            }
+            return Ok((u64::from(main_ctx_size), false));
+        }
         // 4. GM107 non-secure FECS/GPCCS netlist boot (`0x1147e08` in `gm20x.fw`, `_nv032796rm`)
         //    or FECS golden context size discovery (`FECS_METHOD_DISCOVER_IMAGE_SIZE = 0x10`).
         //    If netlist boot fails and cleanup confirms a quiescent GR state, fall through
@@ -3278,6 +3324,7 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                     gm107_netlist_booted,
                     failure.retirement.is_ok(),
                 );
+                let _ = retire_signed_gr(lease, signed_gr, false);
                 return Err(failure.error);
             }
             let mut legacy_ina3221 = crate::rmapi_node::legacy_ina3221_config(pci);
@@ -3353,6 +3400,10 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                             crate::rmapi_engine::notify_gr_reset_complete(pci);
                         }
                         2 => {
+                            // Every 200 ms.
+                            if let Some(signed_gr) = &mut signed_gr {
+                                crate::gp100_signed_gr::check_in_use(lease, signed_gr);
+                            }
                             let hw_power_mw = legacy_ina3221.and_then(|cfg| {
                                 if let Some(session) = pmu_i2c.as_mut() {
                                     session.poll_power_mw(lease, cfg)
@@ -3435,6 +3486,9 @@ fn boot_maxwell_pascal_pre_gsp_inner(
             {
                 restore_err = restore_err.or(Some(err));
             }
+            // After the last channel is gone, and also when that failed: this puts GR and PFIFO in
+            // reset before it touches the PMU.
+            let retired = retired.and(retire_signed_gr(lease, signed_gr, true));
             return stop_err.or(restore_err).or(park_err).map_or(retired, Err);
         }
     }
@@ -3476,6 +3530,22 @@ fn boot_maxwell_pascal_pre_gsp_inner(
     } else {
         Err(-95)
     }
+}
+
+/// Releases what `gp100_signed_gr::start` holds. `activated` is whether the runtime came up.
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+fn retire_signed_gr(
+    lease: &GpuLease,
+    signed_gr: Option<crate::gp100_signed_gr::SignedGr>,
+    activated: bool,
+) -> Result<(), i32> {
+    let Some(signed_gr) = signed_gr else {
+        return Ok(());
+    };
+    // SAFETY: process context, and the caller dropped its register guard.
+    let mut guard = unsafe { lease.lock_register_io() }?;
+    crate::gp100_signed_gr::retire(&mut guard, signed_gr, activated)
 }
 
 /// Resolves the effective opt-in downward VRAM ceiling (MiB) for `pci`, honoring

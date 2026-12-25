@@ -1473,6 +1473,9 @@ bool nv_rs_ri_inforom(void) { return false; }
 bool nv_rs_pascal_cold_post_unverified(void) { return false; }
 bool nv_rs_gp100_cold_post(void) { return false; }
 u32 nv_rs_gp100_cold_fb(void) { return 0; }
+bool nv_rs_gp100_signed_gr(void) { return false; }
+int nv_rs_gp100_check_stopped(void *pci) { (void)pci; return 0; }
+void nv_rs_gp100_stop_for_good(void) {}
 bool nv_rs_uvm_pma_window_enabled(void) { return false; }
 int nv_rs_open_trace_enabled(void) { return 0; }
 u32 nv_rs_vram_limit_mb(void) { return 0; }

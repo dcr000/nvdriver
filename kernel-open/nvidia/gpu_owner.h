@@ -43,6 +43,12 @@ bool nv_rs_runtime_engines(void);
 bool nv_rs_pascal_cold_post_unverified(void);
 bool nv_rs_gp100_cold_post(void);
 unsigned int nv_rs_gp100_cold_fb(void);
+bool nv_rs_gp100_signed_gr(void);
+/* gp100_signed_gr: a voltage register changed or the PMU firmware misbehaved on one GP100. From then
+ * on every open of a GP100 fails with -EIO; nothing but loading the module again clears it. */
+void nv_rs_gp100_stop_for_good(void);
+/* 0, or -EIO with a log line for a GP100 after nv_rs_gp100_stop_for_good(). */
+int nv_rs_gp100_check_stopped(struct nv_rs_pci *);
 /* Policy only; callers still require the exact target/profile/hash admission. */
 bool nv_rs_preserve_tu106_bar1(void);
 /* Owned immutable CPU bytes, 1..64 MiB, process context only. Output is
