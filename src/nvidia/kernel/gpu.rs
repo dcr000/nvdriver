@@ -3836,6 +3836,11 @@ pub unsafe extern "C" fn nv_rs_gpu_pm_resume_begin(
                     }
                     ptr::write(out_flags, flags);
                 }
+                // A P100 that `gp100_cold_post` started may be cold again after the sleep.
+                if let Some(identity) = (*storage).pci_identity {
+                    nv_rs_core::gpu::gp100_cold_post::DeviceLatch::new(identity.domain_bus_device())
+                        .system_resume();
+                }
                 1
             }
         }

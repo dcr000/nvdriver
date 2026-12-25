@@ -4334,6 +4334,43 @@ mod pm_verify_tests {
         }
     }
 
+    /// Only the last resume of a system sleep lets a P100 that `gp100_cold_post` started be
+    /// started again: not a nested one, a sleep that was rolled back, or runtime suspend.
+    #[test]
+    fn system_resume_releases_the_cold_start_latch_and_runtime_resume_does_not() {
+        use nv_rs_core::gpu::gp100_cold_post::{DeviceLatch, Latch};
+        const STANDBY: u32 = 1;
+        let gpu = GpuFixture::new_with_boot(DevinitProgress::Fresh, 2, 0x1300_0000);
+        // SAFETY: nothing else refers to this fixture's GPU yet.
+        unsafe { assert_eq!(gpu::nv_rs_gpu_set_probe_identity(gpu.raw, 0, 0x7a, 3, 0, 0), 0) };
+        let mut latch = DeviceLatch::new(gpu.lease().pci_identity().unwrap().domain_bus_device());
+        assert!(latch.claim());
+        latch.finish(true);
+
+        let parked = std::sync::atomic::AtomicBool::new(false);
+        let none = core::ptr::null_mut();
+        // SAFETY: the fixture's GPU and `parked` outlive the calls.
+        unsafe {
+            assert_eq!(gpu::nv_rs_gpu_pm_runtime_suspend(gpu.raw, false, &parked), 1);
+            assert_eq!(gpu::nv_rs_gpu_pm_runtime_resume(gpu.raw, none), 1);
+            assert_eq!(latch.attempted(), Some(true));
+
+            assert_eq!(gpu::nv_rs_gpu_pm_suspend_begin(gpu.raw, STANDBY, true, none), 1);
+            gpu::nv_rs_gpu_pm_suspend_rollback(gpu.raw);
+            assert_eq!(gpu::nv_rs_gpu_pm_resume_begin(gpu.raw, none, none), 0);
+            assert_eq!(latch.attempted(), Some(true));
+
+            assert_eq!(gpu::nv_rs_gpu_pm_suspend_begin(gpu.raw, STANDBY, true, none), 1);
+            assert_eq!(gpu::nv_rs_gpu_pm_suspend_begin(gpu.raw, STANDBY, true, none), 0);
+            assert_eq!(gpu::nv_rs_gpu_pm_resume_begin(gpu.raw, none, none), 0);
+            assert_eq!(latch.attempted(), Some(true));
+            assert_eq!(gpu::nv_rs_gpu_pm_resume_begin(gpu.raw, none, none), 1);
+            assert_eq!(latch.attempted(), None);
+            gpu::nv_rs_gpu_pm_resume_finish(gpu.raw);
+        }
+        assert!(latch.claim());
+    }
+
     fn fail_cold_post() -> Result<(), i32> {
         Err(-5)
     }

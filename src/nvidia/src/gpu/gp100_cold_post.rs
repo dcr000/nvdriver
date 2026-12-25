@@ -65,7 +65,7 @@ pub mod reason {
     /// PCI identity or PMU not in the measured power-on state (detail: register).
     pub const NOT_POWER_ON: u32 = 0x05;
     /// Latch: 1 an earlier attempt failed or is running, 2 an earlier attempt succeeded but
-    /// the card reads cold again, 3 the claim was lost.
+    /// the card reads cold again without a system sleep in between, 3 the claim was lost.
     pub const SPENT: u32 = 0x06;
     /// A register access returned an error or was outside the allowlist (detail: register).
     pub const ACCESS: u32 = 0x07;
@@ -226,7 +226,7 @@ impl Refusal {
         if self.wrote_pmu {
             b"Tesla P100 cold start failed after it began; shut down and cut the power before another attempt (reason: bringup note 4c470351, see gp100_cold_post in docs/MODULE_PARAMETERS.md)\0"
         } else if matches!(self.class, Class::Spent) {
-            b"Tesla P100 cold start not repeated: one attempt per card and module load (reason: bringup note 4c470351, see gp100_cold_post in docs/MODULE_PARAMETERS.md)\0"
+            b"Tesla P100 cold start not repeated: this card already had its attempt (reason: bringup note 4c470351, see gp100_cold_post in docs/MODULE_PARAMETERS.md)\0"
         } else {
             b"Tesla P100 cold start refused before anything was started (reason: bringup note 4c470351, see gp100_cold_post in docs/MODULE_PARAMETERS.md)\0"
         }
@@ -239,26 +239,30 @@ const fn why(code: u32, detail: u32) -> u32 {
 
 /// Per-device one-shot latch, kept for the module's lifetime ([`DeviceLatch`]).
 pub trait Latch {
-    /// `None`: never attempted. `Some(true)`: an attempt succeeded. `Some(false)`: an
+    /// `None`: an attempt is allowed. `Some(true)`: an attempt succeeded. `Some(false)`: an
     /// attempt failed or is still in progress.
     fn attempted(&self) -> Option<bool>;
     /// Take the latch; false if somebody else holds it.
     fn claim(&mut self) -> bool;
+    /// Record how an attempt ended, or (`true`) that the card was found started.
     fn finish(&mut self, ok: bool);
 }
 
 /// One latch slot per PCI domain/bus/device seen in this module lifetime.
 const SLOTS: usize = 16;
 static KEYS: [AtomicU64; SLOTS] = [const { AtomicU64::new(0) }; SLOTS];
-/// 0 free, 1 attempt running (or abandoned), 2 succeeded, 3 failed.
+/// 0 free, 1 attempt running (or abandoned), 2 succeeded, 3 failed, 4 succeeded and the
+/// machine slept since.
 static STATES: [AtomicU32; SLOTS] = [const { AtomicU32::new(0) }; SLOTS];
 const RUNNING: u32 = 1;
 const SUCCEEDED: u32 = 2;
 const FAILED: u32 = 3;
+const SLEPT: u32 = 4;
 
 /// The latch the driver uses, keyed by `domain_bus_device + 1` (never 0). A device whose slot
-/// is taken has had an attempt; there is no way to clear a slot short of reloading the module,
-/// and then the PMU power-on check in `classify` still refuses a card we touched.
+/// is taken has had an attempt. Only [`DeviceLatch::system_resume`] after a successful one
+/// allows another; a failed one stays spent until the module is reloaded, and then the PMU
+/// power-on check in `classify` still refuses a card we touched.
 pub struct DeviceLatch {
     key: u64,
 }
@@ -274,19 +278,37 @@ impl DeviceLatch {
         KEYS.iter()
             .position(|k| k.load(Ordering::Acquire) == self.key)
     }
+
+    /// The machine resumes from S3/S4. A card we started may have lost its power and be as
+    /// cold as after a power cut, so the next open may start it again; `classify` still asks
+    /// for the exact power-on state first. Nouveau (`nvkm_devinit_fini`) forces the POST on
+    /// every resume. A failed or unfinished attempt stays spent.
+    pub fn system_resume(&self) {
+        if let Some(slot) = self.slot() {
+            let _ = STATES[slot].compare_exchange(
+                SUCCEEDED,
+                SLEPT,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            );
+        }
+    }
 }
 
 impl Latch for DeviceLatch {
     fn attempted(&self) -> Option<bool> {
         match STATES[self.slot()?].load(Ordering::Acquire) {
             SUCCEEDED => Some(true),
+            SLEPT => None,
             _ => Some(false),
         }
     }
 
     fn claim(&mut self) -> bool {
-        if self.slot().is_some() {
-            return false;
+        if let Some(slot) = self.slot() {
+            return STATES[slot]
+                .compare_exchange(SLEPT, RUNNING, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok();
         }
         for (slot, key) in KEYS.iter().enumerate() {
             if key
@@ -632,6 +654,8 @@ fn post_inner<I: Io, L: Latch>(
 ) -> Result<Outcome, Refusal> {
     let (class, shadow) = classify(io, latch.attempted())?;
     if class == Class::Warm {
+        // Ends what `system_resume` allowed: this card kept its power, or is started already.
+        latch.finish(true);
         io.note(note::CLASS, Class::Warm as u32);
         return Ok(Outcome::Warm);
     }
