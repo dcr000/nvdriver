@@ -280,6 +280,8 @@ pub struct Ina3221Reading {
     pub die_id: u16,
     pub ch_mw: [u32; 3],
     pub total_mw: u32,
+    /// Sum of the channel currents.
+    pub total_ma: u32,
 }
 
 /// Standard-mode (~100 kHz) I2C bit-bang half-period delay (5 us).
@@ -619,10 +621,12 @@ where
             die_id,
             ch_mw: [0; 3],
             total_mw: 0,
+            total_ma: 0,
         });
     }
     let mut ch_mw = [0u32; 3];
     let mut total_mw = 0u32;
+    let mut total_ma = 0u32;
     let regs_pair = [
         (INA3221_REG_CH1_SHUNT, INA3221_REG_CH1_BUS),
         (INA3221_REG_CH2_SHUNT, INA3221_REG_CH2_BUS),
@@ -643,12 +647,14 @@ where
         let mw = ina3221_channel_mw_fxp8_8(shunt, bus, shunt_fxp8_8[i]);
         ch_mw[i] = mw;
         total_mw = total_mw.saturating_add(mw);
+        total_ma = total_ma.saturating_add(ina3221_channel_ma_fxp8_8(shunt, shunt_fxp8_8[i]));
     }
     Ok(Ina3221Reading {
         mfg_id,
         die_id,
         ch_mw,
         total_mw,
+        total_ma,
     })
 }
 
@@ -679,6 +685,15 @@ pub const fn ina3221_channel_mw(shunt_raw: u16, bus_raw: u16, shunt_mohm: u32) -
 /// Converts INA3221 raw shunt/bus registers to channel power in milliwatts for a shunt
 /// resistance encoded in UFXP8.8 milliohms (`1/256 mOhm`).
 pub const fn ina3221_channel_mw_fxp8_8(shunt_raw: u16, bus_raw: u16, shunt_fxp8_8: u32) -> u32 {
+    let bus_mv = ((bus_raw >> 3) as u64) * 8;
+    let current_ma = ina3221_channel_ma_fxp8_8(shunt_raw, shunt_fxp8_8) as u64;
+    ((bus_mv * current_ma) / 1_000) as u32
+}
+
+/// Converts an INA3221 raw shunt register to channel current in milliamperes for a shunt
+/// resistance encoded in UFXP8.8 milliohms (`1/256 mOhm`). Zero for a disabled channel and for
+/// a negative shunt voltage.
+pub const fn ina3221_channel_ma_fxp8_8(shunt_raw: u16, shunt_fxp8_8: u32) -> u32 {
     if shunt_fxp8_8 == 0 {
         return 0;
     }
@@ -687,10 +702,8 @@ pub const fn ina3221_channel_mw_fxp8_8(shunt_raw: u16, bus_raw: u16, shunt_fxp8_
         return 0;
     }
     let shunt_uv = (shunt_signed as u64) * 40;
-    let bus_mv = ((bus_raw >> 3) as u64) * 8;
     // I (mA) = V_shunt (uV) / (R_shunt_fxp8_8 / 256 mOhm) = (V_shunt * 256) / R_shunt_fxp8_8.
-    let current_ma = (shunt_uv * 256) / (shunt_fxp8_8 as u64);
-    ((bus_mv * current_ma) / 1_000) as u32
+    ((shunt_uv * 256) / (shunt_fxp8_8 as u64)) as u32
 }
 
 #[cfg(test)]
@@ -789,6 +802,7 @@ mod tests {
         .unwrap();
         assert_eq!(reading.ch_mw, [24_000, 0, 24_000]);
         assert_eq!(reading.total_mw, 48_000);
+        assert_eq!(reading.total_ma, 4_000);
     }
 
     #[test]
@@ -808,6 +822,7 @@ mod tests {
             assert_eq!(reading.die_id, bad_die);
             assert_eq!(reading.ch_mw, [0, 0, 0]);
             assert_eq!(reading.total_mw, 0);
+            assert_eq!(reading.total_ma, 0);
             assert_eq!(regs_seen, [INA3221_REG_MFG_ID, INA3221_REG_DIE_ID]);
         }
     }

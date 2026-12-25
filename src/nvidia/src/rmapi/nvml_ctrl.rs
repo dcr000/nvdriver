@@ -4,6 +4,7 @@
 //!
 //! All handlers are `#[inline(never)]` to keep the main `gpu.rs` dispatch frame well
 //! below the 1,024-byte kernel stack limit.
+use crate::gpu::pmgr_i2c::Ina3221Reading;
 use crate::rmapi::ctrl_common::zero_slice;
 use crate::rmapi::maxwell_therm::EVENT_USE;
 use crate::rmapi::status;
@@ -7799,7 +7800,12 @@ pub struct VbiosIna3221 {
 /// per-channel shunt resistances (mOhm) from VBIOS PROM tables through 32-bit BAR0
 /// reads with no stack ROM buffer.
 #[inline(never)]
-pub fn read_prom_vbios_ina3221(mut rd32: impl FnMut(u64) -> u32) -> Option<VbiosIna3221> {
+pub fn read_prom_vbios_ina3221(rd32: impl FnMut(u64) -> u32) -> Option<VbiosIna3221> {
+    find_prom_ina3221(rd32).map(|(_, monitor)| monitor)
+}
+
+/// The monitor of [`read_prom_vbios_ina3221`] and the index of its Power Sensors entry.
+fn find_prom_ina3221(mut rd32: impl FnMut(u64) -> u32) -> Option<(u32, VbiosIna3221)> {
     const PWR_SENSORS_SLOT: u32 = 0x28;
     const DCB_SIGNATURE: u32 = 0x4edc_bdcb;
     const PWR_DEV_CLASS_I2C: u8 = 0x01;
@@ -7866,6 +7872,7 @@ pub fn read_prom_vbios_ina3221(mut rd32: impl FnMut(u64) -> u32) -> Option<Vbios
         let mut idx = 0u32;
         while idx < ecnt {
             let eo = ptr.checked_add(hsz)?.checked_add(idx.checked_mul(esz)?)?;
+            let entry_idx = idx;
             idx += 1;
             if eo.checked_add(13)? > PROM_BYTES {
                 break;
@@ -7941,21 +7948,139 @@ pub fn read_prom_vbios_ina3221(mut rd32: impl FnMut(u64) -> u32) -> Option<Vbios
             }
             let has_nonzero = shunts_fxp8_8.iter().any(|&s| s > 0);
             if valid && has_nonzero {
-                return Some(VbiosIna3221 {
+                let monitor = VbiosIna3221 {
                     port,
                     addr_7bit,
                     shunts_fxp8_8,
-                });
+                };
+                return Some((entry_idx, monitor));
             }
         }
     }
     None
 }
 
+/// How the VBIOS makes the board power out of the inputs of one INA3221.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VbiosBoardPower {
+    /// The monitor of [`read_prom_vbios_ina3221`]. The shunt of an input that is not part of the
+    /// board power is 0, so `ina3221_read_board_power_with` neither reads nor adds that input.
+    pub monitor: VbiosIna3221,
+    /// Fixed current that the table adds to the current of the inputs, in mA.
+    pub offset_ma: u32,
+}
+
+impl VbiosBoardPower {
+    /// Board power in mW from a reading of [`Self::monitor`].
+    ///
+    /// The fixed current counts at the bus voltage of the inputs, weighted by their current
+    /// (`total_mw / total_ma`). `None` when no input carries a current: the voltage is then not
+    /// known, and a card that runs draws a current.
+    pub fn board_mw(&self, reading: &Ina3221Reading) -> Option<u32> {
+        let total_mw = u64::from(reading.total_mw);
+        let offset_mw =
+            (total_mw * u64::from(self.offset_ma)).checked_div(u64::from(reading.total_ma))?;
+        u32::try_from(total_mw + offset_mw).ok()
+    }
+}
+
+/// Reads from the VBIOS which inputs of the INA3221 make the board power.
+///
+/// A board can have inputs on the same monitor that are not part of the board power, so the sum
+/// of all three can be too high. The Power Topology Table v2.0 (`BIT 'P'` slot `0x3c`) lists
+/// NVIDIA's power channels, and channel 0 is the board. A type 2 channel is a sum: its bytes 14
+/// and 15 are the first and the last entry of the relationship list behind the channels, and
+/// each entry names a channel and its weight. A type 1 channel is one input: byte 14 is the
+/// Power Sensors entry, byte 15 the input. `gv100_pmu_tables` reads the same fields. The dword at
+/// +10 of a sum is taken as its fixed current in mA: on the Tesla P100 it holds 400, and
+/// NVIDIA's channel 0 is 400 mA above its two inputs.
+///
+/// `None` means "not known". That is the answer for every table with something this function
+/// does not read: another version, a sum inside the sum, a weight or scale other than 1, another
+/// sensor. It never falls back to the sum of all inputs.
+#[inline(never)]
+pub fn read_prom_vbios_board_power(mut rd32: impl FnMut(u64) -> u32) -> Option<VbiosBoardPower> {
+    const PWR_TOPOLOGY_SLOT: u32 = 0x3c;
+    const CHANNEL_INPUT: u8 = 1;
+    const CHANNEL_SUM: u8 = 2;
+    const RELATIONSHIP_WEIGHT: u8 = 1;
+    /// 1.0 with 12 fraction bits.
+    const ONE: u32 = 0x1000;
+    /// 24 W at 12 V. A larger value is more likely another field or a negative number.
+    const MAX_OFFSET_MA: u32 = 2_000;
+
+    let rd32 = &mut rd32;
+    let (sensor, mut monitor) = find_prom_ina3221(&mut *rd32)?;
+    let locate = prom_bit_perf_v2_token(rd32, PWR_TOPOLOGY_SLOT + 4)?;
+    let table = PerfGroupTable::at_slot(rd32, locate, PWR_TOPOLOGY_SLOT)??;
+    if table.version != 0x20
+        || table.header_size < 6
+        || table.entry_size < 18
+        || !(1..=32).contains(&table.count)
+    {
+        return None;
+    }
+    let relationship_size = u32::from(table.byte4);
+    let relationship_count = u32::from(prom_u8(rd32, table.ptr + 5));
+    let channels = table.ptr + table.header_size;
+    let relationships = channels + table.count * table.entry_size;
+    if relationship_size < 6 || relationships + relationship_count * relationship_size > PROM_BYTES
+    {
+        return None;
+    }
+
+    let board = channels;
+    let offset_ma = prom_u32(rd32, board + 10);
+    if prom_u8(rd32, board) != CHANNEL_SUM
+        || prom_u32(rd32, board + 6) != ONE
+        || offset_ma > MAX_OFFSET_MA
+    {
+        return None;
+    }
+    let first = u32::from(prom_u8(rd32, board + 14));
+    let last = u32::from(prom_u8(rd32, board + 15));
+    if first > last || last >= relationship_count {
+        return None;
+    }
+    let mut shunts_fxp8_8 = [0u16; 3];
+    for n in first..=last {
+        let relationship = relationships + n * relationship_size;
+        let member = u32::from(prom_u8(rd32, relationship + 1));
+        if prom_u8(rd32, relationship) != RELATIONSHIP_WEIGHT
+            || prom_u32(rd32, relationship + 2) != ONE
+            || member >= table.count
+        {
+            return None;
+        }
+        let channel = channels + member * table.entry_size;
+        if prom_u8(rd32, channel) != CHANNEL_INPUT
+            || prom_u32(rd32, channel + 6) != ONE
+            || prom_u32(rd32, channel + 10) != 0
+            || u32::from(prom_u8(rd32, channel + 14)) != sensor
+        {
+            return None;
+        }
+        let input = usize::from(prom_u8(rd32, channel + 15));
+        let shunt = *monitor.shunts_fxp8_8.get(input)?;
+        // An input without a shunt cannot be read, and one input counts once.
+        if shunt == 0 || shunts_fxp8_8[input] != 0 {
+            return None;
+        }
+        shunts_fxp8_8[input] = shunt;
+    }
+    monitor.shunts_fxp8_8 = shunts_fxp8_8;
+    Some(VbiosBoardPower { monitor, offset_ma })
+}
+
 #[cfg(test)]
 mod tests {
     extern crate std;
     use super::*;
+    use crate::gpu::pmgr_i2c::{
+        ina3221_read_board_power_with, INA3221_DIE_ID_3221, INA3221_MFG_ID_TI,
+        INA3221_REG_CH1_SHUNT, INA3221_REG_CH2_SHUNT, INA3221_REG_CH3_SHUNT, INA3221_REG_DIE_ID,
+        INA3221_REG_MFG_ID,
+    };
 
     #[test]
     fn read_prom_bios_version_parses_bit_biosdata() {
@@ -12587,8 +12712,8 @@ mod tests {
         assert_eq!(read_prom_vbios_pwr_limits(prom_reader(&prom)), None);
     }
 
-    #[test]
-    fn read_prom_vbios_ina3221_parses_gm200_dcb_and_pwr_sensors() {
+    /// An image with one INA3221 on the primary I2C port.
+    fn gm200_power_prom() -> [u8; 0x600] {
         // Exact MSI GeForce GTX 980 Ti GAMING 6G (GM200, VBIOS 84.00.36.00.07) layout:
         // DCB 4.1 -> I2C ports (4.1, port[0] = 0x1000_03e0 -> PMGR port 0),
         // DCB+0x12 I2C devices (4.0, dev[0] = 4e 80 00 00 -> INA3221 @ 7-bit 0x40, port 0),
@@ -12632,7 +12757,12 @@ mod tests {
             .fold(0u8, |acc, &b| acc.wrapping_add(b));
         prom[0x1bb] = sum.wrapping_neg();
         prom[0x1bc..0x1c2].copy_from_slice(&[b'P', 0x02, 0x30, 0x00, 0x00, 0x03]);
+        prom
+    }
 
+    #[test]
+    fn read_prom_vbios_ina3221_parses_gm200_dcb_and_pwr_sensors() {
+        let mut prom = gm200_power_prom();
         assert_eq!(
             read_prom_vbios_ina3221(prom_reader(&prom)),
             Some(VbiosIna3221 {
@@ -12685,6 +12815,221 @@ mod tests {
         // Corrupt DCB signature -> None.
         prom[0x206] = 0x00;
         assert_eq!(read_prom_vbios_ina3221(prom_reader(&prom)), None);
+    }
+
+    const TOPOLOGY: usize = 0x480;
+    const RELATIONSHIPS: usize = TOPOLOGY + 6 + 6 * 22;
+
+    const fn power_channel(index: usize) -> usize {
+        TOPOLOGY + 6 + index * 22
+    }
+
+    /// A made-up image in the shape of a Tesla P100: a monitor with three shunts of 2 mOhm, and
+    /// a board channel that adds inputs 1 and 3 and 400 mA. Channel 5 is input 2.
+    fn board_power_prom() -> [u8; 0x600] {
+        let mut prom = gm200_power_prom();
+        prom[0x1be] = 0x40; // 'P' token up to the topology pointer
+        prom[0x40a] = 0x01; // shunts in 8.8 fixed point
+        prom[0x40d..0x413].copy_from_slice(&[0x00, 0x02, 0x00, 0x02, 0x00, 0x02]);
+        prom[0x33c..0x340].copy_from_slice(&(TOPOLOGY as u32).to_le_bytes());
+        // Version, header, channel size and count, relationship size and count.
+        prom[TOPOLOGY..TOPOLOGY + 6].copy_from_slice(&[0x20, 6, 22, 6, 6, 3]);
+        for (index, kind, offset_ma, a, b) in [
+            (0, 2u8, 400u32, 0u8, 1u8),
+            (3, 1, 0, 0, 0),
+            (4, 1, 0, 0, 2),
+            (5, 1, 0, 0, 1),
+        ] {
+            let at = power_channel(index);
+            prom[at] = kind;
+            prom[at + 6..at + 10].copy_from_slice(&0x1000u32.to_le_bytes());
+            prom[at + 10..at + 14].copy_from_slice(&offset_ma.to_le_bytes());
+            prom[at + 14] = a;
+            prom[at + 15] = b;
+        }
+        for (n, channel) in [3u8, 4, 5].into_iter().enumerate() {
+            let at = RELATIONSHIPS + n * 6;
+            prom[at..at + 6].copy_from_slice(&[1, channel, 0x00, 0x10, 0, 0]);
+        }
+        prom
+    }
+
+    fn board_power(shunts_fxp8_8: [u16; 3], offset_ma: u32) -> VbiosBoardPower {
+        VbiosBoardPower {
+            monitor: VbiosIna3221 {
+                port: 2,
+                addr_7bit: 0x40,
+                shunts_fxp8_8,
+            },
+            offset_ma,
+        }
+    }
+
+    #[test]
+    fn board_power_uses_the_inputs_that_the_topology_table_names() {
+        let mut prom = board_power_prom();
+        assert_eq!(
+            read_prom_vbios_board_power(prom_reader(&prom)),
+            Some(board_power([0x0200, 0, 0x0200], 400))
+        );
+        // The monitor on its own still has all three inputs.
+        assert_eq!(
+            read_prom_vbios_ina3221(prom_reader(&prom)),
+            Some(board_power([0x0200; 3], 0).monitor)
+        );
+
+        // A board whose table names all three inputs and no fixed current.
+        prom[power_channel(0) + 15] = 2;
+        prom[power_channel(0) + 10..power_channel(0) + 12].fill(0);
+        assert_eq!(
+            read_prom_vbios_board_power(prom_reader(&prom)),
+            Some(board_power([0x0200; 3], 0))
+        );
+
+        // The range does not have to start at the first relationship.
+        prom[power_channel(0) + 14] = 2;
+        assert_eq!(
+            read_prom_vbios_board_power(prom_reader(&prom)),
+            Some(board_power([0, 0x0200, 0], 0))
+        );
+    }
+
+    #[test]
+    fn board_power_is_not_known_when_the_topology_table_says_something_else() {
+        let board = power_channel(0);
+        let member = power_channel(3);
+        for (what, at, bytes) in [
+            ("'P' token too short", 0x1be, &[0x3f][..]),
+            ("no table", 0x33c, &[0; 4]),
+            ("table outside the PROM", 0x33c, &[0, 0, 0x10, 0]),
+            ("older version", TOPOLOGY, &[0x10]),
+            ("newer version", TOPOLOGY, &[0x30]),
+            ("header without relationships", TOPOLOGY + 1, &[5]),
+            ("channel too small", TOPOLOGY + 2, &[17]),
+            ("no channel", TOPOLOGY + 3, &[0]),
+            ("too many channels", TOPOLOGY + 3, &[33]),
+            ("relationship too small", TOPOLOGY + 4, &[5]),
+            ("no relationship", TOPOLOGY + 5, &[0]),
+            ("range past the relationships", TOPOLOGY + 5, &[1]),
+            ("board is not a sum", board, &[1]),
+            ("board scaled", board + 6, &[0x00, 0x18]),
+            ("board scaled by more than 16 bits", board + 8, &[1]),
+            ("fixed current above 2 A", board + 10, &[0xd1, 0x07]),
+            ("negative fixed current", board + 10, &[0x70, 0xfe, 0xff, 0xff]),
+            ("fixed current of more than 16 bits", board + 12, &[1]),
+            ("range reversed", board + 14, &[2]),
+            ("unknown relationship", RELATIONSHIPS, &[2]),
+            ("empty relationship", RELATIONSHIPS + 6, &[0]),
+            ("member past the channels", RELATIONSHIPS + 1, &[6]),
+            ("half weight", RELATIONSHIPS + 2, &[0x00, 0x08]),
+            ("subtracted", RELATIONSHIPS + 2, &[0x00, 0xf0, 0xff, 0xff]),
+            ("sum inside the sum", member, &[2]),
+            ("empty member", member, &[0]),
+            ("member scaled", member + 6, &[0x00, 0x18]),
+            ("member scaled by more than 16 bits", member + 8, &[1]),
+            ("member with a fixed current", member + 10, &[1]),
+            ("member on another sensor", member + 14, &[1]),
+            ("fourth input", member + 15, &[3]),
+            ("input named twice", member + 15, &[2]),
+            ("input without a shunt", 0x40d, &[0, 0]),
+        ] {
+            let mut prom = board_power_prom();
+            prom[at..at + bytes.len()].copy_from_slice(bytes);
+            assert_eq!(
+                read_prom_vbios_board_power(prom_reader(&prom)),
+                None,
+                "{what}"
+            );
+            // The sensor is still found, so the topology table is what stopped it.
+            assert!(
+                read_prom_vbios_ina3221(prom_reader(&prom)).is_some(),
+                "{what}"
+            );
+        }
+        // Without a monitor there is nothing to read either.
+        let mut prom = board_power_prom();
+        prom[0x285] = 0x45;
+        assert_eq!(read_prom_vbios_board_power(prom_reader(&prom)), None);
+    }
+
+    #[test]
+    fn board_power_reads_a_topology_table_up_to_the_end_of_the_prom() {
+        const TABLE_BYTES: u32 = 6 + 6 * 22 + 3 * 6;
+        for (start, known) in [
+            (PROM_BYTES - TABLE_BYTES, true),
+            (PROM_BYTES - TABLE_BYTES + 4, false),
+        ] {
+            let mut prom = board_power_prom();
+            prom[0x33c..0x340].copy_from_slice(&start.to_le_bytes());
+            let read = |addr: u64| {
+                let off = (addr - PROM_BASE) as u32;
+                assert!(off < PROM_BYTES, "read past the PROM");
+                let off = if off >= start {
+                    off - start + TOPOLOGY as u32
+                } else {
+                    off
+                };
+                prom_reader(&prom)(PROM_BASE + u64::from(off))
+            };
+            assert_eq!(read_prom_vbios_board_power(read).is_some(), known);
+        }
+    }
+
+    #[test]
+    fn board_mw_adds_the_fixed_current_at_the_voltage_of_the_inputs() {
+        let board = board_power([0x0200, 0, 0x0200], 400);
+        let reading = |total_mw, total_ma| Ina3221Reading {
+            mfg_id: INA3221_MFG_ID_TI,
+            die_id: INA3221_DIE_ID_3221,
+            ch_mw: [total_mw, 0, 0],
+            total_mw,
+            total_ma,
+        };
+        // NVIDIA's driver on two Tesla P100 cards: power and current of the two inputs, and the
+        // board power that it reported (idle, and two readings under load).
+        for (inputs_mw, inputs_ma, nvidia_mw) in [
+            (2_467 + 26_628, 200 + 2_160, 34_025u32),
+            (31_006 + 107_748, 2_520 + 8_780, 143_664),
+            (25_363 + 109_900, 2_080 + 9_000, 140_148),
+        ] {
+            let mw = board.board_mw(&reading(inputs_mw, inputs_ma)).unwrap();
+            assert!(mw.abs_diff(nvidia_mw) <= 3, "{mw} for {nvidia_mw}");
+        }
+
+        // No current: the voltage is not known. A sum that does not fit is not cut off.
+        assert_eq!(board.board_mw(&reading(0, 0)), None);
+        assert_eq!(board.board_mw(&reading(u32::MAX, 400)), None);
+        // No fixed current: the plain sum.
+        let plain = board_power([0x0200; 3], 0);
+        assert_eq!(plain.board_mw(&reading(96_000, 8_000)), Some(96_000));
+    }
+
+    #[test]
+    fn board_power_leaves_out_an_input_that_is_not_part_of_the_board() {
+        let prom = board_power_prom();
+        // Raw registers for a current through 2 mOhm (20 mA a step) at 12.2 V (8 mV a step).
+        let regs = |reg| {
+            Ok(match reg {
+                INA3221_REG_MFG_ID => INA3221_MFG_ID_TI,
+                INA3221_REG_DIE_ID => INA3221_DIE_ID_3221,
+                INA3221_REG_CH1_SHUNT => (2_000 / 20) << 3,
+                INA3221_REG_CH2_SHUNT => (2_400 / 20) << 3,
+                INA3221_REG_CH3_SHUNT => (9_000 / 20) << 3,
+                _ => (12_200 / 8) << 3,
+            })
+        };
+        let read = |monitor: VbiosIna3221| {
+            ina3221_read_board_power_with(monitor.shunts_fxp8_8.map(u32::from), regs).unwrap()
+        };
+        let all = read(read_prom_vbios_ina3221(prom_reader(&prom)).unwrap());
+        assert_eq!((all.total_mw, all.total_ma), (163_480, 13_400));
+
+        let board = read_prom_vbios_board_power(prom_reader(&prom)).unwrap();
+        let reading = read(board.monitor);
+        assert_eq!(reading.ch_mw[1], 0);
+        assert_eq!((reading.total_mw, reading.total_ma), (134_200, 11_000));
+        // 11.4 A at 12.2 V.
+        assert_eq!(board.board_mw(&reading), Some(139_080));
     }
 
     #[test]
