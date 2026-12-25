@@ -29,6 +29,8 @@
 //! * `NV_RS_P100_REGS`: lines `<offset hex> <value hex>` with BAR0 words. The report lists the words that were asked
 //!   for and are not in it.
 //! * `NV_RS_STOCK_ADMIN=1`: the recorded programs ran as root.
+//! * `NV_RS_PARITY_DETAIL`: commands (hex, separated by ',') to show in full: all words that differ, the letters of
+//!   each GPU (numbered as in the recording's list of GPUs), and stock's replies to the calls that this node refused.
 //!
 //! Bytes of a reply that may name one card (UUID, serial number, PDI, part numbers, VBIOS data) are never printed.
 use super::channel::{self, PageDir};
@@ -1522,6 +1524,58 @@ impl Report<'_> {
         lines
     }
 
+    /// The words of a request or reply, 8 in a line, without the lines that hold only zeros.
+    fn dump(&self, cmd: u32, bytes: &[u8]) -> Vec<String> {
+        let words = words(bytes);
+        let list = GPU_INFO_LISTS.contains(&cmd);
+        let shown = |at: usize| {
+            let entry = at.checked_sub(1).map_or(0, |before| words[before]);
+            if is_private(cmd) || list && PDI_ENTRIES.contains(&(entry & 0x7fff_ffff)) {
+                "private".to_string()
+            } else {
+                self.word(words[at])
+            }
+        };
+        (0..words.len())
+            .step_by(8)
+            .map(|start| start..words.len().min(start + 8))
+            .filter(|line| words[line.clone()].iter().any(|word| *word != 0))
+            .map(|line| format!("  +{:#06x}: {}", 4 * line.start, joined(line, shown)))
+            .collect()
+    }
+    /// The letters of the calls to each GPU: the PROM and the registers are those of one card.
+    fn letters_of_gpus(&self, cmd: u32, calls: &[Exchange]) -> Vec<String> {
+        let mut gpus: BTreeMap<usize, BTreeMap<Verdict, usize>> = BTreeMap::new();
+        let replies = stock_replies(calls);
+        for call in calls.iter().filter(|_| self.detail.contains(&cmd)) {
+            if let Some(gpu) = call.gpu {
+                let (verdict, _) = judge(cmd, call, replies.get(&request(call)));
+                *gpus.entry(gpu).or_default().entry(verdict).or_default() += 1;
+            }
+        }
+        let letter = |(verdict, count): (&Verdict, &usize)| format!("{verdict:?} {count}");
+        gpus.iter()
+            .map(|(gpu, letters)| format!("GPU {gpu}: {}", joined(letters, letter)))
+            .collect()
+    }
+    /// Stock's replies to the calls that this node did not answer, each pair of request and reply once.
+    fn refused(&self, cmd: u32, calls: &[Exchange]) -> Vec<String> {
+        let mut seen = BTreeSet::new();
+        let mut lines = Vec::new();
+        for call in calls.iter().filter(|_| self.detail.contains(&cmd)) {
+            let answered = matches!(call.ours, Ours::Answer { status: 0, .. });
+            if answered || call.status != 0 || !seen.insert((&call.input, &call.output)) {
+                continue;
+            }
+            let len = call.output.len();
+            lines.push(format!("not answered here, {len} bytes, request:"));
+            lines.extend(self.dump(cmd, &call.input));
+            lines.push("stock's reply, other lines are 0:".into());
+            lines.extend(self.dump(cmd, &call.output));
+        }
+        lines
+    }
+
     fn text(&self, outcome: &Outcome) -> String {
         let rows: Vec<Row> = outcome
             .exchanges
@@ -1533,8 +1587,11 @@ impl Report<'_> {
         lines.push("\n== Every command ==".into());
         for row in &rows {
             lines.push(self.head(outcome, row));
-            let differences = self.differences(row);
-            lines.extend(differences.iter().map(|line| format!("    {line}")));
+            let mut details = self.differences(row);
+            let calls = &outcome.exchanges[&row.cmd];
+            details.extend(self.letters_of_gpus(row.cmd, calls));
+            details.extend(self.refused(row.cmd, calls));
+            lines.extend(details.iter().map(|line| format!("    {line}")));
         }
         lines.push("\n== Objects ==".into());
         lines.push(
@@ -1612,6 +1669,13 @@ fn parity_replay_stock_recordings() {
             board.prom.len(),
             board.regs.len(),
         ));
+        if !board.prom.is_empty() {
+            // The answer of 0x2080a084; master gives 0x01000001 too when it cannot read it.
+            let caps = nvml_ctrl::read_prom_boost_caps([0x130, 0], |offset| board.read(offset));
+            outcome
+                .notes
+                .push(format!("boost flags in the PROM: {caps:x?}"));
+        }
         for path in paths.split(':').filter(|path| !path.is_empty()) {
             let text = std::fs::read(path).unwrap();
             let name = path.rsplit('/').next().unwrap();
@@ -1903,6 +1967,46 @@ fn parity_replay_hides_what_names_a_card() {
         text.contains("stock 00000101, 00000102 / ours 00000000, 00000000 .."),
         "{text}"
     );
+}
+
+#[test]
+fn parity_replay_shows_refused_calls_on_request() {
+    let mut outcome = Outcome::default();
+    let refused = (status::NOT_SUPPORTED.0, &[][..]);
+    let mut reply = [0; 20];
+    (reply[0], reply[17]) = (0x11, 0x0012_d687);
+    let call = exchange(&[0x11, 0, 0], &reply, refused);
+    outcome
+        .exchanges
+        .insert(0x2080_0999, std::vec![call.clone(), call]);
+    // The PDI entry of the property list, and a command that is private as a whole.
+    let list = [2, 0x23, 0xdead_be03, 0x11, 0x77];
+    let call = exchange(&[2, 0x23, 0, 0x11, 0], &list, refused);
+    outcome.exchanges.insert(0x2080_0102, std::vec![call]);
+    let call = exchange(&[0], &[0x1234], refused);
+    outcome.exchanges.insert(0x2080_014a, std::vec![call]);
+    let names = BTreeMap::new();
+    assert!(!report(&outcome, &names).contains("0012d687"));
+    let text = Report {
+        names: &names,
+        secrets: secrets(&outcome),
+        detail: BTreeSet::from([0x2080_0999, 0x2080_0102, 0x2080_014a]),
+    }
+    .text(&outcome);
+    let shown = "    not answered here, 80 bytes, request:
+      +0x0000: 00000011, 00000000, 00000000
+    stock's reply, other lines are 0:
+      +0x0000: 00000011, 00000000, 00000000, 00000000, 00000000, 00000000, 00000000, 00000000
+      +0x0040: 00000000, 0012d687, 00000000, 00000000
+";
+    assert_eq!(text.matches(shown).count(), 1, "{text}");
+    assert!(text.contains("    GPU 0: A 2\n"), "{text}");
+    assert!(!text.contains("deadbe03"), "{text}");
+    assert!(
+        text.contains("+0x0000: 00000002, 00000023, private, 00000011, 00000077"),
+        "{text}"
+    );
+    assert!(!text.contains("00001234"), "{text}");
 }
 
 #[test]
