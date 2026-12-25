@@ -88,7 +88,7 @@ pub mod note {
     pub const WPR_BEFORE_AFTER: u32 = 0x4c47_0344;
     /// Steps of [`stop`](super::stop) that failed, 0 for none: bit 0 GR and PFIFO reset, after
     /// which the unload image does not run, 1 MMU buffers, also when they were left alone because
-    /// the PMU may still run, 2 PMU reset or ACR unload, 3 a region is still protected, 4
+    /// FECS or the PMU may still run, 2 PMU reset or ACR unload, 3 a region is still protected, 4
     /// `NV_PMC_ENABLE`, 5 the reset that stops the PMU's firmware, on a card that answers, 6 a
     /// voltage register changed, 7 one did not read, twice in a row, or the card answers nothing at
     /// all. The first code had it at 0x350, where `gp100_cold_post` has its notes now.
@@ -675,17 +675,18 @@ fn release<H: Host>(
     }
 }
 
-/// Puts the MMU's debug buffers back if the last reset of the PMU, `stopped`, worked. Otherwise
-/// something may still run there, the firmware or an image of the ACR. Then they stay as they are,
-/// and the error leaves them to the next [`stop`].
+/// Puts the MMU's debug buffers back if `off` says that the last resets of GR and of the PMU
+/// worked. Otherwise FECS, the PMU's firmware or an image of the ACR may still run. Then they stay
+/// as they are, and the error leaves them to the next [`stop`]. Nobody else gets the memory behind
+/// them: no allocator has it, see [`Layout`].
 #[inline(never)]
 fn restore_buffers<H: Host>(
     host: &mut H,
     session: &Session,
-    stopped: Result<(), Error>,
+    off: Result<(), Error>,
 ) -> Result<(), Error> {
     match session.mmu_buffers {
-        Some(buffers) => stopped.and_then(|()| buffers.write(host)),
+        Some(buffers) => off.and_then(|()| buffers.write(host)),
         None => Ok(()),
     }
 }
@@ -699,10 +700,10 @@ fn restore_enables<H: Host>(host: &mut H, value: u32) -> Result<(), Error> {
 }
 
 /// Stops the falcons, releases the region and restores the registers. The caller has stopped every
-/// channel. Every step runs even when an earlier one failed, but for two: the unload image does not
-/// run after a failed reset of GR, because FECS has to be off by then, and the MMU's buffers stay
-/// as they are under a PMU that could not be stopped. The first error is returned. Without `unload`
-/// everything else is put back, but the region stays protected. While the session
+/// channel. Every step runs even when an earlier one failed, but for two that need FECS off. After
+/// a failed reset of GR the unload image does not run, and the MMU's debug buffers stay as they
+/// are; those also do under a PMU that could not be stopped. The first error is returned. Without
+/// `unload` everything else is put back, but the region stays protected. While the session
 /// [needs a stop](Session::needs_stop), another call tries all of it again. When the last one read
 /// the region as free, the unload image runs only if it reads as protected after all.
 #[inline(never)]
@@ -754,13 +755,13 @@ pub fn stop<H: Host>(
     keep(0, falcons);
     // Under a PMU that may still run, the MMU's buffers wait for the resets of `release`.
     if idle {
-        keep(1, restore_buffers(host, session, Ok(())));
+        keep(1, restore_buffers(host, session, falcons));
     }
     let [unloaded, released, stopped] = release(host, session, layout, unload, falcons.is_ok());
     keep(2, unloaded);
     keep(3, released);
     if !idle {
-        keep(1, restore_buffers(host, session, stopped));
+        keep(1, restore_buffers(host, session, falcons.and(stopped)));
     }
     if let Some(before) = &session.voltage {
         // Not bit 5: whether the firmware was stopped is known by now, and it may never have run.

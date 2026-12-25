@@ -536,6 +536,10 @@ impl RegisterIo for Card {
         self.writes.push((register, value));
         if MMU.iter().any(|(buffers, _)| *buffers == register) {
             self.rule(!self.pmu_live, "the MMU's buffers change under the PMU");
+            // The start sets other values, after a cycle of GR.
+            let back = MMU.contains(&(register, value));
+            let off = self.get(PMC_ENABLE) & GRAPHICS == 0;
+            self.rule(!back || off, "the MMU's buffers go back with GR on");
         }
         let value = match register {
             PMC_ENABLE if self.graphics_stays_on => value | self.get(PMC_ENABLE) & GRAPHICS,

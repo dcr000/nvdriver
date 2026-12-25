@@ -379,18 +379,25 @@ fn a_register_that_does_not_answer_is_named_by_the_stop() {
     // The other MMU registers go back all the same.
     let buffers = (FB_MMU_BUFFER_SIZE, 0x0002_0011);
     for (after, register, failures) in [
-        (engines, PMC_ENABLE, 1 | 1 << 3),
+        (engines, PMC_ENABLE, 1 | 1 << 1 | 1 << 3),
         (buffers, FB_MMU_READ, 1 << 1),
     ] {
         let mut card = Card::new();
         with_start(&mut card, |card, session, unload, started| {
             assert!(started.is_ok());
+            let mmu = |card: &Card| [FB_MMU_WRITE, FB_MMU_WRITE + MMU_COPY].map(|at| card.get(at));
+            let during = mmu(card);
             card.bad_after = Some((after, (register, 0xbad0_0200, 1)));
             assert_eq!(stop(card, session, Some(unload)), Err(Error::Fault));
             assert_eq!(card.note_values(note::STOP_FAILURES), [failures]);
-            card.assert_registers_restored();
-            // FECS may still run after the first one, so the region waits for the next call.
+            // FECS may still run after the first one, so the region and the MMU's buffers wait for
+            // the next call.
             let waits = register == PMC_ENABLE;
+            if waits {
+                assert_eq!((mmu(card), card.get(PMC_ENABLE)), (during, PMC));
+            } else {
+                card.assert_registers_restored();
+            }
             assert_eq!(card.protected(), waits);
             assert_eq!(session.still_protected(), waits);
             assert_eq!(card.note_values(note::UNLOAD_RESULT).is_empty(), waits);
@@ -524,8 +531,8 @@ fn a_teardown_keeps_its_rules_whatever_fails() {
             ..Session::default()
         };
         let check = |card: &Card, session: &Session| {
-            // No image starts while FECS or another one may run, and the MMU's buffers change only
-            // while nothing runs on the PMU.
+            // No image starts while FECS or another one may run. The MMU's buffers change only
+            // while nothing runs on the PMU, and go back only after a reset of GR that worked.
             card.assert_rules_kept();
             if !session.needs_stop() {
                 card.assert_restored();
