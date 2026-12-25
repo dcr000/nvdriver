@@ -38,9 +38,11 @@ A P100 needs code for `sm_60`. What that means for each program:
 | `uvm_replayable_fault_test`, `uvm_prefetch_advise_test`, `cuda_ml_training_parity` | need #2910. They ran as in that pull request and before it with `sm_60` written in by hand: same values |
 
 ```sh
-export CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_VISIBLE_DEVICES=0   # let the programs see one card only
+BDF=0000:0a:00.0                                             # the PCI address of the P100
+nvidia-smi -i $BDF --query-gpu=pci.bus_id,name --format=csv  # check that it is the right card
+export CUDA_DEVICE_ORDER=PCI_BUS_ID
+export CUDA_VISIBLE_DEVICES=$(nvidia-smi -i $BDF --query-gpu=uuid --format=csv,noheader)   # the programs see this card only
 export LD_LIBRARY_PATH=/usr/local/cuda/lib64
-BDF=0000:0a:00.0                                             # the PCI address of that card
 mkdir -p out
 for p in cuda_parity_suite cuda_stride_sweep cuda_rm_dynamic_scale_stress cuda_dynamic_scale_stress \
          cuda_mt_stress_parity cuda_rc_recovery_parity cuda_soak_fault_lifecycle_test cuda_large_vram_parity \
@@ -57,10 +59,10 @@ out/cuda_stride_sweep --device 0 --label stock-580.178.04 --csv stride.csv --max
 # all others: without arguments
 
 cd tools
-nvidia-smi --query-gpu=timestamp,clocks.sm,clocks.video,power.draw,temperature.gpu,clocks_event_reasons.active \
-           --format=csv -lms 200 > ../clocks.csv &           # stop it with: kill %1
-python3 gpu_load.py 12
-python3 - <<'E'
+nvidia-smi -i $BDF --query-gpu=timestamp,clocks.sm,clocks.video,power.draw,temperature.gpu,clocks_event_reasons.active \
+           --format=csv -lms 200 > ../clocks.csv &
+sleep 10; python3 gpu_load.py 12; sleep 40; kill $!          # section 3: idle, load, idle
+python3 - <<'E'                                              # the copy speeds
 import ctypes as C
 from cuda_transfer_bench import bench_pcie_and_d2d
 cuda, dev, ctx = C.CDLL("libcuda.so.1"), C.c_int(), C.c_void_p()
