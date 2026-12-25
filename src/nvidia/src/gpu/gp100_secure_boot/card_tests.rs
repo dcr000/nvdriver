@@ -3,6 +3,7 @@
 extern crate std;
 use super::{
     memory::{CODE_BYTES, CODE_VA, SURFACE_VA, TABLE_BYTES},
+    start_list::StartList,
     voltage::{Voltage, REGISTERS},
     *,
 };
@@ -16,8 +17,8 @@ use crate::{
         legacy_hal::pre_gsp_boot::NV_PMC_ENABLE_PMU_BIT,
         pmu_fbq::{
             tests::{init_message, message_element},
-            Transport, COMMAND_ELEMENT, LPQ_OFFSET, MESSAGE_ELEMENT, MSGQ_HEAD, MSGQ_OFFSET,
-            REQUEST_OFFSET,
+            Transport, COMMAND_ELEMENT, ELEMENTS, LPQ_OFFSET, MESSAGE_ELEMENT, MSGQ_HEAD,
+            MSGQ_OFFSET, REQUEST_OFFSET,
         },
         pmu_irq_service::{BIT_HALT, BIT_MESSAGE, IRQSTAT},
     },
@@ -55,6 +56,9 @@ pub const VOLTAGE_AT_REST: Voltage = [
     0xa0, 0x50, 0xa0, 0x3b, 0x3000, 0x2000, 0x3000, 0x2000, 0x3000, 0x2000, 0x3000,
 ];
 pub const BOOT_VECTOR: u32 = 0x100;
+/// Header, size of one point and offset of its voltage in the curve that the firmware copies out.
+const CURVE: [u32; 3] = [0xb_8d60, 0xa0, 0x10];
+pub const CURVE_POINTS: u32 = 168;
 
 /// What the PMU's firmware does wrong.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -82,6 +86,8 @@ pub enum Wrong {
     Unreadable(u64, usize),
     /// The voltage moves with request `.0`.
     VoltageAt(usize),
+    /// The voltage moves as the driver writes to `.0` in video memory after the first message.
+    VoltageAtStore(u64),
     /// The voltage moves as FECS starts.
     VoltageWithFecs,
     /// One word of the arguments does not reach the PMU's memory.
@@ -140,6 +146,16 @@ pub struct Card {
     /// Unit, function and the first parameter of every request to the PMU's firmware, and its reset
     /// flag.
     pub requests: Vec<(u8, u8, u32, u8)>,
+    /// All words of the same requests, with the size of their memory in front.
+    pub request_words: Vec<Vec<u32>>,
+    /// How much of `stores` came before each of them.
+    pub stores_before: Vec<usize>,
+    /// LOGIC and SRAM as the firmware measures them.
+    pub rails_uv: [u32; 2],
+    /// Three limits for each.
+    pub limits_uv: [u32; 6],
+    /// The firmware changes the header of the curve.
+    pub other_curve: bool,
     messages: u32,
     firmware_started_at: u64,
 }
@@ -194,6 +210,11 @@ impl Card {
             stuck: None,
             wrong: Wrong::Nothing,
             requests: Vec::new(),
+            request_words: Vec::new(),
+            stores_before: Vec::new(),
+            rails_uv: [668_750, 675_000],
+            limits_uv: [1_068_750, 650_000, 1_125_000, 1_062_500, 656_250, 1_125_000],
+            other_curve: false,
             messages: 0,
             firmware_started_at: 0,
         }
@@ -305,7 +326,7 @@ impl Card {
         self.put(at, bytes);
     }
 
-    fn surface_get(&self, offset: u32) -> u32 {
+    pub fn surface_get(&self, offset: u32) -> u32 {
         self.word(self.translate(SURFACE_VA + u64::from(offset)))
     }
 
@@ -314,10 +335,10 @@ impl Card {
     }
 
     fn post(&mut self, message: &[u8]) {
-        let index = self.messages;
+        let index = self.messages % ELEMENTS;
         self.messages += 1;
         self.surface_put(MSGQ_OFFSET + index * MESSAGE_ELEMENT, message);
-        self.set(MSGQ_HEAD, index + 1);
+        self.set(MSGQ_HEAD, (index + 1) % ELEMENTS);
         self.set(IRQSTAT, BIT_MESSAGE);
     }
 
@@ -332,18 +353,47 @@ impl Card {
         assert_eq!(self.data[0], 27_000_000);
         assert_eq!(self.data[7..12], [0x400_0000, 0, 0x2020_7a00, 4, 0]);
         self.firmware_started_at = self.clock;
+        // The start list's first request takes more than 1024 bytes of the PMU's memory.
+        let mut fields = BTreeMap::from([("size".into(), 0x800)]);
         let message = match self.wrong {
             Wrong::Silent => return,
             Wrong::Garbage => [7; 64],
-            Wrong::BadStatus => init_message(&[("status".into(), 1)].into()),
-            _ => init_message(&BTreeMap::new()),
+            Wrong::BadStatus => {
+                fields.insert("status".into(), 1);
+                init_message(&fields)
+            }
+            _ => init_message(&fields),
         };
         self.post(&message);
     }
 
+    /// What the firmware writes into its answers and the surface for the requests of the start
+    /// list.
+    fn fill_in(&mut self, request: u32) {
+        let (unit, function, parameter, flag) = *self.requests.last().unwrap();
+        let answer = match (unit, function) {
+            (0x0e, 4) => &self.rails_uv[usize::from(flag)..][..1],
+            (0x13, 14) => &self.limits_uv[..],
+            _ => &[],
+        };
+        let bytes: Vec<u8> = answer.iter().flat_map(|word| word.to_le_bytes()).collect();
+        self.surface_put(request + 0x10, &bytes);
+        if (unit, function, parameter) == (0x0d, 0, 0x105) {
+            let [points, size, voltage] = CURVE;
+            for point in 0..CURVE_POINTS {
+                let at = points + point * size + voltage;
+                self.surface_put(at, &(700_000 + point).to_le_bytes());
+            }
+            if self.other_curve {
+                self.surface_put(points - 0x110, &[0; 4]);
+            }
+        }
+    }
+
     /// A command queue's head moved: take the command and answer it.
     fn take_command(&mut self, head: u32) {
-        let element = LPQ_OFFSET + (head - 1) * COMMAND_ELEMENT;
+        let index = (head + ELEMENTS - 1) % ELEMENTS;
+        let element = LPQ_OFFSET + index * COMMAND_ELEMENT;
         let sequence = (self.surface_get(element + 8) >> 24) as u8;
         let request = element + REQUEST_OFFSET;
         let word = self.surface_get(request);
@@ -353,6 +403,14 @@ impl Card {
         let index = self.requests.len();
         let call = ((word >> 8) as u8, (word >> 16) as u8, parameter, flag);
         self.requests.push(call);
+        let mut words = vec![self.surface_get(element + 4) & 0xffff];
+        words.extend(
+            (0..0x214)
+                .step_by(4)
+                .map(|at| self.surface_get(request + at)),
+        );
+        self.request_words.push(words);
+        self.stores_before.push(self.stores.len());
         let number = index as u16 + 1;
         let answer = message_element(0x0f, 0x18, 0x14, 0x0f, 4, sequence, 0, number, 0);
         match self.wrong {
@@ -369,6 +427,7 @@ impl Card {
             Wrong::VoltageAt(at) if at == index => self.change_voltage(),
             _ => {}
         }
+        self.fill_in(request);
         self.post(&answer);
     }
 
@@ -419,7 +478,7 @@ impl RegisterIo for Card {
         }
         if let Wrong::Voltage(ms) | Wrong::Unreadable(ms, _) = self.wrong {
             let due = self.clock - self.firmware_started_at >= ms * 1_000_000;
-            let posted = self.pmu_live && self.get(MSGQ_HEAD) != 0;
+            let posted = self.pmu_live && self.messages != 0;
             if due && posted && register == REGISTERS[0].0 {
                 if let Wrong::Unreadable(_, times) = self.wrong {
                     self.bad_reads = Some((REGISTERS[3].0, 0xbadf_1100, times));
@@ -469,6 +528,9 @@ impl RegisterIo for Card {
                 self.code_pulled_away |= self.pmu_live;
             }
             self.stores.push(address);
+            if self.wrong == Wrong::VoltageAtStore(address) && self.messages != 0 {
+                self.change_voltage();
+            }
             if self.stuck != Some(address) {
                 self.memory[((address - MEMORY) / 4) as usize] = value;
             }
@@ -579,8 +641,9 @@ pub fn with_images<T>(run: impl FnOnce(Layout, &Images<'_>) -> T) -> T {
 }
 
 /// Runs `start`, then `then`.
-pub fn with_start_after(
+pub fn with_start_and_list(
     card: &mut Card,
+    start_list: Option<StartList<'_>>,
     init: impl FnOnce(&mut Card) -> Result<(), Error>,
     then: impl FnOnce(&mut Card, &mut Session, AcrImage<'_>, Result<ContextSizes, Error>),
 ) {
@@ -589,12 +652,21 @@ pub fn with_start_after(
         let firmware = PmuFirmware {
             boot_vector: BOOT_VECTOR,
             transport: &mut transport,
+            start_list,
         };
         let mut session = Session::default();
         let result = start(card, &mut session, layout, images, firmware, init);
         assert!(!transport.is_ready());
         then(card, &mut session, images.unload, result);
     });
+}
+
+pub fn with_start_after(
+    card: &mut Card,
+    init: impl FnOnce(&mut Card) -> Result<(), Error>,
+    then: impl FnOnce(&mut Card, &mut Session, AcrImage<'_>, Result<ContextSizes, Error>),
+) {
+    with_start_and_list(card, None, init, then);
 }
 
 pub fn with_start(

@@ -3,15 +3,16 @@
 //!
 //! The ACR of driver 580.178.04 only protects the region. The PMU's firmware, which it
 //! authenticated and left ready in the PMU, loads the two falcons out of the region when it is
-//! asked to. This module starts it, takes its first message, and sends it exactly the requests of
-//! [`REQUESTS`]. It never sends another one, and it writes no clock, voltage, power or fan register
-//! (stock divergence SD-250). The firmware could change the voltage by itself, so every step
-//! compares it first.
+//! asked to. This module starts it, takes its first message, and sends it the requests of
+//! [`REQUESTS`]. Only a caller with a [`StartList`] makes it send others (stock divergence SD-250).
+//! It writes no clock, voltage, power or fan register. The firmware could change the voltage by
+//! itself, so every step compares it first.
 use super::{
     memory::{fetch, store_image, store_zeros, Layout, SURFACE_BYTES, SURFACE_VA},
     note,
     pmu::{bind, instance_word, write_transfers, HALTED, INSTANCE_VALID, TRANSFERS},
     read,
+    start_list::StartList,
     voltage::{self, Voltage},
     wait, Error, Host, Session, ANSWER_NS,
 };
@@ -26,8 +27,9 @@ use crate::{
         ofa_nvjpg::FALCON_SCTL_OFF as FALCON_SCTL,
         pmu_events::Handler,
         pmu_fbq::{
-            self, bootstrap_request, region_request, Transport, COMMAND_ELEMENT, FALCON_FECS,
-            FALCON_GPCCS, MESSAGE_ELEMENT, MSGQ_HEAD, MSGQ_OFFSET, MSGQ_TAIL, REQUEST_OFFSET,
+            self, bootstrap_request, region_request, Queue, Transport, COMMAND_ELEMENT,
+            FALCON_FECS, FALCON_GPCCS, MESSAGE_ELEMENT, MSGQ_HEAD, MSGQ_OFFSET, MSGQ_TAIL,
+            REQUEST_OFFSET,
         },
         pmu_irq_service::{BIT_EXTERNAL_ERROR, BIT_HALT, BIT_MESSAGE, IRQSTAT},
         pmu_level::clock_domain_13_khz,
@@ -47,7 +49,7 @@ const LIGHT_SECURE: u32 = 1;
 /// `INSTANCE` without its reserved bits.
 const INSTANCE_BITS: u32 = 0x0fff_ffff | INSTANCE_VALID;
 
-/// Everything this driver ever asks of the PMU's firmware, in this order.
+/// What every start asks of the PMU's firmware, in this order.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Request {
     /// The region the ACR protected: region 1, offset 0.
@@ -65,8 +67,10 @@ const REQUESTS: [Request; 3] = [
 pub struct PmuFirmware<'a> {
     /// The PMU's entry in the region image, see [`boot_vector`].
     pub boot_vector: u32,
-    /// A fresh one. It is shut down after the last request.
+    /// A fresh one. It is shut down when the start ends.
     pub transport: &'a mut Transport,
+    /// Describes the board to the firmware after [`REQUESTS`]. `None` sends nothing more.
+    pub start_list: Option<StartList<'a>>,
 }
 
 /// Where the PMU's bootloader starts: `bl_imem_off` of the header that the region image has for
@@ -241,8 +245,7 @@ pub fn start<H: Host>(
     Ok(())
 }
 
-/// Sends [`REQUESTS`]. The firmware runs on afterwards, without another request, until the teardown
-/// resets the PMU.
+/// Sends [`REQUESTS`]. The firmware runs on afterwards, until the teardown resets the PMU.
 #[inline(never)]
 pub fn request_graphics<H: Host>(
     host: &mut H,
@@ -259,7 +262,6 @@ pub fn request_graphics<H: Host>(
         host.note(note::LOAD_STAGE, stage);
     }
     note_queue(host, transport);
-    transport.shut_down();
     result?;
     for base in [FECS_FALCON_BASE, GPCCS_FALCON_BASE] {
         let value = host.read32(base + FALCON_SCTL)?;
@@ -270,7 +272,7 @@ pub fn request_graphics<H: Host>(
 
 /// What the queue has seen: messages with a number or checksum out of order, refused ones, and the
 /// PMU's pending interrupts.
-fn note_queue<H: Host>(host: &mut H, transport: &Transport) {
+pub(super) fn note_queue<H: Host>(host: &mut H, transport: &Transport) {
     host.note(note::PMU_MESSAGES, transport.irregular_messages);
     host.note(note::PMU_MESSAGES, transport.rejected_messages);
     let pending = host.read32(IRQSTAT).unwrap_or(u32::MAX);
@@ -289,8 +291,23 @@ fn send<H: Host>(
         Request::Region => (note::REGION_REQUEST, region_request(1, 0)),
         Request::Bootstrap(falcon) => (note::BOOTSTRAP_REQUEST, bootstrap_request(falcon, true)),
     };
+    exchange(host, surface, before, transport, code, &mut bytes, 0)
+}
+
+/// Sends a request, which takes `room` more bytes of the PMU's memory, and puts the answer in its
+/// place. Notes the status under `code` and compares the voltage.
+#[inline(never)]
+pub(super) fn exchange<H: Host>(
+    host: &mut H,
+    surface: u64,
+    before: &Voltage,
+    transport: &mut Transport,
+    code: u32,
+    request: &mut [u8],
+    room: usize,
+) -> Result<(), Error> {
     let mut queues = Queues::new(host, surface, before);
-    let answered = transport.execute(&mut queues, &mut bytes);
+    let answered = transport.execute_with_scratch(&mut queues, Queue::Low, request, room);
     queues.finish(code, answered)?;
     // A damaged or refused message was in the queue, whatever the request's own answer says.
     if transport.irregular_messages != 0 || transport.rejected_messages != 0 {
