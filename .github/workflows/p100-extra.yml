@@ -1,0 +1,41 @@
+name: P100 extra checks
+on:
+  push:
+    branches: ["ci-extra/**"]
+permissions:
+  contents: read
+env:
+  CARGO_INCREMENTAL: "0"
+jobs:
+  vmpy:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: packages and kernel headers
+        run: |
+          set -euo pipefail
+          sudo rm -f /etc/apt/sources.list.d/microsoft-prod.list*
+          sudo apt-get update -q
+          sudo apt-get install -y -q --no-install-recommends build-essential binutils bc bison flex libelf-dev dwarves zstd kmod linux-headers-generic busybox-static cpio
+          hdr=$(ls -d /usr/src/linux-headers-*-generic | sort -V | tail -1)
+          echo "KERNEL_OUTPUT=$hdr" >> "$GITHUB_ENV"
+          echo "KERNEL_UNAME=${hdr##*/linux-headers-}" >> "$GITHUB_ENV"
+      - name: pinned Rust toolchain
+        run: |
+          set -euo pipefail
+          pin=$(sed -n 's/^channel *= *"\([^"]*\)".*/\1/p' rust-toolchain.toml)
+          rustup toolchain install "$pin" --profile minimal --target x86_64-unknown-none
+          rustc --version | grep "^rustc $pin"
+      - name: vmpy
+        run: |
+          set -uo pipefail
+          r=PASS; d=
+          for t in result_gate guest_module_build initramfs_build; do
+            python3 tests/vm/test_$t.py 2>&1 | tee "$RUNNER_TEMP/$t.log" || r=FAIL
+            d="$d$t: $(grep -E '^Ran [0-9]+ test' "$RUNNER_TEMP/$t.log" || echo 'no test ran'), $(tail -n 1 "$RUNNER_TEMP/$t.log"); "
+          done
+          echo "CI-EXTRA vmpy $r: $d"
+          [ "$r" = PASS ]
