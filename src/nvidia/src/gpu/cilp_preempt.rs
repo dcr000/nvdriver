@@ -21,6 +21,18 @@ pub enum ComputePreemptMode {
     Cilp = 2, // Compute Instruction-Level Preemption (mid-warp)
 }
 
+impl ComputePreemptMode {
+    /// The mode that `cilpPreemptMode` of `NV2080_CTRL_CMD_GR_SET_CTXSW_PREEMPTION_MODE` names.
+    pub const fn from_word(word: u32) -> Option<Self> {
+        match word {
+            0 => Some(Self::Wfi),
+            1 => Some(Self::Cta),
+            2 => Some(Self::Cilp),
+            _ => None,
+        }
+    }
+}
+
 /// Graphics preemption granularity (`NV2080_CTRL_SET_CTXSW_PREEMPTION_MODE_GFX_*`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
@@ -127,6 +139,15 @@ mod tests {
             }
             Ok(())
         }
+    }
+
+    #[test]
+    fn a_requested_mode_keeps_its_number() {
+        for word in 0..3 {
+            let mode = ComputePreemptMode::from_word(word);
+            assert_eq!(mode.map(|mode| mode as u32), Some(word));
+        }
+        assert_eq!(ComputePreemptMode::from_word(3), None);
     }
 
     #[test]
