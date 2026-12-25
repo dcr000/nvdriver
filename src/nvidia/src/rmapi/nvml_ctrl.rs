@@ -1888,6 +1888,17 @@ pub fn ecc_aggregate_error_counts_with_dram(
     status::OK
 }
 
+/// `NV2080_ECC_UNITS_DRAM`, the unit of the FBPA counters in `0x2080b400` and `0x2080b402`.
+pub const ECC_UNIT_DRAM: u32 = 9;
+
+/// Takes the valid flags of every unit but DRAM out of a `0x2080b400` reply, for a GPU whose other counters are not
+/// read (stock divergence SD-148).
+pub fn ecc_aggregate_keep_dram_only(params: &mut [u8]) {
+    for unit in (0..36).filter(|&unit| unit != ECC_UNIT_DRAM as usize) {
+        put(params, unit * 40, 0);
+    }
+}
+
 /// 0x2080b402 (`NV2080_CTRL_CMD_ECC_GET_DETAILED_ERROR_COUNTS`, 56 bytes).
 #[inline(never)]
 pub fn ecc_detailed_error_counts(ecc_enabled: bool, params: &mut [u8]) -> NvStatus {
