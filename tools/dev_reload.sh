@@ -84,6 +84,7 @@ trap 'exit 129' HUP
 trap 'exit 130' INT
 trap 'exit 143' TERM
 
+# NV_RS_DEV_RELOAD_LOCK is for tests only: tools/dual_gpu_parity.py always locks the default path.
 LOCK_FILE=${NV_RS_DEV_RELOAD_LOCK:-/run/nv-rs-dev-reload.lock}
 command -v flock >/dev/null 2>&1 || {
     echo "refusing: flock is needed to serialize reloads; no reload attempted" >&2

@@ -68,6 +68,17 @@ def dirty_sentinel(bdf: str) -> Path:
     return RUN_DIR / f"nv-rs-dirty-{bdf}"
 
 
+def dirty_marks(bdf: str) -> list[Path]:
+    """The files which say that a run in this boot left the GPU dirty."""
+    sentinel = dirty_sentinel(bdf)
+    marks = [sentinel] if sentinel.exists() else []
+    # Older versions of this tool kept the mark in the checkout, with the boot id in it.
+    old = OUT_DIR / f"{'b3' if bdf == RUST_BDF else bdf}_dirty_boot_id"
+    if old.exists() and old.read_text().strip() == Path("/proc/sys/kernel/random/boot_id").read_text().strip():
+        marks.append(old)
+    return marks
+
+
 def host_lock() -> subprocess.Popen:
     """Start a root process that says "locked" once it has HOST_LOCK, and holds it until its stdin is closed.
 
@@ -176,12 +187,20 @@ def teardown_nvidia_rs(
     run_cmd=sh,
     path_exists=lambda p: Path(p).exists(),
 ) -> list[str]:
-    """Attempt every nvidia_rs teardown step and return any failure descriptions."""
+    """Attempt every nvidia_rs teardown step and return any failure descriptions.
+
+    Ctrl-C does not skip the steps that are left. It is raised again after the last one."""
     errors: list[str] = []
+    interrupt: KeyboardInterrupt | None = None
 
     def _run_step(label: str, cmd: str) -> bool:
+        nonlocal interrupt
         try:
             proc = run_cmd(cmd, check=False)
+        except KeyboardInterrupt as exc:
+            interrupt = exc
+            errors.append(f"{label} was interrupted")
+            return False
         except (subprocess.SubprocessError, OSError) as exc:
             errors.append(f"{label} raised {type(exc).__name__}: {exc}")
             return False
@@ -200,6 +219,9 @@ def teardown_nvidia_rs(
     if insmod_done and path_exists("/sys/module/nvidia_rs"):
         if _run_step("rmmod nvidia_rs", "sudo rmmod nvidia_rs") and path_exists("/sys/module/nvidia_rs"):
             errors.append("rmmod nvidia_rs left /sys/module/nvidia_rs loaded")
+    if interrupt:
+        print(f"ERROR: nvidia_rs teardown failed: {'; '.join(errors)}")
+        raise interrupt
     return errors
 
 
@@ -228,7 +250,11 @@ def main() -> int:
     if given:
         # A mistyped address must not take an unrelated GPU away from its driver.
         stock_id, rust_id = pci_device_id(stock_bdf), pci_device_id(rust_bdf)
-        if stock_id is None or stock_id != rust_id:
+        for bdf, device_id in ((stock_bdf, stock_id), (rust_bdf, rust_id)):
+            if device_id is None:
+                print(f"ABORT: there is no PCI device {bdf} on this host!")
+                return 1
+        if stock_id != rust_id:
             print(f"ABORT: {stock_bdf} ({stock_id}) and {rust_bdf} ({rust_id}) are not two GPUs of the same model!")
             return 1
     with host_lock() as lock:
@@ -255,9 +281,9 @@ def run_parity(args: argparse.Namespace, profile: Profile, stock_bdf: str, rust_
     if not healthy:
         print("ABORT: D-state nvidia/nv_open_q task detected!")
         return 1
-    already_dirty = sentinel.exists()
+    already_dirty = dirty_marks(rust_bdf)
     if already_dirty and not args.no_rebind:
-        print(f"ABORT: {rust_bdf} had an unclean GR unload in this boot ({sentinel}); reboot before rebinding stock nvidia!")
+        print(f"ABORT: {rust_bdf} had an unclean GR unload in this boot ({already_dirty[0]}); reboot before rebinding stock nvidia!")
         return 2
 
     # 1. Run on stock NVIDIA driver
@@ -283,7 +309,7 @@ def run_parity(args: argparse.Namespace, profile: Profile, stock_bdf: str, rust_
     dmesg_ts = last_dmesg_timestamp(sh("sudo dmesg").stdout)
     # The GPU counts as dirty from here until the kernel log confirms a clean unload. So a run that raises or
     # is killed on the way leaves the mark, also when insmod fails: that can happen after the probe.
-    if not already_dirty:
+    if sentinel not in already_dirty:
         sh(f"sudo touch {sentinel}")
     if Path(f"/sys/bus/pci/devices/{rust_bdf}/driver").exists():
         try:
