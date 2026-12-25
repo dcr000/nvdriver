@@ -2977,6 +2977,20 @@ fn boot_maxwell_pascal_pre_gsp_inner(
         crate::gp104_pmu_i2c::reconcile_recovery(lease, gp104_runtime_fw.as_ref())?;
     }
 
+    // The firmware of a GP100's signed graphics start (`gp100_signed_gr`) is requested here for the
+    // same reason; a missing or damaged file fails the open. On a board nobody has tested it on, and
+    // so far also with good files, the start goes on as without the parameter.
+    #[cfg(not(nv_rs_edu_guest))]
+    if runtime
+        && profile.id == ChipId::Gp100
+        && crate::gp100_signed_gr::enabled()
+        && crate::gp100_signed_gr::board_tested(pci, lease.device()?)
+    {
+        // SAFETY: the lease keeps `pci` alive and no spinlock is held here.
+        unsafe { crate::gp100_signed_gr::request(pci, legacy_fw.as_ref().ok()) }?;
+        crate::gp100_signed_gr::log_not_started(pci);
+    }
+
     let mut guard = unsafe { lease.lock_register_io() }?;
 
     // Opt-in cold POST of a never-started Tesla P100 (GP100) from its own VBIOS DEVINIT
@@ -4168,6 +4182,9 @@ mod pm_verify_tests {
             Self::new_with_boot(progress, posted, 0x1370_0000)
         }
         fn new_with_boot(progress: DevinitProgress, posted: u32, boot_family: u32) -> Self {
+            Self::new_board(progress, posted, boot_family, 0x1c81)
+        }
+        fn new_board(progress: DevinitProgress, posted: u32, boot_family: u32, device: u16) -> Self {
             // SAFETY: this fixture owns fresh PCI and pinned GPU test storage.
             unsafe {
                 fixture_mmio_enable();
@@ -4185,7 +4202,7 @@ mod pm_verify_tests {
                 let storage = Box::into_raw(Box::new(MaybeUninit::<gpu::KernelGpu>::uninit()));
                 let info = ProbeInfo {
                     vendor: 0x10de,
-                    device: 0x1c81,
+                    device,
                     subvendor: 0x10de,
                     subdevice: 0,
                     boot0,
@@ -4332,6 +4349,33 @@ mod pm_verify_tests {
                 "runtime {runtime}, error {error}"
             );
         }
+    }
+
+    /// A runtime start on a GP100 with this PCI device id: its result and the register writes.
+    fn start_gp100(device: u16) -> (Result<(), i32>, u32) {
+        use nv_rs_core::gpu::legacy_hal::chip::{profile_for_chip, ChipId};
+        let _pool = crate::rmapi_node::lock_test_engine_pool();
+        let gpu = GpuFixture::new_board(DevinitProgress::Fresh, 0, 0x1300_0000, device);
+        let gp100 = profile_for_chip(ChipId::Gp100);
+        let before = gpu.writes();
+        let result = super::boot_maxwell_pascal_pre_gsp_inner(&gpu.lease(), gp100, 1, true);
+        (result, gpu.writes() - before)
+    }
+
+    /// With `gp100_signed_gr=1` a missing file ends the start before its first register write. On
+    /// another board, and with every file there, the start is the one of the parameter's value 0.
+    #[test]
+    fn a_missing_file_of_the_signed_start_ends_it_before_any_register_write() {
+        use crate::gp100_signed_gr::tests::Files;
+        const PCIE_16GB: u16 = 0x15f8;
+        const SXM2: u16 = 0x15f9;
+        let without = start_gp100(PCIE_16GB);
+        assert_ne!(without.1, 0);
+
+        let missing = Files::without_unload_image();
+        assert_eq!(missing.installed(|| start_gp100(PCIE_16GB)), (Err(-2), 0));
+        assert_ne!(missing.installed(|| start_gp100(SXM2)).1, 0);
+        assert_eq!(Files::good().installed(|| start_gp100(PCIE_16GB)), without);
     }
 
     fn fail_cold_post() -> Result<(), i32> {
