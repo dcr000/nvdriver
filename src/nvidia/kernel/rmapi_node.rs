@@ -10500,6 +10500,10 @@ pub unsafe extern "C" fn nv_rs_rmapi_service_interrupts_for_gpu(gpu_id: u32) {
             eng_runtime_gen,
             &mut follow_up_faults,
         );
+        if let Some(node) = RMAPI_NODE_PTR.as_ref() {
+            let engines = &*ptr::addr_of!(LIVE_ENGINES);
+            crate::rmapi_engine::end_group_of_lost_graphics(engines, &node.classes.channels, gpu_id);
+        }
         if irq_quiesced {
             let rearm_err = crate::rmapi_engine::rearm_irq_handle(irq_handle);
             if rearm_err != 0 {
