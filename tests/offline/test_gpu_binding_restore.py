@@ -33,7 +33,7 @@ class RestoreTargetTests(unittest.TestCase):
 
     def run_restore(self, target_driver, peer_driver, peer_class="0x030200", module_loaded=True,
                     dma_pinned=False, pin_survives_unbind=False, bdfs=None, extra=None, fail=(),
-                    rmmod_timeout=False, dirty=None, action="restore", options=(), lock_busy=0,
+                    rmmod_timeout=False, dirty=None, action="restore", options=(), lock_busy=0, taken_by=None,
                     in_rmmod=None):
         """dma_pinned: rmmod fails while a GPU is still bound to nvidia_rs, as when the driver
         has enabled DMA ("DMA ownership pins nvidia_rs; unbind this GPU before unloading").
@@ -44,6 +44,7 @@ class RestoreTargetTests(unittest.TestCase):
         dirty: the GPU that a run of dual_gpu_parity.py in this boot has marked.
         lock_busy: seconds until another tool gives the lock of the host back. self.waited are the seconds that
         main() slept, self.lock_free tells if the lock is free afterwards, self.stderr is what main() said there.
+        taken_by: the driver that the other tool binds to the target before it gives the lock back.
         in_rmmod: called with the directory of the marks and the arguments of subprocess.run()."""
         bdfs = bdfs or [self.target]
         self.unbinds = 0
@@ -123,6 +124,8 @@ class RestoreTargetTests(unittest.TestCase):
 
             def sleep(seconds):
                 self.waited += seconds
+                if self.waited == lock_busy and taken_by:
+                    (devices / self.target / "driver").symlink_to(drivers[taken_by])
                 if self.waited >= lock_busy:
                     fcntl.flock(other_tool, fcntl.LOCK_UN)
 
@@ -321,6 +324,17 @@ class RestoreTargetTests(unittest.TestCase):
                 again = f"sudo python3 {shlex.quote(gpu_binding.__file__)} restore {' '.join(bdfs)}"
                 self.assertTrue(report["error"].endswith(f"nothing was changed. Repeat: {again}"), report["error"])
                 self.assertIn(again, self.stderr)
+
+    def test_restore_leaves_a_gpu_that_got_a_driver_during_the_wait(self):
+        for bdfs in ([self.target], [self.peer, self.target]):
+            with self.subTest(bdfs=bdfs):
+                code, report, unloads, binds = self.run_restore(None, "nvidia_rs", bdfs=bdfs, lock_busy=5,
+                                                                taken_by="nvidia_rs")
+                self.assertEqual((code, unloads, binds, self.unbinds, self.waited), (1, 0, 0, 0, 5))
+                self.assertTrue(report["error"].startswith(f"{self.target} is now bound to nvidia_rs: "), report["error"])
+                self.assertTrue(self.lock_free)
+        code, _, unloads, binds = self.run_restore(None, None, module_loaded=False, lock_busy=5)
+        self.assertEqual((code, unloads, binds, self.waited), (0, 0, 1, 5))
 
     def test_lock_is_held_for_the_whole_change_and_only_so_long(self):
         busy = []

@@ -91,8 +91,10 @@ sudo dmesg | awk -v ts="$DMESG_START_TS" '{ if (match($0, /^\[[ ]*[0-9]+\.[0-9]+
 echo "=== KEY DMESG LINES ($DMESG_OUT) ==="
 grep -E '474f000|rt |504d0070|4752001a|504d0071|504d0072|41430040|41430041' "$DMESG_OUT" || true
 
-if ! grep -q "4752001a 00000000" "$DMESG_OUT"; then
-    echo "UNSAFE TO REBIND STOCK NVIDIA: clean GR unload (4752001a 00000000) NOT observed!"
+# Only a line of this GPU counts, as in unload_confirmed() of dual_gpu_parity.py. The log has other GPUs too.
+BDF_RE=$(printf '%s\n' "$BDF" | sed 's/[.]/[.]/g')
+if ! grep -Eq "(^|[^0-9a-f])$BDF_RE[^0-9a-z](.*[^0-9a-z])?4752001a 00000000([^0-9a-z]|\$)" "$DMESG_OUT"; then
+    echo "UNSAFE TO REBIND STOCK NVIDIA: clean GR unload (4752001a 00000000) of $BDF NOT observed!"
     echo "Leaving $BDF unbound. Do NOT open /dev/nvidia* on this GPU until root-caused."
     exit 2
 fi

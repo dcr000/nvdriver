@@ -93,7 +93,8 @@ def lock_host(restore=()):
     """Take HOST_LOCK until this process and the rmmod that inherits it are over, or refuse.
 
     `restore`, the GPUs to restore, waits for the lock: they can be without a driver, and the tool that
-    released them does not try again."""
+    released them does not try again. A GPU that got a driver during the wait belongs to somebody else now."""
+    before = functions() if restore else {}
     lock = os.open(HOST_LOCK, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
     busy = f"dual_gpu_parity.py, dev_reload.sh or this tool is already running ({HOST_LOCK})"
     give_up = None
@@ -101,6 +102,11 @@ def lock_host(restore=()):
         while True:
             try:
                 fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                now = functions() if give_up is not None else {}
+                taken = [f"{bdf} is now bound to {now[bdf]}" for bdf in restore if now.get(bdf) and not before.get(bdf)]
+                if taken:
+                    raise SystemExit(f"{', '.join(taken)}: another tool took it while this restore waited for "
+                                     f"{HOST_LOCK}; nothing was changed")
                 os.set_inheritable(lock, True)
                 return lock
             except BlockingIOError:
