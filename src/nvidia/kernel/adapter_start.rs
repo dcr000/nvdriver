@@ -3225,7 +3225,8 @@ fn boot_maxwell_pascal_pre_gsp_inner(
         Ok(pair) => pair,
         Err(err) => {
             restore_retained_memory_baselines(lease, pci, &mut guard);
-            if fault_intr_on {
+            // A diagnostic start (`bringup=`) leaves the interrupt on however it ends.
+            if runtime && fault_intr_on {
                 mask_pascal_fault_intr(&mut guard);
             }
             return Err(err);
@@ -4258,8 +4259,10 @@ mod pm_verify_tests {
 
         let _pool = crate::rmapi_node::lock_test_engine_pool();
         // The context-size read of the start fails, or the start gets as far as the activation,
-        // which this fixture has no RM node for.
-        for (fail_ctx_size, error) in [(true, -5), (false, -19)] {
+        // which this fixture has no RM node for. A diagnostic start keeps the interrupt on.
+        for (runtime, fail_ctx_size, error) in
+            [(true, true, -5), (true, false, -19), (false, true, -5)]
+        {
             let gpu = GpuFixture::new_with_boot(DevinitProgress::Fresh, 0, 0x1370_0000);
             if fail_ctx_size {
                 // SAFETY: the fixture exclusively owns this test register map.
@@ -4271,7 +4274,7 @@ mod pm_verify_tests {
                 &gpu.lease(),
                 profile_for_chip(ChipId::Gp107),
                 1,
-                true,
+                runtime,
             );
             // SAFETY: as above; these read back what the start stored last.
             let (set, clear) = unsafe {
@@ -4283,7 +4286,11 @@ mod pm_verify_tests {
 
             assert_eq!(result, Err(error));
             assert_eq!(set, NV_PMC_INTR_REPLAYABLE_FAULT_BIT);
-            assert_eq!(clear, NV_PMC_INTR_REPLAYABLE_FAULT_BIT, "error {error}");
+            assert_eq!(
+                clear == NV_PMC_INTR_REPLAYABLE_FAULT_BIT,
+                runtime,
+                "runtime {runtime}, error {error}"
+            );
         }
     }
 
