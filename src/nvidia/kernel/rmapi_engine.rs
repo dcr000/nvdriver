@@ -1687,9 +1687,6 @@ pub struct LiveEngine {
     #[cfg(not(nv_rs_edu_guest))]
     deferred_bar1: Option<crate::bar1_bringup::DeferredRuntimeHold>,
     runtime_bar1_reserved: bool,
-    /// No client channel is made in this runtime: `engine_runlist` answers for no engine, and the
-    /// UVM copy channels are refused.
-    pub(crate) channels_closed: bool,
     #[cfg(not(nv_rs_edu_guest))]
     removing_pci: *mut c_void,
     uvm_lifetime: u64,
@@ -1990,7 +1987,6 @@ impl LiveEngine {
             #[cfg(not(nv_rs_edu_guest))]
             deferred_bar1: None,
             runtime_bar1_reserved: false,
-            channels_closed: false,
             #[cfg(not(nv_rs_edu_guest))]
             removing_pci: core::ptr::null_mut(),
             uvm_lifetime: 0,
@@ -5441,9 +5437,6 @@ impl LiveEngine {
         gpfifo_entries: u32,
         userd_phys: u64,
     ) -> Result<u64, (NvStatus, Option<u64>)> {
-        if self.channels_closed {
-            return Err((status::NOT_SUPPORTED, None));
-        }
         if !self.active
             || self.pci.is_null()
             || pde3 == 0
@@ -6614,7 +6607,6 @@ impl LiveEngine {
 
     /// For both activations, with the interrupt off: `deactivate` or the caller turned it off.
     fn begin_runtime(&mut self) {
-        self.channels_closed = false;
         self.runtime_gen = NEXT_RUNTIME_GEN.fetch_add(1, Ordering::Relaxed);
         if let Some(irq) = self.live_irq_ctx() {
             irq.sm_errors.clear();
@@ -7852,6 +7844,11 @@ impl LiveEngine {
                     return Err(NvStatus(0x65));
                 }
             }
+            if !self.finish_cloned_context(vram) {
+                // Kept inactive: the next bind rewrites it.
+                self.tsg_gr_ctxs.as_mut_slice()[pos].vram = vram;
+                return Err(NvStatus(0x65));
+            }
             self.tsg_gr_ctxs.as_mut_slice()[pos] = TsgGrCtx {
                 active: true,
                 group_id,
@@ -7886,12 +7883,37 @@ impl LiveEngine {
                 return Err(NvStatus(0x65));
             }
         }
+        if !self.finish_cloned_context(vram) {
+            let _ = self.tsg_gr_ctxs.push(TsgGrCtx {
+                active: false,
+                group_id: 0,
+                vram,
+            });
+            return Err(NvStatus(0x65));
+        }
         let _ = self.tsg_gr_ctxs.push(TsgGrCtx {
             active: true,
             group_id,
             vram,
         });
         Ok((vram, main_sz))
+    }
+
+    /// Gives a copy of the GP100 golden image the header of a context that has not run yet, and
+    /// reads it back. True, with nothing written, for every other chip.
+    fn finish_cloned_context(&self, vram: u64) -> bool {
+        if !self.signed_gr {
+            return true;
+        }
+        let header = &nv_rs_core::gpu::gr_golden::gp100::CLONED_CONTEXT_HEADER;
+        let written = header
+            .iter()
+            .all(|&(offset, value)| self.pramin_write32_checked(vram + offset, value).is_ok());
+        written
+            && self.flush_bus_checked().is_ok()
+            && header
+                .iter()
+                .all(|&(offset, value)| self.pramin_read32_checked(vram + offset) == Some(value))
     }
 
     /// Returns `(va, phys, size)` triples for the 3 global GR circular buffers
@@ -10571,9 +10593,6 @@ impl Engine for LiveEngine {
     }
 
     fn engine_runlist(&mut self, _gpu: u32, engine: u32) -> Option<u32> {
-        if self.channels_closed {
-            return None;
-        }
         // GV100 PTOP device-info table (BAR0 0x22700, verified on physical 0000:b3:00.0):
         // - Runlist 0: GR0 (0x01), CE0 (0x09), CE1 (0x0a)
         // - Runlist 1: NVDEC0 (0x13)
@@ -11151,9 +11170,10 @@ impl Engine for LiveEngine {
     fn enable(&mut self, _gpu: u32, channel: u32) -> NvStatus {
         self.record_channel(channel);
         let reg = CCSR_BASE + 4 + 8 * u64::from(channel);
-        // Only GV100 reports a failed access. The other chips go on, as before: a schedule that
-        // failed here would be new on boards whose CCSR reads were never recorded.
-        let enabled = if matches!(self.arch_mode, EngineArchMode::VoltaGv100) {
+        // Only GV100 and a GP100 that runs channels report a failed access. The other chips go on,
+        // as before: a schedule that failed here would be new on boards whose CCSR reads were never
+        // recorded.
+        let enabled = if matches!(self.arch_mode, EngineArchMode::VoltaGv100) || self.signed_gr {
             self.ccsr_set_checked(channel, true)
         } else {
             let cur = self.rd32(reg);
@@ -11174,7 +11194,7 @@ impl Engine for LiveEngine {
     }
 
     fn disable(&mut self, _gpu: u32, channel: u32) -> NvStatus {
-        if matches!(self.arch_mode, EngineArchMode::VoltaGv100) {
+        if matches!(self.arch_mode, EngineArchMode::VoltaGv100) || self.signed_gr {
             return self.ccsr_set_checked(channel, false);
         }
         let reg = CCSR_BASE + 4 + 8 * u64::from(channel);
@@ -17829,28 +17849,6 @@ mod tests {
         for bad in [u32::MAX, 0xbadf_1100] {
             assert_eq!(runlists(ChipId::Gp100, bad), ([None; 9], Some(6)), "{bad:#x}");
         }
-    }
-
-    /// A runtime without channels has no runlist for any engine and refuses the UVM copy channels
-    /// before the first write. The next activation offers them again.
-    #[test]
-    fn a_runtime_with_closed_channels_offers_no_engine() {
-        let mock = MockPraminGuard::install();
-        let mut eng = pascal_engine_with_mmu_fault(&mock, &[]);
-        let offered = |eng: &mut LiveEngine| {
-            let runlists = (0..=0x40).filter(|&engine| eng.engine_runlist(0, engine).is_some());
-            runlists.count()
-        };
-        assert_ne!(offered(&mut eng), 0);
-        eng.channels_closed = true;
-        assert_eq!(offered(&mut eng), 0);
-        assert_eq!(
-            eng.uvm_bind_ce_channel(64, 0x10_0000, 0x1_0000_0000, 1024, 0x20_0000),
-            Err((status::NOT_SUPPORTED, None))
-        );
-        assert!(mock.with(|m| m.ccsr_writes.is_empty()));
-        eng.begin_runtime();
-        assert_ne!(offered(&mut eng), 0);
     }
 
     /// A video-memory notification's 2-byte info16 (+12) and status (+14) fields reach memory,
@@ -28151,6 +28149,13 @@ mod tests {
         assert_eq!(pool.read_ptimer_checked(0x100), Err(status::NOT_SUPPORTED));
     }
 
+    struct IdleRunlists;
+    impl RunlistOwner for IdleRunlists {
+        fn submit_runlist(&self, _engine: &mut dyn Engine, _gpu: u32, _rl: u32) -> NvStatus {
+            status::OK
+        }
+    }
+
     /// Runs `body` with a GP100 of six GPCs with 3 + 2 TPCs and init lists of one record.
     fn with_gp100_graphics<R>(body: impl FnOnce(&SignedGraphics<'_>) -> R) -> R {
         let list = |words: &[u32]| -> std::vec::Vec<u8> {
@@ -28184,7 +28189,7 @@ mod tests {
     }
 
     #[test]
-    fn signed_gp100_saves_a_golden_context() {
+    fn signed_gp100_saves_a_golden_context_and_prepares_each_copy() {
         use nv_rs_core::gpu::gr_golden as gg;
         let mock = MockPraminGuard::install();
         mock.with(|m| {
@@ -28228,6 +28233,29 @@ mod tests {
                 eng.global_ctx_buffers_phys()[2].2,
             ]
         );
+
+        let golden = eng.gr_ctx_vram;
+        mock.with(|m| {
+            for offset in [0x10, 0x28, 0x84, 0xa4, 0xf8, 0x25fc] {
+                m.vram.insert(golden + offset, 0xdead);
+            }
+        });
+        let (vram, size) = eng.gr_context_buffer_for_group(3, &IdleRunlists).unwrap();
+        assert_eq!((vram & 0xfff, size), (0, 0x3000));
+        assert_ne!(vram, golden);
+        mock.with(|m| {
+            for (offset, value) in gg::gp100::CLONED_CONTEXT_HEADER {
+                let word = m.vram.get(&(vram + offset)).copied().unwrap_or(0);
+                assert_eq!(word, value, "{offset:#x}");
+            }
+            assert_eq!(m.vram.get(&(vram + 0x25fc)), Some(&0xdead));
+            assert_eq!(m.vram.get(&(golden + 0x10)), Some(&0xdead));
+        });
+        assert_eq!(
+            eng.gr_context_buffer_for_group(3, &IdleRunlists),
+            Ok((vram, size))
+        );
+
         assert!(eng.deactivate());
         assert!(!eng.has_signed_gr());
         eng.clear_and_free();
@@ -28266,7 +28294,15 @@ mod tests {
         let eng = pool.by_gpu_mut(81).unwrap();
         assert!(!eng.has_signed_gr());
         assert_eq!((eng.gr_ctx_count, eng.gr_ctx_sizes[0].size), (2, 0x2600));
-        assert_eq!(mock.with(|m| m.fecs_last_method), 0);
+        let golden = eng.gr_ctx_vram;
+        mock.with(|m| {
+            m.vram.insert(golden + 0x10, 0xdead);
+        });
+        let (vram, _) = eng.gr_context_buffer_for_group(3, &IdleRunlists).unwrap();
+        mock.with(|m| {
+            assert_eq!(m.fecs_last_method, 0);
+            assert_eq!(m.vram.get(&(vram + 0x10)), Some(&0xdead));
+        });
         assert!(pool.deactivate_gpu(81));
         pool.clear_and_free();
     }
