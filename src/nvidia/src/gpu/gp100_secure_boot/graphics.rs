@@ -32,11 +32,19 @@ const SIZE_BITS: u32 = 0x6_0000;
 /// linux-firmware.
 pub const MAX_IMAGE_BYTES: u32 = 0xc0_0000;
 
+/// Gives these `NV_PMC_ENABLE` bits a value, which has to read back.
+fn enable<H: Host>(host: &mut H, bits: u32, value: u32) -> Result<(), Error> {
+    mask(host, PMC_ENABLE, bits, value)?;
+    if read(host, PMC_ENABLE)? & bits != value {
+        return Err(Error::Fault);
+    }
+    Ok(())
+}
+
 /// A reset cycle of the engines with these `NV_PMC_ENABLE` bits.
 pub fn cycle<H: Host>(host: &mut H, bits: u32) -> Result<(), Error> {
     for value in [0, bits] {
-        mask(host, PMC_ENABLE, bits, value)?;
-        host.read32(PMC_ENABLE)?;
+        enable(host, bits, value)?;
         host.delay_us(2);
     }
     Ok(())
@@ -44,11 +52,7 @@ pub fn cycle<H: Host>(host: &mut H, bits: u32) -> Result<(), Error> {
 
 /// Puts these engines into reset, which stops FECS and GPCCS.
 pub fn reset<H: Host>(host: &mut H, bits: u32) -> Result<(), Error> {
-    mask(host, PMC_ENABLE, bits, 0)?;
-    if read(host, PMC_ENABLE)? & bits != 0 {
-        return Err(Error::Fault);
-    }
-    Ok(())
+    enable(host, bits, 0)
 }
 
 /// The hub MMU's debug buffers, which PGRAPH's setup copies into the GPC MMUs.

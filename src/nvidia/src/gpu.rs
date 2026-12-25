@@ -98,10 +98,26 @@ pub mod gp100_cold_fb;
 pub mod gp100_cold_post;
 pub mod gp100_gr_init;
 pub mod gp100_inforom;
+#[cfg(test)]
+#[path = "gpu/gp100_last/boot.rs"]
+#[rustfmt::skip]
+mod gp100_last;
+#[cfg(test)]
+#[path = "gpu/gp100_third/boot.rs"]
+#[rustfmt::skip]
+mod gp100_third;
+#[cfg(test)]
+#[path = "gpu/gp100_old/boot.rs"]
+#[rustfmt::skip]
+mod gp100_old;
 pub mod gp100_operating_point;
 pub mod gp100_perf_tables;
 #[cfg(test)]
 mod gp100_rails_rom_tests;
+#[cfg(test)]
+#[path = "gpu/gp100_prev/boot.rs"]
+#[rustfmt::skip]
+mod gp100_prev;
 pub mod gp100_secure_boot;
 pub mod gp100_vbios_devinit;
 #[cfg(test)]
@@ -205,6 +221,10 @@ pub mod nvlink_telemetry;
 pub mod nvls_multicast;
 pub mod nvpcf;
 pub mod ofa_nvjpg;
+#[cfg(test)]
+#[path = "gpu/gp100_secure_boot/trace_tests.rs"]
+#[rustfmt::skip]
+mod p100_trace;
 pub mod pascal_mmu_fault;
 pub mod pascal_sm_order;
 pub mod pcie_bif;

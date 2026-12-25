@@ -20,3 +20,6 @@ panic = "abort"
 codegen-units = 1
 opt-level = 2
 overflow-checks = true
+
+[profile.test]
+opt-level = 2
