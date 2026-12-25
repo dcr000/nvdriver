@@ -1463,6 +1463,23 @@ a new entry starts at SD-26.
 - **Code:** `src/nvidia/src/gpu/gr_golden/gp100.rs` (`CLONED_CONTEXT_HEADER`, comment `stock divergence SD-252`).
 - **Status:** open.
 
+### SD-253: a GP100 channel that does not stop is reset when the runtime ends, not before
+
+- **Stock:** goes on without an unload. Under 580.178.04 on a Tesla P100, new CUDA programs ran after a `SIGKILL` inside
+  a kernel and after an MMU fault (Xid 31). How stock gets the graphics engine back was not examined.
+- **nvdriver:** with `gp100_signed_gr=1` a preempt that runs out of time is reported as a timeout, and no later preempt
+  is written over it. A request to reset the graphics engine is refused on a GP100. When the runtime ends and the
+  channels do not drain, do not unbind or leave the engine busy, `NV_PMC_ENABLE` pulses PFIFO, PGRAPH and the copy
+  engines, and the teardown goes on.
+- **Why:** a reset of PGRAPH stops FECS and GPCCS. Starting them again while programs run is not written yet.
+- **Stock's likely reason:** the other programs on the GPU go on after one of them has failed.
+- **Suspect it when:** new CUDA programs hang or time out after one was killed or had an error, until the last program
+  has closed the card; memory of a killed program stays allocated until then; bring-up note `4c470361` at the end of the
+  runtime (bit 0: not drained, bit 1: not unbound, bit 2: engine busy, bit 8: the enable bits came back).
+- **Code:** `src/nvidia/kernel/rmapi_engine.rs` (`reset_gp100_channel_hardware`, comment `stock divergence SD-253`,
+  `wait_earlier_preempt`).
+- **Status:** open.
+
 ## Timer
 
 ### SD-71: a GPU time that cannot be read is an error, except in the time correlation
