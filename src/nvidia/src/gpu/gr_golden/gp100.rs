@@ -35,6 +35,28 @@ const BETA_MAX: u32 = 0x660;
 /// Bytes of one attribute record.
 const RECORD_BYTES: u32 = 32;
 
+/// Words of a copied MAIN image, `(offset, value)`, that make it the context of a new channel
+/// group. `0x84` is the compute preemption mode, 1 for CTA; `0xd0` to `0xdc` count the saves of
+/// each kind.
+pub const CLONED_CONTEXT_HEADER: [(u64, u32); 16] = [
+    (0x10, 0),
+    (0x14, 0),
+    (0x18, 0),
+    (0x1c, 1),
+    (0x20, 0),
+    (0x28, 0),
+    (0x2c, 0),
+    (0x84, 1),
+    (0xa4, 0),
+    (0xa8, 0),
+    (0xd0, 0),
+    (0xd4, 0),
+    (0xd8, 0),
+    (0xdc, 0),
+    (0xf4, 0),
+    (0xf8, 0),
+];
+
 const FIFO_ACCESS: u32 = 0x40_0500;
 const FIFO_ACCESS_ENABLE: u32 = 0x0001_0001;
 /// Written between the ctxsw reset and the bind.
