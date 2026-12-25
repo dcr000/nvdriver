@@ -2262,7 +2262,9 @@ a new entry starts at SD-26.
   `0xc3e0` and `0xc3e1` too, `0xb06f` as the only channel class, and of the display classes only `0x73`. A Tesla M10 lists `0xa083`;
   whether stock lists it there is not settled.
 - **Why:** NVML picks its ECC code from the class list and takes the first of `0xc3e0`/`0xc3e1`, `0xc0e0`/`0xc0e1` and
-  `0xa0e0`/`0xa0e1` that it finds (580.178.04 `libnvidia-ml.so`, disassembly). Our allocator accepts only the first pair.
+  `0xa0e0`/`0xa0e1` that it finds (580.178.04 `libnvidia-ml.so`, disassembly). Our allocator accepts only the first pair,
+  and `0xc0e1` alone of the second. With stock's list NVML would take the second pair on GP100: `0xc0e0` cannot be made,
+  and with ECC on `0xc0e10101` is refused (SD-148), while `0xc3e10101` answers with the live DRAM counts.
   After these NVML takes `0x90e0`/`0x90e1`, which stock GM107 has; ours accepts them, but not their counter controls.
   CUDA takes the channel class from the list, and our allocator has no `0xa06f` or `0xa16f`. The display classes would
   be accepted without display hardware behind them.
@@ -2271,7 +2273,7 @@ a new entry starts at SD-26.
   are missing where another GP10x shows them, or a client finds no display or no known channel class on a GM107.
 - **Code:** `src/nvidia/src/rmapi/providers/class_db.rs` (`listed_ecc_class`, `map_class_for_arch`),
   `src/nvidia/src/rmapi/gpu.rs` (`lists_displayless_class`).
-- **Status:** open, until the allocator has the stock classes.
+- **Status:** open, until the allocator has the stock classes and, for GP100, `0xc0e10101` answers with ECC on.
 
 ## Failed teardown
 

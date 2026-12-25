@@ -221,8 +221,9 @@ pub fn records(stage: Stage) -> impl Iterator<Item = (u32, u32)> {
 }
 
 /// The ECC counter classes of GP100, GP102, GP106, GP107 and GP108 differ from stock on purpose. NVML
-/// takes them from the class list, and the allocator has no 0xa0e0, 0xa0e1, 0xc0e0 or 0xc0e1. It has the
-/// GV100 pair 0xc3e0/0xc3e1 with its counter controls, so these chips list that pair instead (SD-117).
+/// takes them from the class list, and the allocator has no 0xa0e0, 0xa0e1 or 0xc0e0. It has 0xc0e1, but
+/// with ECC on a GP100 refuses the volatile counts of that class (SD-148). The GV100 pair 0xc3e0/0xc3e1
+/// can be made and gives those counts, so these chips list that pair instead (SD-117).
 const fn listed_ecc_class(class: u32) -> Option<u32> {
     match class {
         0xa0e0 => Some(0xc3e0),
