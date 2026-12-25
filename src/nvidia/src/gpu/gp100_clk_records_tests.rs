@@ -1,6 +1,7 @@
 extern crate std;
 
 use super::super::{
+    gp100_clock_domains::UNITS,
     gp100_clock_tables::tests::{self as clock_fixture, pointer},
     gp100_perf_tables::tests as perf_fixture,
     gp100_vbios_tables::fixture::{self, table, Image},
@@ -26,11 +27,81 @@ const P0: [(u16, u16, u16); DOMAIN_COUNT] = [
     (3, 3, 3),
 ];
 
-/// The clocks table, the clock programs and P0 of the synthetic image. The offsets are in the table.
+/// Pointers in BIT `C`, and where the rows start.
 const CLOCKS: usize = 0x08;
 const PROGRAMS: usize = 0x0c;
+const FLLS: usize = 0x10;
+const VINS: usize = 0x14;
+const CONTROLLERS: usize = 0x18;
 const CLOCK_ROW: usize = 7;
 const PROGRAM_ROW: usize = 8;
+const FLL_ROW: usize = 6;
+const VIN_ROW: usize = 9;
+const CONTROLLER_ROW: usize = 6;
+
+/// Device ID and voltage domain of the VINs: GPC0 to GPC5, the SRAM rail, and one for LTC, XBAR and
+/// SYS. The order follows `UNITS`; the IDs of the last two are made up.
+const VIN_IDS: [(u8, u8); 8] = [
+    (3, 0),
+    (4, 0),
+    (5, 0),
+    (6, 0),
+    (7, 0),
+    (8, 0),
+    (10, 1),
+    (0, 0),
+];
+
+/// Made-up calibrations, not in the order of the table.
+fn calibration() -> Vec<VinCalibration> {
+    VIN_IDS
+        .iter()
+        .rev()
+        .map(|&(id, _)| VinCalibration {
+            id,
+            slope: 0x1000 + u32::from(id),
+            intercept: 0x2_0000 + u32::from(id),
+        })
+        .collect()
+}
+
+/// FLLs, VINs and controllers in the shape of a P100's: nine FLLs in the order of NVIDIA's answer
+/// (`UNITS`) with two VINs each. One disabled row ends each table.
+fn install_flls(image: &mut Image, stride: u8) {
+    let mut flls = Vec::new();
+    let mut controllers = Vec::new();
+    for (index, [ids, params, vins, domain]) in UNITS.into_iter().enumerate() {
+        let (index, id) = (index as u8, (ids >> 16) as u8);
+        let domain = DOMAINS.meta.iter().position(|d| d.1 == domain).unwrap() as u8;
+        let mut fll = vec![1, domain, id, 0x28, 0, vins as u8, (vins >> 8) as u8];
+        fll.extend_from_slice(&[(ids >> 24) as u8 | (params as u8) << 5, 0, 3, index]);
+        fll.extend_from_slice(&[0x95, 1, 0x2a, 3]); // 405 and 810 MHz
+        flls.push(fll);
+        // Every field has a value of its own.
+        let mut controller = vec![1, domain, id, 1, 0x15, 1];
+        controller.extend((6..34).map(|at| if at % 4 == 1 { 0 } else { at + index }));
+        controller[32..34].copy_from_slice(&(-7i16).to_le_bytes());
+        controller[28..30].copy_from_slice(&(-9i16).to_le_bytes());
+        controller.resize(stride.into(), 0);
+        controllers.push(controller);
+    }
+    flls.push(vec![
+        0, 0, 0xff, 0, 0, 0xff, 0xff, 0, 0, 0xff, 0xff, 0, 0, 0, 0,
+    ]);
+    controllers.push(vec![0; stride.into()]);
+    let mut vins: Vec<_> = VIN_IDS.iter().map(|&(id, rail)| [1, rail, id]).collect();
+    vins.push([0, 0, 0xff]);
+
+    let rows: Vec<&[u8]> = flls.iter().map(|row| &row[..]).collect();
+    let at = image.put(&table(&[0x10, 6, 15, 10, 0x40, 0x04], &rows));
+    image.clock_pointer(FLLS, at);
+    let rows: Vec<&[u8]> = vins.iter().map(|row| &row[..]).collect();
+    let at = image.put(&table(&[0x10, 9, 3, 9, 0x0a, 0, 0, 0, 0], &rows));
+    image.clock_pointer(VINS, at);
+    let rows: Vec<&[u8]> = controllers.iter().map(|row| &row[..]).collect();
+    let at = image.put(&table(&[0x10, 6, stride, 10, 100, 0], &rows));
+    image.clock_pointer(CONTROLLERS, at);
+}
 
 /// A synthetic P100 image: GPC with one FLL program (4) for two rails, DISP with four programs (0 to
 /// 3) for two rails, four slaves and four fixed clocks. Its one P-state has the VBIOS level `level`.
@@ -39,6 +110,7 @@ fn image(level: u8, p0: &[(u16, u16, u16); DOMAIN_COUNT]) -> Image {
     voltage_fixture::install(&mut image);
     perf_fixture::install(&mut image, 0x10);
     clock_fixture::install(&mut image, 34);
+    install_flls(&mut image, 34);
     // The two base clocks name the P-state by its level.
     let base = idx::u32(&image.rom, fixture::PERF + 0x38) as usize + 0x10;
     (image.rom[base], image.rom[base + 41]) = (level, level);
@@ -67,7 +139,7 @@ fn with<R>(image: &Image, check: impl FnOnce(Result<ClkRecords<'_>, Refused>) ->
 /// The record of `group`. The output starts dirty, so a byte that is not written shows.
 fn record(records: &ClkRecords<'_>, group: ClkGroup) -> Vec<u8> {
     let mut out = vec![0xa5; group.set_window().len];
-    build(records, group, LTC_ID, &mut out).unwrap();
+    build(records, group, LTC_ID, &calibration(), &mut out).unwrap();
     out
 }
 
@@ -75,15 +147,28 @@ fn build(
     records: &ClkRecords<'_>,
     group: ClkGroup,
     ltc_id: u8,
+    calibration: &[VinCalibration],
     out: &mut [u8],
 ) -> Result<(), Refused> {
     match group {
         ClkGroup::Domain => records.domains(ltc_id, out),
         ClkGroup::Prog => records.programs(out),
+        ClkGroup::Adc => records.vins(calibration, out),
+        ClkGroup::Nafll => records.flls(out),
         ClkGroup::VfPoint => records.points(out),
-        _ => panic!("not built yet"),
+        ClkGroup::FreqController => records.controllers(out),
     }
 }
+
+/// In the order in which the PMU gets them.
+const GROUPS: [ClkGroup; 6] = [
+    ClkGroup::Domain,
+    ClkGroup::Prog,
+    ClkGroup::Adc,
+    ClkGroup::Nafll,
+    ClkGroup::VfPoint,
+    ClkGroup::FreqController,
+];
 
 fn word(bytes: &[u8], at: usize) -> u32 {
     idx::u32(bytes, at)
@@ -387,19 +472,245 @@ fn gp100_clk_records_refuse_more_points_than_a_group_holds() {
 }
 
 #[test]
+fn gp100_clk_records_flls() {
+    let record = with(&p100(), |r| record(&r.unwrap(), ClkGroup::Nafll));
+    // Nine objects, and each FLL sets its own lookup table.
+    assert_eq!(record[..12], [1, 1, 4, 0, 9, 0, 0, 0, 0xff, 1, 0, 0]);
+    assert_eq!(word(&record, 0x0c), 0x1ff);
+    // The lookup table and the two masks as in NVIDIA's answer about these FLLs.
+    assert_eq!(
+        (word(&record, 0x10), word(&record, 0x14)),
+        (10_000, 450_000)
+    );
+    assert_eq!(record[0x18..0x1c], [80, 0, 0x40, 0x04]);
+    assert_eq!(word(&record, 0x1c), UNITS_HEADER[5].1);
+    assert_eq!(word(&record, 0x20), UNITS_HEADER[6].1);
+
+    let fll = |index| nonzero(row(&record, ClkGroup::Nafll, index));
+    // GPC1: ID 4, MDIV 16, VINs 1 and 6, rail 1, 405 MHz, GPC2CLK, hysteresis 10, cutoff 810 MHz,
+    // equation 3, controller 1, and its own bit.
+    let gpc1 = [
+        (0, 1),
+        (4, 4),
+        (5, 16),
+        (6, 1),
+        (7, 6),
+        (8, 1),
+        (0x0a, 0x95),
+        (0x0b, 1),
+        (0x0c, 1),
+        (0x11, 0x10),
+        (0x16, 10),
+        (0x1c, 1),
+        (0x1e, 0x2a),
+        (0x1f, 3),
+        (0x20, 3),
+        (0x22, 1),
+        (0x24, 1),
+        (0x28, 2),
+    ];
+    assert_eq!(fll(1), gpc1);
+    // LTC: ID 1, VINs 7 and 6, rail 0, and the flag that the GPC FLLs do not have.
+    let ltc = row(&record, ClkGroup::Nafll, 6);
+    assert_eq!(ltc[4..9], [1, 16, 7, 6, 0]);
+    assert_eq!(
+        (word(ltc, 0x10), ltc[0x23], word(ltc, 0x28)),
+        (0x2000, 1, 1 << 6)
+    );
+    assert!(fll(9).is_empty());
+}
+
+#[test]
+fn gp100_clk_records_vins() {
+    let record = with(&p100(), |r| record(&r.unwrap(), ClkGroup::Adc));
+    assert_eq!(record[..12], [1, 3, 3, 0, 8, 0, 0, 0, 0xff, 0, 0, 0]);
+    // Version 1.0, and the bit that lets the firmware switch a VIN off.
+    assert_eq!(
+        (record[0x0c..0x10].to_vec(), word(&record, 0x10)),
+        (vec![1, 1, 0, 0], 0xff)
+    );
+    // The mask has the IDs of the FLLs, not their indices: GPC0 is 3. All nine use the SRAM VIN.
+    for (index, id, flls) in [
+        (0, 3, 1 << 3),
+        (5, 8, 1 << 8),
+        (6, 10, 0x1ff),
+        (7, 0, 0b111),
+    ] {
+        let vin = row(&record, ClkGroup::Adc, index);
+        assert_eq!(vin[..8], [1, 0, 0, 0, id, VIN_IDS[index].1, 0, 1]);
+        assert_eq!(
+            (word(vin, 8), word(vin, 0x0c), word(vin, 0x10)),
+            (flls, 0, 0)
+        );
+        // The calibration of its own ID.
+        assert_eq!(word(vin, 0x18), 0x1000 + u32::from(id));
+        assert_eq!(word(vin, 0x1c), 0x2_0000 + u32::from(id));
+        assert!(vin[0x20..].iter().all(|byte| *byte == 0));
+    }
+    assert!(nonzero(row(&record, ClkGroup::Adc, 8)).is_empty());
+}
+
+#[test]
+fn gp100_clk_records_vins_need_one_calibration_each() {
+    with(&p100(), |records| {
+        let records = records.unwrap();
+        let mut out = vec![0xa5; ClkGroup::Adc.set_window().len];
+        let mut refused = |change: &dyn Fn(&mut Vec<VinCalibration>)| {
+            let mut calibration = calibration();
+            change(&mut calibration);
+            let result = records.vins(&calibration, &mut out);
+            assert_eq!(result.is_err(), out.iter().all(|byte| *byte == 0xa5));
+            result.err()
+        };
+        // calibration()[1] is the SRAM VIN (index 6), [2] is GPC5 (index 5).
+        assert_eq!(refused(&|c| c[1].slope = 0), Some(Refused::Vin(6)));
+        assert_eq!(refused(&|c| c[1].id = 9), Some(Refused::Vin(6)));
+        assert_eq!(refused(&|c| c[1].id = 8), Some(Refused::Vin(5)));
+        assert_eq!(refused(&|c| c.truncate(7)), Some(Refused::Calibrations(7)));
+        assert_eq!(refused(&|c| c.push(c[0])), Some(Refused::Calibrations(9)));
+        assert_eq!(refused(&|c| c.clear()), Some(Refused::Calibrations(0)));
+        assert_eq!(refused(&|_| ()), None);
+    });
+}
+
+#[test]
+fn gp100_clk_records_controllers() {
+    let short = with(&p100(), |r| record(&r.unwrap(), ClkGroup::FreqController));
+    assert_eq!(short[..12], [1, 0xff, 6, 0, 9, 0, 0, 0, 0xff, 1, 0, 0]);
+    assert_eq!((word(&short, 0x0c), word(&short, 0x10)), (100, 0));
+    let sys = row(&short, ClkGroup::FreqController, 8);
+    let vbios = {
+        let image = p100();
+        let at = pointer(&image, CONTROLLERS) + CONTROLLER_ROW + 8 * 34;
+        image.rom[at..at + 34].to_vec()
+    };
+    // ID 0, mode 1, SYS2CLK.
+    assert_eq!(sys[..0x0c], [1, 0, 0, 0, 0, 0, 1, 0, 0, 0x80, 0, 0]);
+    assert_eq!(sys[0x0c..0x14], vbios[26..34]);
+    assert_eq!(sys[0x24..0x38], vbios[6..26]);
+    assert_eq!(sys[0x38..0x3a], [0x15, 1]);
+    assert!(sys[0x14..0x24].iter().all(|byte| *byte == 0));
+    // The two bytes that such a short row does not have.
+    assert_eq!(nonzero(&sys[0x3a..]), [(0, 0xff), (4, 0xff)]);
+
+    // Rows of 42 bytes: the same record, but the two extra bytes are the VBIOS's, if they are equal.
+    let mut image = p100();
+    install_flls(&mut image, 42);
+    let mut long = with(&image, |r| record(&r.unwrap(), ClkGroup::FreqController));
+    let window = ClkGroup::FreqController.set_window();
+    for index in 0..9 {
+        for at in [0x3a, 0x3e].map(|at| window.header + index * window.entry + at) {
+            assert_eq!(long[at], 0);
+            long[at] = 0xff;
+        }
+    }
+    assert_eq!(long, short);
+    let extra = pointer(&image, CONTROLLERS) + CONTROLLER_ROW + 2 * 42 + 34;
+    let build = |extra: &[(usize, u8)], image: &Image, at: usize| {
+        let mut rom = image.rom.clone();
+        for (offset, value) in extra {
+            rom[at + offset] = *value;
+        }
+        let rom = Gp100Rom::new(&rom).unwrap();
+        let tables = Gp100Tables::from_rom(&rom).unwrap();
+        let records = ClkRecords::new(&rom, &tables).unwrap();
+        let mut out = vec![0; ClkGroup::FreqController.set_window().len];
+        records.controllers(&mut out).map(|()| {
+            let row = row(&out, ClkGroup::FreqController, 2);
+            nonzero(&row[0x3a..])
+        })
+    };
+    assert_eq!(
+        build(&[(0, 1), (4, 1)], &image, extra).unwrap(),
+        [(0, 1), (4, 1)]
+    );
+    for unknown in [
+        [(0, 1)],
+        [(4, 1)],
+        [(1, 1)],
+        [(2, 1)],
+        [(5, 1)],
+        [(6, 1)],
+        [(3, 1)],
+        [(7, 1)],
+    ] {
+        assert_eq!(build(&unknown, &image, extra), Err(Refused::Controller(2)));
+    }
+}
+
+#[test]
+fn gp100_clk_records_refuse_other_flls() {
+    let refused = |changes: &[(usize, usize, &[u8])]| {
+        let mut image = p100();
+        for (table, offset, bytes) in changes {
+            let at = pointer(&image, *table) + offset;
+            image.rom[at..at + bytes.len()].copy_from_slice(bytes);
+        }
+        with(&image, |r| r.err())
+    };
+    assert_eq!(refused(&[]), None);
+    let fll = |index: usize| FLL_ROW + index * 15;
+    let controller = |index: usize| CONTROLLER_ROW + index * 34;
+    // nvgpu's ID 9 is all GPCs together. It is on GPC2CLK here, but no P100 has it.
+    let id = [
+        (FLLS, fll(1) + 2, &[9u8][..]),
+        (CONTROLLERS, controller(1) + 2, &[9][..]),
+    ];
+    assert_eq!(refused(&id), Some(Refused::Fll(1)));
+    // The FLLs of LTC and XBAR on each other's domain.
+    let swapped = [
+        (FLLS, fll(6) + 1, &[1u8][..]),
+        (FLLS, fll(7) + 1, &[2][..]),
+        (CONTROLLERS, controller(6) + 1, &[1][..]),
+        (CONTROLLERS, controller(7) + 1, &[2][..]),
+    ];
+    assert_eq!(refused(&swapped), Some(Refused::Fll(6)));
+    // Voltage selection 2, and no cutoff clock.
+    assert_eq!(
+        refused(&[(FLLS, fll(2) + 3, &[0x2a])]),
+        Some(Refused::Fll(2))
+    );
+    assert_eq!(
+        refused(&[(FLLS, fll(2) + 13, &[0, 0])]),
+        Some(Refused::Fll(2))
+    );
+    // No FLL for SYS, and a gap before it.
+    let blank = [0, 0, 0xff, 0, 0, 0xff, 0xff, 0, 0, 0xff, 0xff, 0, 0, 0, 0];
+    assert_eq!(refused(&[(FLLS, fll(8), &blank)]), Some(Refused::Domain(4)));
+    assert_eq!(refused(&[(FLLS, fll(3), &blank)]), Some(Refused::Fll(4)));
+    // GPC5 takes the VIN of GPC4, and its own is blank.
+    let gap = [
+        (FLLS, fll(5) + 5, &[4u8][..]),
+        (VINS, VIN_ROW + 5 * 3, &[0, 0, 0xff][..]),
+    ];
+    assert_eq!(refused(&gap), Some(Refused::Vin(6)));
+    // The limits of a controller in the wrong order: voltage, frequency, and the two hystereses.
+    let limits: [(usize, &[u8]); 4] = [
+        (18, &[0, 0, 0, 0x7f]),
+        (28, &[0xff, 0x7f]),
+        (30, &[0, 0x80]),
+        (32, &[1, 0]),
+    ];
+    for (offset, bytes) in limits {
+        let change = [(CONTROLLERS, controller(3) + offset, bytes)];
+        assert_eq!(refused(&change), Some(Refused::Controller(3)), "{offset}");
+    }
+}
+
+#[test]
 fn gp100_clk_records_leave_the_output_alone_on_an_error() {
     with(&p100(), |records| {
         let records = records.unwrap();
-        for group in [ClkGroup::Domain, ClkGroup::Prog, ClkGroup::VfPoint] {
+        for group in GROUPS {
             let mut short = vec![0xa5; group.set_window().len - 1];
             assert_eq!(
-                build(&records, group, LTC_ID, &mut short),
+                build(&records, group, LTC_ID, &calibration(), &mut short),
                 Err(Refused::Buffer)
             );
             assert!(short.iter().all(|byte| *byte == 0xa5));
             // Nothing behind the window is touched.
             let mut long = vec![0xa5; group.set_window().len + 4];
-            build(&records, group, LTC_ID, &mut long).unwrap();
+            build(&records, group, LTC_ID, &calibration(), &mut long).unwrap();
             assert_eq!(long[group.set_window().len..], [0xa5; 4]);
         }
         // No ID, and the ID of XBAR2CLK.
@@ -528,8 +839,8 @@ fn gp100_clk_records_difference_names_places_only() {
 
 /// Compares the records of one card with the ones that NVIDIA's driver sent to it. Both files belong
 /// to that card and stay private: `GP100_BOARD_ROM` is its raw PROM image, `GP100_STOCK_IMAGE` its
-/// replay image. The ID of LTC2CLK is taken from the recording, so that place is always equal. The
-/// padding of the programs is not compared: see `is_padding`.
+/// replay image. The ID of LTC2CLK and the VINs' calibration are taken from the recording, so those
+/// places are always equal. The padding of the programs is not compared: see `is_padding`.
 #[test]
 #[ignore = "needs the private VBIOS image and recording of one Tesla P100"]
 fn gp100_clk_records_equal_the_recorded_ones() {
@@ -542,15 +853,23 @@ fn gp100_clk_records_equal_the_recorded_ones() {
     let tables = Gp100Tables::from_rom(&rom).unwrap();
     let records = ClkRecords::new(&rom, &tables).unwrap();
     let mut failed = false;
-    for group in [ClkGroup::Domain, ClkGroup::Prog, ClkGroup::VfPoint] {
+    for group in GROUPS {
         let Some(recorded) = recorded(&recording, group) else {
             std::println!("{group:?}: not in the recording");
             failed = true;
             continue;
         };
         let ltc_id = row(&recorded, group, LTC)[4];
+        let calibration: Vec<_> = (0..usize::from(tables.clocks.vins.count()))
+            .map(|index| row(&recorded, group, index))
+            .map(|vin| VinCalibration {
+                id: vin[4],
+                slope: word(vin, 0x18),
+                intercept: word(vin, 0x1c),
+            })
+            .collect();
         let mut ours = vec![0; recorded.len()];
-        let result = match build(&records, group, ltc_id, &mut ours) {
+        let result = match build(&records, group, ltc_id, &calibration, &mut ours) {
             Ok(()) => difference(group, &ours, &recorded),
             Err(refused) => Some(format!("refused, {refused:?}")),
         };

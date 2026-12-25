@@ -18,6 +18,8 @@ use super::gp100_vbios_tables::{table_v10, u16_at, u32_at, Error, Gp100Rom, Resu
 pub const DOMAIN_COUNT: usize = 10;
 pub(super) const DOMAIN_BYTES: usize = 9;
 pub(super) const PROGRAM_BYTES: usize = 13 + 4 * 3 + 2 * 2;
+pub(super) const FLL_BYTES: usize = 15;
+pub(super) const VIN_BYTES: usize = 3;
 const MAX_PROGRAMS: usize = 64;
 const MAX_FLLS: usize = 32;
 const MAX_VINS: usize = 32;
@@ -30,7 +32,7 @@ const BLANK_PROGRAM: [u8; PROGRAM_BYTES] = [
     0xff, 0xff, 0xff,
 ];
 /// An unused FLL descriptor on both images.
-const BLANK_FLL: [u8; 15] = [0, 0, 0xff, 0, 0, 0xff, 0xff, 0, 0, 0xff, 0xff, 0, 0, 0, 0];
+const BLANK_FLL: [u8; FLL_BYTES] = [0, 0, 0xff, 0, 0, 0xff, 0xff, 0, 0, 0xff, 0xff, 0, 0, 0, 0];
 
 /// nvgpu clocks table entry usage (`FLAGS0_USAGE`).
 pub const FIXED: u8 = 0;
@@ -394,7 +396,7 @@ impl FllTable {
     ) -> Result<Self> {
         let table = Table::Fll;
         let data = rom.clock_table(table, 0x10)?;
-        let (header, body, stride) = table_v10(table, data, 6, &[15], MAX_FLLS as u8)?;
+        let (header, body, stride) = table_v10(table, data, 6, &[FLL_BYTES as u8], MAX_FLLS as u8)?;
         let mut flls = [None; MAX_FLLS];
         let mut ids = 0u32;
         for (index, record) in body.chunks_exact(stride).enumerate() {
@@ -505,7 +507,7 @@ impl VinTable {
     pub fn from_rom(rom: &Gp100Rom<'_>) -> Result<Self> {
         let table = Table::Vin;
         let data = rom.clock_table(table, 0x14)?;
-        let (header, body, stride) = table_v10(table, data, 9, &[3], MAX_VINS as u8)?;
+        let (header, body, stride) = table_v10(table, data, 9, &[VIN_BYTES as u8], MAX_VINS as u8)?;
         // Calibration type V10 (flags0 bits 7:4 zero), as on both images.
         if header[4] >> 4 != 0 {
             return Err(Error::Header(table));

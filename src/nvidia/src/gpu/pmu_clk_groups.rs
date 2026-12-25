@@ -91,6 +91,25 @@ const GV100_DOMAINS: DomainChip = DomainChip {
     rails: 1,
 };
 
+/// The voltages of a NAFLL's lookup table.
+pub(super) struct Lut {
+    pub min_uv: u32,
+    pub step_uv: u32,
+    pub points: u8,
+    /// Whether the first FLL of a domain sets the table for all of them, or each FLL its own.
+    pub shared: bool,
+    /// nvgpu's `rail_idx_for_lut` of the GPC FLLs. It is 0 for the others.
+    pub gpc_rail: u8,
+}
+
+const GV100_LUT: Lut = Lut {
+    min_uv: LUT_MIN_UV,
+    step_uv: LUT_STEP_UV,
+    points: GPC_VF_POINTS as u8,
+    shared: true,
+    gpc_rail: 0,
+};
+
 const DOMAIN_META: [(u8, u32, bool); 10] = [
     (0x01, 0x000001, true),  // GPC
     (0x02, 0x000002, true),  // XBAR
@@ -170,7 +189,7 @@ impl<'a> Table<'a> {
         &self.bytes[..usize::from(self.bytes[1])]
     }
 
-    fn rows(&self) -> core::slice::ChunksExact<'a, u8> {
+    pub(super) fn rows(&self) -> core::slice::ChunksExact<'a, u8> {
         self.bytes[self.header().len()..].chunks_exact(self.stride)
     }
 
@@ -290,14 +309,7 @@ impl<'a> ClkTables<'a> {
             return None;
         }
         for fc in self.controllers.rows() {
-            if fc[0] != 1
-                || fc[1] >= DOMAIN_COUNT
-                || fc[2] > 0x11
-                || get::u16(fc, 28)? as i16 > get::u16(fc, 26)? as i16
-                || (get::u16(fc, 30)? as i16) < 0
-                || get::u16(fc, 32)? as i16 > 0
-                || get::u32(fc, 18)? as i32 > get::u32(fc, 22)? as i32
-            {
+            if fc[0] != 1 || fc[1] >= DOMAIN_COUNT || fc[2] > 0x11 || !controller_limits(fc) {
                 return None;
             }
         }
@@ -331,9 +343,9 @@ impl<'a> ClkTables<'a> {
             ClkGroup::Domain => encode_domains(&self.domains, &GV100_DOMAINS, out),
             ClkGroup::Prog => self.encode_progs(out),
             ClkGroup::Adc => self.encode_adcs(out, calibration?),
-            ClkGroup::Nafll => self.encode_naflls(out),
+            ClkGroup::Nafll => encode_naflls(&self.naflls, &GV100_DOMAINS, &GV100_LUT, 0, out),
             ClkGroup::VfPoint => self.encode_vf_points(out),
-            ClkGroup::FreqController => self.encode_controllers(out),
+            ClkGroup::FreqController => encode_controllers(&self.controllers, &GV100_DOMAINS, out),
         }
         Some(())
     }
@@ -382,76 +394,14 @@ impl<'a> ClkTables<'a> {
     }
 
     fn encode_adcs(&self, out: &mut [u8], calibration: &[(u8, i8, i8); ADC_COUNT]) {
-        let mut shared = [0u32; ADC_COUNT];
-        for row in self.naflls.rows() {
-            shared[row[5] as usize] |= 1 << row[2];
-        }
-        let mask = write_clk_header(out, ClkGroup::Adc, 1, 3, ADC_COUNT as u8);
-        out[0x0c] = 1; // CLK_ADC_DEVICES_VERSION_10
-        out[0x0d] = (self.adcs.header()[4] >> 3) & 1;
-        set::u32(out, 0x10, mask);
+        encode_adc_devices(&self.adcs, &self.naflls, out);
         for (i, row) in self.adcs.rows().enumerate() {
             let entry = clk_entry(out, ADC_SET, i);
             let &(_, offset, gain) = calibration.iter().find(|pair| pair.0 == row[2]).unwrap();
-            entry[0] = row[0];
-            entry[4] = row[2];
-            entry[7] = 1;
-            set::u32(entry, 8, shared[i]);
             entry[0x15] = 1;
             entry[0x18] = offset as u8;
             entry[0x19] = gain as u8;
             entry[0x1c] = 0xff;
-        }
-    }
-
-    fn encode_naflls(&self, out: &mut [u8]) {
-        let mut domain_masks = [0u32; DOMAIN_META.len()];
-        for (i, row) in self.naflls.rows().enumerate() {
-            domain_masks[row[1] as usize] |= 1 << i;
-        }
-        // RM _nv014140rm elects the lowest BOARDOBJ slot in each domain.
-        let gpc_mask = domain_masks[0];
-        #[allow(clippy::manual_isolate_lowest_one)] // Keep the stock low-bit expression.
-        let gpc_leader = gpc_mask & gpc_mask.wrapping_neg();
-        let primary = domain_masks[1..]
-            .iter()
-            .fold(gpc_leader, |mask, &slots| mask | slots.isolate_lowest_one());
-        let mask = write_clk_header(out, ClkGroup::Nafll, 1, 1, NAFLL_COUNT as u8);
-        let non_gpc = mask ^ gpc_mask;
-        set::u32(out, 0x0c, primary);
-        set::u32(out, 0x10, LUT_STEP_UV);
-        set::u32(out, 0x14, LUT_MIN_UV);
-        out[0x18] = GPC_VF_POINTS as u8;
-        set::u32(out, 0x1c, mask);
-        set::u32(out, 0x20, non_gpc);
-        for (i, row) in self.naflls.rows().enumerate() {
-            let entry = clk_entry(out, NAFLL_SET, i);
-            entry[0] = row[0];
-            entry[4] = row[2];
-            entry[5] = row[7] & 0x1f;
-            idx::copy(&mut entry[6..8], &row[5..7]);
-            idx::copy(&mut entry[0x0a..0x0c], &row[11..13]);
-            set::u16(entry, 0x0c, 1);
-            set::u32(entry, 0x10, DOMAIN_META[row[1] as usize].1);
-            entry[0x14] = row[3] & 3;
-            set::u16(entry, 0x16, u16::from((row[3] >> 2) & 0xf));
-            entry[0x1c] = 1;
-            idx::copy(&mut entry[0x1e..0x20], &row[13..15]);
-            let dvco_vfe_idx = if row[9] == 0xff {
-                u16::MAX
-            } else {
-                u16::from(row[9])
-            };
-            set::u16(entry, 0x20, dvco_vfe_idx);
-            entry[0x22] = row[10];
-            entry[0x23] = (row[7] >> 5) & 1;
-            entry[0x24] = 1;
-            let broadcast = if primary & (1 << i) != 0 {
-                domain_masks[row[1] as usize]
-            } else {
-                0
-            };
-            set::u32(entry, 0x28, broadcast);
         }
     }
 
@@ -463,32 +413,6 @@ impl<'a> ClkTables<'a> {
         for (i, &program) in self.vf_programs[1..].iter().enumerate() {
             let max_mhz = idx::u16(self.progs.row(usize::from(program)), 1);
             frequency_point(out, GPC_VF_POINTS + i, max_mhz);
-        }
-    }
-
-    fn encode_controllers(&self, out: &mut [u8]) {
-        write_clk_header(out, ClkGroup::FreqController, 1, 0xff, NAFLL_COUNT as u8);
-        set::u32(
-            out,
-            0x0c,
-            u32::from(get::u16(self.controllers.header(), 4).unwrap()),
-        );
-        out[0x11] = self.controllers.header()[6] & 1;
-        for (i, row) in self.controllers.rows().enumerate() {
-            let entry = clk_entry(out, FC_SET, i);
-            entry[0] = row[0];
-            entry[5] = row[2];
-            entry[6] = row[3] & 3;
-            // bDisable at +0x07 starts clear. Falcon 0x2682c reads slowdown at +0x38.
-            set::u32(entry, 8, DOMAIN_META[row[1] as usize].1);
-            idx::copy(&mut entry[0x0c..0x14], &row[26..34]);
-            idx::copy(&mut entry[0x24..0x38], &row[6..26]);
-            entry[0x38] = row[4];
-            entry[0x39] = row[5] & 1;
-            entry[0x3a] = row[38];
-            idx::copy(&mut entry[0x3c..0x3e], &row[39..41]);
-            entry[0x3e] = row[34];
-            idx::copy(&mut entry[0x40..0x42], &row[35..37]);
         }
     }
 }
@@ -585,6 +509,138 @@ pub(super) fn encode_programs(table: &Table<'_>, out: &mut [u8]) {
         }
         // The initial zero-fill covers Falcon-unread alignment pads.
     }
+}
+
+/// The CLK_ADC_DEVICE set of an ADC table (nvgpu `vin_descriptor_entry_10`), into a zeroed window.
+/// The calibration is not in the table: the caller adds it to the rows.
+pub(super) fn encode_adc_devices(table: &Table<'_>, naflls: &Table<'_>, out: &mut [u8]) {
+    let mask = write_clk_header(out, ClkGroup::Adc, 1, 3, table.rows().len() as u8);
+    out[0x0c] = 1; // CLK_ADC_DEVICES_VERSION_10
+    out[0x0d] = (table.header()[4] >> 3) & 1;
+    set::u32(out, 0x10, mask);
+    for (i, row) in table.rows().enumerate() {
+        let entry = clk_entry(out, ADC_SET, i);
+        entry[0] = row[0];
+        entry[4] = row[2];
+        entry[7] = 1;
+        // The NAFLLs that use this ADC, for the logic or for the SRAM rail.
+        let shared = naflls
+            .rows()
+            .filter(|nafll| nafll[5..7].iter().any(|&adc| usize::from(adc) == i))
+            .fold(0, |mask, nafll| mask | 1 << nafll[2]);
+        set::u32(entry, 8, shared);
+    }
+}
+
+/// The CLK_NAFLL set of an FLL table (nvgpu `fll_descriptor_entry_10`), into a zeroed window.
+/// `max_min_mhz` is the header's highest minimum clock.
+pub(super) fn encode_naflls(
+    table: &Table<'_>,
+    chip: &DomainChip,
+    lut: &Lut,
+    max_min_mhz: u16,
+    out: &mut [u8],
+) {
+    let mut domain_masks = [0u32; DOMAIN_COUNT as usize];
+    for (i, row) in table.rows().enumerate() {
+        domain_masks[row[1] as usize] |= 1 << i;
+    }
+    // RM _nv014140rm elects the lowest BOARDOBJ slot in each domain.
+    let gpc_mask = domain_masks[0];
+    #[allow(clippy::manual_isolate_lowest_one)] // Keep the stock low-bit expression.
+    let gpc_leader = gpc_mask & gpc_mask.wrapping_neg();
+    let leaders = domain_masks[1..]
+        .iter()
+        .fold(gpc_leader, |mask, &slots| mask | slots.isolate_lowest_one());
+    let mask = write_clk_header(out, ClkGroup::Nafll, 1, 1, table.rows().len() as u8);
+    let primary = if lut.shared { leaders } else { mask };
+    let non_gpc = mask ^ gpc_mask;
+    set::u32(out, 0x0c, primary);
+    set::u32(out, 0x10, lut.step_uv);
+    set::u32(out, 0x14, lut.min_uv);
+    out[0x18] = lut.points;
+    set::u16(out, 0x1a, max_min_mhz);
+    set::u32(out, 0x1c, mask);
+    set::u32(out, 0x20, non_gpc);
+    for (i, row) in table.rows().enumerate() {
+        let entry = clk_entry(out, NAFLL_SET, i);
+        entry[0] = row[0];
+        entry[4] = row[2];
+        entry[5] = row[7] & 0x1f;
+        idx::copy(&mut entry[6..8], &row[5..7]);
+        if gpc_mask & (1 << i) != 0 {
+            entry[8] = lut.gpc_rail;
+        }
+        idx::copy(&mut entry[0x0a..0x0c], &row[11..13]);
+        set::u16(entry, 0x0c, 1);
+        set::u32(entry, 0x10, chip.meta[row[1] as usize].1);
+        entry[0x14] = row[3] & 3;
+        set::u16(entry, 0x16, u16::from((row[3] >> 2) & 0xf));
+        entry[0x1c] = 1;
+        idx::copy(&mut entry[0x1e..0x20], &row[13..15]);
+        let dvco_vfe_idx = if row[9] == 0xff {
+            u16::MAX
+        } else {
+            u16::from(row[9])
+        };
+        set::u16(entry, 0x20, dvco_vfe_idx);
+        entry[0x22] = row[10];
+        entry[0x23] = (row[7] >> 5) & 1;
+        entry[0x24] = 1;
+        let broadcast = if !lut.shared {
+            1 << i
+        } else if primary & (1 << i) != 0 {
+            domain_masks[row[1] as usize]
+        } else {
+            0
+        };
+        set::u32(entry, 0x28, broadcast);
+    }
+}
+
+/// The CLK_FREQ_CONTROLLER set of a controller table (nvgpu `vbios_fct_1x_entry`), into a zeroed
+/// window. The rows have 42 bytes, or 34 without the last fields. Two of these fields are 0xff then, as
+/// from NVIDIA's driver on a P100 [O].
+pub(super) fn encode_controllers(table: &Table<'_>, chip: &DomainChip, out: &mut [u8]) {
+    write_clk_header(
+        out,
+        ClkGroup::FreqController,
+        1,
+        0xff,
+        table.rows().len() as u8,
+    );
+    set::u32(out, 0x0c, u32::from(get::u16(table.header(), 4).unwrap()));
+    out[0x11] = table.header().get(6).map_or(0, |flags| flags & 1);
+    for (i, row) in table.rows().enumerate() {
+        let entry = clk_entry(out, FC_SET, i);
+        entry[0] = row[0];
+        entry[5] = row[2];
+        entry[6] = row[3] & 3;
+        // bDisable at +0x07 starts clear. Falcon 0x2682c reads slowdown at +0x38.
+        set::u32(entry, 8, chip.meta[row[1] as usize].1);
+        idx::copy(&mut entry[0x0c..0x14], &row[26..34]);
+        idx::copy(&mut entry[0x24..0x38], &row[6..26]);
+        entry[0x38] = row[4];
+        entry[0x39] = row[5] & 1;
+        if row.len() < 42 {
+            entry[0x3a] = 0xff;
+            entry[0x3e] = 0xff;
+            continue;
+        }
+        entry[0x3a] = row[38];
+        idx::copy(&mut entry[0x3c..0x3e], &row[39..41]);
+        entry[0x3e] = row[34];
+        idx::copy(&mut entry[0x40..0x42], &row[35..37]);
+    }
+}
+
+/// The limits of a frequency controller's row are in order: frequency caps, hysteresis, voltage.
+pub(super) fn controller_limits(row: &[u8]) -> bool {
+    let [cap_above, cap_below, above, below] = [26, 28, 30, 32].map(|at| idx::u16(row, at) as i16);
+    cap_below <= cap_above
+        && above >= 0
+        && below <= 0
+        && idx::u32(row, 18) as i32 <= idx::u32(row, 22) as i32
 }
 
 /// Gives the VF entry `rail` of a CLK_PROG row its `count` points from `first` on.
