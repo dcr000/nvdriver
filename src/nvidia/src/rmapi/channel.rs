@@ -57,8 +57,10 @@ pub const CLASS_3D_VOLTA: u32 = 0xc397;
 pub const CLASS_TWOD: u32 = 0x902d;
 pub const CLASS_NVDEC_GM107: u32 = 0xa0b0;
 pub const CLASS_NVENC_GM107: u32 = 0xc0b7;
+pub const CLASS_NVDEC_GP100: u32 = 0xc1b0;
 pub const CLASS_NVDEC_GP104: u32 = 0xc2b0;
 pub const CLASS_NVDEC: u32 = 0xc3b0;
+pub const CLASS_NVENC_GP100: u32 = 0xc1b7;
 pub const CLASS_NVENC_GP104: u32 = 0xc2b7;
 pub const CLASS_NVENC: u32 = 0xc3b7;
 
@@ -1572,6 +1574,24 @@ fn note_blocked_free<A: RmAlloc>(
     }
 }
 
+/// Frees the places of the scrubs that have ended. Without a grant or a free, nothing else does. False: the gpu's video
+/// memory is held.
+pub(super) fn collect_ended_scrubs<A: RmAlloc>(
+    memory: &mut memory::Table<A>,
+    engine: &mut dyn Engine,
+    gpu: u32,
+) -> bool {
+    // Settle before collect. A free during a hold is parked, not named by the
+    // live semaphore. Collecting first would drop a span this free did not submit.
+    if matches!(settle_scrub_fault(memory, engine, gpu), ScrubSettle::Held) {
+        return false;
+    }
+    if let Some(done) = engine.video_scrub_sample(gpu) {
+        memory.collect_scrubbed(gpu, done);
+    }
+    true
+}
+
 /// Scrub-on-free for every physical piece of a freed video backing.
 #[inline(never)]
 pub fn scrub_freed_video<A: RmAlloc>(
@@ -1585,14 +1605,9 @@ pub fn scrub_freed_video<A: RmAlloc>(
     if bytes == 0 {
         return;
     }
-    // Settle before collect. A free during a hold is parked, not named by the
-    // live semaphore. Collecting first would drop a span this free did not submit.
-    if matches!(settle_scrub_fault(memory, engine, gpu), ScrubSettle::Held) {
+    if !collect_ended_scrubs(memory, engine, gpu) {
         note_blocked_free(memory, engine, gpu, offset, bytes, scatter_id);
         return;
-    }
-    if let Some(done) = engine.video_scrub_sample(gpu) {
-        memory.collect_scrubbed(gpu, done);
     }
     let staged = memory.stage_video_extents(offset, bytes, scatter_id);
     let Ok(n) = staged else {
@@ -3203,12 +3218,13 @@ impl<A: RmAlloc> Table<A> {
         };
         // A group that has channels keeps its subcontext mode.
         let members = self.member_count(request.client, group_handle);
-        // Pascal's six-bit TSG length is checked before allocating a CHID
-        // or modifying any channel/runlist state.
-        let max_members = if request.class == CLASS_CHANNEL_PASCAL {
-            63
-        } else {
-            MAX_GROUP_CHANNELS
+        // The runlist entry's TSG length is checked before allocating a CHID
+        // or modifying any channel/runlist state: Pascal's has six bits, and
+        // GM107's `NV_RAMRL_ENTRY_TSG_LENGTH_MAX` is 0x20.
+        let max_members = match request.class {
+            CLASS_CHANNEL_MAXWELL => 32,
+            CLASS_CHANNEL_PASCAL => 63,
+            _ => MAX_GROUP_CHANNELS,
         };
         if members >= max_members {
             cleanup_rm_group(self, engine);
@@ -3978,7 +3994,7 @@ impl<A: RmAlloc> Table<A> {
             // (gpuGetClassByClassId), which selects CE0.
             c if is_copy_class(c) => (ENGDESC_COPY, ENGINE_COPY0),
             c if is_gr_class(c) => (ENGDESC_GR0, ENGINE_GR0),
-            CLASS_NVDEC_GM107 | CLASS_NVDEC_GP104 | CLASS_NVDEC => {
+            CLASS_NVDEC_GM107 | CLASS_NVDEC_GP100 | CLASS_NVDEC_GP104 | CLASS_NVDEC => {
                 let instance = if request.params.len() >= 12 {
                     word(request.params, 8)
                 } else {
@@ -3989,7 +4005,7 @@ impl<A: RmAlloc> Table<A> {
                 }
                 (ENGDESC_NVDEC | instance, ENGINE_NVDEC0 + instance)
             }
-            CLASS_NVENC_GM107 | CLASS_NVENC_GP104 | CLASS_NVENC => {
+            CLASS_NVENC_GM107 | CLASS_NVENC_GP100 | CLASS_NVENC_GP104 | CLASS_NVENC => {
                 let instance = if request.params.len() >= 12 {
                     word(request.params, 8)
                 } else {
@@ -4005,10 +4021,15 @@ impl<A: RmAlloc> Table<A> {
         if !(request.class_on)(request.class, descriptor) {
             return status::INVALID_CLASS;
         }
-        // GM107 and GP10x advertise these classes, but have no supported video constructor.
+        // GM107 and the Pascal chips advertise these classes, but have no supported video constructor.
         if matches!(
             request.class,
-            CLASS_NVDEC_GM107 | CLASS_NVENC_GM107 | CLASS_NVDEC_GP104 | CLASS_NVENC_GP104
+            CLASS_NVDEC_GM107
+                | CLASS_NVENC_GM107
+                | CLASS_NVDEC_GP100
+                | CLASS_NVENC_GP100
+                | CLASS_NVDEC_GP104
+                | CLASS_NVENC_GP104
         ) {
             return status::NOT_SUPPORTED;
         }

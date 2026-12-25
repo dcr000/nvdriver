@@ -5457,6 +5457,12 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         ) {
             self.handle_pid_control(os, caller, request, params)
         } else {
+            // the only object control whose answer follows the caller's release (`gpu::compute_policy_config`)
+            let userspace_major = if request.cmd == crate::rmapi::gpu::CMD_GPU_COMPUTE_POLICY {
+                self.negotiated_major(file_owner)
+            } else {
+                None
+            };
             let mut bound = Bound {
                 classes: &mut self.classes,
                 gpus: &mut self.gpus,
@@ -5464,9 +5470,12 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 engine,
                 nested,
             };
-            self.server.control_with_version(
+            bound.classes.control_userspace_major = userspace_major;
+            let result = self.server.control_with_version(
                 caller, request, params, &NoSystem, &mut bound, writes, store, neg_slice,
-            )
+            );
+            bound.classes.control_userspace_major = None;
+            result
         }
     }
 
@@ -5502,6 +5511,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                     Err(st) => return st,
                 };
                 let mut count = 0usize;
+                // In the order of the entries, not of the clients (stock divergence SD-253).
                 for entry in self.classes.entries() {
                     if entry.gpu_id != gpu {
                         continue;
@@ -5543,17 +5553,12 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                     Ok(n) => n,
                     Err(st) => return st,
                 };
-                let server = &self.server;
-                match self
-                    .classes
-                    .memory
-                    .video_usage(gpu, |client, bytes, share| {
-                        let pid = os.caller_ns_pid(server.client_pid(client).unwrap_or(0));
-                        pi::pid_info_add(params, count, pid, bytes, share);
-                    }) {
-                    Ok(()) => status::OK,
-                    Err(st) => st,
-                }
+                self.classes.memory.video_usage(
+                    gpu,
+                    |client| os.caller_ns_pid(self.server.client_pid(client).unwrap_or(0)),
+                    |pid, bytes, share| pi::pid_info_add(params, count, pid, bytes, share),
+                );
+                status::OK
             }
             _ => status::NOT_SUPPORTED,
         }
@@ -8375,6 +8380,9 @@ mod version_negotiation_tests {
                 let idx = self.0.len();
                 self.0.push(None);
                 Some(idx)
+            }
+            fn pop_slot(&mut self) {
+                self.0.pop();
             }
         }
         struct CappedAlloc<const N: usize>;

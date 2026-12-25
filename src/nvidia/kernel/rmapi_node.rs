@@ -203,6 +203,10 @@ pub(crate) mod kernel_alloc {
         fn push_none(&mut self) -> Option<usize> {
             self.0.push(None)
         }
+        #[inline]
+        fn pop_slot(&mut self) {
+            self.0.pop_owned();
+        }
     }
 
     impl<T> VecStorage<T> for RmapiVec<T> {
@@ -2996,6 +3000,7 @@ pub(crate) unsafe fn on_ga10x_dma_quiesced(gpu_id: u32) {
             spill_return_all(node, gpu_id);
             // An eviction copy that did not end in time.
             node.classes.release_stopped_evictions(&mut KernelOs, &mut *ptr::addr_of_mut!(LIVE_ENGINES), gpu_id);
+            node.classes.forget_stopped_spaces(gpu_id);
         }
     }
 }
@@ -7653,6 +7658,9 @@ pub(crate) unsafe fn activate_legacy_runtime(
         ) {
             return Err(LegacyActivationFailure::from_engines(error, engines, gpu_id));
         }
+        let pes_masks = engines
+            .by_gpu_mut(gpu_id)
+            .and_then(|engine| engine.gp100_pes_masks());
         let (_legacy_cursor, legacy_floor, legacy_video_last) =
             nv_rs_core::mmu::vram::legacy_vram_window(profile.id, total_vram);
         // The RM user heap stops below the UVM bridge's PMA window, if the window is on.
@@ -7697,6 +7705,7 @@ pub(crate) unsafe fn activate_legacy_runtime(
                 last: legacy_video_last,
             });
             facts.vram_total_bytes = total_vram;
+            facts.gr_pes = pes_masks;
             facts.uuid = nv_rs_core::rmapi::gpu::try_compute_gpu_uuid_from_fuses(try_rd)
                 .unwrap_or([core::hint::black_box(0u8); 16]);
             // GP100 uses dedicated thermal channel handlers (`thermal_channel_info_gp100` /
@@ -7976,6 +7985,7 @@ pub(crate) unsafe fn deactivate_runtime(pci: *mut core::ffi::c_void) -> Result<(
                 facts.gv100_gr_static_info_loaded = false;
                 facts.video = None;
                 facts.gp104_topology = None;
+                facts.gr_pes = None;
                 facts.maxwell_thermal_limits = None;
             }
             clear_live_fan_slot(facts, gpu_id);
@@ -10924,6 +10934,33 @@ fn a_stopped_runtime_leaves_no_nvlink_in_the_facts() {
     assert_eq!(unsafe { nv_rs_rmapi_gpu_remove(node, 0, 5, 0) }, 0);
     stop(b);
     assert_eq!(links(c), [down; 6]);
+}
+
+/// The PES masks of a GP100 are what its runtime read: they go with it, and the next one reads
+/// them again.
+#[cfg(all(test, not(nv_rs_edu_guest), feature = "host"))]
+#[test]
+fn a_stopped_runtime_leaves_no_pes_masks_in_the_facts() {
+    use nv_rs_core::gpu::pascal_sm_order::PesMasks;
+    let _lock = lock_test_engine_pool();
+    let _quarantine = crate::gsp_bringup::test_quarantine_lock();
+    crate::gsp_bringup::reset_native_quarantine_for_test();
+    let test_node = test_rmapi_node();
+    let node = test_node.node;
+    let gpu_id = add_test_gpu(node, 4, 0x15f8, 0x1300_00a1);
+    // SAFETY: the test owns the node, and no reference into it is held across a call.
+    unsafe { (*node).gpus.facts_mut(gpu_id).unwrap() }.gr_pes = Some(PesMasks {
+        gpcs: 6,
+        ppc_nr: 2,
+        masks: [[0x15, 0x0a, 0]; 6],
+    });
+    nv_rs_test_pci_gpu_id_set(gpu_id);
+    // SAFETY: the lock and PCI stubs do not read the handle; no engine is active.
+    let result = unsafe { deactivate_runtime(ptr::dangling_mut()) };
+    nv_rs_test_pci_gpu_id_set(u32::MAX);
+    assert_eq!(result, Ok(()));
+    // SAFETY: as above.
+    assert_eq!(unsafe { (*node).gpus.facts(gpu_id).unwrap().gr_pes }, None);
 }
 
 #[cfg(all(test, not(nv_rs_edu_guest), feature = "host"))]
@@ -14629,6 +14666,226 @@ pub unsafe extern "C" fn nv_rs_rmapi_execute(
 ) -> i32 {
     // SAFETY: The caller holds the node mutex and supplies live kernel buffers as documented.
     unsafe {
+        let run = || {
+            execute(
+                node, owner, file_owner, admin, control_node, gpu_access, escape, top, top_length, params, params_length, nested, nested_length, writes, write_count, os_desc, build_major,
+            )
+        };
+        #[cfg(not(nv_rs_edu_guest))]
+        if matches!(escape, 0x2a | 0x2b | 0x4a) && nv_rs_rmapi_evict_mapped_enabled() {
+            if escape != 0x2a {
+                return with_mapped_eviction(node, (top, top_length), (params, params_length), run);
+            }
+            let result = run();
+            if result == 0 {
+                note_context_ready(node, (top, top_length), (params, params_length));
+            }
+            return result;
+        }
+        run()
+    }
+}
+
+/// After a control: when it was the one that ends libcuda's context creation, everything the client has is libcuda's.
+///
+/// # Safety
+/// As [`nv_rs_rmapi_execute`], after it.
+#[cfg(not(nv_rs_edu_guest))]
+unsafe fn note_context_ready(node: *mut Node, top: (*mut u8, usize), params: (*mut u8, usize)) {
+    use nv_rs_core::le::idx::u32 as word;
+    if !valid(node) || top.0.is_null() || top.1 < 32 || params.0.is_null() || params.1 == 0 {
+        return;
+    }
+    let (node, top) = unsafe { (&mut *node, &*block(top.0, top.1)) };
+    let enables = unsafe { *params.0 } != 0;
+    if word(top, 8) == nv_rs_core::rmapi::gpu::CMD_PERF_SET_CUDA_LIMIT && word(top, 28) == 0 && enables {
+        let client = word(top, 0);
+        node.server.context_ready(client, node.classes.memory.last_handle(client));
+    }
+}
+
+/// `run` for a request that may allocate video memory. When it finds no room, moves mapped memory of other programs
+/// away and runs it again with its original arguments; only this second run may spill to system memory.
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+unsafe fn with_mapped_eviction(
+    node: *mut Node,
+    top: (*mut u8, usize),
+    params: (*mut u8, usize),
+    run: impl Fn() -> i32,
+) -> i32 {
+    // The largest top block is NVOS32's; class 0x40's parameters are `memory::PARAMS`. Used under the node lock only.
+    static mut TOP: [u8; 0xb8] = [0; 0xb8];
+    static mut PARAMS: [u8; 256] = [0; 256];
+    use nv_rs_core::le::idx::copy;
+    unsafe {
+        let (saved_top, saved_params) = (&mut *ptr::addr_of_mut!(TOP), &mut *ptr::addr_of_mut!(PARAMS));
+        if !valid(node) || top.1 > saved_top.len() || params.1 > saved_params.len() {
+            return run();
+        }
+        if (top.0.is_null() && top.1 != 0) || (params.0.is_null() && params.1 != 0) {
+            return run();
+        }
+        copy(&mut saved_top[..top.1], block(top.0, top.1));
+        copy(&mut saved_params[..params.1], block(params.0, params.1));
+        (*node).classes.shortfall = None;
+        (*node).classes.hold_spill = true;
+        let result = run();
+        (*node).classes.hold_spill = false;
+        let Some(short) = (*node).classes.shortfall.take() else {
+            return result;
+        };
+        if nv_rs_uvm_trylock() {
+            crate::uvm_node::evict_mapped(short);
+            nv_rs_uvm_unlock();
+        }
+        copy(block(top.0, top.1), &saved_top[..top.1]);
+        copy(block(params.0, params.1), &saved_params[..params.1]);
+        run()
+    }
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+unsafe extern "C" {
+    fn nv_rs_rmapi_evict_mapped_enabled() -> bool;
+    fn nv_rs_uvm_trylock() -> bool;
+    fn nv_rs_uvm_unlock();
+}
+
+/// After [`crate::ga10x::nv_rs_sample_channels`]: starts channels that did not start after a move, and gives programs in
+/// use their moved memory back. The return waits for the next call when the UVM lock is busy.
+///
+/// # Safety
+/// The caller holds `nv_rs_rmapi_node_lock` but not `nv_rs_uvm_lock`.
+#[cfg(not(nv_rs_edu_guest))]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_return_mapped() {
+    unsafe {
+        crate::ga10x::for_each_awake(|gpu| {
+            let engines = &mut *ptr::addr_of_mut!(LIVE_ENGINES);
+            if let (Some(node), Some(engine)) =
+                (RMAPI_NODE_PTR.as_mut(), nv_rs_core::rmapi::channel::Engine::eviction_engine(engines, gpu))
+            {
+                node.classes.start_stopped_spaces(engine, gpu);
+            }
+        });
+        if nv_rs_uvm_trylock() {
+            crate::ga10x::for_each_awake(|gpu| crate::uvm_node::return_mapped(gpu));
+            nv_rs_uvm_unlock();
+            if let Some(node) = RMAPI_NODE_PTR.as_mut() {
+                crate::gsp_route::rusd_mem_refresh(node);
+            }
+        }
+    }
+}
+
+/// The largest request that memory moves for, and the largest object that moves. A move holds the locks of every RM and
+/// UVM call: 2 GiB, the most for one request, take about 0.2 s over PCIe 3.0 x16.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) const MAPPED_MOVE_MAX: u64 = 1 << 30;
+
+/// The most objects that move for one request: each one costs several calls to GSP-RM besides its copy.
+/// shortcut: a large request over many smaller objects moves these and still finds no room; choose by size then.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) const MAPPED_MOVES_MAX: u32 = 64;
+
+/// UVM pins of one memory object.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) type MappedPins = nv_rs_core::rmapi::slab::DynVec<u32, kernel_alloc::KernelAlloc>;
+
+/// `GpuClasses::move_mapped` for a program other than the one of `short`. The caller holds the RM API node's lock.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn move_mapped(
+    short: nv_rs_core::rmapi::gpu::Shortfall,
+    pins: &mut MappedPins,
+    locate: &dyn Fn(&[u32]) -> Option<u64>,
+) -> Option<nv_rs_core::rmapi::gpu::MappedMove> {
+    let node = unsafe { RMAPI_NODE_PTR.as_mut() }?;
+    let engine = unsafe { &mut *ptr::addr_of_mut!(LIVE_ENGINES) };
+    let engine = nv_rs_core::rmapi::channel::Engine::eviction_engine(engine, short.gpu)?;
+    let server = &node.server;
+    let locate = movable_for(server, short.gpu, server.client_pid(short.client), locate);
+    node.classes.move_mapped(&mut KernelOs, engine, short.gpu, pins, &locate).ok()?
+}
+
+/// `GpuClasses::return_mapped` for programs in use. The caller holds the RM API node's lock.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn return_mapped(
+    gpu: u32,
+    pins: &mut MappedPins,
+    locate: &dyn Fn(&[u32]) -> Option<u64>,
+) -> Option<nv_rs_core::rmapi::gpu::MappedMove> {
+    let node = unsafe { RMAPI_NODE_PTR.as_mut() }?;
+    let engine = unsafe { &mut *ptr::addr_of_mut!(LIVE_ENGINES) };
+    let engine = nv_rs_core::rmapi::channel::Engine::eviction_engine(engine, gpu)?;
+    let heap = node.gpus.facts(gpu)?.video?;
+    let server = &node.server;
+    let locate = |source: &nv_rs_core::rmapi::memory::Object, pins: &[u32]| {
+        let owner = server.client_pid(source.client)?;
+        let g = crate::ga10x::get(gpu)?;
+        crate::ga10x_objects::program_in_use(g, source.client, owner).then(|| locate(pins)).flatten()
+    };
+    node.classes.return_mapped(&mut KernelOs, engine, gpu, heap, pins, &locate).ok()?
+}
+
+/// `locate` for memory on `gpu` that may move for the process `requester`: that of other programs, while they are idle.
+#[cfg(not(nv_rs_edu_guest))]
+fn movable_for<'a, const C: usize, const R: usize, A: nv_rs_core::rmapi::slab::RmAlloc>(
+    server: &'a nv_rs_core::rmapi::server::Server<C, R, A>,
+    gpu: u32,
+    requester: Option<u32>,
+    locate: &'a dyn Fn(&[u32]) -> Option<u64>,
+) -> impl Fn(&nv_rs_core::rmapi::memory::Object, &[u32]) -> Option<u64> + 'a {
+    crate::ga10x::nv_rs_sample_channels();
+    move |source, pins| {
+        let owner = server.client_pid(source.client)?;
+        let g = crate::ga10x::get(gpu)?;
+        let movable = source.size <= MAPPED_MOVE_MAX
+            && Some(owner) != requester
+            // In system memory, libcuda's shader local memory stops its program while another one computes.
+            && server.is_program_memory(source.client, source.handle)
+            && crate::ga10x_objects::program_idle(g, source.client, owner);
+        movable.then(|| locate(pins)).flatten()
+    }
+}
+
+/// `GpuClasses::undo_mapped`. The caller holds the RM API node's lock.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn undo_mapped(moved: &nv_rs_core::rmapi::gpu::MappedMove, pins: &MappedPins) -> bool {
+    unsafe { RMAPI_NODE_PTR.as_mut() }
+        .is_some_and(|node| node.classes.undo_mapped(moved, pins.as_slice()).is_ok())
+}
+
+/// `GpuClasses::finish_mapped`. The caller holds the RM API node's lock.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn finish_mapped(moved: &nv_rs_core::rmapi::gpu::MappedMove) {
+    let engine = unsafe { &mut *ptr::addr_of_mut!(LIVE_ENGINES) };
+    if let Some(node) = unsafe { RMAPI_NODE_PTR.as_mut() } {
+        node.classes.finish_mapped(&mut KernelOs, engine, moved);
+    }
+}
+
+/// [`nv_rs_rmapi_execute`] once.
+unsafe fn execute(
+    node: *mut Node,
+    owner: u64,
+    file_owner: u64,
+    admin: bool,
+    control_node: bool,
+    gpu_access: u32,
+    escape: u32,
+    top: *mut u8,
+    top_length: usize,
+    params: *mut u8,
+    params_length: usize,
+    nested: *mut u8,
+    nested_length: usize,
+    writes: *mut RmapiWrite,
+    write_count: *mut u32,
+    os_desc: *mut OsDescPin,
+    build_major: *mut u32,
+) -> i32 {
+    unsafe {
         if !valid(node)
             || (top.is_null() && top_length != 0)
             || top_length > TOP_MAX
@@ -18307,6 +18564,35 @@ mod version_lock_tests {
         assert_eq!(crate::gsp_bringup::gsp_abi(), GspAbiVersion::R620);
         assert!(nv_rs_core::rmapi::client::is_auto_driver_version());
         assert_eq!(get_version_vec(), b"620.85.02");
+    }
+
+    #[test]
+    fn a_request_without_room_runs_again_with_its_original_arguments() {
+        use nv_rs_core::rmapi::gpu::Shortfall;
+        for short in [false, true] {
+            let rm = test_rmapi_node();
+            let node = rm.node;
+            let (mut top, mut params) = ([7u8; 48], [9u8; 128]);
+            let (top_at, params_at) = (top.as_mut_ptr(), params.as_mut_ptr());
+            let runs = core::cell::Cell::new(0);
+            let run = || unsafe {
+                runs.set(runs.get() + 1);
+                let (top, params) = (block(top_at, 48), block(params_at, 128));
+                assert!(top.iter().all(|&b| b == 7) && params.iter().all(|&b| b == 9));
+                top[40] = runs.get();
+                params[64] = runs.get();
+                assert_eq!((*node).classes.hold_spill, runs.get() == 1, "only the last run may spill");
+                if short && runs.get() == 1 {
+                    (*node).classes.shortfall = Some(Shortfall { gpu: 1, client: 2, bytes: 4096 });
+                }
+                i32::from(runs.get())
+            };
+            let result = unsafe { with_mapped_eviction(node, (top_at, 48), (params_at, 128), run) };
+            let expected = if short { 2 } else { 1 };
+            assert_eq!((result, runs.get()), (i32::from(expected), expected));
+            assert_eq!((top[40], params[64]), (expected, expected));
+            assert!(unsafe { !(*node).classes.hold_spill && (*node).classes.shortfall.is_none() });
+        }
     }
 
     #[test]
