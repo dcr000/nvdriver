@@ -352,7 +352,8 @@ fn answer<R: RegisterIo>(io: &mut R, register: u32) -> Result<Option<u32>, Error
     Ok(Some(value).filter(|value| !is_pri_fault_word(*value)))
 }
 
-fn read<R: RegisterIo>(io: &mut R, register: u32) -> Result<u32, Error> {
+/// The value of a register. A privilege error is an error, not a value.
+pub fn read<R: RegisterIo>(io: &mut R, register: u32) -> Result<u32, Error> {
     answer(io, register)?.ok_or(Error::Fault)
 }
 
