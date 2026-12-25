@@ -232,14 +232,15 @@ const NOTE_MAP_STATUS: u32 = 0x504d_001a;
 const NOTE_CLOCK_KHZ: u32 = 0x504d_001b;
 /// OBJFUSE+150: status in bits 15:0, its byte in bit 16.
 const NOTE_FUSE_150: u32 = 0x504d_001c;
+/// Timing word `0x9a0290` after the step to stock's precharge time.
+#[cfg(not(nv_rs_edu_guest))]
+const NOTE_HBM_PRECHARGE: u32 = 0x504d_001e;
+/// The PMU did not run the step to stock's precharge time: the timing word before it.
+#[cfg(not(nv_rs_edu_guest))]
+const NOTE_HBM_PRECHARGE_FAILED: u32 = 0x504d_001f;
 /// Failed to restore `NV_PFIFO_SCHED_DISABLE` (`0x2630`) after pausing it for an HBM step.
 #[cfg(not(nv_rs_edu_guest))]
 const NOTE_HBM_PFIFO_RESTORE_FAIL: u32 = 0x504d_001d;
-/// All 16 GV100 runlists (`0..=15`) in `NV_PFIFO_SCHED_DISABLE` (`0x2630`). Keeping bits
-/// `31:16` clear avoids colliding with the PCI bus-error sentinel `u32::MAX` checked by
-/// `LiveEngine::deactivate`.
-#[cfg(not(nv_rs_edu_guest))]
-const GV100_HBM_PAUSE_SCHED_MASK: u32 = 0x0000_ffff;
 
 #[cfg(not(nv_rs_edu_guest))]
 fn restore_hbm_pfifo_sched(
@@ -3568,7 +3569,7 @@ fn run_runtime_engines(
                                         unsafe { nv_rs_rmapi_node_unlock() };
                                     }
                                     // Hold RMAPI admission (`nv_rs_rmapi_node_trylock`) and pause
-                                    // all 16 GV100 runlists in `NV_PFIFO_SCHED_DISABLE` (`0x2630`)
+                                    // all runlists of the card in `NV_PFIFO_SCHED_DISABLE` (`0x2630`)
                                     // across the survey + PLL write + lock + readback window so
                                     // neither RMAPI work nor direct userspace doorbells can start
                                     // VRAM traffic while `HBMPLL_COEFF_MC` is being reprogrammed.
@@ -3625,44 +3626,25 @@ fn run_runtime_engines(
                                                 crate::rmapi_node::hbm_sched_pause_mask(
                                                     this_gpu_id,
                                                 );
-                                            let saved_sched = regs
-                                                .read32(0x2630)
-                                                .ok()
-                                                .filter(|&v| {
-                                                    !nv_rs_core::gpu::bar0_poll::is_pri_fault_word(
-                                                        v,
-                                                    )
-                                                });
-                                            let paused = if let Some(prev) = saved_sched {
-                                                let added_bits =
-                                                    GV100_HBM_PAUSE_SCHED_MASK & !prev;
-                                                let pause_val = prev | added_bits;
-                                                if nv_rs_core::gpu::bar0_poll::is_pri_fault_word(
-                                                    pause_val,
-                                                ) {
-                                                    false
-                                                } else if added_bits == 0 {
-                                                    crate::rmapi_node::set_hbm_sched_guard_mask(
-                                                        this_gpu_id,
-                                                        GV100_HBM_PAUSE_SCHED_MASK,
-                                                    );
-                                                    true
-                                                } else if regs.write32(0x2630, pause_val).is_ok() {
+                                            let pause =
+                                                nv_rs_core::gpu::hbm_clock::pause_gv100_runlists(
+                                                    regs,
+                                                );
+                                            if let (Some(runlists), Some(added_bits)) =
+                                                (pause.runlists, pause.added)
+                                            {
+                                                if added_bits != 0 {
                                                     crate::rmapi_node::set_hbm_sched_pause_mask(
                                                         this_gpu_id,
                                                         existing_owned | added_bits,
                                                     );
-                                                    crate::rmapi_node::set_hbm_sched_guard_mask(
-                                                        this_gpu_id,
-                                                        GV100_HBM_PAUSE_SCHED_MASK,
-                                                    );
-                                                    regs.read32(0x2630) == Ok(pause_val)
-                                                } else {
-                                                    false
                                                 }
-                                            } else {
-                                                false
-                                            };
+                                                crate::rmapi_node::set_hbm_sched_guard_mask(
+                                                    this_gpu_id,
+                                                    runlists,
+                                                );
+                                            }
+                                            let paused = pause.paused;
                                             let mut last_pgraph_status = 0u32;
                                             let mut pgraph_read_failed = false;
                                             let drained = if paused && active_quiesce {
@@ -3738,7 +3720,7 @@ fn run_runtime_engines(
                                                 quiesce_abort = Some(if !paused {
                                                     (
                                                         nv_rs_core::gpu::hbm_clock::HbmQuiesceAbortReason::SchedDisableFailed,
-                                                        saved_sched.unwrap_or(u32::MAX),
+                                                        pause.readback.unwrap_or(u32::MAX),
                                                     )
                                                 } else if pgraph_read_failed {
                                                     (
@@ -4963,6 +4945,9 @@ fn runtime_init_tick_aux(
     live_volt_uv: Option<u32>,
     goes_on: bool,
 ) {
+    if goes_on {
+        runtime_hbm_precharge(io, (xve_id >> 16) as u16);
+    }
     let (hbm_session, hbm_write_tracker) = runtime_hbm_startup(io.registers, goes_on);
     let init_power_mw = ina3221_loc
         .and_then(|(port, addr)| runtime_ina3221_poll(io.registers, port, addr))
@@ -5144,6 +5129,51 @@ fn runtime_prepare_ce_and_video(
     true
 }
 
+/// Runs a script of the PMU's sequencer (`RM_PMU_UNIT_SEQ`) and waits for its end, which stock does
+/// in another way (stock divergence SD-193). `variable_bytes` is the size of the script's variables,
+/// which the PMU clears first.
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+fn run_pmu_sequence(io: &mut PmuIo<'_, '_>, words: &[u32], variable_bytes: u8) -> bool {
+    let bytes = words.len() * 4;
+    let Ok(size) = u8::try_from(bytes) else {
+        return false;
+    };
+    let stored = io.surface_at(0x0020_6f60, bytes).and_then(|at| {
+        io.bar2_bytes(at, bytes, |i| (words[i >> 2] >> ((i & 3) * 8)) as u8)
+    });
+    if stored.is_err() {
+        return false;
+    }
+    let mut rpc = [0u8; 0x20];
+    rpc[1] = 0x02; // RM_PMU_UNIT_SEQ
+    rpc[0x18] = size;
+    rpc[0x1c] = variable_bytes;
+    let transport = field!(io, transport);
+    matches!(transport.execute(io, &mut rpc), Ok(NvStatus::OK))
+}
+
+/// Raises the precharge time of the HBM2 to stock's 20 clocks on the 16 GB Tesla V100 boards
+/// (`_nv045929rm`), before a client uses the memory. As in stock a failure does not end the start.
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+fn runtime_hbm_precharge(io: &mut PmuIo<'_, '_>, device_id: u16) {
+    use nv_rs_core::gpu::hbm_precharge as rp;
+    if !rp::stock_sets_precharge(device_id) {
+        return;
+    }
+    let config0 = io.registers.read32(rp::FBPA_CONFIG0).unwrap_or(u32::MAX);
+    if !rp::needs_stock_precharge(config0) {
+        return;
+    }
+    let done = run_pmu_sequence(io, &rp::PRECHARGE_SEQUENCE, rp::PRECHARGE_VARIABLE_BYTES);
+    let after = io.registers.read32(rp::FBPA_CONFIG0).unwrap_or(u32::MAX);
+    io.parts.notes.note(NOTE_HBM_PRECHARGE, after);
+    if !done {
+        io.parts.notes.note(NOTE_HBM_PRECHARGE_FAILED, config0);
+    }
+}
+
 #[cfg(not(nv_rs_edu_guest))]
 #[inline(never)]
 fn runtime_hshub_update(
@@ -5228,30 +5258,7 @@ fn runtime_hshub_update(
         0x0002_0016, // EXIT (opcode 0x16, size=2 dwords)
         0,
     ];
-    let wrote = hshub_ok
-        && tmp_io
-            .surface_at(0x0020_6f60, 24)
-            .and_then(|at| {
-                tmp_io.bar2_bytes(at, 24, |idx| {
-                    let w = words[idx >> 2];
-                    ((w >> ((idx & 3) * 8)) & 0xff) as u8
-                })
-            })
-            .is_ok();
-    let seq_ok = if wrote {
-        let mut seq_rpc = [0u8; 0x20];
-        seq_rpc[0] = 0x00;
-        seq_rpc[1] = 0x02; // RM_PMU_UNIT_SEQ
-        seq_rpc[2] = 0x00;
-        seq_rpc[0x18] = 24;
-        let transport = field!(tmp_io, transport);
-        matches!(
-            transport.execute(&mut tmp_io, &mut seq_rpc),
-            Ok(NvStatus::OK)
-        )
-    } else {
-        false
-    };
+    let seq_ok = hshub_ok && run_pmu_sequence(&mut tmp_io, &words, 0);
 
     *field!(tmp_io, budget) = saved_budget;
     hshub_ok && seq_ok
@@ -7751,6 +7758,13 @@ fn pmu_exec_volt_set_strict(
     pmu_exec_volt_rpc_strict(io, gpu_id, rpc)
 }
 
+/// Merges `uv` into a conservative optional upper-bound voltage accumulator.
+#[cfg(not(nv_rs_edu_guest))]
+#[inline]
+fn pmu_volt_record_upper_uv(upper: &mut Option<u32>, uv: u32) {
+    *upper = Some(upper.map_or(uv, |cur| cur.max(uv)));
+}
+
 /// Queries the live LOGIC rail voltage via `VOLT_RAIL_GET_VOLTAGE` RPC (`unit=0x0e, func=4`)
 /// returning `(rpc_status, Some(uv))` when the reading is within `[500 mV, 1200 mV]` on a
 /// published full-copy, clean-framed reply (stock divergence SD-47).
@@ -7814,6 +7828,23 @@ fn runtime_pmu_volt_sample_verified_status(
     (st, rail)
 }
 
+/// Builds the [`runtime_pmu_volt_ask`] failure return when a bracketed GET+PWM sample fails:
+/// marks the PMU as having answered only if the GET RPC returned `0` and same-session
+/// transport authority remains intact and debt-free (stock divergence SD-47).
+#[cfg(not(nv_rs_edu_guest))]
+#[inline]
+fn pmu_volt_failed_sample_ask(
+    io: &mut PmuIo<'_, '_>,
+    get_st: u32,
+    upper_debt_uv: Option<u32>,
+) -> (Option<u32>, Option<u32>, bool) {
+    (
+        None,
+        upper_debt_uv,
+        get_st == 0 && pmu_volt_transport_clean(io),
+    )
+}
+
 /// Returns `true` iff the corroborated interval `(lower_uv, upper_uv)` strictly straddles
 /// `target_uv` (`lower_uv < target_uv < upper_uv`), meaning a single-direction `SET` to
 /// `target_uv` cannot be proven non-decreasing (upward) or non-increasing (downward)
@@ -7822,6 +7853,27 @@ fn runtime_pmu_volt_sample_verified_status(
 #[inline]
 fn pmu_volt_interval_strictly_straddles(rail: pmu_volt::VerifiedRail, target_uv: u32) -> bool {
     rail.lower_uv() < target_uv && target_uv < rail.upper_uv()
+}
+
+/// Reports the conservative voltage from a corroborated `VerifiedRail` for one directional
+/// step request (stock divergence SD-47): returns `None` on strict interval straddles
+/// (`lower_uv < target_uv < upper_uv`) in either direction and on explicit-drop lower-endpoint
+/// straddles (`!raise_only && lower_uv == target_uv < upper_uv`); otherwise returns
+/// `Some(lower_uv())`.
+#[cfg(not(nv_rs_edu_guest))]
+#[inline]
+fn pmu_volt_report_verified_rail(
+    rail: pmu_volt::VerifiedRail,
+    target_uv: u32,
+    raise_only: bool,
+) -> Option<u32> {
+    if pmu_volt_interval_strictly_straddles(rail, target_uv)
+        || (!raise_only && rail.lower_uv() == target_uv && target_uv < rail.upper_uv())
+    {
+        None
+    } else {
+        Some(rail.lower_uv())
+    }
 }
 
 #[inline]
@@ -7880,24 +7932,67 @@ fn runtime_pmu_volt_ensure_for_ndiv(
             // runtime tick for the duration of this locked call.
             parts: unsafe { &mut *parts_ptr },
         };
-        *live_volt_uv = runtime_pmu_volt_step_live(&mut pio, *live_volt_uv, dst_v);
-        if let (Some(new_v), Some(pv)) = (*live_volt_uv, pending_pmu_volt.as_mut()) {
-            pv.cur_uv = pv.cur_uv.max(new_v);
-            pio.registers.retain_gv100_pmu_volt(*pv);
+        // stock divergence SD-47: minimum-voltage ensure requests raise-only stepping
+        // (`raise_only = true`, zero downward SETs) and carries exact per-operation
+        // published upper voltage debt across partial failures into `pending_pmu_volt`
+        // + retained mirror instead of inferring publication from `last_execute_published`.
+        let (confirmed_uv, upper_debt_uv) =
+            runtime_pmu_volt_step_dir(&mut pio, *live_volt_uv, dst_v, true);
+        *live_volt_uv = confirmed_uv;
+        if let Some(pv) = pending_pmu_volt.as_mut() {
+            let mut observed_upper = upper_debt_uv;
+            if let Some(uv) = confirmed_uv {
+                pmu_volt_record_upper_uv(&mut observed_upper, uv);
+            }
+            if let Some(new_v) = observed_upper {
+                if new_v > pv.cur_uv {
+                    pv.cur_uv = new_v;
+                    pio.registers.retain_gv100_pmu_volt(*pv);
+                }
+            }
         }
     }
     pmu_volt_cached_uv_eligible(parts_ptr) && live_volt_uv.is_some_and(|v| v >= dst_v)
 }
 
-/// Steps the live LOGIC rail voltage toward `target_uv` in `<= 25 mV` increments.
+/// Steps the live LOGIC rail voltage in one direction (`raise_only = true` for minimum-voltage
+/// floors; `raise_only = false` for explicit drops) in `<= 25 mV` increments, returning
+/// `(confirmed_uv, per_op_upper_debt_uv)`.
 ///
-/// If `cur_uv` is `None` (from an earlier ambiguous reply), reconciles the actual rail first
-/// via `VOLT_RAIL_GET_VOLTAGE`. If any `VOLT_SET_VOLTAGE` reply fails/is ambiguous, reconciles
-/// the live rail via `VOLT_RAIL_GET_VOLTAGE` and returns `None` if reconciliation fails so
-/// callers never authorize an upward clock step against a stale higher voltage estimate.
-///
-/// While the PMU does not answer, most calls return `cur_uv` without a request: each one
-/// would block the runtime thread for the default timeout (`VoltAskPacing`).
+/// While the PMU does not answer, calls inside the backoff window return `(cur_uv, None)`
+/// without issuing RPCs only when same-session voltage authority is intact and no live or
+/// rail-group SET remains unretired (`VoltAskPacing`, stock divergence SD-47).
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+fn runtime_pmu_volt_step_dir(
+    io: &mut PmuIo<'_, '_>,
+    cur_uv: Option<u32>,
+    target_uv: u32,
+    raise_only: bool,
+) -> (Option<u32>, Option<u32>) {
+    // SAFETY: `io.registers.pci_token()` is the active GPU's live `nv_rs_pci` token for the
+    // duration of this locked runtime call.
+    let gpu_id = unsafe { nv_rs_pci_gpu_id(io.registers.pci_token()) };
+    let Some(has_debt) = pmu_volt_entry_debt_if_usable(io, gpu_id) else {
+        return (None, None);
+    };
+    if !field!(io, volt_pacing).due(crate::clock::LinuxClock.monotonic_ns()) {
+        // stock divergence SD-47: never return cached `cur_uv` as confirmed authority
+        // while a live voltage SET or VOLT_RAIL group SET remains unretired.
+        return ((!has_debt).then_some(cur_uv).flatten(), None);
+    }
+    let saved_budget = *field!(io, budget);
+    *field!(io, budget) = None;
+    let (result, upper_debt_uv, answered) =
+        runtime_pmu_volt_ask(io, gpu_id, cur_uv, target_uv, raise_only);
+    *field!(io, budget) = saved_budget;
+    field!(io, volt_pacing).record(crate::clock::LinuxClock.monotonic_ns(), answered);
+    (result, upper_debt_uv)
+}
+
+/// Lowers the live LOGIC rail voltage to at most `target_uv` in `<= 25 mV` increments
+/// (explicit drop requests from idle/downstep callers; never issues upward `VOLT_SET_VOLTAGE`
+/// RPCs when the live rail is already at or below `target_uv`, stock divergence SD-47).
 #[cfg(not(nv_rs_edu_guest))]
 #[inline(never)]
 fn runtime_pmu_volt_step_live(
@@ -7905,27 +8000,12 @@ fn runtime_pmu_volt_step_live(
     cur_uv: Option<u32>,
     target_uv: u32,
 ) -> Option<u32> {
-    // SAFETY: `io.registers.pci_token()` is the active GPU's live `nv_rs_pci` token for the
-    // duration of this locked runtime call.
-    let gpu_id = unsafe { nv_rs_pci_gpu_id(io.registers.pci_token()) };
-    let Some(has_debt) = pmu_volt_entry_debt_if_usable(io, gpu_id) else {
-        return None;
-    };
-    if !field!(io, volt_pacing).due(crate::clock::LinuxClock.monotonic_ns()) {
-        // stock divergence SD-47: never return cached `cur_uv` as confirmed authority
-        // while a live voltage SET or VOLT_RAIL group SET remains unretired.
-        return (!has_debt).then_some(cur_uv).flatten();
-    }
-    let saved_budget = *field!(io, budget);
-    *field!(io, budget) = None;
-    let (result, answered) = runtime_pmu_volt_ask(io, gpu_id, cur_uv, target_uv);
-    *field!(io, budget) = saved_budget;
-    field!(io, volt_pacing).record(crate::clock::LinuxClock.monotonic_ns(), answered);
-    result
+    runtime_pmu_volt_step_dir(io, cur_uv, target_uv, false).0
 }
 
-/// The requests of [`runtime_pmu_volt_step_live`]: the rail voltage as far as it is known,
-/// and whether the PMU answered (`false` when a request ran into its timeout).
+/// The requests of [`runtime_pmu_volt_step_dir`]: `(confirmed_uv, per_op_upper_debt_uv,
+/// answered)` in one caller-requested direction (`raise_only = true` minimum floor vs
+/// `raise_only = false` explicit drop).
 #[cfg(not(nv_rs_edu_guest))]
 #[inline(never)]
 fn runtime_pmu_volt_ask(
@@ -7933,13 +8013,15 @@ fn runtime_pmu_volt_ask(
     gpu_id: u32,
     cur_uv: Option<u32>,
     target_uv: u32,
-) -> (Option<u32>, bool) {
+    raise_only: bool,
+) -> (Option<u32>, Option<u32>, bool) {
     let clamped = pmu_volt::clamp_safe_volt_uv(target_uv);
     let (_, had_debt) = pmu_volt_transport_flags(io);
     if pmu_acquire_voltage_authority(io, gpu_id) != 0 {
-        return (None, false);
+        return (None, None, false);
     }
-    // Keep `GET_STATUS` ahead of a fresh `GET`, and discard any pre-service cache once
+    // Keep `GET_STATUS` ahead of fresh `GET` when caller supplied `cur_uv` (preserving
+    // `VoltRailStatus` hold/pacing ordering), while discarding any pre-service cache once
     // bounded service retired prior debt.
     let cached_cur = if had_debt { None } else { cur_uv };
     let (status, rail_status) = runtime_pmu_volt_rail_status(io, gpu_id);
@@ -7952,53 +8034,114 @@ fn runtime_pmu_volt_ask(
         let known = usable.then_some(cached_cur).flatten();
         return (
             known,
+            None,
             usable
                 && !status_held
                 && status != pmu_fbq::TIMEOUT.0
                 && status != pmu_fbq::STATE_IN_USE.0,
         );
     };
-    let mut cur_uv = match cached_cur {
-        Some(v) => v,
-        None => match runtime_pmu_volt_get_live_uv_status(io, gpu_id).1 {
-            Some(v) => v,
-            None => return (None, false),
-        },
+    // stock divergence SD-47: always corroborate the starting rail with a fresh
+    // post-service bracketed GET + settled BAR0 `VID0_PWM` sample so stale caller
+    // caches cannot cause > 25 mV jumps, opposite-direction SETs, or false zero-write verdicts.
+    let mut start_uv = 0;
+    let (start_get_st, start_res) =
+        runtime_pmu_volt_sample_verified_status(io, gpu_id, None, &mut start_uv);
+    let Ok(start_rail) = start_res else {
+        return pmu_volt_failed_sample_ask(io, start_get_st, (start_uv != 0).then_some(start_uv));
+    };
+    if pmu_volt_interval_strictly_straddles(start_rail, clamped) {
+        // stock divergence SD-47: refuse unsupported opposite-direction SET
+        // before posting when `lower_uv < clamped < upper_uv`; preserve upper bound
+        // debt and answered pacing verdict.
+        return (None, Some(start_rail.upper_uv()), true);
+    }
+    let start_period = start_rail.period();
+    let mut cur_uv = if raise_only {
+        start_rail.lower_uv()
+    } else {
+        start_rail.upper_uv()
     };
     let mut steps = 0u32;
-    let mut result = Some(cur_uv);
-    let mut answered = true;
-    while cur_uv != clamped && steps < 16 {
-        // Validate the exact RPC-encoded voltage (after clamp_safe_volt_uv) against both the
-        // 25 mV per-step bound and the live rail ceiling in both upward and downward directions,
-        // matching teardown rollback so an out-of-range reading can never issue a > 25 mV jump.
-        let encoded_uv = pmu_volt::clamp_safe_volt_uv(pmu_volt::next_volt_step_uv(cur_uv, clamped));
-        if encoded_uv == cur_uv
-            || encoded_uv.abs_diff(cur_uv) > pmu_volt::MAX_VOLT_STEP_UV
-            || !pmu_volt::volt_rail_max_limit_allows(max_limit_uv, encoded_uv)
+    // A raise reports its start measurement too, also if its first SET is not sent.
+    let mut upper_debt_uv = raise_only.then_some(start_rail.upper_uv());
+    while (if raise_only {
+        cur_uv < clamped
+    } else {
+        cur_uv > clamped
+    }) && steps < 16
+    {
+        let Some(encoded_uv) = pmu_volt::next_safe_restore_step_uv(cur_uv, clamped) else {
+            break;
+        };
+        if (if raise_only {
+            encoded_uv <= cur_uv
+        } else {
+            encoded_uv >= cur_uv
+        }) || !pmu_volt::volt_rail_max_limit_allows(max_limit_uv, encoded_uv)
         {
             break;
         }
-        let (set_res, _, _) = pmu_exec_volt_set_strict(io, gpu_id, encoded_uv);
-        if !matches!(set_res, Ok(NvStatus::OK)) {
-            if pmu_handle_if_halted(io, gpu_id) {
-                result = None;
-                break;
+        let (set_res, published, clean_reply) = pmu_exec_volt_set_strict(io, gpu_id, encoded_uv);
+        if published {
+            pmu_volt_record_upper_uv(&mut upper_debt_uv, encoded_uv);
+        }
+        match set_res {
+            Ok(NvStatus::OK) => {}
+            Err(_) => {
+                // stock divergence SD-47: provider/transport `Err(...)` preserves first
+                // failure and published upper debt without reconciling as a completed
+                // firmware status or resetting `VoltAskPacing`.
+                return (None, upper_debt_uv, false);
             }
-            // Reconcile the live rail after an ambiguous SET reply so a downward SET that
-            // executed without a reply cannot leave a stale higher voltage estimate.
-            // stock divergence SD-47: no reading counts while that SET is still unretired.
-            let live_uv = runtime_pmu_volt_get_live_uv_status(io, gpu_id).1;
-            answered = live_uv.is_some();
-            result = live_uv.filter(|_| pmu_volt_transport_clean(io));
-            break;
+            Ok(fw_st) => {
+                if !pmu_volt_transport_clean(io) || !published || !clean_reply {
+                    return (None, upper_debt_uv, false);
+                }
+                let highest_uv = upper_debt_uv.get_or_insert(encoded_uv);
+                let (rec_get_st, rec_res) =
+                    runtime_pmu_volt_sample_verified_status(io, gpu_id, Some(start_period), highest_uv);
+                if !pmu_volt_transport_clean(io) {
+                    return (None, upper_debt_uv, false);
+                }
+                let reconciled = rec_res.ok();
+                if let Some(r) = reconciled {
+                    pmu_volt_record_upper_uv(&mut upper_debt_uv, r.upper_uv());
+                }
+                let reported =
+                    reconciled.and_then(|r| pmu_volt_report_verified_rail(r, clamped, raise_only));
+                return (
+                    reported,
+                    upper_debt_uv,
+                    rec_get_st == 0 && reconciled.is_some() && fw_st != pmu_fbq::TIMEOUT,
+                );
+            }
         }
         cur_uv = encoded_uv;
-        result = Some(cur_uv);
+        // SAFETY: `nv_rs_os_busy_us` performs a bounded microsecond settle wait.
         unsafe { nv_rs_os_busy_us(2_000) };
         steps += 1;
     }
-    (result, answered)
+    if !pmu_volt_transport_clean(io) {
+        return (None, upper_debt_uv, false);
+    }
+    let final_rail = if steps > 0 {
+        let highest_uv = upper_debt_uv.get_or_insert(cur_uv);
+        let (final_get_st, final_res) =
+            runtime_pmu_volt_sample_verified_status(io, gpu_id, Some(start_period), highest_uv);
+        match final_res {
+            Ok(rail) => rail,
+            Err(_) => return pmu_volt_failed_sample_ask(io, final_get_st, upper_debt_uv),
+        }
+    } else {
+        start_rail
+    };
+    if !pmu_volt_transport_clean(io) {
+        return (None, upper_debt_uv, false);
+    }
+    pmu_volt_record_upper_uv(&mut upper_debt_uv, final_rail.upper_uv());
+    let reported = pmu_volt_report_verified_rail(final_rail, clamped, raise_only);
+    (reported, upper_debt_uv, true)
 }
 
 #[cfg(not(nv_rs_edu_guest))]

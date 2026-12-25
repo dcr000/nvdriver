@@ -776,6 +776,9 @@ impl SystemView for GpuTable {
     fn memop(&self) -> bool {
         self.props.memop
     }
+    fn rm_instance_id(&self) -> u64 {
+        self.props.rm_instance_id
+    }
     fn force_p2p(&self) -> u32 {
         self.force_p2p
     }
@@ -804,6 +807,14 @@ impl SystemView for GpuTable {
     }
     fn fabric(&self) -> [bool; 3] {
         self.props.fabric
+    }
+    fn gid_uuid(&self, gpu_id: u32) -> Option<[u8; 16]> {
+        self.gpus
+            .iter()
+            .flatten()
+            .find(|gpu| gpu.card.gpu_id == gpu_id)
+            .and_then(|gpu| gpu.facts.as_ref())
+            .map(|facts| facts.gid_uuid(gpu_id))
     }
     fn pci_info(&self, gpu_id: u32) -> Option<(u32, u16, u16)> {
         self.gpus

@@ -43,6 +43,7 @@ pub const NAFLL_SW_OVERRIDE_NDIV: u32 = 0x0000_000c; // bits [3:2] = 0b11
 pub const NAFLL_NDIV_MASK: u32 = 0x0000_1ff0; // bits [12:4]
 
 /// Target P0 NDIVs (`MHz = ndiv * 7.5`): XBAR=1380.0, NVD=1350.0, SYS=1410.0, GPC=1425.0 MHz.
+/// Fixed values in open loop, stock divergence SD-200: stock runs the fabric at 95, 90 and 93 % of the GPC clock.
 pub const P0_XBAR_NDIV: u16 = 184; // 1380.0 MHz (matches 1107 MHz HBM2 + NVLink)
 pub const P0_NVD_NDIV: u16 = 180; // 1350.0 MHz
 pub const P0_SYS_NDIV: u16 = 188; // 1410.0 MHz (FE/SKED/CWD command processor)
@@ -379,8 +380,8 @@ pub const fn boot_volt_max_gpc_ndiv_for_pwm(pwm0: u32, pwm1: u32) -> u16 {
 /// `None`: the PMU confirmed the voltage for the clock. `Some(0)`: the PMU transport has
 /// failed (halted Falcon), so the PMU can't move the rail any more. Otherwise the PMU did not
 /// confirm the voltage but may still be running, and a `VOLT_SET_VOLTAGE` whose reply timed out
-/// may yet lower the rail by one step. Not more than one: `runtime_pmu_volt_step_live` sends the
-/// next `VOLT_SET_VOLTAGE` only after the PMU has answered a voltage query behind the last one.
+/// may yet lower the rail by one step. Not more than one: while it has no reply, the driver sends no
+/// other `VOLT_SET_VOLTAGE` (stock divergence SD-47).
 #[inline]
 pub const fn unconfirmed_rail_margin_uv(volt_confirmed: bool, pmu_failed: bool) -> Option<u32> {
     if pmu_failed {

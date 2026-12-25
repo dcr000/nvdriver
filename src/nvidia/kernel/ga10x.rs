@@ -2230,6 +2230,18 @@ impl Ga10xGpu {
         }
     }
 
+    /// `NV2080_CTRL_GPU_RECOVERY_ACTION` from the recovery flags GSP-RM's events set (`gpuGetRecoveryAction_IMPL`);
+    /// NONE before GSP-RM runs.
+    pub(crate) fn recovery_action(&self) -> u32 {
+        if self.gsp.is_null() {
+            0
+        } else {
+            // SAFETY: a non-null `gsp` points to this GPU's live `Ga10xGsp` (as in the accessors around it); the
+            // flags are plain data read by value.
+            unsafe { (*self.gsp).recovery.flags.action() }
+        }
+    }
+
     pub(crate) fn scrub_rc_pending(&self) -> bool {
         !self.gsp.is_null() && unsafe { (*self.gsp).scrub_rc }
     }
@@ -6605,6 +6617,19 @@ pub extern "C" fn nv_rs_ga10x_gsp_alive(gpu_id: u32) -> bool {
     let _guard = crate::gsp_bringup::NodeLockGuard::acquire();
     // SAFETY: `gsp` is live while the slot is published, which the lock keeps so.
     get(gpu_id).is_some_and(|g| !g.gsp.is_null() && unsafe { (*g.gsp).still_runs() })
+}
+
+/// The clock boosts of the programs on `gpu_id`, which stays on during a system sleep: takes them back (`asleep`), or
+/// asks for them again. A failure is only logged.
+#[unsafe(no_mangle)]
+pub extern "C" fn nv_rs_ga10x_sleep_perf_boosts(gpu_id: u32, asleep: bool) {
+    #[cfg(not(test))]
+    let _guard = crate::gsp_bringup::NodeLockGuard::acquire();
+    match get(gpu_id) {
+        Some(g) if asleep => crate::gsp_route::pause_perf_boosts(g),
+        Some(g) => crate::gsp_route::resume_perf_boosts(g),
+        None => {}
+    }
 }
 
 /// Whether `gpu_id` is published, as [`get`] finds it: false from the moment its end begins (`ENDING`, before its

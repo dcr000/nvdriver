@@ -23,6 +23,7 @@ use nv_rs_core::rmapi::mem_mapper::{
 use nv_rs_core::rmapi::memory::{Backing, OsMemory};
 use nv_rs_core::rmapi::node::nvos46;
 use nv_rs_core::rmapi::pid_info as pi;
+use nv_rs_core::rmapi::providers::kernel_graphics as kgr;
 use nv_rs_core::rmapi::rusd;
 use nv_rs_core::uvm::managed::InvalidateMembar;
 
@@ -265,6 +266,29 @@ fn event_kernel_cb(
         callback_arg: e.callback_arg,
         ev_data: d.ev_data.0,
         ev_data_words: d.ev_data.1,
+    }
+}
+
+/// The kernel callback of a semaphore-surface waiter: `status` 0, or [`ST_OPERATING_SYSTEM`] when the wait ends because
+/// the GPU goes away (stock divergence SD-181).
+fn semsurf_waiter_cb(
+    gpu: u32,
+    client: u32,
+    handle: u32,
+    (callback_fn, callback_arg): (u64, u64),
+    status: u32,
+) -> crate::ga10x_events::PendingKernelCb {
+    crate::ga10x_events::PendingKernelCb {
+        gpu,
+        client,
+        class: nv_rs_core::rmapi::event::CLASS_KERNEL_CALLBACK_EX,
+        h_event: handle,
+        data: 0,
+        status,
+        callback_fn,
+        callback_arg,
+        ev_data: [0, 0],
+        ev_data_words: 0,
     }
 }
 
@@ -831,6 +855,7 @@ const ST_NO_MEMORY: u32 = 0x51;
 /// `NV_ERR_NOT_READY`: stock's answer to a submit that finds the mem-mapper queue full
 /// (`memmapperCtrlCmdSubmitOperations_IMPL`); userspace submits the rest again.
 const ST_NOT_READY: u32 = 0x55;
+const ST_OPERATING_SYSTEM: u32 = 0x59;
 const ST_TIMEOUT: u32 = 0x65;
 
 /// Confirmed GA10x PTE retirements performed during the current escape's `pre` hook (`0x58`
@@ -1003,6 +1028,100 @@ fn status(r: Result<u32, i32>) -> u32 {
     }
 }
 
+/// `NV2080_CTRL_PERF_BOOST_FLAGS_*`: the command (0 is CLEAR), and whether the boost is for CUDA.
+const PERF_BOOST_FLAGS_CMD: u8 = 3;
+const PERF_BOOST_FLAGS_CUDA: u8 = 1 << 4;
+
+/// The `NV2080_CTRL_CMD_PERF_BOOST` requests that GSP-RM holds for one subdevice, and those taken back for a sleep.
+///
+/// As the 580.178.04 RM keeps them (`_nv058095rm`, `_nv057380rm`, `_nv000124rm`): the CUDA requests of all programs share
+/// one boost, which has no end once one of them had none. They are counted, also after a finite one ran out, and the
+/// boost ends only after as many CLEARs. A CLEAR too many is refused, but ends the boost of another program. Measured
+/// on the GSP-RM of 620.85.02, also for requests of different priority. Requests without the CUDA flag are not counted:
+/// each replaces the last one of its client, but goes on without an end if that one had none, and a CLEAR after its end
+/// does nothing. If a subdevice asks for both kinds, a CLEAR reaches only the CUDA ones and the other one goes on (read
+/// in 580 only, which does not have the MULTIMEDIA flag of 620).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PerfBoosts {
+    /// The flags of the last request.
+    flags: u8,
+    /// One of the requests has no end.
+    infinite: bool,
+    held: u16,
+    paused: u16,
+    /// Those that a sleep took back, or may have, and that did not return. The program does not know it, and its CLEAR
+    /// for one of them would end the boost of another program.
+    lost: u16,
+}
+
+impl PerfBoosts {
+    const NONE: Self = Self {
+        flags: 0,
+        infinite: false,
+        held: 0,
+        paused: 0,
+        lost: 0,
+    };
+
+    /// GSP-RM answered a request or a CLEAR with status `st`. `None`: it is not known what it did, and no CLEAR is to
+    /// follow for what it may not hold.
+    fn answered(&mut self, flags: u32, duration: u32, st: Option<u32>) {
+        let flags = flags as u8;
+        if flags & PERF_BOOST_FLAGS_CMD == 0 {
+            // refused: GSP-RM holds none any more
+            self.held = if st.is_none_or(|st| st == 0) { self.held.saturating_sub(1) } else { 0 };
+            return;
+        }
+        if st != Some(0) {
+            return;
+        }
+        let more = self.held > 0 && (self.flags ^ flags) & PERF_BOOST_FLAGS_CUDA == 0;
+        self.infinite = duration == fw::PERF_BOOST_DURATION_INFINITE || (more && self.infinite);
+        self.held = if more && flags & PERF_BOOST_FLAGS_CUDA != 0 {
+            self.held.saturating_add(1)
+        } else {
+            1
+        };
+        self.flags = flags;
+    }
+
+    /// The flags of the CLEAR that takes one held request back.
+    fn clear_flags(&self) -> Option<u32> {
+        (self.held > 0).then_some(u32::from(self.flags & !PERF_BOOST_FLAGS_CMD))
+    }
+
+    /// That CLEAR was for a sleep. A boost with an end that is not for CUDA does not return: desktop programs ask for
+    /// two seconds and never clear it, so it is mostly over already.
+    fn pause(&mut self) {
+        if self.infinite || self.flags & PERF_BOOST_FLAGS_CUDA != 0 {
+            self.paused = self.paused.saturating_add(1);
+        }
+    }
+
+    /// `count` requests did not return from a sleep.
+    fn lose(&mut self, count: u16) {
+        self.lost = self.lost.saturating_add(count);
+    }
+
+    /// Whether a CLEAR of the program with these flags is for a lost request, which it then ends.
+    fn clears_lost(&mut self, flags: u32) -> bool {
+        let lost = flags as u8 & PERF_BOOST_FLAGS_CMD == 0 && self.lost > 0;
+        self.lost -= u16::from(lost);
+        lost
+    }
+
+    /// The flags and the duration of the next request to repeat after the sleep. A CUDA boost with an end returns only
+    /// for a moment, so that it does not last longer than the program wanted. It must be counted again: the program's
+    /// own CLEAR would otherwise be one too many.
+    fn unpause(&mut self) -> Option<(u32, u32)> {
+        self.paused = self.paused.checked_sub(1)?;
+        Some((
+            u32::from(self.flags),
+            if self.infinite { fw::PERF_BOOST_DURATION_INFINITE } else { 0 },
+        ))
+    }
+}
+
 #[derive(Clone, Copy)]
 struct Mirror {
     used: bool,
@@ -1027,6 +1146,8 @@ struct Mirror {
     /// A device whose default VA space was set by `NV0080_CTRL_CMD_DMA_SET_DEFAULT_VASPACE` (`0x0080_1812`)
     /// (`deviceSetDefaultVASpace`), for [`answer_cpu_rm_device_dma`].
     default_vaspace_set: bool,
+    /// The clock boosts a subdevice holds in GSP-RM.
+    perf_boosts: PerfBoosts,
     /// Intrusive hash-chain next slot (`0` = end, else `slot_index + 1`) for `class != CLASS_ROOT`.
     next: u16,
 }
@@ -1075,6 +1196,7 @@ const EMPTY: Mirror = Mirror {
     cuda_limit_refcnt: 0,
     cuda_limit_desynced: false,
     default_vaspace_set: false,
+    perf_boosts: PerfBoosts::NONE,
     next: 0,
 };
 
@@ -2318,6 +2440,7 @@ fn ensure_client(g: &mut Ga10xGpu, client: u32, owner: u64) -> bool {
         cuda_limit_refcnt: 0,
         cuda_limit_desynced: false,
         default_vaspace_set: false,
+        perf_boosts: PerfBoosts::NONE,
         next: 0,
     };
     if add(root) {
@@ -2592,6 +2715,36 @@ fn class_list_cpu_rm(g: &Ga10xGpu, params: &mut [u8]) -> Option<u32> {
     } else {
         class_list_580(g, params)
     }
+}
+
+/// `NV2080_CTRL_CMD_GR_GET_SM_ISSUE_THROTTLE_CTRL` on the kernel side: `subdeviceCtrlCmdKGrGetSmIssueThrottleCtrl_IMPL`
+/// (580.178.04 `kernel_graphics.c:3362-3431`, 620.85.02 `:3468-3537`) reads the first GR engine's SM issue throttle
+/// list from the static info `kgraphicsLoadStaticInfo_KERNEL` (620.85.02 `kernel_graphics.c:1446-1468`) loads with
+/// `NV2080_CTRL_CMD_INTERNAL_STATIC_KGR_GET_SM_ISSUE_THROTTLE_CTRL` on the internal subdevice. Static info that does not
+/// change is asked for here, at each call, instead of at load (stock divergence SD-197): a NOT_SUPPORTED answer leaves
+/// no list (NOT_SUPPORTED, stock's answer on GA102); any other failure would have failed the static-info load
+/// (INVALID_STATE).
+#[inline(never)]
+fn sm_issue_throttle_ctrl(g: &mut Ga10xGpu, params: &mut [u8]) -> u32 {
+    let Ok(mut table) = crate::ga10x_mem::params(kgr::INTERNAL_STATIC_SM_ISSUE_THROTTLE_BYTES) else {
+        return ST_NO_MEMORY;
+    };
+    let (client, subdevice) = (g.mem.info.client, g.mem.info.subdevice);
+    let reply = g.rm_control_with_copyback(
+        client,
+        subdevice,
+        kgr::CMD_INTERNAL_STATIC_GET_SM_ISSUE_THROTTLE_CTRL,
+        table.get(),
+    );
+    let st = match reply {
+        Ok((0, true)) => {
+            let gr0 = &table.get()[..kgr::SM_ISSUE_THROTTLE_LIST_BYTES];
+            kgr::sm_issue_throttle_ctrl(params, Some(gr0))
+        }
+        Ok((ST_NOT_SUPPORTED, _)) => kgr::sm_issue_throttle_ctrl(params, None),
+        _ => nv_rs_core::rmapi::status::INVALID_STATE,
+    };
+    st.0
 }
 
 /// `NV0080_CTRL_CMD_GPU_GET_CLASSLIST_V2` (804 B) for every path that builds it (the control itself and its v1 form):
@@ -3016,6 +3169,114 @@ fn disable_cuda_limit_for_teardown(
         send_cuda_limit_disable_rpc(g, c, d)
     });
     g.cuda_limit_pending_disables = pending;
+}
+
+/// NV2080_CTRL_CMD_PERF_BOOST (0x2080200a) with `params` on the subdevice of mirror `slot`: a CPU-RM control (no
+/// ROUTE_TO_PHYSICAL flag). OpenRM's `kperfBoostSet_IMPL` translates it to `INTERNAL_PERF_BOOST_SET_2X` (0x20800a9a) on
+/// the caller's own (client, subdevice), so GSP-RM tracks the boosts of each. Returns its status. The program's CLEAR
+/// (`by_program`) for a boost that a sleep lost is answered here.
+///
+/// Inlined for the stack check: without this RPC in [`pre_for_file`], LLVM pushes the arguments of its other calls, and
+/// the check adds up all pushes.
+#[inline(always)]
+fn perf_boost(g: &mut Ga10xGpu, slot: usize, params: &[u8], by_program: bool) -> Result<u32, i32> {
+    let req = scratch(fw::LEN_INTERNAL_PERF_BOOST_SET_2X);
+    let (flags, duration) = match fw::translate_perf_boost_2x(params, req) {
+        Ok(v) => v,
+        Err(st) => return Ok(st),
+    };
+    if by_program && table()[slot].perf_boosts.clears_lost(flags) {
+        return Ok(0);
+    }
+    let (client, object) = (table()[slot].client, table()[slot].object);
+    let sent = g.rm_control_staged(client, object, fw::CMD_INTERNAL_PERF_BOOST_SET_2X, req);
+    let r = sent.map_err(|(e, _)| e);
+    trace(
+        b"control PERF_BOOST -> 0x20800a9a (object, flags, duration, status)\0",
+        object,
+        flags,
+        duration,
+        status(r),
+    );
+    if !matches!(sent, Err((_, false))) {
+        table()[slot].perf_boosts.answered(flags, duration, r.ok().filter(|&st| st != ST_TIMEOUT));
+    }
+    r
+}
+
+/// At most this many boosts are taken back for a sleep, each with one RPC: a program can ask for any number.
+const MAX_PAUSED_PERF_BOOSTS: u32 = if cfg!(test) { 8 } else { 1024 };
+
+/// [`perf_boost`] for a sleep. An error if it is not known what GSP-RM did.
+fn perf_boost_for_sleep(g: &mut Ga10xGpu, slot: usize, flags: u32, duration: u32) -> Result<u32, i32> {
+    let mut params = [0u8; fw::LEN_INTERNAL_PERF_BOOST_SET_2X];
+    wr(&mut params, 0, flags);
+    wr(&mut params, 4, duration);
+    let r = perf_boost(g, slot, &params, false);
+    if r != Ok(0) {
+        crate::ga10x_gsp::error(
+            g.pci,
+            b"clock boost not changed for the sleep (client, subdevice, flags, status)\0",
+            u64::from(table()[slot].client),
+            u64::from(table()[slot].object),
+            u64::from(flags),
+            u64::from(err(r)),
+        );
+    }
+    if r == Ok(ST_TIMEOUT) { Err(crate::ga10x_gsp::ETIMEDOUT) } else { r }
+}
+
+/// Takes back the clock boosts that programs hold on a GPU that stays on during a sleep: a program that is frozen does
+/// not do it, and GSP-RM would keep the highest clocks until the resume (stock divergence SD-170). A subdevice that
+/// GSP-RM refuses is skipped; without an answer, which may be a timeout, the pass ends. The caller holds the RM API node
+/// lock.
+pub(crate) fn pause_perf_boosts(g: &mut Ga10xGpu) {
+    let mut left = MAX_PAUSED_PERF_BOOSTS;
+    for slot in 0..mirror_hi() {
+        while table()[slot].used
+            && table()[slot].gpu == g.gpu_id
+            && let Some(flags) = table()[slot].perf_boosts.clear_flags()
+        {
+            if left == 0 {
+                return;
+            }
+            left -= 1;
+            let held = table()[slot].perf_boosts.held;
+            let r = perf_boost_for_sleep(g, slot, flags, 0);
+            let boosts = &mut table()[slot].perf_boosts;
+            if r == Ok(0) {
+                boosts.pause();
+                continue;
+            }
+            boosts.lose(held.saturating_sub(boosts.held));
+            if r.is_err() {
+                return;
+            }
+            break;
+        }
+    }
+}
+
+/// Asks again for the boosts that [`pause_perf_boosts`] took back and whose subdevice still exists. What is left of a
+/// subdevice that GSP-RM refuses, or of all of them once it does not answer, is lost: the program's CLEAR for it is
+/// answered without GSP-RM. The caller holds the RM API node lock.
+pub(crate) fn resume_perf_boosts(g: &mut Ga10xGpu) {
+    let mut answers = true;
+    for slot in 0..mirror_hi() {
+        let mut ok = answers;
+        while table()[slot].used
+            && table()[slot].gpu == g.gpu_id
+            && let Some((flags, duration)) = table()[slot].perf_boosts.unpause()
+        {
+            if ok {
+                let r = perf_boost_for_sleep(g, slot, flags, duration);
+                (ok, answers) = (r == Ok(0), r.is_ok());
+            }
+            if !ok {
+                table()[slot].perf_boosts.lose(1);
+            }
+        }
+    }
 }
 
 /// Synchronizes `Mirror::cuda_limit_refcnt` when `0x0080_1909` (`CUDA_LIMIT_SET_CONTROL`)
@@ -3723,6 +3984,15 @@ pub(crate) fn pre_for_file(
             wr(top, 28, 0);
             return Some(0);
         }
+        // NV2080_CTRL_CMD_GPU_GET_RECOVERY_ACTION (4 B, flags 0x108, no ROUTE_TO_PHYSICAL):
+        // `subdeviceCtrlCmdGpuGetRecoveryAction_IMPL` (620.85.02 `subdevice_ctrl_gpu_kernel.c:3878-3893`) reports the
+        // kernel side's own `currentRecoveryAction` (`gpuGetRecoveryAction_IMPL`, `gpu.c:7478-7490`): NONE (0) on a
+        // healthy GPU. GSP-RM's copy of the control returned OK without writing the reply.
+        0x2080_01b2 if m.class == 0x2080 && params.len() >= 4 => {
+            wr(params, 0, g.recovery_action());
+            wr(top, 28, 0);
+            return Some(0);
+        }
         // NV2080_CTRL_CMD_GPU_GET_ID (4 bytes): `subdeviceCtrlCmdGpuGetId_IMPL` returns `gpuId`.
         0x2080_0142 if m.class == 0x2080 && params.len() >= 4 => {
             wr(params, 0, g.gpu_id);
@@ -3853,6 +4123,18 @@ pub(crate) fn pre_for_file(
                 0,
                 0,
             );
+            return Some(0);
+        }
+        // NV2080_CTRL_CMD_GR_GET_SM_ISSUE_THROTTLE_CTRL (2044 B, flags 0x8, no ROUTE_TO_PHYSICAL): the kernel side's
+        // KernelGraphics answers from its GR static info (`sm_issue_throttle_ctrl`). GSP-RM has no KernelGraphics and
+        // answered INVALID_STATE. With MIG on, stock takes the GR engine of the caller's GPU instance, which is not
+        // known here, so the control still goes to GSP-RM (stock divergence SD-197).
+        c if c == kgr::CMD_GET_SM_ISSUE_THROTTLE_CTRL
+            && m.class == 0x2080
+            && params.len() == kgr::SM_ISSUE_THROTTLE_LIST_BYTES
+            && !mig_is_on(g) =>
+        {
+            wr(top, 28, sm_issue_throttle_ctrl(g, params));
             return Some(0);
         }
         // NV2080_CTRL_CMD_GR_GET_CTX_BUFFER_SIZE: the sum of the channel's context buffers
@@ -4113,29 +4395,9 @@ pub(crate) fn pre_for_file(
                 return Some(0);
             }
         }
-        // NV2080_CTRL_CMD_PERF_BOOST (0x2080200a): CPU-RM control (no ROUTE_TO_PHYSICAL flag).
-        // OpenRM's `kperfBoostSet_IMPL` translates it to `INTERNAL_PERF_BOOST_SET_2X` (0x20800a9a)
-        // on the caller's own (client, subdevice) so GSP-RM tracks per-client boosts independently.
         // Return GSP-RM's status directly rather than falling back to the software no-op stub.
         fw::CMD_PERF_BOOST if m.class == 0x2080 => {
-            let req = scratch(fw::LEN_INTERNAL_PERF_BOOST_SET_2X);
-            let (flags, duration) = match fw::translate_perf_boost_2x(params, req) {
-                Ok(v) => v,
-                Err(st) => {
-                    wr(top, 28, st);
-                    return Some(0);
-                }
-            };
-            let r = g.rm_control(client, object, fw::CMD_INTERNAL_PERF_BOOST_SET_2X, req);
-            let st = status(r);
-            trace(
-                b"control PERF_BOOST -> 0x20800a9a (object, flags, duration, status)\0",
-                object,
-                flags,
-                duration,
-                st,
-            );
-            wr(top, 28, st);
+            wr(top, 28, status(perf_boost(g, m_slot, params, true)));
             return Some(0);
         }
         // NV2080_CTRL_CMD_BIOS_GET_INFO: deprecated v1 (`{ count; NvP64 list; }`), converted per
@@ -6109,6 +6371,7 @@ fn post_dup_object(
         cuda_limit_desynced: false,
         // a duplicate of a device whose default space was set keeps GSP-RM's answer as its source does
         default_vaspace_set: src_m.default_vaspace_set,
+        perf_boosts: PerfBoosts::NONE,
         next: 0,
     };
     if let Err(st) = record(g, m) {
@@ -7964,6 +8227,7 @@ fn post_alloc(
         cuda_limit_refcnt: 0,
         cuda_limit_desynced: false,
         default_vaspace_set: false,
+        perf_boosts: PerfBoosts::NONE,
         next: 0,
     };
     match class {
@@ -11026,6 +11290,7 @@ pub(crate) fn test_seed_client_root_and_action(
         cuda_limit_refcnt: 0,
         cuda_limit_desynced: false,
         default_vaspace_set: false,
+        perf_boosts: PerfBoosts::NONE,
         next: 0,
     }));
     set_nonstall_action(client, gpu, source, ev_idx, action);
@@ -11619,9 +11884,10 @@ fn unpublish_fast_semsurf_matching<F: Fn(&FastSemSurf) -> bool>(
         w += 1;
     }
     // All pumps on `mask` have drained (`firing == false` for every remaining waiter).
-    // Retire remaining waiters; on GPU teardown (`notify_gpu_teardown`), queue an error
-    // completion into `SEMSURF_KCB` for every armed `callback_fn != 0` waiter so DRM/KMS
-    // fence waiters still release their refcounts even if the GPU disappears before cancel.
+    // Retire remaining waiters; on GPU teardown (`notify_gpu_teardown`), queue a completion into
+    // `SEMSURF_KCB` for every armed `callback_fn != 0` waiter, without an error if its value was
+    // reached and else with one, so DRM/KMS fence waiters still release their refcounts even if
+    // the GPU disappears before cancel.
     let mut queued_teardown_kcb = false;
     {
         let _guard = FastSemSurfLockGuard::acquire();
@@ -11632,18 +11898,9 @@ fn unpublish_fast_semsurf_matching<F: Fn(&FastSemSurf) -> bool>(
                 let s_idx = waiters[w_idx].surf_slot as usize;
                 if s_idx < MAX_FAST_SEMSURFS && (mask[s_idx >> 6] & (1u64 << (s_idx & 63))) != 0 {
                     if notify_gpu_teardown && waiters[w_idx].callback_fn != 0 {
-                        let cb = crate::ga10x_events::PendingKernelCb {
-                            gpu: waiters[w_idx].gpu,
-                            client: waiters[w_idx].client,
-                            class: nv_rs_core::rmapi::event::CLASS_KERNEL_CALLBACK_EX,
-                            h_event: waiters[w_idx].handle,
-                            data: 0,
-                            status: 0x0000_0059, // NV_ERR_OPERATING_SYSTEM
-                            callback_fn: waiters[w_idx].callback_fn,
-                            callback_arg: waiters[w_idx].callback_arg,
-                            ev_data: [0, 0],
-                            ev_data_words: 0,
-                        };
+                        let w = &waiters[w_idx];
+                        let status = if w.satisfied { 0 } else { ST_OPERATING_SYSTEM };
+                        let cb = semsurf_waiter_cb(w.gpu, w.client, w.handle, (w.callback_fn, w.callback_arg), status);
                         let queued = if waiters[w_idx].kcb_reserved {
                             waiters[w_idx].kcb_reserved = false;
                             crate::ga10x_events::SEMSURF_KCB.queue_reserved(cb)
@@ -11724,9 +11981,53 @@ pub(crate) fn unpublish_fast_semsurf_client(client: u32) {
 
 /// Unpublishes every fast `0x00da` surface on `gpu`, notifies armed kernel-callback waiters
 /// via `SEMSURF_KCB` so callers release waiter/fence refcounts, and drains in-flight users.
+/// A waiter whose value was reached is completed as usual, the others with an error (stock divergence SD-181).
 #[inline(never)]
 pub(crate) fn unpublish_fast_semsurf_gpu(gpu: u32) {
+    unpublish_fast_semsurf_gpu_with(gpu, &mut AllocLockedSemMem);
+}
+
+fn unpublish_fast_semsurf_gpu_with(gpu: u32, os: &mut dyn FastSemSurfMem) {
+    // One call follows a chain of advances only so far. Each that returns true took a waiter off the table.
+    for _ in 0..MAX_FAST_SEMSURF_WAITERS {
+        if !pump_fast_semsurf_waiters_inner(Some(gpu), None, false, true, os) {
+            break;
+        }
+    }
     unpublish_fast_semsurf_matching(|e| e.gpu == gpu, true);
+}
+
+/// The same for the waiters with a kernel callback that RM holds (those the fast table did not take), when the GSP-RM
+/// session of `gpu` has ended. One the full ring has no slot for (more than 1,000 waits were pending) gets nothing: its
+/// fence ends by its own timeout, but the reference that the waiter has on the fence is not released.
+#[inline(never)]
+pub(crate) fn end_rm_semsurf_callbacks(node: &mut Node, gpu: u32, os: &mut dyn nv_rs_core::rmapi::memory::OsMemory) {
+    let ring = &crate::ga10x_events::SEMSURF_KCB;
+    let mut queued = false;
+    let mut queue = |w: nv_rs_core::rmapi::gpu::FiredSemWaiter, reached: bool| {
+        let status = if reached { 0 } else { ST_OPERATING_SYSTEM };
+        let callback = (w.callback_fn, w.callback_arg);
+        queued |= ring.queue_reserved(semsurf_waiter_cb(w.gpu, w.client, w.handle, callback, status));
+    };
+    // the slot first: a waiter that was taken must not find the ring filled by the fast table
+    node.classes.end_semsurf_callbacks(gpu, &|| ring.try_reserve(0), &mut queue, os);
+    // the callbacks, and the normal poll for those that stay
+    if queued || node.classes.has_semsurf_waiters() {
+        schedule_engine_events_now();
+    }
+}
+
+/// The display module frees its surface `handle`, or its client if `handle` names that. It releases its waiters after
+/// that whatever RM answers, also when the surface went before, with its GPU. So their callbacks must not run any more.
+#[inline(never)]
+pub(crate) fn drop_semsurf_callbacks(node: &mut Node, client: u32, handle: u32) {
+    // most frees: RM still has the object, and it is no surface, so no callback came through it
+    let object = node.server.object(client, handle);
+    if handle != client && object.is_some_and(|o| o.class != nv_rs_core::rmapi::gpu::CLASS_SEMAPHORE_SURFACE) {
+        return;
+    }
+    crate::ga10x_events::SEMSURF_KCB.cancel(client, if handle == client { 0 } else { handle });
+    node.classes.drop_semsurf_callback_waiters(client, handle, &mut crate::rmapi_node::memory_os::KernelOs);
 }
 
 fn find_fast_semsurf_slot(
@@ -12602,18 +12903,7 @@ fn pump_fast_semsurf_waiters_inner(
                 }
             }
             if need_queued_kcb {
-                let cb = crate::ga10x_events::PendingKernelCb {
-                    gpu,
-                    client,
-                    class: nv_rs_core::rmapi::event::CLASS_KERNEL_CALLBACK_EX,
-                    h_event: handle,
-                    data: 0,
-                    status: 0,
-                    callback_fn,
-                    callback_arg,
-                    ev_data: [0, 0],
-                    ev_data_words: 0,
-                };
+                let cb = semsurf_waiter_cb(gpu, client, handle, (callback_fn, callback_arg), 0);
                 #[cfg(test)]
                 let outcome = if let Some(g) = ga10x::get(gpu) {
                     queue_or_defer_semsurf_kcb(g, gpu, cb, true)
@@ -13177,18 +13467,7 @@ fn poll_semsurf_waiters_and_queue(
             pass_fired = true;
             for f in &batch[..n] {
                 if f.callback_fn != 0 {
-                    let cb = crate::ga10x_events::PendingKernelCb {
-                        gpu: f.gpu,
-                        client: f.client,
-                        class: nv_rs_core::rmapi::event::CLASS_KERNEL_CALLBACK_EX,
-                        h_event: f.handle,
-                        data: 0,
-                        status: 0,
-                        callback_fn: f.callback_fn,
-                        callback_arg: f.callback_arg,
-                        ev_data: [0, 0],
-                        ev_data_words: 0,
-                    };
+                    let cb = semsurf_waiter_cb(f.gpu, f.client, f.handle, (f.callback_fn, f.callback_arg), 0);
                     let _ = crate::ga10x_events::SEMSURF_KCB.queue(cb);
                 } else if f.os_file != 0 {
                     unsafe { nv_rs_rmapi_file_post(f.os_file) };
@@ -14581,6 +14860,7 @@ pub(crate) fn modeset_gsp_register_mem(
             cuda_limit_refcnt: 0,
             cuda_limit_desynced: false,
             default_vaspace_set: false,
+            perf_boosts: PerfBoosts::NONE,
             next: 0,
         },
     )
@@ -16997,6 +17277,346 @@ mod tests {
             [client, dev, CMD_INTERNAL_PERF_CUDA_LIMIT_SET_CONTROL, 1]
         );
         assert_eq!(rpc1[CTRL_HDR], 0);
+    }
+
+    #[test]
+    fn perf_boosts_are_counted_as_gsp_rm_does_and_return_after_a_sleep_as_often() {
+        const INF: u32 = fw::PERF_BOOST_DURATION_INFINITE;
+        // (requests, flags of the CLEARs for a sleep, requests after it)
+        type Requests = &'static [(u32, u32)];
+        let cases: [(Requests, &[u32], Requests); 13] = [
+            (&[], &[], &[]),
+            // libcuda's pair
+            (&[(0x12, INF)], &[0x10], &[(0x12, INF)]),
+            (&[(0x12, INF), (0x10, 0)], &[], &[]),
+            // CUDA requests are counted, whatever their priority
+            (&[(0x52, INF), (0x52, INF)], &[0x50, 0x50], &[(0x52, INF), (0x52, INF)]),
+            (&[(0x12, INF), (0x52, INF)], &[0x50, 0x50], &[(0x52, INF), (0x52, INF)]),
+            (&[(0x12, INF), (0x12, INF), (0x10, 0)], &[0x10], &[(0x12, INF)]),
+            // one with an end returns for a moment, unless another one has none
+            (&[(0x12, 5), (0x12, 9)], &[0x10, 0x10], &[(0x12, 0), (0x12, 0)]),
+            (&[(0x12, INF), (0x12, 5)], &[0x10, 0x10], &[(0x12, INF), (0x12, INF)]),
+            // the end of an earlier boost says nothing about a later one
+            (&[(0x12, INF), (0x10, 0), (0x12, 5)], &[0x10], &[(0x12, 0)]),
+            // others replace each other, and a CLEAR ends what is left
+            (&[(2, INF), (1, INF)], &[0], &[(1, INF)]),
+            (&[(2, INF), (2, INF), (0, 0), (0, 0)], &[], &[]),
+            // but none gives an end to one that had none
+            (&[(2, INF), (1, 5)], &[0], &[(1, INF)]),
+            // after one of them, a CLEAR reaches only the CUDA one
+            (&[(2, INF), (0x12, 5)], &[0x10], &[(0x12, 0)]),
+        ];
+        for (requests, clears, again) in cases {
+            let mut b = PerfBoosts::NONE;
+            for &(flags, duration) in requests {
+                b.answered(flags, duration, Some(0));
+            }
+            // a second sleep finds what the first one found
+            for _ in 0..2 {
+                for &flags in clears {
+                    assert_eq!(b.clear_flags(), Some(flags), "{requests:x?}");
+                    b.answered(flags, 0, Some(0));
+                    b.pause();
+                }
+                assert_eq!(b.clear_flags(), None, "{requests:x?}");
+                for &(flags, duration) in again {
+                    assert_eq!(b.unpause(), Some((flags, duration)), "{requests:x?}");
+                    b.answered(flags, duration, Some(0));
+                }
+                assert_eq!(b.unpause(), None, "{requests:x?}");
+            }
+        }
+        // one with an end that is not for CUDA is taken back, but does not return
+        let mut b = PerfBoosts::NONE;
+        b.answered(2, 2, Some(0));
+        assert_eq!(b.clear_flags(), Some(0));
+        b.answered(0, 0, Some(0));
+        b.pause();
+        assert_eq!((b.clear_flags(), b.unpause()), (None, None));
+        // a refused request is not held, and after a refused CLEAR nothing is
+        let mut b = PerfBoosts::NONE;
+        b.answered(0x12, INF, Some(0xffff));
+        assert_eq!(b, PerfBoosts::NONE);
+        for (flags, st) in [(0x12, 0), (0x12, 0), (0x10, 0xffff)] {
+            b.answered(flags, INF, Some(st));
+        }
+        assert_eq!(b.clear_flags(), None);
+    }
+
+    /// Runs `run` on a GPU whose GSP-RM answers the RPCs one after another with these statuses, and none after them.
+    /// Returns `[client, object, flags, duration]` of each `INTERNAL_PERF_BOOST_SET_2X` it got, zeros for another RPC.
+    /// Each of `clients` has a subdevice [`BOOST_SUB`].
+    fn with_boost_gpu(gpu: u32, clients: &[u32], rpcs: &[(u32, u32)], run: impl FnOnce(&mut Node)) -> Vec<[u32; 4]> {
+        const CTRL_HDR: usize = nv_rs_core::gpu::gsp_rpc::RM_CONTROL_HEADER_BYTES;
+        let replies: Vec<(u32, [u8; CTRL_HDR])> = rpcs
+            .iter()
+            .map(|&(function, st)| {
+                let mut b = [0u8; CTRL_HDR];
+                wr(&mut b, 12, st);
+                (function, b)
+            })
+            .collect();
+        let replies: Vec<(u32, &[u8])> = replies.iter().map(|(f, b)| (*f, &b[..])).collect();
+        crate::ga10x_gsp::with_test_rm_replies(&replies, |gsp| {
+            ga10x::with_test_control_gpu(gpu, gsp, || {
+                let mut node = Node::new();
+                for &client in clients {
+                    drop_client(gpu, client);
+                    let owner = BOOST_OWNER;
+                    assert!(add(Mirror { gpu, owner, client, object: client, class: CLASS_ROOT, ..EMPTY }));
+                    let (parent, object) = (client, BOOST_SUB);
+                    assert!(add(Mirror { gpu, owner, client, parent, object, class: 0x2080, ..EMPTY }));
+                }
+                run(&mut node);
+                for &client in clients {
+                    drop_client(gpu, client);
+                }
+            });
+            (0..gsp.test_cmdq_writes())
+                .map(|page| {
+                    let b = gsp.test_cmdq_payload(page, CTRL_HDR + 8);
+                    if rd(&b, 8) != fw::CMD_INTERNAL_PERF_BOOST_SET_2X {
+                        return [0; 4];
+                    }
+                    [rd(&b, 0), rd(&b, 4), rd(&b, CTRL_HDR), rd(&b, CTRL_HDR + 4)]
+                })
+                .collect()
+        })
+    }
+    const BOOST_OWNER: u64 = 0x777d;
+    const BOOST_SUB: u32 = 0x5c00_0003;
+    const BOOST_OK: (u32, u32) = (fw::function::GSP_RM_CONTROL, 0);
+
+    /// What a sleep sends for libcuda's boost of `client`.
+    fn boost_cleared(client: u32) -> [u32; 4] {
+        [client, BOOST_SUB, 0x10, 0]
+    }
+
+    /// What the resume sends for it.
+    fn boost_renewed(client: u32) -> [u32; 4] {
+        [client, BOOST_SUB, 0x12, fw::PERF_BOOST_DURATION_INFINITE]
+    }
+
+    /// The program's `NV2080_CTRL_CMD_PERF_BOOST`; the status it gets.
+    fn program_boost(node: &mut Node, client: u32, flags: u32, duration: u32) -> u32 {
+        let mut top = [0u8; 32];
+        for (off, v) in [(0, client), (4, BOOST_SUB), (8, fw::CMD_PERF_BOOST), (16, 0x1000), (24, 8)] {
+            wr(&mut top, off, v);
+        }
+        let mut params = [0u8; 8];
+        wr(&mut params, 0, flags);
+        wr(&mut params, 4, duration);
+        let mut engine = nv_rs_core::rmapi::channel::NoEngine;
+        let r = pre(node, &mut engine, BOOST_OWNER, true, 0x2a, &mut top, &mut params, &mut []);
+        assert_eq!(r, Some(0));
+        rd(&top, 28)
+    }
+
+    #[test]
+    fn a_sleep_takes_back_the_held_boosts_and_the_resume_asks_for_them_again() {
+        const INF: u32 = fw::PERF_BOOST_DURATION_INFINITE;
+        let gpu = 0xd21;
+        let clients =
+            [0xc1d0_0041, 0xc1d0_0042, 0xc1d0_0043, 0xc1d0_0044, 0xc1d0_0045, 0xc1d0_0046, 0xc1d0_0048];
+        let [one, two, finite, cleared, freed, refused, desktop] = clients;
+        let mut rpcs = std::vec![BOOST_OK; 8];
+        rpcs.push((fw::function::GSP_RM_CONTROL, 0xffff));
+        rpcs.push((fw::function::FREE, 0));
+        rpcs.extend([BOOST_OK; 9]);
+        let sent = with_boost_gpu(gpu, &clients, &rpcs, |node| {
+            for (client, flags, duration, st) in [
+                (one, 0x12, INF, 0),
+                (two, 0x52, INF, 0),
+                (two, 0x52, INF, 0),
+                (finite, 0x12, 60, 0),
+                (cleared, 0x12, INF, 0),
+                (cleared, 0x10, 0, 0),
+                (freed, 0x12, INF, 0),
+                (desktop, 2, 2, 0),
+                (refused, 0x12, INF, 0xffff),
+            ] {
+                assert_eq!(program_boost(node, client, flags, duration), st);
+            }
+            // another GPU, which sleeps too: one boost held, one taken back
+            let other = Mirror { gpu: gpu + 1, client: 0xc1d0_0047, object: BOOST_SUB, class: 0x2080, ..EMPTY };
+            assert!(add(other));
+            let other = find_slot(0xc1d0_0047, BOOST_SUB).unwrap();
+            table()[other].perf_boosts.answered(0x12, INF, Some(0));
+            table()[other].perf_boosts.pause();
+            let before = table()[other].perf_boosts;
+            // its slot stays empty, with others behind it
+            assert_eq!(rm_free_object(&mut node.gpu_nice, freed, freed, BOOST_SUB, false), Some(Ok(0)));
+
+            ga10x::nv_rs_ga10x_sleep_perf_boosts(gpu, true);
+            ga10x::nv_rs_ga10x_sleep_perf_boosts(gpu, false);
+            // nothing is left to ask for
+            ga10x::nv_rs_ga10x_sleep_perf_boosts(gpu, false);
+            assert_eq!(table()[other].perf_boosts, before);
+            clear_mirror_slot(other);
+        });
+        assert_eq!(sent[9..10], [[0; 4]]); // the free
+        assert_eq!(
+            sent[10..],
+            [
+                boost_cleared(one),
+                [two, BOOST_SUB, 0x50, 0],
+                [two, BOOST_SUB, 0x50, 0],
+                boost_cleared(finite),
+                [desktop, BOOST_SUB, 0, 0],
+                boost_renewed(one),
+                [two, BOOST_SUB, 0x52, INF],
+                [two, BOOST_SUB, 0x52, INF],
+                [finite, BOOST_SUB, 0x12, 0],
+            ]
+        );
+    }
+
+    #[test]
+    fn a_boost_whose_subdevice_or_client_or_gpu_went_during_the_sleep_is_not_asked_for_again() {
+        const INF: u32 = fw::PERF_BOOST_DURATION_INFINITE;
+        const FREE: (u32, u32) = (fw::function::FREE, 0);
+        let gpu = 0xd22;
+        // the last one keeps the freed ones below the end of the table
+        let [sub, client, idle] = [0xc1d0_0051, 0xc1d0_0052, 0xc1d0_0053];
+        let rpcs = [BOOST_OK, BOOST_OK, BOOST_OK, BOOST_OK, FREE, FREE];
+        let sent = with_boost_gpu(gpu, &[sub, client, idle], &rpcs, |node| {
+            for c in [sub, client] {
+                assert_eq!(program_boost(node, c, 0x12, INF), 0);
+            }
+            ga10x::nv_rs_ga10x_sleep_perf_boosts(gpu, true);
+            assert_eq!(rm_free_object(&mut node.gpu_nice, sub, sub, BOOST_SUB, false), Some(Ok(0)));
+            assert_eq!(free_client(&mut node.gpu_nice, client, BOOST_OWNER), 0);
+            ga10x::nv_rs_ga10x_sleep_perf_boosts(gpu, false);
+        });
+        assert_eq!(sent[2..], [boost_cleared(sub), boost_cleared(client), [0; 4], [0; 4]]);
+
+        let sent = with_boost_gpu(gpu, &[sub], &[BOOST_OK, BOOST_OK], |node| {
+            assert_eq!(program_boost(node, sub, 0x12, INF), 0);
+            ga10x::nv_rs_ga10x_sleep_perf_boosts(gpu, true);
+            forget_gpu(gpu, Some(&mut node.gpu_nice));
+            // the same handles on the GPU after it was set up again
+            let (client, object) = (sub, BOOST_SUB);
+            assert!(add(Mirror { gpu, client, object, class: 0x2080, ..EMPTY }));
+            ga10x::nv_rs_ga10x_sleep_perf_boosts(gpu, false);
+        });
+        assert_eq!(sent[1..], [boost_cleared(sub)]);
+    }
+
+    #[test]
+    fn a_subdevice_that_gsp_rm_refuses_does_not_keep_the_others_from_their_turn() {
+        const INF: u32 = fw::PERF_BOOST_DURATION_INFINITE;
+        const REFUSED: (u32, u32) = (fw::function::GSP_RM_CONTROL, 0xffff);
+        let gpu = 0xd23;
+        let [a, b, c] = [0xc1d0_0061, 0xc1d0_0062, 0xc1d0_0063];
+        let mut rpcs = [BOOST_OK; 20];
+        (rpcs[6], rpcs[8]) = (REFUSED, REFUSED);
+        let sent = with_boost_gpu(gpu, &[a, b, c], &rpcs, |node| {
+            for client in [a, a, b, c] {
+                assert_eq!(program_boost(node, client, 0x12, INF), 0);
+            }
+            for _ in 0..2 {
+                ga10x::nv_rs_ga10x_sleep_perf_boosts(gpu, true);
+                ga10x::nv_rs_ga10x_sleep_perf_boosts(gpu, false);
+            }
+            // both of `a` and the one of `b` are lost: GSP-RM gets the CLEAR for the new one, for `c`, and one too many
+            assert_eq!(program_boost(node, a, 0x12, INF), 0);
+            // a sleep takes back the new one, not a lost one
+            ga10x::nv_rs_ga10x_sleep_perf_boosts(gpu, true);
+            ga10x::nv_rs_ga10x_sleep_perf_boosts(gpu, false);
+            // one with an invalid duration says nothing about a boost
+            assert_eq!(program_boost(node, a, 0x10, 3601), 0x1f);
+            for client in [a, a, a, b, c, b] {
+                assert_eq!(program_boost(node, client, 0x10, 0), 0);
+            }
+        });
+        let (off, on) = (boost_cleared, boost_renewed);
+        // the CLEAR for `b` is refused, then the first request for `a`: neither holds one in the second sleep
+        assert_eq!(sent[4..12], [off(a), off(a), off(b), off(c), on(a), on(c), off(c), on(c)]);
+        assert_eq!(sent[12..], [on(a), off(a), off(c), on(a), on(c), off(a), off(c), off(b)]);
+    }
+
+    #[test]
+    fn a_gsp_rm_that_does_not_answer_ends_the_pass_and_leaves_nothing_for_a_later_resume() {
+        const INF: u32 = fw::PERF_BOOST_DURATION_INFINITE;
+        let gpu = 0xd25;
+        let clients = [0xc1d0_0081, 0xc1d0_0082, 0xc1d0_0083];
+        let [a, b, c] = clients;
+        let (off, on) = (boost_cleared, boost_renewed);
+        let _regs = RegsFixture::on(); // a timeout logs registers
+        // `answers`: the CLEAR for `a` only, or all three
+        for (answers, want) in [(1, &[off(a), off(b), on(a)][..]), (3, &[off(a), off(b), off(c), on(a)])] {
+            let sent = with_boost_gpu(gpu, &clients, &std::vec![BOOST_OK; 3 + answers], |node| {
+                for client in clients {
+                    assert_eq!(program_boost(node, client, 0x12, INF), 0);
+                }
+                ga10x::nv_rs_ga10x_sleep_perf_boosts(gpu, true);
+                ga10x::nv_rs_ga10x_sleep_perf_boosts(gpu, false);
+                ga10x::nv_rs_ga10x_sleep_perf_boosts(gpu, false);
+                // the one that GSP-RM was not asked about is still held
+                let boosts = clients.map(|client| table()[find_slot(client, BOOST_SUB).unwrap()].perf_boosts);
+                let last = if answers == 1 { (1, 0) } else { (0, 1) };
+                assert_eq!(boosts.map(|b| (b.held, b.lost)), [(0, 1), (0, 1), last]);
+                assert_eq!(program_boost(node, b, 0x10, 0), 0);
+            });
+            assert_eq!(sent[3..], *want);
+        }
+    }
+
+    #[test]
+    fn a_boost_whose_clear_was_not_sent_is_still_held() {
+        let (gpu, client) = (0xd27, 0xc1d0_0095);
+        for (sent, left) in [(false, (1, 0)), (true, (0, 1))] {
+            crate::ga10x_gsp::with_test_enodev_transport(sent, |gsp| {
+                ga10x::with_test_control_gpu(gpu, gsp, || {
+                    drop_client(gpu, client);
+                    assert!(add(Mirror { gpu, client, object: BOOST_SUB, class: 0x2080, ..EMPTY }));
+                    let slot = find_slot(client, BOOST_SUB).unwrap();
+                    table()[slot].perf_boosts.answered(0x12, fw::PERF_BOOST_DURATION_INFINITE, Some(0));
+                    ga10x::nv_rs_ga10x_sleep_perf_boosts(gpu, true);
+                    let boosts = table()[slot].perf_boosts;
+                    assert_eq!((boosts.held, boosts.lost), left, "sent: {sent}");
+                    drop_client(gpu, client);
+                });
+            });
+        }
+    }
+
+    #[test]
+    fn a_timeout_status_is_no_answer_about_a_boost() {
+        const INF: u32 = fw::PERF_BOOST_DURATION_INFINITE;
+        const TIMEOUT: (u32, u32) = (fw::function::GSP_RM_CONTROL, ST_TIMEOUT);
+        let gpu = 0xd26;
+        let [a, b] = [0xc1d0_0091, 0xc1d0_0092];
+        // the program's own CLEAR, then the one of the sleep for its other boost
+        let rpcs = [BOOST_OK, BOOST_OK, BOOST_OK, TIMEOUT, TIMEOUT];
+        let sent = with_boost_gpu(gpu, &[a, b], &rpcs, |node| {
+            for client in [a, a, b] {
+                assert_eq!(program_boost(node, client, 0x12, INF), 0);
+            }
+            assert_eq!(program_boost(node, a, 0x10, 0), ST_TIMEOUT);
+            ga10x::nv_rs_ga10x_sleep_perf_boosts(gpu, true);
+            ga10x::nv_rs_ga10x_sleep_perf_boosts(gpu, false);
+            let boosts = [a, b].map(|client| table()[find_slot(client, BOOST_SUB).unwrap()].perf_boosts);
+            assert_eq!(boosts.map(|b| (b.held, b.paused, b.lost)), [(0, 0, 1), (1, 0, 0)]);
+        });
+        assert_eq!(sent[3..], [boost_cleared(a), boost_cleared(a)]);
+    }
+
+    #[test]
+    fn a_program_with_countless_boosts_does_not_hold_up_the_sleep() {
+        let gpu = 0xd24;
+        let client = 0xc1d0_0071;
+        const MAX: usize = MAX_PAUSED_PERF_BOOSTS as usize;
+        let sent = with_boost_gpu(gpu, &[client], &[BOOST_OK; 2 * MAX], |_| {
+            let slot = find_slot(client, BOOST_SUB).unwrap();
+            for _ in 0..=MAX {
+                table()[slot].perf_boosts.answered(0x12, fw::PERF_BOOST_DURATION_INFINITE, Some(0));
+            }
+            ga10x::nv_rs_ga10x_sleep_perf_boosts(gpu, true);
+            ga10x::nv_rs_ga10x_sleep_perf_boosts(gpu, false);
+        });
+        assert_eq!(sent[..MAX], [boost_cleared(client); MAX]);
+        assert_eq!(sent[MAX..], [boost_renewed(client); MAX]);
     }
 
     #[test]
@@ -20225,7 +20845,9 @@ mod tests {
         }
 
         let _test_guard = FastSemSurfTestGuard::acquire();
-        let mut node = std::boxed::Box::new(Node::new());
+        let test_node = crate::rmapi_node::test_rmapi_node();
+        // SAFETY: the test owns this node.
+        let mut node = unsafe { &mut *test_node.node };
         let pci_id = (0x2208u32 << 16) | 0x10de;
         let gpu = Gpu {
             card: CardInfo {
@@ -20582,6 +21204,69 @@ mod tests {
             }
             assert!(!node.classes.has_semsurf_waiters());
         }
+
+        // F. When the GSP-RM session of the GPU ends, each waiter with a kernel callback on it is completed: without an
+        //    error if its value was reached, else with one. One without a callback stays, and so do one on another GPU
+        //    and those the ring has no room for. Those with a callback go when the display module frees the surface.
+        extern "C" fn status_cb(
+            _arg: *mut core::ffi::c_void,
+            _ev: *mut core::ffi::c_void,
+            _h: u32,
+            _d: u32,
+            status: u32,
+        ) {
+            SEM_WAITER_CALLS.fetch_add(1 + (status << 8), Ordering::AcqRel);
+        }
+        let callback_fn = status_cb as *const () as usize as u64;
+        let mut register = |node: &mut Node, wait_val: u64, gpu: u32, callback_fn: u64| {
+            let waiter = SemSurfWaiter { gpu, callback_fn, ..mk_rm_waiter(wait_val, 0) };
+            assert_eq!(node.classes.register_semsurf_waiter(&rec, waiter, &mut rm_os), status::OK);
+        };
+        let left = |node: &Node, wait_vals: core::ops::RangeInclusive<u64>| {
+            let waits = |&v: &u64| node.classes.oldest_semsurf_waiter_order(client, rec.id, 0, v, 0).is_some();
+            wait_vals.filter(waits).count()
+        };
+        // SAFETY: a switch of the test fixture for this thread: every read of a semaphore answers 6_000.
+        unsafe { nv_rs_test_fake_sem_memory(true, 6_000) };
+        register(&mut node, 7_000, rec.gpu, 0);
+        register(&mut node, 7_001, rec.gpu + 1, callback_fn);
+        const LOST: u32 = 1 + (0x59 << 8);
+        for (room, calls, kept) in [(1024, 1 + 11 * LOST, 0), (3, 1 + 2 * LOST, 9), (0, 0, 12)] {
+            for wait_val in 6_000..=6_011 {
+                register(&mut node, wait_val, rec.gpu, callback_fn);
+            }
+            fill_semsurf_kcb(room);
+            // SAFETY: the test owns the node, which is the global one; no reference into it is held during the call.
+            unsafe { crate::rmapi_node::on_gsp_gpu_teardown(rec.gpu, true) };
+            kcb.dispatch();
+            assert_eq!(SEM_WAITER_CALLS.swap(0, Ordering::AcqRel), calls, "room {room}");
+            assert_eq!(left(&node, 6_000..=6_011), kept, "room {room}");
+            assert_eq!(left(&node, 7_000..=7_001), 2);
+            for other in [0x105, 0x102] {
+                drop_semsurf_callbacks(&mut node, client, other);
+                assert_eq!(left(&node, 6_000..=6_011), kept, "another surface, or the subdevice");
+            }
+            drop_semsurf_callbacks(&mut node, client, if room == 3 { client } else { 0x104 });
+            assert_eq!(left(&node, 6_000..=6_011), 0);
+            assert_eq!(left(&node, 7_000..=7_001), 1, "only the one without a callback");
+            register(&mut node, 7_001, rec.gpu + 1, callback_fn);
+        }
+        // SAFETY: as above
+        unsafe { nv_rs_test_fake_sem_memory(false, 0) };
+
+        // A wait that is reached only by a chain of 100 advances, each registered before the one that leads to it.
+        let mut wait = |node: &mut Node, wait_val: u64, new_val: u64, callback_fn: u64| {
+            let waiter = SemSurfWaiter { callback_fn, ..mk_rm_waiter(wait_val, new_val) };
+            assert_eq!(node.classes.register_semsurf_waiter(&rec, waiter, &mut rm_os), status::OK);
+        };
+        wait(&mut node, 8_100, 0, callback_fn);
+        for value in (8_000..8_100).rev() {
+            wait(&mut node, value, value + 1, 0);
+        }
+        assert_eq!(node.classes.write_semsurf_value(&rec, 0, 8_000, &mut rm_os), Ok(()));
+        end_rm_semsurf_callbacks(&mut node, rec.gpu, &mut rm_os);
+        kcb.dispatch();
+        assert_eq!(SEM_WAITER_CALLS.swap(0, Ordering::AcqRel), 1, "completed, without an error");
     }
 
     std::thread_local! {
@@ -22906,6 +23591,7 @@ mod tests {
     #[test]
     fn semsurf_kcb_cancel_scoped_and_gpu_unpublish_notifies_armed_waiters() {
         use core::sync::atomic::{AtomicU32, Ordering};
+        let _engine_lock = crate::rmapi_node::lock_test_engine_pool();
         let _serial = FastSemSurfTestGuard::acquire();
 
         static FIRED_ARG: AtomicU32 = AtomicU32::new(0);
@@ -22968,30 +23654,67 @@ mod tests {
             max_size: 4096,
             slots: 128,
         };
-        assert!(publish_fast_semsurf_entry(&surf));
         let kcb: [u64; 2] = [record_cb as *const () as usize as u64, 0xcc];
         let mut reg = [0u8; 32];
-        reg[0..8].copy_from_slice(&0u64.to_le_bytes());
-        reg[8..16].copy_from_slice(&50u64.to_le_bytes());
-        reg[16..24].copy_from_slice(&0u64.to_le_bytes());
-        reg[24..32].copy_from_slice(&(kcb.as_ptr() as usize as u64).to_le_bytes());
-        assert_eq!(
-            fast_semsurf_control_with(0xc1d9_0002, 0x000b_0902, 0x00da_0003, &mut reg, false, &mut os),
-            Some(0)
-        );
-        assert_eq!(FAST_SEMSURF_WAITER_COUNT.load(Ordering::Acquire), 1);
-        TEST_RM_ENGINE_EVENTS_KICKS.store(0, Ordering::Release);
-        FIRED_COUNT.store(0, Ordering::Release);
-        FIRED_ARG.store(0, Ordering::Release);
-        FIRED_STATUS.store(0, Ordering::Release);
+        wr(&mut reg, 8, 50);
+        wr64(&mut reg, 24, kcb.as_ptr() as usize as u64);
+        let mut arm = |os: &mut MockSemOs| {
+            FIRED_COUNT.store(0, Ordering::Release);
+            assert!(publish_fast_semsurf_entry(&surf));
+            assert_eq!(fast_semsurf_control_with(surf.client, surf.handle, 0x00da_0003, &mut reg, false, os), Some(0));
+            assert_eq!(FAST_SEMSURF_WAITER_COUNT.load(Ordering::Acquire), 1);
+        };
+        // With an error only if the value was not reached, and the event pass is started for the callback. The
+        // unpublish queues the first two: the value of the first was not reached, and the pump finds no room for the
+        // second. The third one the pump queues itself, which the test build only counts.
+        for (value, ring_full, status) in [(49u64, true, 0x59), (50, true, 0), (50, false, 0)] {
+            os.wr64(0x1001, 0, 0);
+            arm(&mut os);
+            os.wr64(0x1001, 0, value);
+            TEST_RM_ENGINE_EVENTS_KICKS.store(0, Ordering::Release);
+            TEST_QUEUED_KCBS.store(0, Ordering::Release);
+            TEST_FORCE_KCB_FULL.store(ring_full, Ordering::Release);
+            unpublish_fast_semsurf_gpu_with(0x303, &mut os);
+            TEST_FORCE_KCB_FULL.store(false, Ordering::Release);
+            assert_eq!(FAST_SEMSURF_WAITER_COUNT.load(Ordering::Acquire), 0);
+            assert!(TEST_RM_ENGINE_EVENTS_KICKS.load(Ordering::Acquire) >= 1, "{value} {ring_full}");
+            crate::ga10x_events::SEMSURF_KCB.dispatch();
+            assert_eq!(FIRED_COUNT.load(Ordering::Acquire), u32::from(ring_full));
+            assert_eq!(TEST_QUEUED_KCBS.load(Ordering::Acquire), u32::from(!ring_full));
+            assert_eq!(FIRED_ARG.load(Ordering::Acquire), 0xcc);
+            assert_eq!(FIRED_STATUS.load(Ordering::Acquire), status, "{value}");
+        }
 
-        unpublish_fast_semsurf_gpu(0x303);
-        assert_eq!(FAST_SEMSURF_WAITER_COUNT.load(Ordering::Acquire), 0);
-        assert!(TEST_RM_ENGINE_EVENTS_KICKS.load(Ordering::Acquire) >= 1);
+        // A wait that is reached only by a chain of advances, each registered before the one that leads to it.
+        os.wr64(0x1001, 0, 0);
+        arm(&mut os);
+        let mut advance = [0u8; 32];
+        for value in (43..50u64).rev() {
+            wr64(&mut advance, 8, value);
+            wr64(&mut advance, 16, value + 1);
+            let st = fast_semsurf_control_with(surf.client, surf.handle, 0x00da_0003, &mut advance, false, &mut os);
+            assert_eq!(st, Some(0));
+        }
+        os.wr64(0x1001, 0, 43);
+        TEST_QUEUED_KCBS.store(0, Ordering::Release);
+        unpublish_fast_semsurf_gpu_with(0x303, &mut os);
         crate::ga10x_events::SEMSURF_KCB.dispatch();
-        assert_eq!(FIRED_COUNT.load(Ordering::Acquire), 1);
-        assert_eq!(FIRED_ARG.load(Ordering::Acquire), 0xcc);
-        assert_eq!(FIRED_STATUS.load(Ordering::Acquire), 0x0000_0059);
+        assert_eq!((TEST_QUEUED_KCBS.load(Ordering::Acquire), FIRED_COUNT.load(Ordering::Acquire)), (1, 0));
+
+        // The display module frees the surface or its client after that, when RM no longer has the surface, and then
+        // releases the waiter: the callback must not come any more.
+        let _node = crate::rmapi_node::test_rmapi_node();
+        os.wr64(0x1001, 0, 0);
+        for freed in [surf.handle, surf.client] {
+            arm(&mut os);
+            unpublish_fast_semsurf_gpu_with(0x303, &mut os);
+            // opcode 0 (free), then NVOS00 from +8: hRoot, hObjectParent, hObjectOld, status
+            let mut op = [0u32, 0, surf.client, surf.parent, freed, 0];
+            // SAFETY: `op` holds the opcode and a whole NVOS00, all that this operation reads and writes.
+            unsafe { crate::rmapi_node::execute_kernel_rmapi_op(op.as_mut_ptr().cast()) };
+            crate::ga10x_events::SEMSURF_KCB.dispatch();
+            assert_eq!(FIRED_COUNT.load(Ordering::Acquire), 0, "{freed:#x}");
+        }
 
         // 3. Repeated teardown rounds without draining SEMSURF_KCB never drop an admitted
         //    waiter's teardown completion: once capacity + RM headroom is reached, new fast
@@ -23019,7 +23742,7 @@ mod tests {
                     break;
                 }
             }
-            unpublish_fast_semsurf_gpu(s.gpu);
+            unpublish_fast_semsurf_gpu_with(s.gpu, &mut os);
         }
         // Capacity capped at 1024 - RM_DEFERRED_KCB_RESERVE (8) = 1016 across all rounds.
         assert_eq!(admitted, 1024 - RM_DEFERRED_KCB_RESERVE);
@@ -26764,6 +27487,98 @@ mod tests {
         assert_eq!(params, [0], "persistence status reply byte must be zeroed");
     }
 
+    /// `NV2080_CTRL_CMD_GR_GET_SM_ISSUE_THROTTLE_CTRL` (`0x2080_123d`, 2044 B) on the kernel side
+    /// (`subdeviceCtrlCmdKGrGetSmIssueThrottleCtrl_IMPL`, 620.85.02 `kernel_graphics.c:3468`): after the MIG query,
+    /// GSP-RM's static list is asked for on the internal subdevice (`0x2080_0b05`). NOT_SUPPORTED there (GA102) is
+    /// NOT_SUPPORTED with the caller's bytes untouched, as stock answered; a list is read as stock reads it.
+    #[test]
+    fn sm_issue_throttle_ctrl_answers_from_gsp_rms_static_list() {
+        use nv_rs_core::gpu::gsp_rpc::RM_CONTROL_HEADER_BYTES as H;
+        use nv_rs_core::rmapi::channel::NoEngine;
+
+        let gpu = 0x0007_0014u32;
+        let owner = 0x7714u64;
+        let client = 0xc1e0_0014u32;
+        let subdev = 0x2080_0014u32;
+        let size = kgr::SM_ISSUE_THROTTLE_LIST_BYTES;
+        let run = |static_reply: &[u8], params: &mut [u8]| {
+            let mut mig = std::vec![0u8; H];
+            wr(&mut mig, 8, 0x2080_0102);
+            wr(&mut mig, 12, ST_NOT_SUPPORTED);
+            let replies: [(u32, &[u8]); 2] = [
+                (fw::function::GSP_RM_CONTROL, &mig),
+                (fw::function::GSP_RM_CONTROL, static_reply),
+            ];
+            let mut top = [0u8; 32];
+            wr(&mut top, 0, client);
+            wr(&mut top, 4, subdev);
+            wr(&mut top, 8, kgr::CMD_GET_SM_ISSUE_THROTTLE_CTRL);
+            wr(&mut top, 24, size as u32);
+            wr(&mut top, 28, ST_BUSY_RETRY);
+            let mut node = Node::new();
+            let (res, sent) = crate::ga10x_gsp::with_test_rm_replies(&replies, |gsp| {
+                let res = ga10x::with_test_control_gpu(gpu, gsp, || {
+                    assert!(add(Mirror {
+                        gpu,
+                        owner,
+                        client,
+                        object: client,
+                        class: CLASS_ROOT,
+                        ..EMPTY
+                    }));
+                    assert!(add(Mirror {
+                        gpu,
+                        owner,
+                        client,
+                        parent: client,
+                        object: subdev,
+                        class: 0x2080,
+                        ..EMPTY
+                    }));
+                    let r = pre(
+                        &mut node,
+                        &mut NoEngine,
+                        owner,
+                        true,
+                        0x2a,
+                        &mut top,
+                        params,
+                        &mut [],
+                    );
+                    drop_client(gpu, client);
+                    r
+                });
+                (res, gsp.test_cmdq_writes())
+            });
+            (res, rd(&top, 28), sent)
+        };
+        // GA102: GSP-RM has no list
+        let mut none = std::vec![0u8; H];
+        wr(&mut none, 8, kgr::CMD_INTERNAL_STATIC_GET_SM_ISSUE_THROTTLE_CTRL);
+        wr(&mut none, 12, ST_NOT_SUPPORTED);
+        let mut params = std::vec![0xa5u8; size];
+        // the MIG query, then the static query (16 KiB: more than one queue page)
+        let (res, st, pages) = run(&none, &mut params);
+        assert_eq!((res, st), (Some(0), ST_NOT_SUPPORTED));
+        assert!(pages > 2, "{pages}");
+        assert!(params.iter().all(|&b| b == 0xa5));
+        // a chip with a list: GR0's entry, read for list size 0
+        let mut list = std::vec![0u8; H + kgr::INTERNAL_STATIC_SM_ISSUE_THROTTLE_BYTES];
+        wr(&mut list, 8, kgr::CMD_INTERNAL_STATIC_GET_SM_ISSUE_THROTTLE_CTRL);
+        wr(&mut list, 16, kgr::INTERNAL_STATIC_SM_ISSUE_THROTTLE_BYTES as u32);
+        for (at, v) in [(0, 2), (4, 5), (8, 0x55), (12, 6), (16, 0x66)] {
+            wr(&mut list, H + at, v);
+        }
+        // GR1's entry is not read
+        wr(&mut list, H + size, 1);
+        let mut params = std::vec![0u8; size];
+        assert_eq!(run(&list, &mut params).1, 0);
+        assert_eq!(
+            [0, 4, 8, 12, 16, 20].map(|at| rd(&params, at)),
+            [2, 5, 0x55, 6, 0x66, 0]
+        );
+    }
+
     /// `0x2080_3d03` is an OK-only host-side control (no output): its caller byte stays as sent.
     #[test]
     fn os_unix_3d03_keeps_caller_byte() {
@@ -26816,6 +27631,71 @@ mod tests {
         assert_eq!(res, Some(0));
         assert_eq!(rd(&top, 28), 0);
         assert_eq!(params, [0xff]);
+    }
+
+    /// `NV2080_CTRL_CMD_GPU_GET_RECOVERY_ACTION` (`0x2080_01b2`, 4 B): the kernel side answers from its own recovery
+    /// state (`subdeviceCtrlCmdGpuGetRecoveryAction_IMPL`, 620.85.02 `subdevice_ctrl_gpu_kernel.c:3878`): NONE (0)
+    /// written over the caller's bytes on a healthy GPU, NODE_REBOOT (2) once GSP-RM asked for a GPU reboot; nothing
+    /// is sent to GSP-RM.
+    #[test]
+    fn gpu_get_recovery_action_is_the_kernel_sides_action() {
+        use nv_rs_core::rmapi::channel::NoEngine;
+
+        let gpu = 0x0007_0013u32;
+        let owner = 0x7713u64;
+        let client = 0xc1e0_0013u32;
+        let subdev = 0x2080_0013u32;
+        let run = |flags: nv_rs_core::gpu::gsp_event::RecoveryFlags| {
+            let mut node = Node::new();
+            let mut top = [0u8; 32];
+            wr(&mut top, 0, client);
+            wr(&mut top, 4, subdev);
+            wr(&mut top, 8, 0x2080_01b2);
+            wr(&mut top, 24, 4);
+            wr(&mut top, 28, ST_BUSY_RETRY);
+            let mut params = [0xa5u8; 4];
+            let res = crate::ga10x_gsp::with_test_enodev_transport(false, |gsp| {
+                gsp.recovery.flags = flags;
+                ga10x::with_test_control_gpu(gpu, gsp, || {
+                    assert!(add(Mirror {
+                        gpu,
+                        owner,
+                        client,
+                        object: client,
+                        class: CLASS_ROOT,
+                        ..EMPTY
+                    }));
+                    assert!(add(Mirror {
+                        gpu,
+                        owner,
+                        client,
+                        parent: client,
+                        object: subdev,
+                        class: 0x2080,
+                        ..EMPTY
+                    }));
+                    let r = pre(
+                        &mut node,
+                        &mut NoEngine,
+                        owner,
+                        true,
+                        0x2a,
+                        &mut top,
+                        &mut params,
+                        &mut [],
+                    );
+                    drop_client(gpu, client);
+                    r
+                })
+            });
+            (res, rd(&top, 28), rd(&params, 0))
+        };
+        assert_eq!(run(Default::default()), (Some(0), 0, 0));
+        let reboot = nv_rs_core::gpu::gsp_event::RecoveryFlags {
+            gpu_reboot: true,
+            ..Default::default()
+        };
+        assert_eq!(run(reboot), (Some(0), 0, 2));
     }
 
     #[test]
