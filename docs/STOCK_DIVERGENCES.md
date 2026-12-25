@@ -264,8 +264,8 @@ a new entry starts at SD-26.
 - **nvdriver:** `gp100_secure_boot` sends the same firmware three requests: the region, FECS, GPCCS. Then the firmware
   runs on without another one until `stop` resets the PMU. No register of the board's two voltage regulators is written.
   Both are read before the ACR runs and compared after every step and during every wait for the firmware; the caller does it with
-  `check_in_use` while the card is in use. On a change the PMU is reset, the voltage is left as it is, and the session
-  is marked `distrusted`, as after any other failure once the firmware ran. A register that does not read twice in a
+  `check_in_use` every 200 ms while the card is in use. On a change the PMU is reset, the voltage is left as it is, and
+  the session is marked `distrusted`, as after any other failure once the firmware ran. A register that does not read twice in a
   row stops the PMU too, but marks only `unreadable`, for this card alone. The region is released with
   `acr/ucode_unload.bin` and `acr/bl.bin` of linux-firmware's `nvidia/gp100`.
 - **Why:** nothing here can check yet what this firmware does with a clock or voltage request, and a wrong voltage can
@@ -278,7 +278,8 @@ a new entry starts at SD-26.
 - **Code:** `src/nvidia/src/gpu/gp100_secure_boot/firmware.rs` (`REQUESTS`), `src/nvidia/src/gpu/gp100_secure_boot/voltage.rs`
   (`check`), `src/nvidia/src/gpu/gp100_secure_boot.rs` (`stop`, `Session::distrusted`, `Session::voltage_changed`,
   `Session::unreadable`).
-- **Status:** open. Nothing calls `gp100_secure_boot` yet.
+- **Status:** open. `gp100_signed_gr=1` starts it (`src/nvidia/kernel/gp100_signed_gr.rs`; default 0). After a mark of
+  the session no GP100 (a voltage word changed) or this one (any other mark) opens until the module is loaded again.
 
 ## GSP-RM events and RC
 
