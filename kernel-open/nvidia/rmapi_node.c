@@ -231,8 +231,10 @@ extern u32 nv_rs_rmapi_rc_recover_fault(u32 gpu_id, u64 inst_ptr, u32 xid_code,
                                         bool mmu_already_cancelled, u32 *ch_out, u32 *tsg_out,
                                         u32 *diag_out, bool *retry_out);
 extern u32 nv_rs_rmapi_rc_recover_pgraph_fault(u32 gpu_id, u64 runtime_gen, u64 inst_ptr,
-                                               u32 xid_code, u32 *ch_out, u32 *tsg_out,
-                                               u32 *diag_out, bool *stale_out, bool *retry_out);
+                                               u32 xid_code, u32 mmu_fault_info, u32 *ch_out,
+                                               u32 *tsg_out, u32 *diag_out, bool *stale_out,
+                                               bool *retry_out);
+extern void nv_rs_rmapi_mmu_fault_text(u32 gpu_id, u64 va, u32 info, char *out, size_t len);
 extern void nv_rs_rmapi_service_interrupts_for_gpu(u32 gpu_id);
 extern void nv_rs_rmapi_hbm_slot_reclaim(void *node, u32 gpu_id);
 extern bool nv_rs_modeset_register_gpu(u32 gpu_id, u32 domain, u8 bus, u8 slot, u8 function,
@@ -1307,6 +1309,9 @@ MODULE_PARM_DESC(system_memory_pool_retain_mb,
 module_param_named(NVreg_SystemMemoryPoolRetainMB, system_memory_pool_retain_mb, int, 0644);
 
 static bool gtt;
+static bool gtt_evict;
+module_param(gtt_evict, bool, 0444);
+MODULE_PARM_DESC(gtt_evict, "Allow experimental eviction of unmapped video memory with gtt=1 (GV100, and GPUs with GSP firmware)");
 module_param(gtt, bool, 0444);
 MODULE_PARM_DESC(gtt, "Spill eligible exhausted local allocations to DMA-mapped system pages");
 static unsigned int NVreg_GTTsize;
@@ -6516,6 +6521,11 @@ void nv_rs_rmapi_os_free_pages(u64 token)
         return;
     if (destroy)
         nv_rs_rmapi_alloc_destroy(ptr, charge);
+}
+
+bool nv_rs_rmapi_gtt_evict_enabled(void)
+{
+    return gtt && gtt_evict && PAGE_SIZE == 4096;
 }
 
 /* After resolving all pages, reject bounce buffers and explicit ownership transfers. */
@@ -15188,6 +15198,7 @@ static u32 nv_rs_rmapi_handle_rc_fault_ex(u32 gpu_id, bool deferred, u64 runtime
     bool stale = false;
     bool retry = false;
     char bdf[32];
+    char mmu_fault[160]; /* TEXT_BYTES of pascal_mmu_fault.rs */
 
     if (retry_out)
         *retry_out = false;
@@ -15201,7 +15212,11 @@ static u32 nv_rs_rmapi_handle_rc_fault_ex(u32 gpu_id, bool deferred, u64 runtime
             stale = true;
         } else {
             notified = nv_rs_rmapi_rc_recover_pgraph_fault(gpu_id, runtime_gen, inst_ptr, xid_code,
-                                                           &chid, &tsg_id, diag, &stale, &retry);
+                                                           warp_esr, &chid, &tsg_id, diag, &stale,
+                                                           &retry);
+            if (xid_code == 31u)
+                nv_rs_rmapi_mmu_fault_text(gpu_id, fault_info, warp_esr, mmu_fault,
+                                           sizeof(mmu_fault));
         }
     } else {
         notified = nv_rs_rmapi_rc_recover_fault(gpu_id, inst_ptr, xid_code, false,
@@ -15222,6 +15237,10 @@ static u32 nv_rs_rmapi_handle_rc_fault_ex(u32 gpu_id, bool deferred, u64 runtime
             pr_err("NVRM: Xid (PCI:%s): %u, Channel %08x, TSG %u, PBDMA error pbdma_mask=0x%x intr0=0x%x intr1=0x%x (inst=0x%llx notified=%u gr_st=0x%x ctx=0x%x eng=0x%x)\n",
                    bdf, xid_code, chid, tsg_id, warp_esr,
                    (u32)(fault_info >> 32), (u32)fault_info,
+                   (unsigned long long)inst_ptr, notified, diag[0], diag[1], diag[2]);
+        } else if (xid_code == 31u) {
+            pr_err("NVRM: Xid (PCI:%s): %u, Channel %08x, TSG %u, %s (info=0x%x inst=0x%llx notified=%u gr_st=0x%x ctx=0x%x eng=0x%x)\n",
+                   bdf, xid_code, chid, tsg_id, mmu_fault, warp_esr,
                    (unsigned long long)inst_ptr, notified, diag[0], diag[1], diag[2]);
         } else {
             pr_err("NVRM: Xid (PCI:%s): %u, Channel %08x, TSG %u, ExDetail 0x%llx warp_esr=0x%x (inst=0x%llx notified=%u gr_st=0x%x ctx=0x%x eng=0x%x)\n",
