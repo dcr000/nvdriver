@@ -9,7 +9,7 @@
 //! reproduce 14 curve points that stock reported on two Tesla V100 PCIe (#534), with one fitted fuse value for each
 //! card. Anything else in the tables gives `None`.
 
-use super::{parse_clk_prog_master_ratio, vfe, Vbios, Vfe};
+use super::{parse_clk_prog_master_ratio, vfe, PerfChip, Vbios, Vfe};
 use crate::gpu::gv100_p0_boost::TEMP_HOT_ENTER_C;
 use crate::gpu::pmu_clk_groups::ClkTables;
 use crate::gpu::pmu_volt::{MAX_SAFE_VOLT_UV, MIN_SAFE_VOLT_UV, VOLT_STEP_UV};
@@ -48,7 +48,7 @@ impl CardRail {
         let root = usize::from(program.vf_equation?);
         let mut curve = Curve {
             vb,
-            vfe: vfe(vb)?,
+            vfe: vfe(vb, &PerfChip::GV100)?,
             fuse,
             speed: None,
             temp_c: 0,
