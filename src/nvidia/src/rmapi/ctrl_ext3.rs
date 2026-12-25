@@ -55,8 +55,6 @@ pub const CMD_GPU_0164: u32 = 0x2080_0164;
 pub const CMD_GPU_016E: u32 = 0x2080_016e;
 /// `_nv057829rm` (13316 B): GV100 REA-verified (`st0=0x0`, `stA=0x0`).
 pub const CMD_GPU_017C: u32 = 0x2080_017c;
-/// `_nv057787rm` (564 B): GV100 REA-verified (`st0=0x1f`, `stA=0x1f`).
-pub const CMD_GPU_0182: u32 = 0x2080_0182;
 /// `_nv057775rm` (5768 B): GV100 REA-verified (`st0=0x56`, `stA=0x56`).
 pub const CMD_GPU_0185: u32 = 0x2080_0185;
 /// `_nv057778rm` (132 B): GV100 REA-verified (`st0=0x56`, `stA=0x56`).
@@ -641,25 +639,6 @@ fn gpu_0124_ms(params: &mut [u8]) -> NvStatus {
     }
 }
 
-/// `0x20800182` (`_nv057787rm`): `count = u32@0`: `1..=32` -> zeroes `u32@(8 + i*16)`, `OK`;
-/// else `INVALID_ARGUMENT`.
-#[inline(never)]
-fn gpu_0182_ms(params: &mut [u8]) -> NvStatus {
-    if params.len() < 564 {
-        return status::INVALID_PARAM_STRUCT;
-    }
-    let count = get_u32(params, 0) as usize;
-    if count == 0 || count > 32 {
-        return status::INVALID_ARGUMENT;
-    }
-    let mut i = 0;
-    while i < count {
-        put_u32(params, 8 + i * 16, 0);
-        i += 1;
-    }
-    status::OK
-}
-
 /// `0x2080018e` (`_nv057837rm`): `count = u32@0`: `1..=200` -> marks each entry status `0x1f`
 /// and tail `0xffffffff, 0xffffffff`, returns `OK`; else `INVALID_ARGUMENT`.
 #[inline(never)]
@@ -849,7 +828,6 @@ pub fn dispatch(cmd: u32, params: &mut [u8]) -> Option<NvStatus> {
         CMD_GPU_0147 => gpu_0147(params),
         CMD_GPU_014D => gpu_014d(params),
         CMD_GPU_0162 => gpu_0162(params),
-        CMD_GPU_0182 => gpu_0182_ms(params),
         CMD_GPU_018C => gpu_018c(params),
         CMD_GPU_018E => gpu_018e_ms(params),
         CMD_GPU_0194 => gpu_0194_ms(params),
