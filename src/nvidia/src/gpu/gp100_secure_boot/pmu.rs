@@ -196,24 +196,18 @@ pub fn load_acr<H: Host>(
 }
 
 /// Runs the ACR's unload image, which releases the region. The first reset stops an ACR that did
-/// not halt, before the image takes its code page. The last one runs in any case; its error is
-/// returned only when there is no earlier one, so a refusal by the board stays one.
+/// not halt, before the image takes its code page. The caller resets the PMU afterwards.
 pub fn unload_acr<H: Host>(
     host: &mut H,
     layout: Layout,
     unload: &AcrImage<'_>,
 ) -> Result<(), Error> {
-    let unloaded = reset(host)
-        .and_then(|()| write_code(host, layout, unload))
-        .and_then(|()| reset(host))
-        .and_then(|()| bind(host, layout.instance()))
-        .and_then(|()| load_bootloader(host, unload.firmware))
-        .and_then(|()| run_acr(host, unload.firmware.boot_address));
-    let stopped = reset(host);
-    if let Err(error) = stopped {
-        host.note(note::UNLOAD_RESET, error.errno() as u32);
-    }
-    unloaded.and(stopped)
+    reset(host)?;
+    write_code(host, layout, unload)?;
+    reset(host)?;
+    bind(host, layout.instance())?;
+    load_bootloader(host, unload.firmware)?;
+    run_acr(host, unload.firmware.boot_address)
 }
 
 /// Whether the PMU wants debug signatures. It must be out of reset.
