@@ -1728,6 +1728,19 @@ a new entry starts at SD-26.
 - **Code**: `src/nvidia/kernel/rmapi_engine.rs` (`PREEMPT_LIMIT_US`).
 - **Status**: Open.
 
+### SD-263: a compute context of a GP100 is preempted between thread groups, also when CUDA asks for CILP
+
+- **Stock:** `NV2080_CTRL_CMD_GR_SET_CTXSW_PREEMPTION_MODE` (`0x20801210`) sets the compute mode of a channel's
+  context: WFI, CTA or CILP (open-gpu-kernel-modules 580.178.04, `ctrl2080gr.h:779-846`).
+- **nvdriver:** with `gp100_signed_gr=1` every copy of the golden context gets compute mode 1 (CTA). The control answers
+  OK and changes nothing, as on every other chip without GSP-RM.
+- **Why:** CILP is a change of its own: the mode of each group, and FECS's report of a finished save.
+- **Stock's likely reason:** Guess: with CILP the next program does not wait for the end of a thread group.
+- **Suspect it when:** a second CUDA program waits while a long kernel of the first one runs, or a program that was
+  killed inside a long kernel keeps the GPU until the kernel ends or its preempt has timed out (4 s).
+- **Code:** `src/nvidia/src/gpu/gr_golden/gp100.rs` (`CLONED_CONTEXT_HEADER`, comment `stock divergence SD-263`).
+- **Status:** open.
+
 ## Timer
 
 ### SD-71: a GPU time that cannot be read is an error, except in the time correlation
