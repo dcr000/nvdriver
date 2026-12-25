@@ -29412,6 +29412,49 @@ mod tests {
         }
     }
 
+    /// A killed program whose kernel does not end: no error is reported, and its channels ask for the
+    /// reset when they go. Without the reset they stay behind.
+    #[test]
+    fn a_killed_program_that_hangs_a_gp100_is_taken_off_by_a_reset() {
+        let _host_time = HostTimeStopped::new();
+        let gp100 = legacy_hal::chip::profile_for_chip(ChipId::Gp100);
+        for (recovery, channels) in [(false, 1), (true, 1), (true, 2)] {
+            let mock = MockPraminGuard::install();
+            let mut pool = LiveEnginePool::new();
+            let mut table = RmTable::new_in();
+            let active =
+                pool.activate_legacy(TSG_GPU, mock.pci(), gp100, 0x1000, 0x1_0000_0000, false, None);
+            assert_eq!(active, Ok(()));
+            let group = open_tsg_on(&mut table, &mut pool, 1, 0x100, channels);
+            pool.engines[0].signed_gr = true;
+            pool.engines[0].gr_recovery = recovery;
+            let instance = table.channel(1, 0x101).unwrap().instance.address;
+            load_graphics(GR_BUSY | LOADED | group, GR_BUSY | (instance >> 12) as u32, 1);
+            mock.with(|m| m.hang_after_preempt = true);
+            arm_graphics_reset(0, mock_graphics_reset);
+
+            for channel in 0x101..=0x100 + channels {
+                let unbind = (0x80_0000 + 8 * u64::from(table.channel(1, channel).unwrap().id), 0);
+                table.channel_free(&mut pool, 1, channel);
+                assert_eq!(mock.with(|m| m.reg_writes.contains(&unbind)), recovery);
+            }
+            assert_eq!(graphics_resets(), u32::from(recovery));
+            assert_eq!(mock.with(|m| m.sched_disabled), 0);
+            let mut steps = RECOVERY_STEPS.take();
+            if recovery {
+                assert_eq!(steps.remove(0), ('a', status::TIMEOUT.0 as i32));
+                assert_eq!(steps, steps_of("bcjk"));
+            } else {
+                assert_eq!(steps, []);
+            }
+            mock.with(|m| {
+                m.hang_after_preempt = false;
+                m.busy_until.clear();
+            });
+            pool.clear_and_free();
+        }
+    }
+
     #[test]
     fn a_gp100_is_reset_only_for_the_group_in_recovery() {
         const INSTANCE: u64 = 0x1_7c4a_8000;
