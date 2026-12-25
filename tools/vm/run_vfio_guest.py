@@ -476,8 +476,11 @@ def validate_iommu_group(bdf: str, members: Sequence[str], *, sys_root: Path = P
     return ordered
 
 
-def find_nvidia_dev_holders(proc_root: Path = Path("/proc")) -> List[Tuple[int, str, str]]:
-    """Returns `[(pid, comm, target_path), ...]` for processes holding `/dev/nvidia*` open.
+def find_nvidia_dev_holders(
+    proc_root: Path = Path("/proc"), node: Optional[str] = None
+) -> List[Tuple[int, str, str]]:
+    """Returns `[(pid, comm, target_path), ...]` for processes holding `/dev/nvidia*` open,
+    or only those holding `node` open, for one GPU's own `/dev/nvidia<minor>`.
 
     Scans both `/proc/<pid>/fd` and live worker threads under `/proc/<pid>/task/<tid>/fd`
     so an exited thread-group leader (e.g. `pthread_exit()`) or unshared worker FD table
@@ -532,7 +535,7 @@ def find_nvidia_dev_holders(proc_root: Path = Path("/proc")) -> List[Tuple[int, 
                         f"Incomplete /dev/nvidia* holder scan: cannot readlink {fd} ({exc}). "
                         "Re-run with sufficient privileges (e.g. sudo) or pass --force-unbind at your own risk."
                     ) from exc
-                if target.startswith("/dev/nvidia"):
+                if target == node if node else target.startswith("/dev/nvidia"):
                     if not comm:
                         try:
                             comm = (entry / "comm").read_text(errors="replace").strip()  # any byte may be in a name

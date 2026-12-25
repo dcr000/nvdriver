@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
-"""Offline checks for restoring one GPU without unloading a peer."""
+"""Offline checks for releasing an idle GPU and restoring one without unloading a peer."""
 
 import contextlib
+import functools
 import io
 import json
 from pathlib import Path
@@ -13,8 +14,10 @@ from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "tools"))
+sys.path.insert(0, str(ROOT / "tools/vm"))
 
 import gpu_binding
+import run_vfio_guest
 
 
 class RestoreTargetTests(unittest.TestCase):
@@ -250,6 +253,75 @@ class RestoreTargetTests(unittest.TestCase):
             for argv in (["release", self.target, self.peer], ["restore", self.target, self.target]):
                 with self.subTest(argv=argv), self.assertRaises(SystemExit):
                     gpu_binding.main(argv)
+
+
+class ReleaseOpenFileTests(unittest.TestCase):
+    """A monitor is neither a compute process nor used memory, but the unbind waits for it."""
+
+    target = "0000:01:00.0"
+    peer = "0000:02:00.0"
+
+    def run_release(self, processes, minors=None, broken_fd=False):
+        """processes: name -> the /dev files it holds open. Returns the error and the unbinds."""
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary).resolve()
+            dev, proc = root / "dev", root / "proc"
+            dev.mkdir()
+            for name in ("nvidia0", "nvidia1", "nvidiactl"):
+                (dev / name).touch()
+            for bdf, minor in (minors or {self.target: 1, self.peer: 0}).items():
+                gpu = proc / "driver/nvidia/gpus" / bdf
+                gpu.mkdir(parents=True)
+                (gpu / "information").write_text(f"Model: \t fixture\nDevice Minor: \t {minor}\n")
+            for pid, (name, files) in enumerate(processes.items(), 100):
+                (proc / str(pid) / "fd").mkdir(parents=True)
+                (proc / str(pid) / "comm").write_text(name + "\n")
+                for number, file in enumerate(files, 3):
+                    (proc / str(pid) / "fd" / str(number)).symlink_to(dev / file)
+            if broken_fd:
+                (proc / "200").mkdir()
+                (proc / "200/fd").write_text("not a directory")
+            before = {self.target: "nvidia", self.peer: "nvidia"}
+            with (mock.patch.object(gpu_binding, "REPLACEMENT", root / "no-module"),
+                  mock.patch.object(gpu_binding, "check_no_d_state"),
+                  mock.patch.object(gpu_binding, "functions",
+                                    side_effect=[before, {**before, self.target: None}]),
+                  mock.patch.object(gpu_binding, "smi_row", return_value={"memory_used_mib": 0}),
+                  mock.patch.object(gpu_binding, "compute_processes", return_value=[]),
+                  mock.patch.object(run_vfio_guest, "target_gpu_dev_nodes", functools.partial(
+                      run_vfio_guest.target_gpu_dev_nodes, dev_root=dev, proc_root=proc, sys_root=root)),
+                  mock.patch.object(run_vfio_guest, "find_nvidia_dev_holders", functools.partial(
+                      run_vfio_guest.find_nvidia_dev_holders, proc)),
+                  mock.patch.object(gpu_binding, "write") as write):
+                try:
+                    gpu_binding.release(self.target, {})
+                    error = None
+                except SystemExit as refused:
+                    error = str(refused)
+            return error, [call.args for call in write.call_args_list]
+
+    def test_an_idle_gpu_is_released(self):
+        error, writes = self.run_release({"bash": []})
+        self.assertIsNone(error)
+        self.assertEqual(writes, [(gpu_binding.ORIGINAL / "unbind", self.target)])
+
+    def test_a_process_with_the_gpu_open_is_named_and_nothing_is_unbound(self):
+        # The control node is open first, as in a real client: it must not hide the GPU's own node.
+        error, writes = self.run_release({"nvtop": ["nvidiactl", "nvidia0", "nvidia1"]})
+        self.assertIn("nvtop (pid 100)", error)
+        self.assertEqual(writes, [])
+
+    def test_a_process_on_another_gpu_does_not_matter(self):
+        error, writes = self.run_release({"trainer": ["nvidiactl", "nvidia0"]})
+        self.assertIsNone(error)
+        self.assertEqual(len(writes), 1)
+
+    def test_an_incomplete_answer_is_a_refusal(self):
+        for arguments in ({"broken_fd": True}, {"minors": {self.peer: 0}}):
+            with self.subTest(**arguments):
+                error, writes = self.run_release({}, **arguments)
+                self.assertIn("cannot tell", error)
+                self.assertEqual(writes, [])
 
 
 if __name__ == "__main__":
