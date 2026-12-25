@@ -227,6 +227,37 @@ static unsigned int gp100_cold_fb = 7;
 module_param(gp100_cold_fb, uint, 0400);
 MODULE_PARM_DESC(gp100_cold_fb, "Tesla P100 (10de:15f8) only, and only right after gp100_cold_post POSTed the card in this load: set the memory-controller (FBPA) words NVIDIA's driver sets at every start and this driver otherwise never does (report 36). Bit mask: 1 = 0x9a0584 &= ~0x11000000 then 0x10ecc0 = ~0 (as nouveau gp100_ram_init), 2 = 0x9a0450 &= ~6, 4 = the 0x9a0388/0x9a0474..0x9a048c block, 0x80 = read and log only. No clock or voltage register. Every FBPA copy is read first and must hold a value NVIDIA's driver was seen to read; any doubt writes nothing. Measured on two cards: without group 2 a cold-started card runs its memory at 8/9 of the speed (477 against 537 GB/s). 0 = off (default: 7, all three groups, the state NVIDIA's driver sets)");
 unsigned int nv_rs_gp100_cold_fb(void) { return gp100_cold_fb; }
+static bool gp100_signed_gr;
+module_param(gp100_signed_gr, bool, 0400);
+MODULE_PARM_DESC(gp100_signed_gr, "Opt in to starting FECS and GPCCS on a Tesla P100 PCIe 16 GB (10de:15f8) with the signed firmware of driver 580.178.04. CUDA does not run with it yet (default: 0)");
+bool nv_rs_gp100_signed_gr(void) { return gp100_signed_gr; }
+int nv_rs_gp100_check_stopped(struct nv_rs_pci *pci)
+{
+    struct device *dev = pci ? nv_rs_pci_device(pci) : NULL;
+    const char *why;
+
+    /* 0x15f0 to 0x15ff are GP100 boards. */
+    if (!dev || (to_pci_dev(dev)->device & 0xfff0) != 0x15f0)
+        return 0;
+    switch (nv_rs_gp100_stop_reason(pci)) {
+    case 0:
+        return 0;
+    case 1:
+        why = "a voltage register of a P100 changed while the PMU firmware ran";
+        break;
+    case 3:
+        why = "a voltage register of this card did not read while the PMU firmware ran";
+        break;
+    case 4:
+        why = "the last stop did not put this card's registers back, so cut the machine's power";
+        break;
+    default:
+        why = "the signed firmware of this card did not work as expected";
+        break;
+    }
+    dev_err_ratelimited(dev, "gp100_signed_gr: open REFUSED, %s; look at the card, then load the module again\n", why);
+    return -EIO;
+}
 static bool live_pci_irq = true;
 module_param(live_pci_irq, bool, 0444);
 MODULE_PARM_DESC(live_pci_irq, "Storm-guarded PCI IRQ arming in LiveEngine (default on; pass 0 to disable)");
@@ -1843,6 +1874,12 @@ int nv_rs_gpu_owner_runtime_start(struct nv_rs_gpu_owner *owner)
     pci = nv_rs_gpu_owner_pci_get(owner);
     if (!pci)
         return -ENODEV;
+    /* Also while a session runs: what is open stays open, nothing new gets in. */
+    err = nv_rs_gp100_check_stopped(pci);
+    if (err) {
+        nv_rs_pci_put(pci);
+        return err;
+    }
     err = nv_rs_pci_power_get(pci);
     if (err) {
         nv_rs_pci_put(pci);
@@ -2107,6 +2144,15 @@ void nv_rs_legacy_no_compute_log(struct nv_rs_pci *pci, u32 fecs_cpuctl, int acr
              "CUDA does not run on this GPU yet: nvidia-smi can work, but creating a CUDA context fails or hangs, because the graphics controller FECS is not running and this driver does not start it (FECS CPUCTL 0x%08x, ACR %s)\n",
              fecs_cpuctl, acr);
 }
+/* Takes the place of the line that FECS and GPCCS are not started. */
+void nv_rs_gp100_signed_gr_log(struct nv_rs_pci *pci, u32 main_bytes, u32 zcull_bytes, u32 pm_bytes)
+{
+    if (!pci)
+        return;
+    dev_warn(nv_rs_pci_device(pci),
+             "gp100_signed_gr: FECS and GPCCS run, context bytes: main 0x%x, zcull 0x%x, pm 0x%x. CUDA does not run on GP100 yet: nvidia-smi works, but this driver refuses every channel, so creating a CUDA context fails\n",
+             main_bytes, zcull_bytes, pm_bytes);
+}
 void nv_rs_open_trace(const char *where)
 {
     if (!READ_ONCE(open_trace))
@@ -2321,8 +2367,13 @@ static bool nv_rs_runtime_stop_pending(struct nv_rs_gpu_owner *owner)
 
 static int open_gpu_locked(struct nv_rs_gpu_owner *owner)
 {
+    int err;
+
     if (smp_load_acquire(&owner->open_removing))
         return -ENODEV;
+    err = nv_rs_gp100_check_stopped(owner->pci);
+    if (err)
+        return err;
 
     /* If the background runtime worker already owns a live, ready session,
      * reuse it instead of re-entering first-open under misc_mtx (#57).
