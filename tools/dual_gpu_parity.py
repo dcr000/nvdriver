@@ -220,6 +220,9 @@ def main() -> int:
     rust_bdf = normalize_bdf(profile.rust_bdf if args.rust_bdf is None else args.rust_bdf)
     if stock_bdf is None or rust_bdf is None or stock_bdf == rust_bdf:
         ap.error("--stock-bdf and --rust-bdf must name two GPUs as domain:bus:device.function")
+    if rust_bdf.index(":") > 4:
+        ap.error("gpu_binding.py and rmapi_namespace_launcher.py take only a PCI domain of four digits: "
+                 f"--rust-bdf {rust_bdf} is not possible")
     if profile.unload_note is None and not args.no_rebind:
         ap.error(f"nvidia_rs does not confirm a clean unload of a {args.gpu}: --no-rebind is required")
     if given:

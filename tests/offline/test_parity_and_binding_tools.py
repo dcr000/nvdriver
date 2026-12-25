@@ -364,6 +364,18 @@ class DualGpuParityTests(unittest.TestCase):
         self.assertEqual((status, commands), (2, []))
         self.assertIn("--no-rebind is required", output)
 
+    def test_wide_pci_domain_stops_before_any_command(self) -> None:
+        # The tools that get the address of this GPU refuse such a domain, the launcher only after insmod.
+        ids = {"0000:1a:00.0": "0x1db5", "10000:b3:00.0": "0x1db5", "0001:b3:00.0": "0x1db5"}
+        for rust in ("10000:b3:00.0", "00010000:B3:00.0"):
+            with self.subTest(rust=rust):
+                status, commands, files, output = self.run_pair(["--rust-bdf", rust], self.V100_NOTE, ids)
+                self.assertEqual((status, commands, files), (2, [], {}))
+                self.assertIn("--rust-bdf 10000:b3:00.0 is not possible", output)
+        # Leading zeros do not make it one.
+        note = self.V100_NOTE.replace("0000:", "0001:")
+        self.assertEqual(self.run_pair(["--rust-bdf", "00000001:b3:00.0"], note, ids)[0], 0)
+
     def test_bad_addresses_stop_before_any_command(self) -> None:
         p100 = ["--gpu", "p100", "--no-rebind"]
         ids = {**self.P100_IDS, "0000:43:00.0": "0x1b80", "0000:1a:00.0": "0x1db5"}
