@@ -1122,22 +1122,30 @@ impl VfTlbInvalidate {
 pub fn gb20x_evict_sysmem(
     mut read: impl FnMut(u32) -> Option<u32>,
     mut expired: impl FnMut() -> bool,
-) {
+) -> bool {
+    let mut completed = true;
     let mut read = |reg| read(reg).filter(|&value| value != u32::MAX);
     for request in [XAL_UFLUSH_FB_FLUSH, 0x10_f810, 0xb8_0f10] {
-        let Some(start) = read(request) else { return };
+        let Some(start) = read(request) else {
+            return false;
+        };
         let mut last = false;
         loop {
             let Some(done) = read(request + 4) else {
-                return;
+                return false;
             };
-            if xal_uflush_completed(start, done) || last {
+            if xal_uflush_completed(start, done) {
+                break;
+            }
+            if last {
+                completed = false;
                 break;
             }
             last = expired();
             core::hint::spin_loop();
         }
     }
+    completed
 }
 
 /// The L2 operations of `kmemsysCacheOp_GM200` for a GPU-cacheable system-memory free (`FB_CACHE_EVICT`),
@@ -4754,10 +4762,10 @@ mod tests {
     fn gb20x_evict_sysmem_stops_on_bus_loss() {
         for start in [u32::MAX, 201] {
             let mut reads = [start, u32::MAX].into_iter();
-            gb20x_evict_sysmem(
+            assert!(!gb20x_evict_sysmem(
                 |_| Some(reads.next().unwrap()),
                 || panic!("polled after bus loss"),
-            );
+            ));
             assert_eq!(reads.len(), usize::from(start == u32::MAX));
         }
     }
@@ -4772,11 +4780,11 @@ mod tests {
             (0x10_f814, 0x8000_0000), // newer token after wrap
             (0xb8_0f10, 7),
             (0xb8_0f14, 0x8000_0007),
-            (0xb8_0f14, 7), // final sample after timeout
+            (0xb8_0f14, 0x8000_0007), // final sample after timeout, still pending
         ]
         .into_iter();
         let mut timeouts = [false, true].into_iter();
-        gb20x_evict_sysmem(
+        let completed = gb20x_evict_sysmem(
             |reg| {
                 let (expected, value) = reads.next().unwrap();
                 assert_eq!(reg, expected);
@@ -4784,6 +4792,7 @@ mod tests {
             },
             || timeouts.next().unwrap(),
         );
+        assert!(!completed);
         assert_eq!((reads.len(), timeouts.len()), (0, 0));
     }
 
@@ -9878,7 +9887,7 @@ mod tests {
                 "probe calls {call} with RTD3 off"
             );
         }
-        const ALLOWED: [(&str, &str, usize); 11] = [
+        const ALLOWED: [(&str, &str, usize); 12] = [
             (
                 // `release_retained_store`, balancing its own pm_runtime_resume_and_get on a GPU without a driver.
                 "kernel-open/nvidia/pci_driver.c",
@@ -9927,6 +9936,13 @@ mod tests {
                 "kernel-open/nvidia/platform_driver.c",
                 "pm_runtime_put_sync(",
                 2,
+            ),
+            (
+                // Child `"hdaudio"` codec devices of the function-1 HDA sibling,
+                // never the GPU PCI function, balancing pm_runtime_resume_and_get around ELD writes.
+                "kernel-open/nvidia/modeset_iface_exports.c",
+                "pm_runtime_put_autosuspend(",
+                1,
             ),
             (
                 // Function-1 sibling HDA audio controller (PCI_CLASS_MULTIMEDIA_HD_AUDIO),

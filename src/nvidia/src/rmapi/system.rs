@@ -2,6 +2,7 @@
 //! escapes the original's open kernel interface layer answers itself
 //! (`kernel-open/nvidia/nv.c` of the matching public source, which is the code the original
 //! module is built from).
+use crate::gpu::chip_arch::ArchFamily;
 use crate::gpu::vbios_devinit::{PblEntries, INFOROM_PBL_MAX_ENTRIES};
 use crate::inventory::{CardInventory, InventoryCard};
 use crate::rmapi::client::{
@@ -10,6 +11,7 @@ use crate::rmapi::client::{
 use crate::rmapi::clock_log::ClockLog;
 use crate::rmapi::gpu::{GpuFacts, SystemProps};
 use crate::rmapi::server::Caller;
+use crate::rmapi::util_log::UtilLog;
 use nv_rs_abi::{CardInfo, NvStatus};
 
 pub const EINVAL: i32 = -22;
@@ -76,6 +78,8 @@ pub struct GpuTable {
     pbl_entries: [PblEntries; MAX_GPUS],
     /// Per-GPU clock changes since the last activation (`0x20809040`).
     clock_logs: [ClockLog; MAX_GPUS],
+    /// Per-GPU utilisation readings since the last activation (`0x20802096`).
+    util_logs: [UtilLog; MAX_GPUS],
     /// `NVreg_ImexChannelCount` where IMEX channels exist; 0 otherwise.
     pub imex_channels: u32,
     /// Configurable PCIe P2P override (`force_p2p`, default `0x11`; `0x211` opts into Atomics).
@@ -103,6 +107,7 @@ impl GpuTable {
             kernel_clients: [0; MAX_GPUS],
             pbl_entries: [PblEntries::EMPTY; MAX_GPUS],
             clock_logs: [const { ClockLog::EMPTY }; MAX_GPUS],
+            util_logs: [const { UtilLog::EMPTY }; MAX_GPUS],
             imex_channels: 0,
             force_p2p: crate::rmapi::client::FORCE_P2P_DEFAULT,
             props: SystemProps::new(),
@@ -137,6 +142,7 @@ impl GpuTable {
         self.kernel_clients[slot] = 0;
         self.pbl_entries[slot].clear();
         self.clock_logs[slot].clear();
+        self.util_logs[slot].clear();
         Ok(position)
     }
     /// The GPU at `index` in probe order.
@@ -164,6 +170,7 @@ impl GpuTable {
         // The GPU is gone: its PBL entries must not answer for a GPU later reusing the slot.
         self.pbl_entries[slot].clear();
         self.clock_logs[slot].clear();
+        self.util_logs[slot].clear();
         let position = self
             .order
             .iter()
@@ -505,6 +512,13 @@ impl GpuTable {
         let slot = self.slot_of_gpu(gpu_id)?;
         Some(&mut self.clock_logs[slot])
     }
+    pub fn util_log(&self, gpu_id: u32) -> Option<&UtilLog> {
+        Some(&self.util_logs[self.slot_of_gpu(gpu_id)?])
+    }
+    pub fn util_log_mut(&mut self, gpu_id: u32) -> Option<&mut UtilLog> {
+        let slot = self.slot_of_gpu(gpu_id)?;
+        Some(&mut self.util_logs[slot])
+    }
     fn slot_of_gpu(&self, gpu_id: u32) -> Option<usize> {
         self.gpus
             .iter()
@@ -795,6 +809,14 @@ impl SystemView for GpuTable {
     }
     fn pcie_p2p_allowed(&self, gpu_a: u32, gpu_b: u32) -> bool {
         self.pcie_p2p_allowed_pair(gpu_a, gpu_b)
+    }
+    fn has_egm_peer_ids(&self, gpu_id: u32) -> bool {
+        self.gpus
+            .iter()
+            .flatten()
+            .find(|gpu| gpu.card.gpu_id == gpu_id)
+            .and_then(|gpu| ArchFamily::from_boot0_arch(gpu.facts.as_ref()?.arch()[0]))
+            .is_some_and(ArchFamily::hopper_plus)
     }
     fn nvlink_link_mask(&self, local_gpu: u32, remote_gpu: u32) -> u8 {
         let Some(gpu) = self
