@@ -6404,12 +6404,34 @@ impl LiveEngine {
         let (byte, bit) = Self::preempt_bit(group);
         let overdue = self.preempt_overdue[byte] & bit != 0;
         let default = if overdue { MAXWELL_PREEMPT_RETRY_US } else { MAXWELL_PREEMPT_LIMIT_US };
-        let st = wait_while(timeout_us.unwrap_or(default), || {
-            self.read_pri_register(TSG_PREEMPT_REG as u32).map(|word| word & TSG_PREEMPT_PENDING != 0)
-        });
+        let st = wait_while(timeout_us.unwrap_or(default), || self.tsg_preempt_pending());
         if st == status::OK {
             self.preempt_overdue[byte] &= !bit;
         } else if st == status::TIMEOUT && timeout_us.is_none() {
+            self.preempt_overdue[byte] |= bit;
+        }
+        st
+    }
+
+    /// Whether `TSG_PREEMPT` holds a request that is not done, or `None` when it cannot be read.
+    fn tsg_preempt_pending(&self) -> Option<bool> {
+        self.read_pri_register(TSG_PREEMPT_REG as u32)
+            .map(|word| word & TSG_PREEMPT_PENDING != 0)
+    }
+
+    /// `TSG_PREEMPT` holds one request. On a GP100 that runs channels an earlier one can still be
+    /// pending: a stop may end with a preempt that nobody waited for, and one that ran out of time
+    /// stays. Waits for it before a preempt of `group` is written, as long as for `group` itself,
+    /// or 50 ms while any group is known to be overdue. Not OK: nothing may be written over it.
+    fn wait_earlier_preempt(&mut self, group: u32, timeout_us: Option<u32>) -> NvStatus {
+        if !self.signed_gr {
+            return status::OK;
+        }
+        let overdue = self.preempt_overdue.iter().any(|&bits| bits != 0);
+        let default = if overdue { MAXWELL_PREEMPT_RETRY_US } else { MAXWELL_PREEMPT_LIMIT_US };
+        let st = wait_while(timeout_us.unwrap_or(default), || self.tsg_preempt_pending());
+        if st == status::TIMEOUT && timeout_us.is_none() {
+            let (byte, bit) = Self::preempt_bit(group);
             self.preempt_overdue[byte] |= bit;
         }
         st
@@ -6428,6 +6450,10 @@ impl LiveEngine {
         let _ = gpu;
         if let Some(rl) = self.tsg_preempt_skipped_runlist(group) {
             return self.cycle_runlist_scheduling_checked(rl);
+        }
+        let earlier = self.wait_earlier_preempt(group, None);
+        if earlier != status::OK {
+            return earlier;
         }
         if self
             .pci_write32_checked(TSG_PREEMPT_REG, 0x0100_0000 | (group & 0xfff))
@@ -11372,6 +11398,10 @@ impl Engine for LiveEngine {
             self.wr32(SCHED_DISABLE_REG, (sched | rl_bit) & !clear);
             self.flush_bus();
             return status::OK;
+        }
+        let earlier = self.wait_earlier_preempt(group, timeout_us);
+        if earlier != status::OK {
+            return earlier;
         }
         if self
             .pci_write32_checked(TSG_PREEMPT_REG, 0x0100_0000 | (group & 0xfff))
@@ -27864,6 +27894,91 @@ mod tests {
         });
         assert!(pool.deactivate_gpu(81));
         pool.clear_and_free();
+    }
+
+    /// Engine on a mock GP100 that runs channels.
+    fn signed_gp100_engine(mock: &MockPraminGuard) -> LiveEngine {
+        let mut eng = LiveEngine::new();
+        eng.active = true;
+        eng.signed_gr = true;
+        eng.gpu_id = 0x100;
+        eng.pci = mock.pci();
+        eng.arch_mode = EngineArchMode::Pascal(ChipId::Gp100);
+        eng
+    }
+
+    #[test]
+    fn signed_gp100_keeps_the_context_pointer_of_a_channel_that_did_not_stop() {
+        use nv_rs_core::rmapi::channel::Instance;
+        const POINTER: u64 = 0x10_0210;
+        let _host_time = HostTimeStopped::new();
+        let evict = |preempt: u32, channel: u32| {
+            let mock = MockPraminGuard::install();
+            set_reg(TSG_PREEMPT_REG, preempt);
+            set_reg(CCSR_BASE + 4 + 8 * 5, channel);
+            mock.with(|m| m.vram.insert(POINTER, 0x1234_5004));
+            let mut eng = signed_gp100_engine(&mock);
+            let instance = Instance {
+                address: 0x10_0000,
+                aperture: Aperture::Video,
+            };
+            let result = eng.evict_ctx_checked(0x100, 3, 5, instance);
+            eng.active = false;
+            eng.clear_and_free();
+            let pointer = mock.with(|m| m.vram[&POINTER]);
+            (result, pointer, mock_writes_to(TSG_PREEMPT_REG).len())
+        };
+        assert_eq!(evict(0, 1), (status::OK, 4, 1));
+        // An earlier preempt stays pending: the context may still be resident.
+        assert_eq!(evict(TSG_PREEMPT_PENDING, 1), (status::TIMEOUT, 0x1234_5004, 0));
+        // The channel could not be disabled.
+        assert_eq!(evict(0, u32::MAX), (status::INVALID_STATE, 0x1234_5004, 1));
+    }
+
+    #[test]
+    fn signed_gp100_never_writes_over_a_pending_preempt() {
+        use nv_rs_core::rmapi::channel::Engine;
+        const PENDING: u32 = TSG_PREEMPT_PENDING;
+        let _host_time = HostTimeStopped::new();
+        let preempt = |signed: bool, reads: &[u32], then: u32, wait: bool| {
+            let mock = MockPraminGuard::install();
+            mock.with(|m| m.read_seq.insert(TSG_PREEMPT_REG, reads.iter().copied().collect()));
+            set_reg(TSG_PREEMPT_REG, then);
+            let mut eng = signed_gp100_engine(&mock);
+            eng.signed_gr = signed;
+            let result = eng.preempt_group(0x100, 3, wait, Some(10));
+            eng.active = false;
+            eng.clear_and_free();
+            (result, mock_writes_to(TSG_PREEMPT_REG))
+        };
+        let command = 0x0100_0003;
+        // The earlier one ends in time, then this one is written and waited for.
+        let reads = [PENDING, PENDING, 0, PENDING];
+        assert_eq!(preempt(true, &reads, 0, true), (status::OK, vec![command]));
+        assert_eq!(preempt(true, &[PENDING, 0], PENDING, false), (status::OK, vec![command]));
+        // It does not end, or the register does not read.
+        assert_eq!(preempt(true, &[], PENDING, true), (status::TIMEOUT, vec![]));
+        assert_eq!(preempt(true, &[], PENDING, false), (status::TIMEOUT, vec![]));
+        assert_eq!(preempt(true, &[], 0xbadf_1100, true), (status::INVALID_STATE, vec![]));
+        // Without the signed firmware the preempt is written as before.
+        assert_eq!(preempt(false, &[], PENDING, true), (status::TIMEOUT, vec![command]));
+    }
+
+    /// One hung preempt holds the register for all groups: only the first of them waits 4 s for it.
+    #[test]
+    fn signed_gp100_waits_long_only_once_for_a_hung_preempt() {
+        let _host_time = HostTimeStopped::new();
+        let mock = MockPraminGuard::install();
+        let mut eng = signed_gp100_engine(&mock);
+        set_reg(TSG_PREEMPT_REG, TSG_PREEMPT_PENDING);
+        for (group, limit_us) in [(3, 4_000_000), (4, 50_000), (3, 50_000), (5, 50_000)] {
+            let (st, us) = waited_us(|| eng.preempt_group_checked(0x100, group));
+            assert_eq!(st, status::TIMEOUT);
+            assert!((limit_us..limit_us + 10_000).contains(&us), "{group} {us}");
+        }
+        assert!(mock_writes_to(TSG_PREEMPT_REG).is_empty());
+        eng.active = false;
+        eng.clear_and_free();
     }
 
     #[test]
