@@ -70,7 +70,9 @@ pub const PMC_BIT_HUB: u32 = 1 << 9;
 pub struct FaultBufferRegMap {
     pub get: u32,
     pub put: u32,
-    pub get_hi: u32,
+    /// Status of the ring on Pascal, or 0 where `PUT` carries the overflow flag. NVIDIA's open
+    /// `nv_uvm_types.h` lists it as `pFaultBufferInfo`, between `pFaultBufferPut` and `pPmcIntr`.
+    pub info: u32,
     pub intr_status: u32,
     pub intr_en_set: u32,
     pub intr_en_clear: u32,
@@ -84,7 +86,7 @@ impl FaultBufferRegMap {
         Self {
             get: 0x0000_2a7c,
             put: 0x0000_2a80,
-            get_hi: 0x0000_2a84,
+            info: 0x0000_2a84,
             intr_status: 0x0000_0100,
             intr_en_set: 0x0000_0160,
             intr_en_clear: 0x0000_0180,
@@ -102,7 +104,7 @@ impl FaultBufferRegMap {
         Ok(Self {
             get: gmmu_base.wrapping_add(0x0010_0e2c + stride),
             put: gmmu_base.wrapping_add(0x0010_0e30 + stride),
-            get_hi: 0,
+            info: 0,
             intr_status: gmmu_base.wrapping_add(HUB_INTR_STATUS),
             intr_en_set: gmmu_base.wrapping_add(HUB_INTR_EN_SET),
             intr_en_clear: gmmu_base.wrapping_add(HUB_INTR_EN_CLEAR),
@@ -132,7 +134,7 @@ impl FaultBufferRegMap {
         Ok(Self {
             get: vf_base.wrapping_add(0x0000_3008 + buffer_index * 0x20),
             put: vf_base.wrapping_add(0x0000_300c + buffer_index * 0x20),
-            get_hi: 0,
+            info: 0,
             intr_status: vf_base.wrapping_add(0x0000_1000 + word_off),
             intr_en_set: vf_base.wrapping_add(0x0000_1200 + word_off),
             intr_en_clear: vf_base.wrapping_add(0x0000_1400 + word_off),
@@ -1740,7 +1742,7 @@ mod tests {
         let p = FaultBufferRegMap::gp100();
         assert_eq!(p.get, 0x2a7c);
         assert_eq!(p.put, 0x2a80);
-        assert_eq!(p.get_hi, 0x2a84);
+        assert_eq!(p.info, 0x2a84);
         assert_eq!(p.replayable_mask, 0x200);
         assert_eq!(p.fault_status, 0x10_0cf8);
 
