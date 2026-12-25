@@ -18,7 +18,7 @@ use crate::{
 use std::{collections::BTreeMap, vec, vec::Vec};
 
 pub const VRAM: u64 = 16 << 30;
-/// `Layout::new(VRAM).shadow()`.
+/// `Layout::new(VRAM, &[]).shadow()`.
 const MEMORY: u64 = 0x3_fe00_0000;
 /// What video memory holds before anything is written.
 const UNTOUCHED: u32 = 0xdead_dead;
@@ -40,6 +40,8 @@ pub struct Card {
     pub stores: Vec<u64>,
     /// Raw words of region 1 and 2 start and limit, `address >> 8`.
     pub regions: [u32; 4],
+    /// This register write fails.
+    pub refused: Option<(u32, u32)>,
     /// A video memory word that does not keep writes.
     pub stuck: Option<u64>,
 }
@@ -63,6 +65,7 @@ impl Card {
             stores: Vec::new(),
             // As a released region reads: the limit below the start.
             regions: RELEASED,
+            refused: None,
             stuck: None,
         }
     }
@@ -141,6 +144,9 @@ impl RegisterIo for Card {
     }
 
     fn write32(&mut self, register: u32, value: u32) -> Result<(), NvStatus> {
+        if self.refused == Some((register, value)) {
+            return Err(crate::gpu::stage::GPU_IS_LOST);
+        }
         if (0x70_0000..0x80_0000).contains(&register) {
             let address = self.window(register);
             self.stores.push(address);
@@ -161,12 +167,12 @@ impl Host for Card {
     }
 }
 
-/// Images for `Layout::new(VRAM)`, made from the ACR tests' files.
+/// Images for `Layout::new(VRAM, &[])`, made from the ACR tests' files.
 pub fn with_images<T>(run: impl FnOnce(Layout, &Images<'_>) -> T) -> T {
     let (records, ucode, boot) = (Records::new(), early_release(), bootloader());
     let load_firmware = AcrFirmware::from_records(&records.get(), &boot).unwrap();
     let unload_firmware = AcrFirmware::parse(&ucode, &boot).unwrap();
-    let layout = Layout::new(VRAM).unwrap();
+    let layout = Layout::new(VRAM, &[]).unwrap();
     let (shadow, wpr) = (layout.shadow(), layout.wpr());
     let mut load = vec![0; load_firmware.image_size()];
     load_firmware

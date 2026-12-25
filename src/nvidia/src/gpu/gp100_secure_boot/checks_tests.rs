@@ -21,6 +21,28 @@ fn both_regions_are_read_and_the_index_is_put_back() {
 }
 
 #[test]
+fn a_fault_word_is_no_bound() {
+    for bound in 0..4 {
+        let mut card = Card::new();
+        card.regions[bound] = 0xbadf_1100;
+        card.set(WPR_INFO, 1);
+        assert_eq!(regions(&mut card), Err(Error::Fault), "{bound}");
+        assert_eq!(card.get(WPR_INFO), 1);
+    }
+}
+
+#[test]
+fn a_fault_word_is_no_engine() {
+    // In place of the copy engine's runlist, which is busy.
+    let mut card = Card::new();
+    card.set(DEVICE_TABLE + 4, 0xbadf_1100);
+    card.set(0x2294, 1);
+    assert_eq!(devices(&mut card), Err(Error::Fault));
+    assert_eq!(check_idle(&mut card), Err(Error::Fault));
+    assert!(card.writes.is_empty());
+}
+
+#[test]
 fn the_device_table_names_graphics_and_the_runlists() {
     let table = |change: fn(&mut Card)| {
         let mut card = Card::new();

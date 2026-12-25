@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 //! The video memory of one start: where everything lies, the PMU's page tables, and the writes.
-use super::{Error, RegisterIo};
+use super::{read, Error, RegisterIo};
 use crate::{
     gpu::{
         gp100_acr::{AcrFirmware, REGION_ALIGN},
@@ -44,21 +44,27 @@ const BELOW_TOP: u64 = 32 << 20;
 /// Where the parts of one start lie, one behind the other: an unprotected copy of the region, the
 /// region, the ACR's code, its instance block and page tables, the MMU's two debug buffers and the
 /// surface of the PMU's firmware. All of it is in the top guard of [`legacy_vram_window`], which
-/// the legacy runtime leaves out of its allocator.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+/// the legacy runtime leaves out of its allocator. Only [`Layout::new`] makes one, so nothing is
+/// written where clients have their memory.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Layout {
     shadow: u64,
 }
 
 impl Layout {
-    /// `vram_bytes` is the size the allocator was set up with. `None` when the guard of that size
-    /// is too small, so that the allocator would hand out pages of the region: below 640 MiB, and
-    /// at the 6 GiB that a memory limit can leave.
-    pub fn new(vram_bytes: u64) -> Option<Self> {
+    /// `vram_bytes` is the size the allocator was set up with, `retired_pages` the addresses of the
+    /// pages the InfoROM lists. `None` when the guard of that size is too small, so that the
+    /// allocator would hand out pages of the region: below 640 MiB, and at the 6 GiB that a memory
+    /// limit can leave. Also `None` when a retired page is in the layout, which has no other place.
+    pub fn new(vram_bytes: u64, retired_pages: &[u64]) -> Option<Self> {
         let below = vram_bytes.checked_sub(BELOW_TOP)?;
         let shadow = below - below % u64::from(REGION_ALIGN);
         let (allocator_end, ..) = legacy_vram_window(ChipId::Gp100, vram_bytes);
-        (shadow >= allocator_end).then_some(Self { shadow })
+        let layout = Self { shadow };
+        let pages = shadow / PAGE..(layout.surface() + SURFACE_BYTES) / PAGE;
+        let used = |page: &u64| pages.contains(&(page / PAGE));
+        let fits = shadow >= allocator_end && !retired_pages.iter().any(used);
+        fits.then_some(layout)
     }
 
     /// The unprotected copy, which the ACR wants directly below the region.
@@ -165,17 +171,21 @@ pub struct Images<'a> {
     pub unload: AcrImage<'a>,
 }
 
-/// Lends the PRAMIN window out and puts it back.
+/// Lends the PRAMIN window out and puts it back, also when a write of it fails. The kernel refuses
+/// a register write only once the card is gone, and every later one too, so nobody uses a window
+/// that could not be put back.
 fn windowed<R: RegisterIo>(
     io: &mut R,
     run: impl FnOnce(&mut R, &mut Window) -> Result<(), Error>,
 ) -> Result<(), Error> {
-    let previous = io.read32(PRAMIN_WINDOW)?;
+    let previous = read(io, PRAMIN_WINDOW)?;
     // A zero window is the state `Window::new` stands for.
-    io.write32(PRAMIN_WINDOW, 0)?;
-    let result = run(io, &mut Window::new());
-    io.write32(PRAMIN_WINDOW, previous)?;
-    result
+    let result = match io.write32(PRAMIN_WINDOW, 0) {
+        Ok(()) => run(io, &mut Window::new()),
+        Err(status) => Err(status.into()),
+    };
+    let restored = io.write32(PRAMIN_WINDOW, previous);
+    result.and(restored.map_err(Error::from))
 }
 
 /// Writes `words` at `address` of video memory and compares what the memory holds then.
@@ -194,6 +204,7 @@ fn store<R: RegisterIo>(
                 let register = PRAMIN + (at & 0xffff) as u32;
                 if !check {
                     io.write32(register, word)?;
+                // Not `read`: memory may hold what a fault word looks like.
                 } else if io.read32(register)? != word {
                     return Err(Error::Memory);
                 }

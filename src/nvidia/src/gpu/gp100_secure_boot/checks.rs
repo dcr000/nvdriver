@@ -26,10 +26,10 @@ pub type Bounds = (u64, u64);
 /// `acr_wpr_region::read_region` hides.
 #[inline(never)]
 pub fn regions<R: RegisterIo>(io: &mut R) -> Result<[Bounds; 2], Error> {
-    let index = io.read32(WPR_INFO)? & 0xf;
+    let index = read(io, WPR_INFO)? & 0xf;
     let mut bound = |select| -> Result<u64, Error> {
         io.write32(WPR_INFO, select)?;
-        Ok(u64::from(io.read32(WPR_INFO)? & 0xffff_ff00) << 8)
+        Ok(u64::from(read(io, WPR_INFO)? & 0xffff_ff00) << 8)
     };
     let bounds = (|| Ok([(bound(2)?, bound(3)?), (bound(4)?, bound(5)?)]))();
     io.write32(WPR_INFO, index)?;
@@ -54,9 +54,10 @@ pub struct Devices {
 /// `mmu::kepler_engine_table` refuses the engine types that Kepler does not have.
 #[inline(never)]
 pub fn devices<R: RegisterIo>(io: &mut R) -> Result<Devices, Error> {
-    let mut words = [0; 64];
+    // `[0; 64]` would be a call of `memset`, which the kernel object must not have.
+    let mut words = [core::hint::black_box(0); 64];
     for (register, word) in (NV_PTOP_DEVICE_INFO_BASE..).step_by(4).zip(&mut words) {
-        *word = io.read32(register)?;
+        *word = read(io, register)?;
     }
     let (mut graphics, mut runlists) = (None, 0);
     for chain in Chains::new(&words) {
