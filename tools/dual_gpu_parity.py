@@ -20,7 +20,9 @@ Enforces all AGENTS.md safety rules:
 from __future__ import annotations
 
 import argparse
+import fcntl
 import json
+import os
 import re
 import subprocess
 import sys
@@ -41,6 +43,8 @@ STOCK_BDF = "0000:1a:00.0"
 RUST_BDF = "0000:b3:00.0"
 REPORT_OUT = ROOT / "reports/dual-gpu-parity.json"
 OUT_DIR = ROOT / "target/stage8b"
+# Locked for the whole run, so one run at a time per host whatever the checkout: nvidia_rs loads only once.
+HOST_LOCK = Path("/sys/bus/pci")
 
 
 class Profile(NamedTuple):
@@ -61,7 +65,8 @@ PROFILES = {
 
 
 def dirty_sentinel(bdf: str) -> Path:
-    return OUT_DIR / f"{bdf.split(':')[1]}_dirty_boot_id"
+    # The default GPU keeps the name that HANDOFF.md gives.
+    return OUT_DIR / f"{'b3' if bdf == RUST_BDF else bdf}_dirty_boot_id"
 
 
 def pci_device_id(bdf: str) -> str | None:
@@ -104,6 +109,11 @@ def filter_dmesg_since(dmesg_text: str, since_ts: float, bdf: str) -> str:
         if m and float(m.group(1)) > since_ts and ("nvidia_rs" in line or bdf in line):
             kept.append(line)
     return ("\n".join(kept) + "\n") if kept else ""
+
+
+def unload_confirmed(dmesg_text: str, bdf: str, note: str) -> bool:
+    """True when a line of this GPU has the note. The line of another GPU proves nothing about this one."""
+    return re.search(rf"(?<![0-9a-f]){re.escape(bdf)}\b.*\b{re.escape(note)}\b", dmesg_text) is not None
 
 
 def has_new_oops_taint(taint_before: int, taint_after: int) -> bool:
@@ -214,10 +224,24 @@ def main() -> int:
         if stock_id is None or stock_id != rust_id:
             print(f"ABORT: {stock_bdf} ({stock_id}) and {rust_bdf} ({rust_id}) are not two GPUs of the same model!")
             return 1
+    lock = os.open(HOST_LOCK, os.O_RDONLY)
+    try:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            print("ABORT: another dual_gpu_parity.py run is active on this host!")
+            return 1
+        return run_parity(args, profile, stock_bdf, rust_bdf)
+    finally:
+        os.close(lock)
+
+
+def run_parity(args: argparse.Namespace, profile: Profile, stock_bdf: str, rust_bdf: str) -> int:
     cubin = profile.cubin
     sentinel = dirty_sentinel(rust_bdf)
-    # The report of the V100 pair is tracked in Git, another model must not replace it.
-    report_out = REPORT_OUT if args.gpu == "v100" else OUT_DIR / f"dual-gpu-parity-{args.gpu}.json"
+    # The report of the default pair is tracked in Git, another pair must not replace it.
+    default_pair = args.gpu == "v100" and (stock_bdf, rust_bdf) == (STOCK_BDF, RUST_BDF)
+    report_out = REPORT_OUT if default_pair else OUT_DIR / f"dual-gpu-parity-{args.gpu}.json"
 
     OUT_DIR.mkdir(parents=True, exist_ok=True)
     if not SUITE_BIN.exists() or SUITE_SRC.stat().st_mtime > SUITE_BIN.stat().st_mtime:
@@ -228,7 +252,8 @@ def main() -> int:
     if not healthy:
         print("ABORT: D-state nvidia/nv_open_q task detected!")
         return 1
-    if not args.no_rebind and sentinel.exists() and sentinel.read_text().strip() == current_boot_id():
+    already_dirty = sentinel.exists() and sentinel.read_text().strip() == current_boot_id()
+    if already_dirty and not args.no_rebind:
         print(f"ABORT: {rust_bdf} had an unclean GR unload in this boot ({sentinel}); reboot before rebinding stock nvidia!")
         return 2
 
@@ -257,6 +282,9 @@ def main() -> int:
         sh(f"sudo python3 {ROOT}/tools/gpu_binding.py release {rust_bdf}")
     strace_out = OUT_DIR / "dual-gpu-parity.strace"
     dmesg_out = OUT_DIR / "dual-gpu-parity.dmesg"
+    # The GPU counts as dirty from here until the kernel log confirms a clean unload. So a run that raises or
+    # is killed on the way leaves the mark, also when insmod fails: that can happen after the probe.
+    sentinel.write_text(current_boot_id() + "\n")
     insmod_done = False
     rust_proc = None
     rust_ms = 0.0
@@ -278,28 +306,24 @@ def main() -> int:
         )
         rust_ms = round((time.monotonic() - t1) * 1000.0, 1)
     finally:
-        # Always attempt every cleanup step even if bind or the workload raised,
-        # record any failures, and persist the sentinel before any setup error propagates.
+        # Always attempt every cleanup step even if bind or the workload raised, and record any failures.
         cleanup_errors = teardown_nvidia_rs(rust_bdf, insmod_done)
-        if cleanup_errors:
-            sentinel.parent.mkdir(parents=True, exist_ok=True)
-            sentinel.write_text(current_boot_id() + "\n")
 
     cleanup_ok = len(cleanup_errors) == 0
     dmesg_text = filter_dmesg_since(sh("sudo dmesg").stdout, dmesg_ts, rust_bdf)
     dmesg_out.write_text(dmesg_text)
 
-    clean_unload = profile.unload_note in dmesg_text if profile.unload_note else None
+    clean_unload = unload_confirmed(dmesg_text, rust_bdf, profile.unload_note) if profile.unload_note else None
+    if clean_unload and cleanup_ok and not already_dirty:
+        sentinel.unlink()
     post_base_out = "skipped (--no-rebind)"
     if args.no_rebind:
         if not clean_unload:
-            sentinel.write_text(current_boot_id() + "\n")
             print(f"NOTE: clean GR unload marker not seen (marked {sentinel}); keeping {rust_bdf} unbound from stock nvidia.")
         if not cleanup_ok:
             print(f"ERROR: nvidia_rs teardown failed: {'; '.join(cleanup_errors)}")
     else:
         if not clean_unload or not cleanup_ok:
-            sentinel.write_text(current_boot_id() + "\n")
             if not clean_unload:
                 print(f"UNSAFE TO REBIND STOCK NVIDIA: clean GR unload ({profile.unload_note}) NOT observed!")
             if not cleanup_ok:
