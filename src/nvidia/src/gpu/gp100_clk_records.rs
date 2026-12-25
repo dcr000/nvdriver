@@ -21,9 +21,11 @@
 //!   and each has points of its own. An FLL has a VIN on each.
 //!
 //! The internal clock IDs are nvgpu's (`CLKWHICH_*`, `include/nvgpu/pmu/clk/clk.h`), with two
-//! exceptions. GPC2CLK is 0x0d as on GP107 (Michael S. Tsirkin in #332); nvgpu has 17 there. For
-//! LTC2CLK no open source has an ID, so the caller gives it. The caller also gives the calibration of
-//! the VINs: it is in fuses, and no open source names their registers for GP100.
+//! exceptions. GPC2CLK is 0x0d as on GP107 (Michael S. Tsirkin in #332); nvgpu has 17 there. LTC2CLK
+//! is 0x15, and no open source has it: NVIDIA's driver 580.178.04 sent two P100s this ID [O].
+//!
+//! The caller gives the calibration of the VINs. It is in fuses, and no open source names their
+//! registers for GP100.
 //!
 //! This builds bytes. It sends nothing and reads and writes no register. A table that is not as
 //! expected gives an error, and no clock goes above its P0 maximum: see `ClkRecords::new`.
@@ -50,14 +52,11 @@ const PWRCLK: u32 = 0x8_0000;
 const DISPCLK: u32 = 0x40;
 const PCIEGENCLK: u32 = 0x20_0000;
 
-/// Index of LTC2CLK in the clocks table.
-const LTC: usize = 2;
-
 const DOMAINS: DomainChip = DomainChip {
     meta: [
         (0x0d, GPC2CLK, true),
         (0x0e, XBAR2CLK, true),
-        (0, LTC2CLK, true), // the ID is an argument of `ClkRecords::domains`
+        (0x15, LTC2CLK, true),
         (0x05, MCLK, false),
         (0x0f, SYS2CLK, true),
         (0x10, HUB2CLK, false),
@@ -87,7 +86,8 @@ const USAGE: [(u8, Option<u8>); DOMAIN_COUNT] = [
 
 /// The voltages of an FLL's lookup table, from NVIDIA's answer about the nine FLLs of a P100 [O]:
 /// 80 steps of 10 mV from 450 mV on. That each FLL sets its own table, and rail 1 for the GPC ones, is
-/// from the records that NVIDIA's driver sent to two P100s [O].
+/// from the records that NVIDIA's driver sent to two P100s [O]. Why it is rail 1 is not known: the
+/// voltage selection in the VBIOS is 0 for all nine.
 const LUT: Lut = Lut {
     min_uv: UNITS_HEADER[4].1,
     step_uv: UNITS_HEADER[3].1,
@@ -120,8 +120,6 @@ pub enum Refused {
     /// This controller is behind a gap in the table, or it has limits in the wrong order, or extra bytes
     /// whose place in the record is not known: see `ClkRecords::controllers`.
     Controller(u8),
-    /// This is no ID for LTC2CLK, or another domain has it.
-    LtcId(u8),
     /// The output is shorter than the group's window.
     Buffer,
 }
@@ -338,16 +336,10 @@ impl<'a> ClkRecords<'a> {
         self.curves().map(|curve| curve.count).sum()
     }
 
-    /// Class 1. `ltc_id` is the firmware's internal ID of LTC2CLK.
-    pub fn domains(&self, ltc_id: u8, out: &mut [u8]) -> Result<(), Refused> {
-        // The entry of LTC2CLK itself has 0 here, which is no ID either.
-        if DOMAINS.meta.iter().any(|domain| domain.0 == ltc_id) {
-            return Err(Refused::LtcId(ltc_id));
-        }
+    /// Class 1.
+    pub fn domains(&self, out: &mut [u8]) -> Result<(), Refused> {
         let out = window(ClkGroup::Domain, out)?;
         encode_domains(&self.domains, &DOMAINS, out);
-        let entry = clk_entry(out, ClkGroup::Domain.set_window(), LTC);
-        set::u32(entry, 4, u32::from(ltc_id));
         Ok(())
     }
 

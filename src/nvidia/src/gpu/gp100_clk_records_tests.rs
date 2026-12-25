@@ -10,9 +10,6 @@ use super::super::{
 use super::*;
 use std::{format, string::String, vec, vec::Vec};
 
-/// The internal ID of LTC2CLK in the tests. The real one is not known from an open source.
-const LTC_ID: u8 = 0x55;
-
 /// Nominal, lowest and highest MHz of each domain in P0. The fixed ones are those of the fixture.
 const P0: [(u16, u16, u16); DOMAIN_COUNT] = [
     (810, 405, 2657),
@@ -139,19 +136,18 @@ fn with<R>(image: &Image, check: impl FnOnce(Result<ClkRecords<'_>, Refused>) ->
 /// The record of `group`. The output starts dirty, so a byte that is not written shows.
 fn record(records: &ClkRecords<'_>, group: ClkGroup) -> Vec<u8> {
     let mut out = vec![0xa5; group.set_window().len];
-    build(records, group, LTC_ID, &calibration(), &mut out).unwrap();
+    build(records, group, &calibration(), &mut out).unwrap();
     out
 }
 
 fn build(
     records: &ClkRecords<'_>,
     group: ClkGroup,
-    ltc_id: u8,
     calibration: &[VinCalibration],
     out: &mut [u8],
 ) -> Result<(), Refused> {
     match group {
-        ClkGroup::Domain => records.domains(ltc_id, out),
+        ClkGroup::Domain => records.domains(out),
         ClkGroup::Prog => records.programs(out),
         ClkGroup::Adc => records.vins(calibration, out),
         ClkGroup::Nafll => records.flls(out),
@@ -216,12 +212,12 @@ fn gp100_clk_records_domains() {
             (0x5c, 0x16),
         ]
     );
-    // LTC2CLK: a slave of domain 0, with the caller's ID.
+    // LTC2CLK: a slave of domain 0.
     assert_eq!(
         row(2),
         [
             (0, 6),
-            (4, LTC_ID),
+            (4, 0x15),
             (9, 0x20),
             (0x0c, 1),
             (0x0d, 1),
@@ -704,21 +700,15 @@ fn gp100_clk_records_leave_the_output_alone_on_an_error() {
         for group in GROUPS {
             let mut short = vec![0xa5; group.set_window().len - 1];
             assert_eq!(
-                build(&records, group, LTC_ID, &calibration(), &mut short),
+                build(&records, group, &calibration(), &mut short),
                 Err(Refused::Buffer)
             );
             assert!(short.iter().all(|byte| *byte == 0xa5));
             // Nothing behind the window is touched.
             let mut long = vec![0xa5; group.set_window().len + 4];
-            build(&records, group, LTC_ID, &calibration(), &mut long).unwrap();
+            build(&records, group, &calibration(), &mut long).unwrap();
             assert_eq!(long[group.set_window().len..], [0xa5; 4]);
         }
-        // No ID, and the ID of XBAR2CLK.
-        let mut out = vec![0xa5; ClkGroup::Domain.set_window().len];
-        for id in [0, 0x0e] {
-            assert_eq!(records.domains(id, &mut out), Err(Refused::LtcId(id)));
-        }
-        assert!(out.iter().all(|byte| *byte == 0xa5));
     });
 }
 
@@ -839,8 +829,8 @@ fn gp100_clk_records_difference_names_places_only() {
 
 /// Compares the records of one card with the ones that NVIDIA's driver sent to it. Both files belong
 /// to that card and stay private: `GP100_BOARD_ROM` is its raw PROM image, `GP100_STOCK_IMAGE` its
-/// replay image. The ID of LTC2CLK and the VINs' calibration are taken from the recording, so those
-/// places are always equal. The padding of the programs is not compared: see `is_padding`.
+/// replay image. The VINs' calibration is taken from the recording, so those places are always equal.
+/// The padding of the programs is not compared: see `is_padding`.
 #[test]
 #[ignore = "needs the private VBIOS image and recording of one Tesla P100"]
 fn gp100_clk_records_equal_the_recorded_ones() {
@@ -859,7 +849,6 @@ fn gp100_clk_records_equal_the_recorded_ones() {
             failed = true;
             continue;
         };
-        let ltc_id = row(&recorded, group, LTC)[4];
         let calibration: Vec<_> = (0..usize::from(tables.clocks.vins.count()))
             .map(|index| row(&recorded, group, index))
             .map(|vin| VinCalibration {
@@ -869,7 +858,7 @@ fn gp100_clk_records_equal_the_recorded_ones() {
             })
             .collect();
         let mut ours = vec![0; recorded.len()];
-        let result = match build(&records, group, ltc_id, &calibration, &mut ours) {
+        let result = match build(&records, group, &calibration, &mut ours) {
             Ok(()) => difference(group, &ours, &recorded),
             Err(refused) => Some(format!("refused, {refused:?}")),
         };
