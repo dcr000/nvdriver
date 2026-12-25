@@ -6,27 +6,34 @@ Runs the exact same CUDA Driver API parity suite on:
 and compares attributes, memory transfers, kernel digests and statuses. GPU UUIDs are
 checked for distinct device identity and retained in the report.
 
+These two addresses are the defaults for a pair of V100. --stock-bdf and --rust-bdf name other GPUs,
+--gpu selects the model (see PROFILES). A pair of Tesla P100 needs all three and --no-rebind.
+
 Enforces all AGENTS.md safety rules:
   - Health check (tainted + NO_D_STATE) before starting
-  - Only 0000:b3:00.0 is ever unbound/bound to nvidia_rs
-  - Fail-closed clean-unload gate (requires 4752001a 00000000 before rebinding stock nvidia)
-  - Optional --no-rebind mode keeps 0000:b3:00.0 dedicated to nvidia_rs across iterations
-    so stock nvidia.ko never re-opens 0000:b3:00.0 (avoiding nv_open_q rebind crashes)
+  - Only the --rust-bdf GPU is ever unbound/bound to nvidia_rs
+  - Fail-closed clean-unload gate (a V100 requires 4752001a 00000000 before rebinding stock nvidia,
+    a P100 is never rebound: nvidia_rs logs no such confirmation for it)
+  - Optional --no-rebind mode keeps that GPU dedicated to nvidia_rs across iterations
+    so stock nvidia.ko never re-opens it (avoiding nv_open_q rebind crashes)
 """
 from __future__ import annotations
 
 import argparse
+import fcntl
 import json
+import os
 import re
 import subprocess
 import sys
 import time
 from pathlib import Path
+from typing import NamedTuple
 
 if __package__:
-    from .gpu_binding import blocked_nvidia_task
+    from .gpu_binding import blocked_nvidia_task, normalize_bdf
 else:
-    from gpu_binding import blocked_nvidia_task
+    from gpu_binding import blocked_nvidia_task, normalize_bdf
 
 ROOT = Path(__file__).resolve().parents[1]
 SUITE_SRC = ROOT / "tools/cuda_parity_suite.c"
@@ -36,7 +43,37 @@ STOCK_BDF = "0000:1a:00.0"
 RUST_BDF = "0000:b3:00.0"
 REPORT_OUT = ROOT / "reports/dual-gpu-parity.json"
 OUT_DIR = ROOT / "target/stage8b"
-DIRTY_SENTINEL = OUT_DIR / "b3_dirty_boot_id"
+# Locked for the whole run, so one run at a time per host whatever the checkout: nvidia_rs loads only once.
+HOST_LOCK = Path("/sys/bus/pci")
+
+
+class Profile(NamedTuple):
+    # Default addresses. Empty: every host differs, so both have to be given.
+    stock_bdf: str
+    rust_bdf: str
+    cubin: Path
+    # The kernel log line that confirms stopped graphics engines. None: nvidia_rs writes no such
+    # line for this GPU, so stock nvidia must not get it back in the same boot.
+    unload_note: str | None
+
+
+PROFILES = {
+    "v100": Profile(STOCK_BDF, RUST_BDF, CUBIN, "4752001a 00000000"),
+    # The cubin is tests/hardware/native_hello.cu built with -arch=sm_60.
+    "p100": Profile("", "", CUBIN.with_name("native_hello.sm60.cubin"), None),
+}
+
+
+def dirty_sentinel(bdf: str) -> Path:
+    # The default GPU keeps the name that HANDOFF.md gives.
+    return OUT_DIR / f"{'b3' if bdf == RUST_BDF else bdf}_dirty_boot_id"
+
+
+def pci_device_id(bdf: str) -> str | None:
+    try:
+        return Path(f"/sys/bus/pci/devices/{bdf}/device").read_text().strip()
+    except OSError:
+        return None
 
 
 def current_boot_id() -> str:
@@ -72,6 +109,11 @@ def filter_dmesg_since(dmesg_text: str, since_ts: float, bdf: str) -> str:
         if m and float(m.group(1)) > since_ts and ("nvidia_rs" in line or bdf in line):
             kept.append(line)
     return ("\n".join(kept) + "\n") if kept else ""
+
+
+def unload_confirmed(dmesg_text: str, bdf: str, note: str) -> bool:
+    """True when a line of this GPU has the note. The line of another GPU proves nothing about this one."""
+    return re.search(rf"(?<![0-9a-f]){re.escape(bdf)}\b.*\b{re.escape(note)}\b", dmesg_text) is not None
 
 
 def has_new_oops_taint(taint_before: int, taint_after: int) -> bool:
@@ -158,13 +200,48 @@ def teardown_nvidia_rs(
 
 
 def main() -> int:
-    ap = argparse.ArgumentParser(description="Dual-GPU parity harness (stock 1a:00.0 vs Rust b3:00.0)")
+    ap = argparse.ArgumentParser(description="Dual-GPU parity harness (one GPU on stock nvidia, one on nvidia_rs)")
+    ap.add_argument("--gpu", choices=sorted(PROFILES), default="v100", help="model of the two GPUs (default: %(default)s)")
+    ap.add_argument("--stock-bdf", help=f"GPU that stays on stock nvidia (v100: {STOCK_BDF})")
+    ap.add_argument("--rust-bdf", help=f"GPU that nvidia_rs takes over (v100: {RUST_BDF})")
     ap.add_argument(
         "--no-rebind",
         action="store_true",
-        help="Keep 0000:b3:00.0 unbound from stock nvidia after unloading nvidia_rs (zero-reboot dev mode).",
+        help="Keep the nvidia_rs GPU unbound from stock nvidia after unloading nvidia_rs (zero-reboot dev mode).",
     )
     args = ap.parse_args()
+    profile = PROFILES[args.gpu]
+    given = args.stock_bdf is not None or args.rust_bdf is not None
+    stock_bdf = normalize_bdf(profile.stock_bdf if args.stock_bdf is None else args.stock_bdf)
+    rust_bdf = normalize_bdf(profile.rust_bdf if args.rust_bdf is None else args.rust_bdf)
+    if stock_bdf is None or rust_bdf is None or stock_bdf == rust_bdf:
+        ap.error("--stock-bdf and --rust-bdf must name two GPUs as domain:bus:device.function")
+    if profile.unload_note is None and not args.no_rebind:
+        ap.error(f"nvidia_rs does not confirm a clean unload of a {args.gpu}: --no-rebind is required")
+    if given:
+        # A mistyped address must not take an unrelated GPU away from its driver.
+        stock_id, rust_id = pci_device_id(stock_bdf), pci_device_id(rust_bdf)
+        if stock_id is None or stock_id != rust_id:
+            print(f"ABORT: {stock_bdf} ({stock_id}) and {rust_bdf} ({rust_id}) are not two GPUs of the same model!")
+            return 1
+    lock = os.open(HOST_LOCK, os.O_RDONLY)
+    try:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            print("ABORT: another dual_gpu_parity.py run is active on this host!")
+            return 1
+        return run_parity(args, profile, stock_bdf, rust_bdf)
+    finally:
+        os.close(lock)
+
+
+def run_parity(args: argparse.Namespace, profile: Profile, stock_bdf: str, rust_bdf: str) -> int:
+    cubin = profile.cubin
+    sentinel = dirty_sentinel(rust_bdf)
+    # The report of the default pair is tracked in Git, another pair must not replace it.
+    default_pair = args.gpu == "v100" and (stock_bdf, rust_bdf) == (STOCK_BDF, RUST_BDF)
+    report_out = REPORT_OUT if default_pair else OUT_DIR / f"dual-gpu-parity-{args.gpu}.json"
 
     OUT_DIR.mkdir(parents=True, exist_ok=True)
     if not SUITE_BIN.exists() or SUITE_SRC.stat().st_mtime > SUITE_BIN.stat().st_mtime:
@@ -175,14 +252,15 @@ def main() -> int:
     if not healthy:
         print("ABORT: D-state nvidia/nv_open_q task detected!")
         return 1
-    if not args.no_rebind and DIRTY_SENTINEL.exists() and DIRTY_SENTINEL.read_text().strip() == current_boot_id():
-        print(f"ABORT: {RUST_BDF} had an unclean GR unload in this boot ({DIRTY_SENTINEL}); reboot before rebinding stock nvidia!")
+    already_dirty = sentinel.exists() and sentinel.read_text().strip() == current_boot_id()
+    if already_dirty and not args.no_rebind:
+        print(f"ABORT: {rust_bdf} had an unclean GR unload in this boot ({sentinel}); reboot before rebinding stock nvidia!")
         return 2
 
-    # 1. Run on stock NVIDIA driver (0000:1a:00.0)
-    print(f"=== Running parity suite on STOCK nvidia ({STOCK_BDF}) ===")
+    # 1. Run on stock NVIDIA driver
+    print(f"=== Running parity suite on STOCK nvidia ({stock_bdf}) ===")
     t0 = time.monotonic()
-    stock_proc = sh(f"timeout 45 {SUITE_BIN} {CUBIN} {STOCK_BDF}", check=False, timeout=60)
+    stock_proc = sh(f"timeout 45 {SUITE_BIN} {cubin} {stock_bdf}", check=False, timeout=60)
     stock_ms = round((time.monotonic() - t0) * 1000.0, 1)
     print(f"stock rc={stock_proc.returncode} ({stock_ms} ms): {stock_proc.stdout.strip()}")
     if stock_proc.returncode != 0:
@@ -197,64 +275,63 @@ def main() -> int:
         print("ERROR: stock CUDA parity suite did not report a pass with a valid GPU UUID.", file=sys.stderr)
         return 1
 
-    # 2. Bind 0000:b3:00.0 to nvidia_rs and run the EXACT same binary in private mount namespace
-    print(f"=== Running parity suite on RUST nvidia_rs ({RUST_BDF}) ===")
+    # 2. Bind the other GPU to nvidia_rs and run the EXACT same binary in private mount namespace
+    print(f"=== Running parity suite on RUST nvidia_rs ({rust_bdf}) ===")
     dmesg_ts = last_dmesg_timestamp(sh("sudo dmesg").stdout)
-    if Path(f"/sys/bus/pci/devices/{RUST_BDF}/driver").exists():
-        sh(f"sudo python3 {ROOT}/tools/gpu_binding.py release {RUST_BDF}")
+    if Path(f"/sys/bus/pci/devices/{rust_bdf}/driver").exists():
+        sh(f"sudo python3 {ROOT}/tools/gpu_binding.py release {rust_bdf}")
     strace_out = OUT_DIR / "dual-gpu-parity.strace"
     dmesg_out = OUT_DIR / "dual-gpu-parity.dmesg"
+    # The GPU counts as dirty from here until the kernel log confirms a clean unload. So a run that raises or
+    # is killed on the way leaves the mark, also when insmod fails: that can happen after the probe.
+    sentinel.write_text(current_boot_id() + "\n")
     insmod_done = False
     rust_proc = None
     rust_ms = 0.0
     cleanup_errors: list[str] = []
     try:
-        sh(f"sudo insmod {ROOT}/kernel-open/nvidia_rs.ko pci_target={RUST_BDF} runtime_engines=1")
+        sh(f"sudo insmod {ROOT}/kernel-open/nvidia_rs.ko pci_target={rust_bdf} runtime_engines=1")
         insmod_done = True
-        if not Path(f"/sys/bus/pci/devices/{RUST_BDF}/driver").exists():
-            sh(f"echo nvidia_rs | sudo tee /sys/bus/pci/devices/{RUST_BDF}/driver_override >/dev/null")
-            sh(f"echo {RUST_BDF} | sudo tee /sys/bus/pci/drivers/nvidia_rs/bind >/dev/null")
+        if not Path(f"/sys/bus/pci/devices/{rust_bdf}/driver").exists():
+            sh(f"echo nvidia_rs | sudo tee /sys/bus/pci/devices/{rust_bdf}/driver_override >/dev/null")
+            sh(f"echo {rust_bdf} | sudo tee /sys/bus/pci/drivers/nvidia_rs/bind >/dev/null")
 
         t1 = time.monotonic()
         rust_proc = sh(
             f"sudo timeout -k 5 45 python3 {ROOT}/tools/rmapi_namespace_launcher.py "
-            f"--gpu-node 0=/dev/nvidia-rs-rmapi-gpu0 --bdf 0={RUST_BDF} "
-            f"--strace-out {strace_out} -- {SUITE_BIN} {CUBIN} {RUST_BDF}",
+            f"--gpu-node 0=/dev/nvidia-rs-rmapi-gpu0 --bdf 0={rust_bdf} "
+            f"--strace-out {strace_out} -- {SUITE_BIN} {cubin} {rust_bdf}",
             check=False,
             timeout=60,
         )
         rust_ms = round((time.monotonic() - t1) * 1000.0, 1)
     finally:
-        # Always attempt every cleanup step even if bind or the workload raised,
-        # record any failures, and persist DIRTY_SENTINEL before any setup error propagates.
-        cleanup_errors = teardown_nvidia_rs(RUST_BDF, insmod_done)
-        if cleanup_errors:
-            DIRTY_SENTINEL.parent.mkdir(parents=True, exist_ok=True)
-            DIRTY_SENTINEL.write_text(current_boot_id() + "\n")
+        # Always attempt every cleanup step even if bind or the workload raised, and record any failures.
+        cleanup_errors = teardown_nvidia_rs(rust_bdf, insmod_done)
 
     cleanup_ok = len(cleanup_errors) == 0
-    dmesg_text = filter_dmesg_since(sh("sudo dmesg").stdout, dmesg_ts, RUST_BDF)
+    dmesg_text = filter_dmesg_since(sh("sudo dmesg").stdout, dmesg_ts, rust_bdf)
     dmesg_out.write_text(dmesg_text)
 
-    clean_unload = "4752001a 00000000" in dmesg_text
+    clean_unload = unload_confirmed(dmesg_text, rust_bdf, profile.unload_note) if profile.unload_note else None
+    if clean_unload and cleanup_ok and not already_dirty:
+        sentinel.unlink()
     post_base_out = "skipped (--no-rebind)"
     if args.no_rebind:
         if not clean_unload:
-            DIRTY_SENTINEL.write_text(current_boot_id() + "\n")
-            print(f"NOTE: clean GR unload marker not seen (marked {DIRTY_SENTINEL}); keeping {RUST_BDF} unbound from stock nvidia.")
+            print(f"NOTE: clean GR unload marker not seen (marked {sentinel}); keeping {rust_bdf} unbound from stock nvidia.")
         if not cleanup_ok:
             print(f"ERROR: nvidia_rs teardown failed: {'; '.join(cleanup_errors)}")
     else:
         if not clean_unload or not cleanup_ok:
-            DIRTY_SENTINEL.write_text(current_boot_id() + "\n")
             if not clean_unload:
-                print("UNSAFE TO REBIND STOCK NVIDIA: clean GR unload (4752001a 00000000) NOT observed!")
+                print(f"UNSAFE TO REBIND STOCK NVIDIA: clean GR unload ({profile.unload_note}) NOT observed!")
             if not cleanup_ok:
                 print(f"UNSAFE TO REBIND STOCK NVIDIA: teardown failed: {'; '.join(cleanup_errors)}")
-            print(f"Marked {DIRTY_SENTINEL}; reboot before rebinding stock nvidia. See {dmesg_out}")
+            print(f"Marked {sentinel}; reboot before rebinding stock nvidia. See {dmesg_out}")
             return 2
-        sh(f"sudo python3 {ROOT}/tools/gpu_binding.py restore {RUST_BDF}")
-        post_base_out = sh(f"timeout 20 {ROOT}/target/hardware-hello/native-hello {CUBIN} {RUST_BDF} 317866785").stdout.strip()
+        sh(f"sudo python3 {ROOT}/tools/gpu_binding.py restore {rust_bdf}")
+        post_base_out = sh(f"timeout 20 {ROOT}/target/hardware-hello/native-hello {cubin} {rust_bdf} 317866785").stdout.strip()
     taint_after, healthy_after = check_health()
     no_new_oops = not has_new_oops_taint(taint_before, taint_after)
 
@@ -273,13 +350,13 @@ def main() -> int:
             and rust_proc.returncode == 0
             and rust_json.get("passed") is True
             and len(diffs) == 0
-            and clean_unload
+            and clean_unload is not False
             and cleanup_ok
             and healthy_after
             and no_new_oops
         ),
-        "stock_bdf": STOCK_BDF,
-        "rust_bdf": RUST_BDF,
+        "stock_bdf": stock_bdf,
+        "rust_bdf": rust_bdf,
         "no_rebind": args.no_rebind,
         "stock_ms": stock_ms,
         "rust_ms": rust_ms,
@@ -295,8 +372,8 @@ def main() -> int:
         "rust_result": rust_json,
         "diffs": diffs,
     }
-    REPORT_OUT.parent.mkdir(parents=True, exist_ok=True)
-    REPORT_OUT.write_text(json.dumps(report, indent=2) + "\n")
+    report_out.parent.mkdir(parents=True, exist_ok=True)
+    report_out.write_text(json.dumps(report, indent=2) + "\n")
     print(json.dumps({"passed": report["passed"], "stock_ms": stock_ms, "rust_ms": rust_ms, "diff_count": len(diffs), "diffs": diffs}, indent=2))
     return 0 if report["passed"] else 1
 
