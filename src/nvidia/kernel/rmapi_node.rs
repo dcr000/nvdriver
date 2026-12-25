@@ -7799,10 +7799,10 @@ pub(crate) unsafe fn activate_legacy_runtime(
             .gpus
             .facts(gpu_id)
             .map_or((false, false), |f| (f.ecc_enabled, f.has_flash_page_list()));
-        let legacy_nvlink_mask = (&*node)
+        let legacy_nvlink_mask = (&mut *node)
             .gpus
-            .facts(gpu_id)
-            .map_or(0, |f| f.active_nvlink_mask);
+            .facts_mut(gpu_id)
+            .map_or(0, |f| f.nvlink_mask_for_uvm(try_rd));
         let retired_pages =
             apply_live_inforom_retired_pages(&mut *node, gpu_id, legacy_ecc_enabled, pci, flash_list);
         let (has_pascal_userd_bar1, legacy_copy_runlists) =

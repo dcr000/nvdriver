@@ -4363,6 +4363,33 @@ impl GpuFacts {
             _ => self.has_attach_register(index),
         }
     }
+    /// Takes the NVLink mask from the state words of links 0 to 5: 3 is ACTIVE. A failed word keeps what an earlier
+    /// read gave the link, which is down without one.
+    pub(super) fn set_nvlink_mask(&mut self, word: impl Fn(usize) -> u32) {
+        let mut mask = 0u32;
+        for link in 0..6 {
+            let val = word(link);
+            if crate::gpu::bar0_poll::is_pri_fault_word(val) {
+                mask |= self.active_nvlink_mask & (1u32 << link);
+            } else if (val & 0xff) == 3 {
+                mask |= 1u32 << link;
+            }
+        }
+        self.active_nvlink_mask = mask;
+    }
+    /// The NVLink mask that a Maxwell or Pascal GPU is registered with for UVM. The first registration comes before
+    /// the attach registers are read, so a GP100 reads its link states here. The PCIe board does not: stock enables
+    /// no link on it.
+    #[inline(never)]
+    pub fn nvlink_mask_for_uvm(&mut self, try_rd: impl Fn(u64) -> Option<u32>) -> u32 {
+        use super::node::{ATTACH_NVLINK, ATTACH_REGISTERS};
+        if self.is_gp100() && !is_gp100_recorded_board(self) {
+            self.set_nvlink_mask(|link| {
+                try_rd(u64::from(ATTACH_REGISTERS[ATTACH_NVLINK + link])).unwrap_or(u32::MAX)
+            });
+        }
+        self.active_nvlink_mask
+    }
     /// Whether the display engine is known to be unusable: fused off, or its fuse gave a failed read. A
     /// fuse that was not read yet says nothing.
     pub fn display_ruled_out(&self) -> bool {
