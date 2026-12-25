@@ -7644,6 +7644,7 @@ fn activate_legacy_engine(
         (Some(regions), Some(gr)) => Some(crate::rmapi_engine::SignedGraphics {
             regions,
             pascal: &gr.topology.pascal,
+            recovery: crate::gp100_signed_gr::recovery_enabled(),
         }),
         _ => None,
     };

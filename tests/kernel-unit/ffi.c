@@ -946,12 +946,16 @@ static bool test_gr_reset_armed = false;
 static int test_gr_reset_rc = 0;
 static u32 test_gr_reset_calls = 0;
 static bool test_gr_reset_in_flight = false;
+/* What the runtime's thread does while the caller waits. */
+static void (*test_gr_reset_action)(void) = NULL;
 void nv_rs_test_gr_reset_arm(bool armed, int rc)
 {
     test_gr_reset_armed = armed;
     test_gr_reset_rc = rc;
     test_gr_reset_calls = 0;
+    test_gr_reset_action = NULL;
 }
+void nv_rs_test_gr_reset_act(void (*action)(void)) { test_gr_reset_action = action; }
 void nv_rs_test_gr_reset_set_in_flight(bool in_flight)
 {
     test_gr_reset_in_flight = in_flight;
@@ -965,6 +969,8 @@ int nv_rs_runtime_request_gr_reset(void *pci)
         abort();
     }
     test_gr_reset_calls++;
+    if (test_gr_reset_action)
+        test_gr_reset_action();
     return test_gr_reset_rc;
 }
 UNEXPECTED_KERNEL_CALL(int, nv_rs_ga10x_bar0_write_sysmem_ptes, void *, u64, const u64 *, u64, u32)
@@ -992,10 +998,12 @@ static int test_irq_call(const char *name)
     }
     return 0;
 }
-int nv_rs_irq_arm(void *irq) { (void)irq; return test_irq_call("nv_rs_irq_arm"); }
+static bool test_irq_quiesced = false;
+bool nv_rs_test_irq_quiesced(void) { return test_irq_quiesced; }
+int nv_rs_irq_arm(void *irq) { (void)irq; test_irq_quiesced = false; return test_irq_call("nv_rs_irq_arm"); }
 int nv_rs_irq_bind(void *irq, const struct nv_rs_irq_ops *ops, void *context)
 { (void)irq; (void)ops; (void)context; return test_irq_call("nv_rs_irq_bind"); }
-int nv_rs_irq_quiesce(void *irq) { (void)irq; return test_irq_call("nv_rs_irq_quiesce"); }
+int nv_rs_irq_quiesce(void *irq) { (void)irq; test_irq_quiesced = true; return test_irq_call("nv_rs_irq_quiesce"); }
 UNEXPECTED_KERNEL_CALL(int, nv_rs_irq_close, void *)
 UNEXPECTED_KERNEL_CALL(int, nv_rs_irq_close_lost, void *)
 UNEXPECTED_KERNEL_CALL(int, nv_rs_pci_quiesce_dma, void *)

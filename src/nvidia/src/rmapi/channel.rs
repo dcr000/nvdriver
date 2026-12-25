@@ -314,6 +314,20 @@ pub struct ContextBuffer {
     pub alignment: u64,
 }
 
+/// Where [`Table::rc_recover_by_instance`] is, for [`Engine::recovery_step`]. A channel that goes
+/// has the first two only.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RecoveryStep {
+    /// The channel was found, nothing is done yet.
+    Start,
+    /// The group is disabled and was asked to leave the engine. For a channel that goes: it did not.
+    GroupOff,
+    /// The group is off the runlist and its channels are unbound.
+    GroupRemoved,
+    /// The error notifiers of the group are written.
+    Notified,
+}
+
 /// Every hardware effect of the channel classes. A real implementation sits on the
 /// bring-up levels of the kernel adapter (level 4 = BAR2 mapped, level 6 = FIFO host
 /// loaded, the BAR1 level, and FECS, which does not exist yet); [`NoEngine`] is what the
@@ -723,6 +737,9 @@ pub trait Engine {
     fn graphics_lost(&self, _gpu: u32) -> bool {
         false
     }
+
+    /// The recovery of a group on `runlist` got to `step`, with this result.
+    fn recovery_step(&mut self, _gpu: u32, _runlist: u32, _step: RecoveryStep, _st: NvStatus) {}
 
     /// `kgrobjConstruct_IMPL` `_nv041197rm` below `chandesConstruct`, in its call order
     /// (`rmapi-channel-slice-rea-notes.md` Q1.1): `kgrobjSetComputeMmio`,
@@ -5732,6 +5749,7 @@ impl<A: RmAlloc> Table<A> {
         let group_id = self.group(client, group_handle)?.id;
         let allow_shared_gr_reset = runlist != 0
             || !self.has_other_active_group_on_runlist(gpu, runlist, Some((client, group_handle)));
+        engine.recovery_step(gpu, runlist, RecoveryStep::Start, status::OK);
 
         // 1. Disable all live channels in the faulting TSG (matching `stop_channel` order:
         //    disable -> confirm TSG preemption -> confirm runlist removal -> unbind).
@@ -5769,7 +5787,9 @@ impl<A: RmAlloc> Table<A> {
         }
 
         // 2. Confirm TSG preemption before touching the runlist or unbinding channels.
-        let mut preempt_confirmed = engine.preempt_faulted_group(gpu, group_id) == status::OK;
+        let preempted = engine.preempt_faulted_group(gpu, group_id);
+        engine.recovery_step(gpu, runlist, RecoveryStep::GroupOff, preempted);
+        let mut preempt_confirmed = preempted == status::OK;
         if !preempt_confirmed {
             let recovered = engine.rc_recover_preempt_timeout_for_context(
                 gpu,
@@ -5862,6 +5882,12 @@ impl<A: RmAlloc> Table<A> {
             }
         }
         engine.bus_flush(gpu);
+        let removed = if all_unbound {
+            status::OK
+        } else {
+            status::INVALID_STATE
+        };
+        engine.recovery_step(gpu, runlist, RecoveryStep::GroupRemoved, removed);
         if let Some(group) = self.group_mut(client, group_handle) {
             if all_unbound {
                 group.in_use = false;
@@ -5915,6 +5941,7 @@ impl<A: RmAlloc> Table<A> {
                 }
             }
         }
+        engine.recovery_step(gpu, runlist, RecoveryStep::Notified, status::OK);
         Some((fault_chid, group_id, runlist, notified))
     }
 
@@ -6632,12 +6659,15 @@ impl<A: RmAlloc> Table<A> {
         // unconfirmed, a failed enable is owed.
         let mut disabled = status::OK;
         if !flag_3b0 {
+            engine.recovery_step(gpu, runlist, RecoveryStep::Start, status::OK);
             if several {
                 self.for_each_member_in_order(client, group_handle, count, |member| {
                     disabled = group_status(engine.disable(gpu, member.id), disabled);
                 });
                 if let Some(group_id) = group_id {
-                    if engine.preempt_group(gpu, group_id, true, None) != status::OK {
+                    let preempted = engine.preempt_group(gpu, group_id, true, None);
+                    if preempted != status::OK {
+                        engine.recovery_step(gpu, runlist, RecoveryStep::GroupOff, preempted);
                         let _ = engine.rc_recover_preempt_timeout_for_context(
                             gpu,
                             runlist,
@@ -6659,7 +6689,9 @@ impl<A: RmAlloc> Table<A> {
             }
             let mut preempt_confirmed = disabled == status::OK;
             if let Some(group_id) = group_id {
-                if engine.preempt_group(gpu, group_id, true, None) != status::OK {
+                let preempted = engine.preempt_group(gpu, group_id, true, None);
+                if preempted != status::OK {
+                    engine.recovery_step(gpu, runlist, RecoveryStep::GroupOff, preempted);
                     let recovered = engine.rc_recover_preempt_timeout_for_context(
                         gpu,
                         runlist,
