@@ -6,6 +6,7 @@
 //! cause an infinite IRQ storm: after servicing, `NV_PMC_INTR_0 & active_mask` is
 //! re-read; any bit still asserted is permanently masked out of `active_mask` and
 //! reported in `ServiceOutcome::stuck_mask` rather than re-enabled in `0x160`.
+use crate::gpu::pascal_cilp;
 use crate::gpu::registers::RegisterIo;
 use nv_rs_abi::NvStatus;
 
@@ -933,6 +934,8 @@ pub struct ServiceOutcome {
     pub pbdma_intr1: u32,
     pub pgraph_serviced: u32,
     pub sw_methods_serviced: u32,
+    /// Finished instruction-level saves that FECS reported.
+    pub cilp_saves: u32,
     /// A drain stopped before observing zero or acknowledged an unhandled trap.
     pub pgraph_incomplete: bool,
     pub pgraph_exception: u32,
@@ -1061,6 +1064,9 @@ pub struct StormGuardedServicer {
     pub active_mask: u32,
     pub stuck_mask: u32,
     pub total_serviced: u32,
+    /// Contexts are saved at instruction level, which FECS may report
+    /// ([`pascal_cilp::acknowledge_save`]). Off, FECS is not touched.
+    pub cilp_saves: bool,
 }
 
 impl StormGuardedServicer {
@@ -1069,6 +1075,14 @@ impl StormGuardedServicer {
             active_mask: initial_mask,
             stuck_mask: 0,
             total_serviced: 0,
+            cilp_saves: false,
+        }
+    }
+
+    pub const fn with_cilp_saves(self, on: bool) -> Self {
+        Self {
+            cilp_saves: on,
+            ..self
         }
     }
 
@@ -1137,7 +1151,16 @@ impl StormGuardedServicer {
             if (gr_intr & PGRAPH_INTR_EXCEPTION) != 0 && !sink.can_accept() {
                 return Ok((false, true));
             }
-            outcome.pgraph_serviced |= gr_intr;
+            let mut reported = gr_intr;
+            if self.cilp_saves {
+                if let Some(rest) = pascal_cilp::acknowledge_save(io, gr_intr)? {
+                    outcome.cilp_saves = outcome.cilp_saves.saturating_add(1);
+                    if rest == 0 {
+                        reported &= !pascal_cilp::PGRAPH_INTR_FECS_ERROR;
+                    }
+                }
+            }
+            outcome.pgraph_serviced |= reported;
             if (gr_intr & PGRAPH_INTR_SW_METHOD) != 0 {
                 let trap_addr = io.read32(PGRAPH_TRAPPED_ADDR)?;
                 let trap_data = io.read32(PGRAPH_TRAPPED_DATA_LO)?;
@@ -3750,5 +3773,59 @@ mod tests {
             summary2.fatal_xid_code(),
             Some(crate::gpu::rc_recovery::xid::DOUBLE_BIT_ECC)
         );
+    }
+
+    /// GP100 whose FECS has the host interrupts `fecs`; `PGRAPH_INTR` follows them.
+    struct FecsHost {
+        fecs: u32,
+        fecs_reads: usize,
+    }
+
+    impl RegisterIo for FecsHost {
+        fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+            Ok(match offset {
+                PMC_INTR_0 if self.fecs != 0 => PMC_BIT_PGRAPH,
+                PGRAPH_INTR if self.fecs != 0 => pascal_cilp::PGRAPH_INTR_FECS_ERROR,
+                PGRAPH_FIFO => 1,
+                pascal_cilp::FECS_HOST_INT_STATUS => {
+                    self.fecs_reads += 1;
+                    self.fecs
+                }
+                _ => 0,
+            })
+        }
+        fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+            if offset == pascal_cilp::FECS_HOST_INT_CLEAR {
+                self.fecs &= !value;
+            }
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn a_finished_cilp_save_does_not_quarantine_pgraph() {
+        let service = |fecs: u32, on: bool| {
+            let mut gpu = FecsHost {
+                fecs,
+                fecs_reads: 0,
+            };
+            let mut outcome = ServiceOutcome::default();
+            let mut svc = StormGuardedServicer::new(PMC_BIT_PGRAPH).with_cilp_saves(on);
+            svc.thread_service_into_with_sink(&mut gpu, &mut outcome, &mut ())
+                .unwrap();
+            (gpu, svc, outcome)
+        };
+        let (gpu, svc, outcome) = service(0x2, true);
+        assert_eq!((gpu.fecs, svc.active_mask), (0, PMC_BIT_PGRAPH));
+        assert_eq!((outcome.cilp_saves, outcome.stuck_mask), (1, 0));
+        assert!(!outcome.should_note_irq_serviced(true));
+        // Another FECS interrupt beside it is left for the storm guard, as before.
+        let (gpu, svc, outcome) = service(0x3, true);
+        assert_eq!((gpu.fecs, svc.active_mask, outcome.cilp_saves), (1, 0, 1));
+        assert!(outcome.should_note_irq_serviced(true));
+        // Other chips do not touch FECS.
+        let (gpu, svc, outcome) = service(0x2, false);
+        assert_eq!((gpu.fecs, gpu.fecs_reads), (0x2, 0));
+        assert_eq!((svc.active_mask, outcome.cilp_saves), (0, 0));
     }
 }
