@@ -713,7 +713,7 @@ MODULE_PARM_DESC(pascal_tlb_ack, "Pascal only, the GPU TLB invalidate of client 
 u32 nv_rs_pascal_tlb_ack(void) { return READ_ONCE(pascal_tlb_ack); }
 static bool gp100_bar2;
 module_param(gp100_bar2, bool, 0400);
-MODULE_PARM_DESC(gp100_bar2, "GP100 only: bind the BAR2 address space when the GPU starts and unbind it when it stops. Nothing uses the space yet; it is for the replayable fault ring (default: 0)");
+MODULE_PARM_DESC(gp100_bar2, "GP100 only: bind the BAR2 address space and run the replayable fault ring in it, so that UVM can serve GPU page faults (default: 0)");
 bool nv_rs_gp100_bar2(void) { return gp100_bar2; }
 static bool ri_inforom = true;
 module_param(ri_inforom, bool, 0444);

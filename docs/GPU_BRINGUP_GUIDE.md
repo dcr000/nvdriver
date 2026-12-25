@@ -449,6 +449,8 @@ the driver proved the head was handed off.
 - `4c470001`..`4c470004`: Legacy Maxwell/Pascal pre-GSP bring-up stage milestones (firmware pack, ACR, FECS golden context size, runtime active).
 - `4c47000b`: GM107's FECS/GPCCS may still be running. After a failed netlist start, the reset or the cleanup could not confirm a quiet GR (value: the errno of the start). After a warm stop or a failed activation, the unload failed (value: its errno), or was skipped because the engines are not known to have stopped (`fffffff0`, `-EBUSY`).
 - `4c47007d` / `4c47007e`: With `gp100_bar2=1`, BAR2 of a GP100 is bound (value: register `0x1714`) / could not be bound, or its unbind is not confirmed (value: the errno). A failed bind does not stop the start.
+- `4c47007c` / `4c47007f`: With `gp100_bar2=1`, the replayable fault ring of a GP100 is on (value: register `0x2a70`) / could not be started (value: the errno). The GPU then runs without replayable faults.
+- `4c470071`: The hardware did not confirm that the replayable fault ring of a GV100 or GP100 is off. The driver keeps the memory of the ring, and the GPU does not start again until a later stop or start confirms it, or until the device is removed. Value: 0 at the stop, 1 after a failed start, 2 when a GP100 stopped answering while the ring was served.
 - `47520001`..`4752001a`: Volta GV100 GR/engine milestones (`4752001a 00000000` confirms clean teardown).
 - `47530001`..`47530003`: GSP-RM boot milestones.
 - `fb_size=0x...` in bring-up logs: **BAR1 aperture size, not total VRAM** (mapped from `gpu.bar1_size` in `rmapi_node.rs`); total VRAM is reported on the `FB length` line in the same `dmesg` output.
