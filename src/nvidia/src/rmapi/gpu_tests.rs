@@ -17525,6 +17525,29 @@ fn gp100_pcie_nvlink_status_has_no_enabled_link() {
     assert_eq!(word(&v100, 0), 0x3f);
 }
 
+/// `0x20803001` on GP100: NVLink 1.0 with GP100's four links, not GV100's NVLink 2.0 with six. The PCIe 16 GB board
+/// (10de:15f8) has no link in either mask, as its recorded `0x20803002` reply has none enabled; both `lenMasks` are 1.
+/// GV100's reply is checked against stock's in `gv100_nvlink_caps_matches_stock_sxm2_words`, TU102's in
+/// `tu102_nvlink_caps_and_status_match_stock_without_a_bridge`.
+#[test]
+fn gp100_nvlink_caps_are_nvlink_1_without_a_link_on_the_pcie_board() {
+    let caps_of = |pci: u32| -> [u32; 12] {
+        let mut params = std::vec![0xa5u8; 48];
+        let mut sub = Gp100Subdevice::with_chip(0x1300_00a1, pci);
+        assert_eq!(sub.control(CMD_NVLINK_CAPS, &mut params), status::OK.0);
+        core::array::from_fn(|i| word(&params, 4 * i))
+    };
+    assert_eq!(
+        caps_of(0x15f8_10de),
+        [0x110f, 0x0101_0101, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0]
+    );
+    // The SXM2 module, not observed: the four links of `NvlinkProfile`.
+    assert_eq!(
+        caps_of(0x15f9_10de),
+        [0x110f, 0x0101_0101, 0xf, 0xf, 1, 0, 0xf, 0, 1, 0, 0xf, 0]
+    );
+}
+
 #[test]
 fn gv11b_clock_defaults_follow_bpmp_dvfs_policy() {
     use crate::gpu::gv11b_dvfs::{max_gpcclk_for_power_mw, GV11B_GPCCLK_OPP_KHZ};

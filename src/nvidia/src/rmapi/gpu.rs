@@ -16509,10 +16509,18 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 use crate::gpu::chip_arch::ArchFamily;
                 let profile = crate::gpu::nvlink::NvlinkProfile::for_family(if is_tu102(gpu) {
                     ArchFamily::Turing
+                } else if gpu.is_gp100() {
+                    ArchFamily::Pascal
                 } else {
                     ArchFamily::Volta
                 });
-                let link_mask = (1u64 << profile.max_links) - 1;
+                // Stock enables no link on the PCIe P100. It enables the links that it discovered
+                // (`knvlinkStateLoad_IMPL`), so there is none of those either.
+                let link_mask = if is_gp100_recorded_board(gpu) {
+                    0
+                } else {
+                    (1u64 << profile.max_links) - 1
+                };
                 crate::gpu::nvlink::encode_caps(profile, link_mask, link_mask, params)
             }
             CMD_NVLINK_STATUS => {
