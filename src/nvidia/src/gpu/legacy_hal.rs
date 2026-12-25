@@ -213,13 +213,14 @@ pub mod chip {
 
         /// NUL-terminated `dev_err` text when this chip's runtime comes up without compute.
         ///
-        /// The GP100 path starts neither FECS nor GPCCS, so nothing on the graphics runlist
-        /// ever runs: `nvidia-smi` works, but a CUDA program waits forever in
-        /// `cuDevicePrimaryCtxRetain` with no other sign of the reason (#1649).
+        /// Without `gp100_signed_gr=1` the GP100 path starts neither FECS nor GPCCS, so nothing on
+        /// the graphics runlist ever runs: `nvidia-smi` works, but a CUDA program waits forever in
+        /// `cuDevicePrimaryCtxRetain` with no other sign of the reason (#1649). The caller leaves
+        /// the line out when the signed start has run.
         pub const fn no_compute_log(self) -> Option<&'static [u8]> {
             match self {
                 Self::Gp100 => Some(
-                    b"CUDA does not run on GP100 yet: nvidia-smi works, but creating a CUDA context hangs or fails because FECS and GPCCS are not started\0",
+                    b"CUDA does not run on this GP100: nvidia-smi works, but creating a CUDA context hangs or fails because FECS and GPCCS are not started; the module parameter gp100_signed_gr=1 starts them on a Tesla P100 PCIe 16 GB\0",
                 ),
                 _ => None,
             }
@@ -3979,7 +3980,7 @@ mod tests {
     }
 
     #[test]
-    fn only_gp100_logs_that_cuda_does_not_run() {
+    fn only_gp100_logs_that_cuda_does_not_run_and_names_the_parameter() {
         fn has(hay: &[u8], needle: &[u8]) -> bool {
             hay.windows(needle.len()).any(|window| window == needle)
         }
@@ -3988,9 +3989,24 @@ mod tests {
             .expect("GP100 has no compute runtime");
         assert_eq!(msg.last().copied(), Some(0));
         assert_eq!(msg.iter().filter(|&&byte| byte == 0).count(), 1);
-        for needle in [&b"CUDA"[..], b"GP100", b"nvidia-smi works", b"hangs"] {
+        for needle in [
+            &b"CUDA"[..],
+            b"GP100",
+            b"nvidia-smi works",
+            b"hangs",
+            b"gp100_signed_gr=1",
+        ] {
             assert!(has(msg, needle), "log does not say {needle:?}");
         }
+        // adapter_start.rs is not built for host tests: with the signed start CUDA runs, so the line
+        // must not come.
+        let code = strip_rust_comments(include_str!("../../kernel/adapter_start.rs"));
+        let without = code
+            .split_once("signed_gr.log_running(pci);")
+            .unwrap()
+            .1
+            .trim_start();
+        assert!(without.starts_with("} else if let Some(what) = profile.id.no_compute_log() {"));
         for id in [
             chip::ChipId::Gm107,
             chip::ChipId::Gm200,
