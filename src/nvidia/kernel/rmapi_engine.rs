@@ -2381,7 +2381,7 @@ impl LiveEngine {
             && !self.pci.is_null()
             && !unsafe { nv_rs_live_pci_irq() }
             && self.irq_handle.is_null()
-            && matches!(self.arch_mode, EngineArchMode::VoltaGv100)
+            && self.has_engine_events()
         {
             let (raw, r#gen) = lookup_cold_irq_handle(self.pci);
             if !raw.is_null()
@@ -2426,11 +2426,9 @@ impl LiveEngine {
                     .cast::<c_void>();
                 let err = if self.bound_irq_handle == raw && self.bound_irq_gen == r#gen {
                     0
-                } else if matches!(self.arch_mode, EngineArchMode::VoltaGv100)
-                    && cfg!(not(nv_rs_edu_guest))
-                {
-                    // on a GV100 the GA10x event code's callbacks wrap these and add RM events from the engines'
-                    // non-stall interrupts (ga10x_events.rs)
+                } else if self.has_engine_events() && cfg!(not(nv_rs_edu_guest)) {
+                    // on a GV100 or GP100 the GA10x event code's callbacks wrap these and add RM
+                    // events from the engines' non-stall interrupts (ga10x_events.rs)
                     #[cfg(not(nv_rs_edu_guest))]
                     {
                         unsafe {
@@ -9535,6 +9533,13 @@ impl LiveEngine {
         }
         self.gr_ctx_count = sizes.len();
         saved
+    }
+
+    /// Whether the engines' non-stall interrupts become RM events (`ga10x_events.rs`). The
+    /// registers involved are the same on both chips: `NV_PMC_INTR` 0x100/0x104 with the enables
+    /// at 0x140..0x184, GR 0x400120, LCE 0x104410 + 0x80 * n and the MSI re-arm at 0x88704.
+    fn has_engine_events(&self) -> bool {
+        matches!(self.arch_mode, EngineArchMode::VoltaGv100) || self.signed_gr
     }
 
     /// Whether channels run on a GP100 whose FECS and GPCCS this driver started.
@@ -28582,6 +28587,18 @@ mod tests {
         assert_eq!(count(&eng), 0);
         eng.active = false;
         eng.clear_and_free();
+    }
+
+    #[test]
+    fn only_a_gp100_that_runs_channels_has_the_engine_events_of_a_gv100() {
+        let mock = MockPraminGuard::install();
+        let events = |arch_mode, signed_gr| {
+            LiveEngine { arch_mode, signed_gr, ..signed_gp100_engine(&mock) }.has_engine_events()
+        };
+        assert!(events(EngineArchMode::VoltaGv100, false));
+        assert!(events(EngineArchMode::Pascal(ChipId::Gp100), true));
+        assert!(!events(EngineArchMode::Pascal(ChipId::Gp100), false));
+        assert!(!events(EngineArchMode::Pascal(ChipId::Gp104), false));
     }
 
     #[test]
