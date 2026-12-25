@@ -5,7 +5,8 @@
 //! - The GPC domain is the master. Its clock program names the other three as a percentage of it.
 //! - An FLL makes steps of `reference / MDIV` MHz (405 / 16 on the P100). Each clock is the highest
 //!   step that is not above its percentage.
-//! - No clock is below its P0 nominal value or above its P0 maximum.
+//! - No clock is below its P0 nominal value or above its P0 maximum. The lowest clock is the first
+//!   step at or above the nominal value.
 //!
 //! [O] NVIDIA's 580 driver sent the PMUs of five P100s 70 different sets of clocks (the recorded
 //! points of `gp100_ladder` in #2277). With 99, 97 and 90 % these rules give the slave clocks of all
@@ -64,6 +65,14 @@ impl Steps {
     fn down(self, mhz: u16) -> u16 {
         let (reference, mdiv) = (u32::from(self.reference_mhz), u32::from(self.mdiv));
         let step = ((u32::from(mhz) + 1) * mdiv - 1) / reference;
+        (step * reference / mdiv) as u16
+    }
+
+    /// The lowest step that is not below `mhz`, in the same whole MHz. A P-state's clock has 14 bits,
+    /// so the step fits.
+    fn up(self, mhz: u16) -> u16 {
+        let (reference, mdiv) = (u32::from(self.reference_mhz), u32::from(self.mdiv));
+        let step = (u32::from(mhz) * mdiv).div_ceil(reference);
         (step * reference / mdiv) as u16
     }
 }
@@ -154,13 +163,10 @@ impl ClockPlan {
             };
             *clock = Clock {
                 percent,
-                low_mhz: steps.down(bounds.nominal_mhz),
+                low_mhz: steps.up(bounds.nominal_mhz),
                 high_mhz: steps.down(max_mhz),
             };
-            if clock.low_mhz == 0
-                || clock.low_mhz < bounds.min_mhz
-                || clock.low_mhz > clock.high_mhz
-            {
+            if clock.low_mhz == 0 || clock.low_mhz > clock.high_mhz {
                 return Err(bad);
             }
         }
@@ -334,6 +340,14 @@ mod tests {
             last = point;
         }
         assert_eq!(last, top);
+
+        // Nominal clocks between two steps: each lowest clock is the step above, not the one below.
+        let mut card = p100();
+        for (row, nominal) in card.p0.iter_mut().zip([800, 1545, 1568, 1680]) {
+            (row.1, row.2) = (nominal, 405);
+        }
+        let rest = self::plan(&card).unwrap().point_khz(0);
+        assert_eq!(rest, [810_000, 1_569_000, 1_569_000, 1_695_000]);
     }
 
     #[test]
@@ -384,13 +398,13 @@ mod tests {
             refused(&|c| c.slaves[1] = (1, 97)),
             Some(Refused::NoRatio(2))
         );
-        // P0 of SYS: nominal below the first step, and nominal and maximum between two steps.
+        // P0 of SYS: no nominal clock, and nominal and maximum between the same two steps.
         assert_eq!(
-            refused(&|c| c.p0[3] = (4, 20, 0, 2657)),
+            refused(&|c| c.p0[3] = (4, 0, 0, 2657)),
             Some(Refused::Bounds(3))
         );
         assert_eq!(
-            refused(&|c| c.p0[3] = (4, 1680, 1675, 1690)),
+            refused(&|c| c.p0[3] = (4, 1680, 1670, 1690)),
             Some(Refused::Bounds(3))
         );
         // The GPC program ends below P0's nominal clock.
