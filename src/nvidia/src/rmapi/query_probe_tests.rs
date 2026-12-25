@@ -1,7 +1,9 @@
-//! Sends the queries of `p100_query_table.inc` to this node with a Tesla P100 PCIe 16 GB, and prints one line for
-//! each, in the form of `p100-query.c`, which sends the same table to NVIDIA's driver. `diff` compares the two.
+//! Sends the queries of `p100_query_table.inc` and `p100_query_table_closed.inc` to this node with a Tesla P100 PCIe
+//! 16 GB, and prints one line for each, in the form of `p100-query.c`, which sends the same tables to NVIDIA's driver
+//! (the second one when it is built with `-DCLOSED`). `diff` compares the two.
 //!
-//! * `NV_RS_QUERY_OUT`: the file for the lines. Without it they go to stderr, each with "QP " before it.
+//! * `NV_RS_QUERY_OUT`: the lines go to `<this>.txt` and `<this>-closed.txt`. Without it they go to stderr, each with
+//!   "QP " before it.
 //! * `NV_RS_P100_PROM`: the bytes of the PROM window (BAR0 from 0x300000), or the VBIOS image, read at run time.
 //! * `NV_RS_P100_REGS`: lines `<offset hex> <value hex>` with BAR0 words, read at run time.
 //!
@@ -32,7 +34,11 @@ use std::{
 
 type Node = ControlNode<16, 1024>;
 
-const TABLE: &str = include_str!("p100_query_table.inc");
+/// Each table with what the name of its file of lines has at the end.
+const TABLES: [(&str, &str); 2] = [
+    (include_str!("p100_query_table.inc"), ""),
+    (include_str!("p100_query_table_closed.inc"), "-closed"),
+];
 const GP100: u32 = 0x1300_00a1;
 const P100_PCI: u32 = 0x15f8_10de;
 const VRAM_BYTES: u64 = 16 << 30;
@@ -116,9 +122,9 @@ fn values(text: &str) -> Vec<u32> {
     all
 }
 
-fn queries() -> Vec<Query> {
+fn queries(table: &'static str) -> Vec<Query> {
     let mut all = Vec::new();
-    for line in TABLE.lines() {
+    for line in table.lines() {
         let Some(fields) = line.strip_prefix("Q(").and_then(|l| l.strip_suffix(')')) else {
             continue;
         };
@@ -570,9 +576,10 @@ impl Machine {
 }
 
 /// The lines go past libtest's capture, so that a passing run shows them too.
-fn write_lines(lines: &[String]) {
+fn write_lines(lines: &[String], suffix: &str) {
     if let Ok(path) = std::env::var("NV_RS_QUERY_OUT") {
-        std::fs::write(path, lines.join("\n") + "\n").unwrap();
+        let file = format!("{path}{suffix}.txt");
+        std::fs::write(file, lines.join("\n") + "\n").unwrap();
         return;
     }
     note(lines);
@@ -599,18 +606,20 @@ fn p100_query_probe_answers() {
         let mut machine = Machine::new(&board);
         // What a start asks for is not what a query asks for.
         let start = std::mem::take(&mut *board.missing.borrow_mut());
-        let mut lines = Vec::new();
         let mut needs: BTreeMap<u32, BTreeSet<u32>> = BTreeMap::new();
-        for query in queries() {
-            let buffer = query.buffer.map_or(0, |(_, len)| len);
-            let answer = machine.control(query.cmd, &query.params, buffer);
-            lines.push(query.answer_text(&answer));
-            let missing = std::mem::take(&mut *board.missing.borrow_mut());
-            if !missing.is_empty() {
-                needs.entry(query.cmd).or_default().extend(missing);
+        for (table, suffix) in TABLES {
+            let mut lines = Vec::new();
+            for query in queries(table) {
+                let buffer = query.buffer.map_or(0, |(_, len)| len);
+                let answer = machine.control(query.cmd, &query.params, buffer);
+                lines.push(query.answer_text(&answer));
+                let missing = std::mem::take(&mut *board.missing.borrow_mut());
+                if !missing.is_empty() {
+                    needs.entry(query.cmd).or_default().extend(missing);
+                }
             }
+            write_lines(&lines, suffix);
         }
-        write_lines(&lines);
         // The registers that the start or an answer asked for and that `NV_RS_P100_REGS` does not have.
         let mut lines = std::vec![format!("NEEDS start {start:x?}")];
         lines.extend(
