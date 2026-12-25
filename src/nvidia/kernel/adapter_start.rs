@@ -3633,8 +3633,13 @@ fn retire_signed_gr(
         return Ok(());
     };
     // SAFETY: process context, and the caller dropped its register guard.
-    let mut guard = unsafe { lease.lock_register_io() }?;
-    crate::gp100_signed_gr::retire(&mut guard, signed_gr, graphics_failed)
+    match unsafe { lease.lock_register_io() } {
+        Ok(mut guard) => crate::gp100_signed_gr::retire(&mut guard, signed_gr, graphics_failed),
+        Err(error) => {
+            crate::gp100_signed_gr::not_released(lease.pci_token(), error);
+            Err(error)
+        }
+    }
 }
 
 /// Resolves the effective opt-in downward VRAM ceiling (MiB) for `pci`, honoring

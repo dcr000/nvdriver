@@ -291,12 +291,69 @@ fn log(pci: *mut c_void, what: &CStr, error: i32) {
     unsafe { nv_rs_legacy_fw_log(pci, what.as_ptr().cast(), error) };
 }
 
-/// The region outlives the driver when its unload fails.
-fn warn_if_protected(pci: *mut c_void, session: &Session) {
-    if session.still_protected() {
-        let what = c"gp100_signed_gr: a video memory region is STILL PROTECTED; cut the machine's power before NVIDIA's driver is loaded";
-        log(pci, what, Error::Protected.errno());
+/// The region outlives the driver when its unload fails. Also what a shutdown knows of it.
+fn note_region(pci: *mut c_void, session: &Session) {
+    let held = session.still_protected();
+    REGIONS.set(card(pci), held);
+    if held {
+        log_protected(pci);
     }
+}
+
+fn log_protected(pci: *mut c_void) {
+    let what = c"gp100_signed_gr: a video memory region is STILL PROTECTED; cut the machine's power before NVIDIA's driver is loaded";
+    log(pci, what, Error::Protected.errno());
+}
+
+/// The registers were refused, so [`retire`] could not run and the region stays protected.
+pub(super) fn not_released(pci: *mut c_void, error: i32) {
+    let what = c"gp100_signed_gr: no access to the registers, the region was not released";
+    log(pci, what, error);
+    log_protected(pci);
+}
+
+/// The cards whose region the signed firmware may hold: a start began, or found one protected, and
+/// no release has worked since. 0, or a card with [`Regions::HELD`].
+struct Regions([AtomicU64; MAX_GPUS]);
+
+static REGIONS: Regions = Regions::new();
+
+impl Regions {
+    const HELD: u64 = 1 << 32;
+
+    const fn new() -> Self {
+        Self([const { AtomicU64::new(0) }; MAX_GPUS])
+    }
+
+    /// Only the runtime worker of `card` calls this for `card`.
+    fn set(&self, card: u32, held: bool) {
+        let entry = Self::HELD | u64::from(card);
+        if !held {
+            for slot in &self.0 {
+                let _ = slot.compare_exchange(entry, 0, Ordering::AcqRel, Ordering::Acquire);
+            }
+        } else if !self.held(card) {
+            // There are as many slots as cards. A shutdown waits the usual time for one without.
+            let _ = self.0.iter().any(|slot| {
+                slot.compare_exchange(0, entry, Ordering::AcqRel, Ordering::Acquire).is_ok()
+            });
+        }
+    }
+
+    fn held(&self, card: u32) -> bool {
+        let entry = Self::HELD | u64::from(card);
+        self.0.iter().any(|slot| slot.load(Ordering::Acquire) == entry)
+    }
+}
+
+/// Whether a region of this card's video memory may be protected, so that no other driver can start
+/// the card. Without a register access: this is what the driver itself did and read last.
+///
+/// # Safety
+/// `pci` is the token of a live adapter.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_gp100_region_held(pci: *mut c_void) -> bool {
+    REGIONS.held(card(pci))
 }
 
 /// Why the PMU's firmware must not run again before the module is loaded again. `gpu_owner.c` has a
@@ -624,6 +681,7 @@ pub(super) fn start(
             firmware: &unload,
         },
     };
+    REGIONS.set(card(pci), true);
     let started = secure_boot::start(guard, session, layout, &images, pmu, |guard| {
         *topology = gp100_gr_init::init(&mut RegsGoldenIo(guard), sw_nonctx)?;
         Ok(())
@@ -650,7 +708,7 @@ pub(super) fn start(
         };
         log(pci, what, error.errno());
         stop_if_distrusted(pci, session);
-        warn_if_protected(pci, session);
+        note_region(pci, session);
         error.errno()
     })?;
     let ctx_size = sizes.main;
@@ -726,8 +784,8 @@ pub(super) fn retire(
             _ => c"gp100_signed_gr: the graphics engine was not released cleanly",
         };
         log(guard.pci_token(), what, error.errno());
-        warn_if_protected(guard.pci_token(), session);
     }
+    note_region(guard.pci_token(), session);
     stop_if_distrusted(guard.pci_token(), session);
     result.map_err(Error::errno)
 }
@@ -750,6 +808,30 @@ mod tests {
         assert_eq!(reasons(), [Stop::Unreadable as u32, Stop::Firmware as u32, 0]);
         stops.add(CARDS[1], Stop::Voltage);
         assert_eq!(reasons()[2], Stop::Voltage as u32);
+    }
+
+    #[test]
+    fn a_region_is_held_until_its_own_card_releases_it() {
+        // Card 0 is a valid place in the machine.
+        const CARDS: [u32; 3] = [0, 0x0300, 0x1_0300];
+        let regions = Regions::new();
+        let held = || CARDS.map(|card| regions.held(card));
+        assert_eq!(held(), [false; 3]);
+        regions.set(CARDS[0], true);
+        regions.set(CARDS[1], true);
+        regions.set(CARDS[1], true);
+        assert_eq!(held(), [true, true, false]);
+        regions.set(CARDS[2], false);
+        regions.set(CARDS[1], false);
+        assert_eq!(held(), [true, false, false]);
+        // Its slot is free again.
+        for card in 1..MAX_GPUS as u32 {
+            regions.set(card, true);
+        }
+        assert!((0..MAX_GPUS as u32).all(|card| regions.held(card)));
+        // One card too many is not taken for another.
+        regions.set(0x5000, true);
+        assert!(!regions.held(0x5000) && regions.held(CARDS[0]));
     }
 
     #[test]
