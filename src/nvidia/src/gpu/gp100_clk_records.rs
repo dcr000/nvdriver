@@ -32,13 +32,13 @@ use super::{
     gp100_clock_plan::P0_LEVEL,
     gp100_clock_tables::{
         ClockProgram, DOMAIN_BYTES, DOMAIN_COUNT, FIXED, MASTER, MASTER_RATIO, MASTER_TABLE,
-        PROGRAM_BYTES, SLAVE, SOURCE_FLL,
+        PROGRAM_BYTES, PROGRAM_SLAVE, SLAVE, SOURCE_FLL,
     },
     gp100_perf_tables::Pstate,
     gp100_vbios_tables::{self as vbios, Error, Gp100Rom, Gp100Tables},
     pmu_clk_groups::{
-        aux_domains, encode_domains, encode_programs, frequency_point, set_program_points,
-        voltage_point, write_clk_header, ClkGroup, DomainChip, Table,
+        aux_domains, clk_entry, encode_domains, encode_programs, frequency_point,
+        set_program_points, voltage_point, write_clk_header, ClkGroup, DomainChip, Table,
     },
 };
 use crate::le::idx;
@@ -246,14 +246,27 @@ impl<'a> ClkRecords<'a> {
         Ok(())
     }
 
-    /// Class 2. Two things stay 0 that NVIDIA's driver sets [O]:
-    /// - Three words of an FLL program at +0x50, which nvgpu calls `base_vfsmooth_volt_uv`,
-    ///   `max_vf_ramprate` and `max_freq_stepsize_mhz` and leaves at 0. They may be bytes 5 to 12 of the
-    ///   VBIOS row, which nvgpu does not read and which are not zero on a P100. That is not known.
+    /// Class 2. The FLL program of a master has two words more, at +0x50: bytes 5 to 12 of its VBIOS
+    /// row, unchanged, in the records that NVIDIA's driver sent to two P100s [O]. nvgpu calls them
+    /// `rsvd` and `rsvd1` in the VBIOS, and `base_vfsmooth_volt_uv` and `max_vf_ramprate` in the record,
+    /// which it leaves at 0. A slave's record has no such fields.
+    ///
+    /// Two things stay 0 that NVIDIA's driver sets [O]:
+    /// - The third word, at +0x58, nvgpu's `max_freq_stepsize_mhz`. It is not in the VBIOS row. For later
+    ///   chips NVIDIA calculates it from the ramp rate and the voltage step of the lookup table
+    ///   (`common/pmu/clk/clk_vf_rel.c` in LineageOS/android_kernel_nvidia_nvgpu, "GPL-2.0-only OR MIT",
+    ///   used under MIT). Whether a P100's comes from there too is not known.
     /// - Padding: the second byte of a VF entry, and the one after the domain in a slave entry.
     pub fn programs(&self, out: &mut [u8]) -> Result<(), Refused> {
         let out = window(ClkGroup::Prog, out)?;
         encode_programs(&self.programs, out);
+        for program in self.tables.clocks.programs.programs() {
+            if program.source == SOURCE_FLL && program.kind != PROGRAM_SLAVE {
+                let index = usize::from(program.index);
+                let entry = clk_entry(out, ClkGroup::Prog.set_window(), index);
+                idx::copy(&mut entry[0x50..0x58], &program.reserved);
+            }
+        }
         for curve in self.curves() {
             set_program_points(
                 out,
