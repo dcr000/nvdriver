@@ -220,18 +220,16 @@ pub fn records(stage: Stage) -> impl Iterator<Item = (u32, u32)> {
     stage_records([0x140, 0, 0], stage)
 }
 
-/// The ECC counter classes that a GP10x lists; `chip` is its number in the family (`arch[1]`). NVML
-/// takes them from the class list, and the allocator has no 0xa0e0, 0xa0e1 or 0xc0e0 (SD-117). GP104
-/// has the stock list. GP100 has it without 0xc0e0, so that NVML takes the DRAM counts from 0xc0e1 as
-/// on a GP104. The others list the GV100 pair 0xc3e0/0xc3e1, which can be made.
-const fn listed_ecc_class(chip: u32, class: u32) -> Option<u32> {
-    match (chip, class) {
-        (0, 0xc0e0) => None,
-        (0 | 4, _) => Some(class),
-        (_, 0xa0e0) => Some(0xc3e0),
-        (_, 0xa0e1) => Some(0xc3e1),
-        (_, 0xc0e1) => None,
-        _ => Some(class),
+/// The ECC counter classes of GP100, GP102, GP106, GP107 and GP108 differ from stock on purpose. NVML
+/// takes them from the class list, and the allocator has no 0xa0e0, 0xa0e1 or 0xc0e0. It has 0xc0e1, but
+/// with ECC on a GP100 refuses the volatile counts of that class (SD-148). The GV100 pair 0xc3e0/0xc3e1
+/// can be made and gives those counts, so these chips list that pair instead (SD-117).
+const fn listed_ecc_class(class: u32) -> Option<u32> {
+    match class {
+        0xa0e0 => Some(0xc3e0),
+        0xa0e1 => Some(0xc3e1),
+        0xc0e0 | 0xc0e1 => None,
+        other => Some(other),
     }
 }
 
@@ -239,8 +237,10 @@ const fn listed_ecc_class(chip: u32, class: u32) -> Option<u32> {
 pub fn records_for_arch(arch: [u32; 3], stage: Stage) -> impl Iterator<Item = (u32, u32)> {
     let own_table = own_table(arch).is_some();
     stage_records(arch, stage).filter_map(move |(class, engine)| {
-        let mapped = if own_table {
-            listed_ecc_class(arch[1], class)?
+        let mapped = if own_table && arch[1] != 4 {
+            listed_ecc_class(class)?
+        } else if own_table {
+            class
         } else {
             map_class_for_arch(arch, class)?
         };

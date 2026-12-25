@@ -2063,7 +2063,8 @@ pub fn fb_c0e1_get_ecc_counts(
     if params.len() < 0x410 {
         return status::INVALID_PARAM_STRUCT;
     }
-    if !geo.geometry_valid || (geo.dram_ecc_enabled && !live_ecc_valid) {
+    // stock divergence SD-148: fail closed instead of returning fabricated zero volatile LTC counts on GP100.
+    if !geo.geometry_valid || geo.ltc_ecc_enabled || (geo.dram_ecc_enabled && !live_ecc_valid) {
         return status::NOT_SUPPORTED;
     }
     let in_slices = get(params, 0x00);
@@ -2071,8 +2072,7 @@ pub fn fb_c0e1_get_ecc_counts(
     let in_part = get(params, 0x08);
     let parts = in_part.min(geo.partition_count.min(16));
     let subp = in_subp.min(geo.subpartition_count.min(2));
-    // stock divergence SD-148: 0 slices instead of fabricated zero volatile LTC counts on GP100.
-    let slices = if parts == 0 || geo.ltc_ecc_enabled {
+    let slices = if parts == 0 {
         0
     } else {
         in_slices.min(geo.ltc_slice_count.min(2))
@@ -2232,7 +2232,8 @@ pub fn fb_c0e1_get_ecc_enabled_mask(geo: C0e1EccGeometry, params: &mut [u8]) -> 
     if params.len() < 4 {
         return status::INVALID_PARAM_STRUCT;
     }
-    put(params, 0, u32::from(geo.dram_ecc_enabled));
+    let mask = u32::from(geo.dram_ecc_enabled) | (u32::from(geo.ltc_ecc_enabled) << 1);
+    put(params, 0, mask);
     status::OK
 }
 
