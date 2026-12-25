@@ -67,6 +67,7 @@ unsafe extern "C" {
     fn nv_rs_rmapi_userd_block_available(gpu_id: u32, block: u32, owner: u64) -> bool;
     fn nv_rs_pci_bar1_bytes(pci: *mut c_void, bytes: *mut u64) -> i32;
     fn nv_rs_bringup_note(pci: *mut c_void, code: u32, value: u32);
+    fn nv_rs_gp100_recovery_step(pci: *mut c_void, step: u8, error: i32, microseconds: u64);
     fn nv_rs_v100_internal_vram_mb() -> u32;
     fn nv_rs_gv100_irq_diag_log(gpu_id: u32, kind: u32, a: u32, b: u32, c: u32, d: u32);
     fn nv_rs_os_busy_us(microseconds: u32);
@@ -739,6 +740,42 @@ static GR_RESET_DEFER_PCI: [AtomicPtr<c_void>; MAX_LIVE_GPUS] =
     [const { AtomicPtr::new(core::ptr::null_mut()) }; MAX_LIVE_GPUS];
 static GR_RESET_DEFER_FLAGS: [AtomicU32; MAX_LIVE_GPUS] =
     [const { AtomicU32::new(0) }; MAX_LIVE_GPUS];
+
+/// PCI tokens of the GPUs whose graphics engine a failed reset left stopped. Runlist 0 stays paused
+/// until the runtime ends.
+static GRAPHICS_LOST: [AtomicPtr<c_void>; MAX_LIVE_GPUS] =
+    [const { AtomicPtr::new(core::ptr::null_mut()) }; MAX_LIVE_GPUS];
+
+#[cfg(not(nv_rs_edu_guest))]
+fn replace_graphics_lost(from: *mut c_void, to: *mut c_void) {
+    let (success, failure) = (Ordering::AcqRel, Ordering::Acquire);
+    let _ = GRAPHICS_LOST
+        .iter()
+        .any(|slot| slot.compare_exchange(from, to, success, failure).is_ok());
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) fn mark_graphics_lost(pci: *mut c_void) {
+    if !is_graphics_lost(pci) {
+        replace_graphics_lost(core::ptr::null_mut(), pci);
+    }
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) fn clear_graphics_lost(pci: *mut c_void) {
+    replace_graphics_lost(pci, core::ptr::null_mut());
+}
+
+/// Logs a step of the recovery of a GP100's graphics engine: its letter, 0 or an errno or an NvStatus,
+/// and how long it took.
+pub(crate) fn log_recovery_step(pci: *mut c_void, step: u8, error: i32, microseconds: u64) {
+    // SAFETY: `pci` is the live handle of the GPU in recovery; the call only writes to the kernel log.
+    unsafe { nv_rs_gp100_recovery_step(pci, step, error, microseconds) };
+}
+
+fn is_graphics_lost(pci: *mut c_void) -> bool {
+    !pci.is_null() && GRAPHICS_LOST.iter().any(|slot| slot.load(Ordering::Acquire) == pci)
+}
 
 pub(crate) fn is_gr_reset_in_flight(pci: *mut c_void) -> bool {
     if pci.is_null() {
@@ -1947,6 +1984,7 @@ impl nv_rs_core::gpu::gv100_ce_scrub::ScrubCeHw for LiveScrubCeIo<'_> {
         }
         (self.engine.ce_topo_hw_dirty && (6..=12).contains(&runlist))
             || self.hbm_owns_sched_disable(runlist)
+            || (runlist == 0 && is_graphics_lost(self.engine.pci))
     }
     fn defer_sched_enable(&self, runlist: u32) -> bool {
         ((self.engine.hbm_sched_held() >> (runlist & 31)) & 1) != 0
@@ -11885,6 +11923,10 @@ impl Engine for LiveEngine {
         }
     }
 
+    fn graphics_lost(&self, _gpu: u32) -> bool {
+        is_graphics_lost(self.pci)
+    }
+
     fn video_notify_begin(&mut self, _gpu: u32, _address: u64, _size: u64) -> NvStatus {
         status::OK
     }
@@ -14621,6 +14663,10 @@ impl Engine for LiveEnginePool {
             Some(e) => e.gr_reset_in_flight(gpu),
             None => false,
         }
+    }
+
+    fn graphics_lost(&self, gpu: u32) -> bool {
+        self.by_gpu(gpu).is_some_and(|e| e.graphics_lost(gpu))
     }
 
     fn video_notify_begin(&mut self, gpu: u32, address: u64, size: u64) -> NvStatus {

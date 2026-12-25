@@ -3547,7 +3547,16 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                     match nv_rs_runtime_park_wait(pci) {
                         0 => break,
                         1 => {
-                            nv_rs_runtime_gr_reset_complete(pci, -95);
+                            let recovered = match signed_gr.as_mut() {
+                                Some(signed_gr) if crate::gp100_signed_gr::recovery_enabled() => {
+                                    crate::gp100_signed_gr::recover(lease, signed_gr).inspect_err(
+                                        // Before the reset ends: that would start runlist 0 again.
+                                        |_| crate::rmapi_engine::mark_graphics_lost(pci),
+                                    )
+                                }
+                                _ => Err(-95),
+                            };
+                            nv_rs_runtime_gr_reset_complete(pci, recovered.err().unwrap_or(0));
                             crate::rmapi_engine::notify_gr_reset_complete(pci);
                         }
                         2 => {
@@ -3641,6 +3650,7 @@ fn boot_maxwell_pascal_pre_gsp_inner(
             // Also when the engines did not retire: this puts GR and PFIFO in reset before it
             // touches the PMU, and the region must not outlive the driver.
             let retired = retired.and(retire_signed_gr(lease, signed_gr, false));
+            crate::rmapi_engine::clear_graphics_lost(pci);
             return stop_err.or(restore_err).or(park_err).map_or(retired, Err);
         }
     }

@@ -50,6 +50,7 @@ pub(super) fn running(firmware: Firmware) -> SignedGr {
         firmware,
         unload_image: HeapBuf::alloc(4).unwrap(),
         session: on_heap().unwrap(),
+        transport: on_heap().unwrap(),
     }
 }
 
@@ -476,6 +477,15 @@ fn finish_a_failed_start(firmware: &Firmware, refused: u32, reason: u32) {
     assert_eq!(session.needs_stop(), refused > 0);
 
     let pci = ptr::null_mut();
+    if session.needs_stop() {
+        // So does the session of a card that runs, and a recovery that worked refuses nothing.
+        for (result, refuses) in [(Ok(()), false), (Err(Error::Fault), true)] {
+            assert_eq!(recovered(pci, &session, result), result.map_err(Error::errno));
+            // SAFETY: the stub of the PCI address takes any token.
+            assert_eq!(unsafe { nv_rs_gp100_stop_reason(pci) } != 0, refuses);
+        }
+        forget_stops();
+    }
     log_lines();
     REGIONS.set(super::card(pci), true);
     finish(pci, &mut card, &mut session);
