@@ -493,6 +493,7 @@ A start with [`gp100_signed_gr=1`](MODULE_PARAMETERS.md) writes these notes, and
 | `43490010`, `43490011` | How FECS saved a context, when its channel group goes, for the first 32 contexts. Two halves of 16 bits each: saves inside a kernel (CILP) and between thread blocks, then the mode (`2` is CILP) and idle saves. `ffff`: this many or more, or the word did not read. |
 | `43490012` | A context did not take CILP: `1` it runs with CTA (between thread blocks), `2` that failed too. |
 | `43490015` | The preempt of a channel group ran out of time. Low half: the group. High half: `2` its own wait, `1` another group had to wait for it. |
+| `43490014` | How often FECS reported a finished CILP save, at the first and at every 1024th. It is not expected. |
 
 ---
 
