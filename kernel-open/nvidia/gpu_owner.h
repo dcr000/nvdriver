@@ -168,6 +168,7 @@ unsigned int nv_rs_gp100_pmu_perf(void);
 unsigned int nv_rs_gp100_pmu_plan_top(void);
 unsigned int nv_rs_gp100_pmu_ladder(void);
 unsigned int nv_rs_gp100_pmu_sample(void);
+unsigned int nv_rs_gp100_pmu_curve(void);
 unsigned int nv_rs_gp100_pmu_ctrl(void);
 unsigned int nv_rs_gp100_pmu_hub(void);
 unsigned int nv_rs_gp100_pmu_guard_test(void);

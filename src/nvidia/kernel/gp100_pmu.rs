@@ -105,6 +105,7 @@ unsafe extern "C" {
     fn nv_rs_gp100_pmu_plan_top() -> u32;
     fn nv_rs_gp100_pmu_ladder() -> u32;
     fn nv_rs_gp100_pmu_sample() -> u32;
+    fn nv_rs_gp100_pmu_curve() -> u32;
     fn nv_rs_gp100_pmu_ctrl() -> u32;
     fn nv_rs_gp100_pmu_hub() -> u32;
     fn nv_rs_gp100_pmu_guard_test() -> u32;
@@ -349,6 +350,11 @@ pub(crate) mod note {
     /// voltage request answered 0, so its clock request was not sent: the targets, then the
     /// regulators as the host reads them (rail 0, rail 1; µV).
     pub const RAILS_LATE: u32 = 0x4c47_0487;
+    /// `gp100_pmu_curve`, before the `REPLAY_READBACK` pair of #42: the byte offset in the
+    /// member region of the next `CURVE_WORD`, where it does not follow the last one.
+    pub const CURVE_AT: u32 = 0x4c47_0488;
+    /// A non-zero word of the curve read-back; the next one is 4 bytes further.
+    pub const CURVE_WORD: u32 = 0x4c47_0489;
     /// At arm, with the PWM snapshot: the seven VID line registers (0xd610, 0xd614, 0xd618,
     /// 0xd628, 0xd62c, 0xd638, 0xd67c), then the GPIO-VID code (0xffffffff: a line not driven).
     pub const VID_SNAPSHOT: u32 = 0x4c47_03a0;
@@ -2863,7 +2869,8 @@ impl Rtos {
                 _ => {}
             }
             if let (gp100_replay::Source::Get { .. }, Some(member)) = (request.source, member) {
-                self.read_back(aperture, &member)?;
+                let words = request.stock == 42 && unsafe { nv_rs_gp100_pmu_curve() } == 1;
+                self.read_back(aperture, &member, words)?;
             }
         }
         let completed = summary.sent as usize == steps.count() && summary.refused == 0 && !summary.stopped;
@@ -5380,21 +5387,31 @@ impl Rtos {
         self.check(aperture.guard, 15)
     }
 
-    /// After a copy-out: CRC32 of the region the firmware filled, and its non-zero words.
+    /// After a copy-out: CRC32 of the region the firmware filled, and its non-zero words; with
+    /// `words` every one of them (`CURVE_AT`, `CURVE_WORD`).
     #[inline(never)]
     fn read_back(
         &mut self,
         aperture: &mut Aperture<'_>,
         member: &gp100_replay::Member<'_>,
+        words: bool,
     ) -> Result<(), i32> {
         let base = self.surface + u64::from(member.offset);
         let mut crc = gp100_replay::Crc32::new();
         let mut nonzero = 0u32;
+        let mut follows = usize::MAX;
         let mut at = 0usize;
         while at < member.size as usize {
             let value = aperture.read(base + at as u64).map_err(|e| self.fail(15, e))?;
             crc.update(&value.to_le_bytes());
             nonzero += u32::from(value != 0);
+            if words && value != 0 {
+                if at != follows {
+                    note(self.pci, note::CURVE_AT, at as u32);
+                }
+                note(self.pci, note::CURVE_WORD, value);
+                follows = at + 4;
+            }
             at += 4;
             if (at / 4) % 1024 == 0 {
                 self.check(aperture.guard, 15)?;
