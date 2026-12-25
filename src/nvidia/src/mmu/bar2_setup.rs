@@ -551,7 +551,7 @@ fn pramin_write<I: Io>(
     let offset = pramin_offset(io, window, address)?;
     io.write32(offset, value).map_err(Error::Register)
 }
-fn pramin_write64<I: Io>(
+pub(super) fn pramin_write64<I: Io>(
     io: &mut I,
     window: &mut pramin::Window,
     address: u64,

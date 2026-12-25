@@ -23,6 +23,8 @@ struct Card {
     polls: usize,
     bind_never_ends: bool,
     ignores_bind: bool,
+    /// Register writes that still work; the ones after them fail.
+    writes_left: Option<usize>,
     /// Turns bits of every word that is read through BAR2.
     bar2_noise: u32,
 }
@@ -77,6 +79,9 @@ impl Io for Card {
         })
     }
     fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+        if let Some(left) = &mut self.writes_left {
+            *left = left.checked_sub(1).ok_or(INVALID_STATE)?;
+        }
         match offset {
             0x1700 => {
                 self.window = value;
@@ -217,4 +222,67 @@ fn a_wrong_word_through_bar2_is_reported() {
     let wrong = Err(Error::Verify(Check::PraminToBar2(0)));
     assert_eq!(bind(&mut card, &plan), wrong);
     assert_eq!(card.window, FOUND_WINDOW);
+}
+
+const RING: u64 = 0x12_3456_7000;
+const RING_BYTES: u64 = 0x24000;
+
+#[test]
+fn system_memory_is_mapped_behind_what_the_cpu_maps() {
+    let (mut card, plan) = bound();
+    let before = card.vram.clone();
+    card.writes.clear();
+    let va = map_sysmem(&mut card, &plan, RING, RING_BYTES).unwrap();
+    assert_eq!(va, plan.bar2_mapping_bytes());
+    for offset in (0..RING_BYTES).step_by(K4 as usize) {
+        // Valid, coherent system memory, volatile, and neither read-only nor privileged.
+        let expected = (RING + offset) >> 12 << 8 | 0xd;
+        assert_eq!(card.leaf(va + offset), expected, "{offset:x}");
+    }
+    for outside in [va - K4, va + RING_BYTES, plan.va_limit()] {
+        assert_eq!(card.leaf(outside), bar2_setup::SPARSE_PTE, "{outside:x}");
+    }
+    // The GPU reads the entries again before anybody uses them, and the window is back.
+    let root = plan.page_directory();
+    let refresh = [
+        (0x7_0000, 1),
+        (0x10_0cb8, ((root >> 12) as u32) << 4),
+        (0x10_0cec, (root >> 40) as u32),
+        (0x10_0cbc, 0x8000_0005),
+    ];
+    assert_eq!(card.writes, refresh);
+    assert_eq!(card.window, FOUND_WINDOW);
+
+    card.writes.clear();
+    unmap_sysmem(&mut card, &plan, RING_BYTES).unwrap();
+    assert!(card.vram == before, "an entry is left");
+    assert_eq!(card.writes, refresh);
+    assert_eq!(card.window, FOUND_WINDOW);
+}
+
+#[test]
+fn a_mapping_that_does_not_fit_is_refused() {
+    let (mut card, plan) = bound();
+    let before = card.vram.clone();
+    let room = plan.va_limit() + 1 - plan.bar2_mapping_bytes();
+    let odd_address = (RING + 0x800, K4);
+    for (address, bytes) in [(RING, 0), (RING, 0x800), (RING, room + K4), odd_address] {
+        assert!(map_sysmem(&mut card, &plan, address, bytes).is_err());
+        assert!(card.vram == before, "{address:x} {bytes:x}");
+        assert_eq!(card.window, FOUND_WINDOW);
+    }
+    assert!(map_sysmem(&mut card, &plan, RING, room).is_ok());
+}
+
+#[test]
+fn a_mapping_that_stops_halfway_can_be_undone() {
+    let (mut card, plan) = bound();
+    let before = card.vram.clone();
+    card.writes_left = Some(11);
+    let failed = Err(Error::Register(INVALID_STATE));
+    assert_eq!(map_sysmem(&mut card, &plan, RING, RING_BYTES), failed);
+    assert_ne!(card.leaf(plan.bar2_mapping_bytes()), bar2_setup::SPARSE_PTE);
+    card.writes_left = None;
+    unmap_sysmem(&mut card, &plan, RING_BYTES).unwrap();
+    assert!(card.vram == before, "an entry is left");
 }
