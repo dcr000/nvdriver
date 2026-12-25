@@ -487,6 +487,7 @@ A start with [`gp100_signed_gr=1`](MODULE_PARAMETERS.md) writes these notes, and
 | `4c470317` | The result of the unload firmware, which frees the region: `0` or the error. There is a second one only after a failure. `4c470319` is the error of the PMU's reset after it. |
 | `4c470344`..`4c47034b` | Memory regions 1 and 2, start and limit in units of 64 KiB, each before the start and after the stop. |
 | `4c470360` | The end of a stop: `0` when everything was put back. Otherwise the sum of what failed: `1` the reset of GR and PFIFO, `2` the MMU's buffers, `4` the PMU's reset or the unload firmware, `8` a region is still protected, `10` the engine enables, `20` the PMU firmware was not stopped, `40` a voltage setting changed, `80` a voltage register did not read, or the card is gone. A second one is another try. |
+| `474f0001`..`474f0004` | FECS saves the first graphics context: the result as an RM status (`0` is good), the step it ended at (`7` when it worked), FECS's mailbox 0, the status of GR. |
 
 ---
 

@@ -8,6 +8,7 @@ use core::{
 use nv_rs_abi::NvStatus;
 use nv_rs_core::gpu::{
     firmware_pack::{MAGIC, VERSION},
+    gr_golden::PascalTopology,
     legacy_hal::chip::ChipId,
     registers::RegisterIo,
     stage::GPU_IS_LOST,
@@ -35,14 +36,22 @@ std::thread_local! {
     static START_WORKS: Cell<bool> = const { Cell::new(false) };
     /// The calls of [`retire`].
     static RETIRED: Cell<u32> = const { Cell::new(0) };
+    /// What the last one of them was told.
+    static GRAPHICS_FAILED: Cell<bool> = const { Cell::new(false) };
 }
 
 pub(super) fn start_works() -> bool {
     START_WORKS.get()
 }
 
-pub(super) fn retired() {
+pub(super) fn retired(graphics_failed: bool) {
     RETIRED.set(RETIRED.get() + 1);
+    GRAPHICS_FAILED.set(graphics_failed);
+}
+
+/// Whether the last release said that FECS and GPCCS did not do their work.
+pub(crate) fn graphics_failed() -> bool {
+    GRAPHICS_FAILED.get()
 }
 
 /// `test` with a start that works, and how often the region was released.
@@ -56,10 +65,26 @@ pub(crate) fn with_working_start<T>(test: impl FnOnce() -> T) -> (T, u32) {
 
 /// What [`start`] returns, without anything behind it on the card.
 pub(super) fn running(firmware: Firmware) -> SignedGr {
-    let sizes = ContextSizes { main: 0xb_0f00, zcull: 0, pm: 0 };
+    let mut graphics = Graphics::new().unwrap();
+    graphics.get().sizes.main = 0xb_0f00;
+    graphics.get().topology = Topology {
+        pascal: PascalTopology {
+            ppc_tpc_counts: [[3, 2, 0]; 6],
+            ppc_tpc_masks: [[0x15, 0x0a, 0]; 6],
+            ppc_masks: [3; 6],
+            max_tpc_per_ppc: 3,
+            min_tpc_per_ppc: 2,
+            gpc_max: 6,
+            tpc_max: 5,
+        },
+        tpcs: [5; 6],
+        gpc_count: 6,
+        tpc_count: 30,
+        rop_count: 16,
+    };
     SignedGr {
-        ctx_size: sizes.main,
-        sizes,
+        ctx_size: 0xb_0f00,
+        graphics,
         firmware,
         unload_image: HeapBuf::alloc(4).unwrap(),
         session: on_heap().unwrap(),
@@ -144,6 +169,19 @@ fn pack_with(records: &[(u32, Vec<u8>)], checksum: impl Fn(usize, &[u8]) -> [u8;
     }
     records.iter().for_each(|(_, stored)| bytes.extend(stored));
     bytes
+}
+
+/// A netlist: the version and the count, then number, bytes and offset of each list, then the lists.
+fn netlist(lists: &[(u32, &[u32])]) -> Vec<u8> {
+    let mut netlist = vec![0, lists.len() as u32];
+    let mut at = 8 + 12 * lists.len() as u32;
+    for (id, list) in lists {
+        let bytes = 4 * list.len() as u32;
+        netlist.extend([*id, bytes, at]);
+        at += bytes;
+    }
+    lists.iter().for_each(|(_, list)| netlist.extend(*list));
+    words(&netlist)
 }
 
 /// `struct nvfw_hs_load_header`: code, data and one app of an image of 0x600 bytes or more.
@@ -314,6 +352,17 @@ impl Files {
         assert_eq!(failed, Some((Prepare::AcrRecords, -22)), "{descriptor:#x}");
     }
 
+    /// With register lists of one record each that the golden context takes.
+    pub(crate) fn with_golden_lists() -> Self {
+        let lists: [(u32, &[u32]); 4] = [
+            (REGION_BUNDLE_INIT, &[0x7006, 3]),
+            (REGION_CTX, &[0x40_415c, 0, 0x11]),
+            (REGION_NONCTX, &[REGISTER, 0]),
+            (REGION_METHOD_INIT, &[0x0200_c0c0, 9]),
+        ];
+        Self::with_record(wpr_blob::GP100_NETLIST, netlist(&lists))
+    }
+
     fn without_record(descriptor: u32) -> Self {
         Self::with_records(|records| records.retain(|record| record.0 != descriptor))
     }
@@ -448,6 +497,24 @@ fn a_kernel_without_sha256_does_not_start_unchecked_firmware() {
     NO_SHA256.store(-95, Ordering::Relaxed);
     let failed = Files::good().failure_naming("gp100.fw was not checked");
     assert_eq!(failed, Some((Prepare::Checksum, -95)));
+}
+
+/// The golden context gets the register lists of the netlist, each under its own number.
+#[test]
+fn the_golden_context_gets_the_lists_of_the_netlist() {
+    let lists: [(u32, &[u32]); 4] = [
+        (REGION_BUNDLE_INIT, &[1, 2]),
+        (REGION_CTX, &[3, 4]),
+        (REGION_NONCTX, &[REGISTER, 0]),
+        (REGION_METHOD_INIT, &[5, 6]),
+    ];
+    let files = Files::with_record(wpr_blob::GP100_NETLIST, netlist(&lists));
+    files.with_running(|gr| {
+        let regions = gr.golden_regions();
+        assert_eq!(regions.sw_bundle_init, words(&[1, 2]));
+        assert_eq!(regions.sw_ctx_load, words(&[3, 4]));
+        assert_eq!(regions.sw_method_init, words(&[5, 6]));
+    });
 }
 
 #[test]
@@ -709,7 +776,10 @@ fn a_release_that_works_at_the_second_try_is_no_error() {
             (0, 9, 0, Ok(()), again),
         ] {
             let card = Plain::new(refused, free_at);
-            let (result, log) = end_a_failed_start(&firmware, card, reason, release);
+            let (result, log) =
+                end_a_failed_start(&firmware, card, reason, |pci, card, session, unload| {
+                    release(pci, card, session, unload, false)
+                });
             assert_eq!(result, expected, "{refused} {free_at}");
             assert!(log.contains(line), "{refused} {free_at}: {log}");
             assert_eq!(log.contains(again), line == again);

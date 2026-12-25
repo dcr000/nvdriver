@@ -277,8 +277,8 @@ a new entry starts at SD-26.
   `Session::unreadable`), `kernel-open/nvidia/gpu_owner.c` (`nv_rs_going_down`).
 - **Status:** open. `gp100_signed_gr=1` starts it (`src/nvidia/kernel/gp100_signed_gr.rs`; default 0). After a mark of
   the session no GP100 (a voltage word changed) or this one (any other mark, or a register or the region that could not
-  be put back) opens until the module is loaded again (`nv_rs_gp100_check_stopped`). `LiveEngine::channels_closed` keeps
-  the channels off.
+  be put back) opens until the module is loaded again (`nv_rs_gp100_check_stopped`). That FECS saves no golden context
+  after the start is such a mark too. `LiveEngine::channels_closed` keeps the channels off.
 
 ### SD-193: how a script of the PMU's sequencer is sent, and when the memory's precharge time is set
 

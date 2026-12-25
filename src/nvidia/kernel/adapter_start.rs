@@ -3458,7 +3458,7 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                 main_ctx_size,
                 vram_bytes,
                 userd_eligible,
-                signed_gr.is_some(),
+                signed_gr.as_ref(),
             ) {
                 // The runtime stop below never runs, so take back here what this start changed,
                 // in the same order.
@@ -3468,9 +3468,11 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                     restore_retained_memory_baselines(lease, pci, &mut guard);
                     mask_pascal_fault_intr(&mut guard);
                 }
+                // The other failures, such as no memory, say nothing about the card's firmware.
+                let graphics_failed = failure.error == crate::rmapi_engine::NO_GOLDEN_CONTEXT;
                 // The activation error is the one to return; an unload that failed or was skipped is
                 // in the log.
-                let _ = retire_signed_gr(lease, signed_gr);
+                let _ = retire_signed_gr(lease, signed_gr, graphics_failed);
                 let _ = unload_gm107_netlist_fecs(
                     lease,
                     pci,
@@ -3669,7 +3671,7 @@ fn boot_maxwell_pascal_pre_gsp_inner(
             }
             // Also when the engines did not retire: this puts GR and PFIFO in reset before it
             // touches the PMU, and the region must not outlive the driver.
-            let retired = retired.and(retire_signed_gr(lease, signed_gr));
+            let retired = retired.and(retire_signed_gr(lease, signed_gr, false));
             return stop_err.or(restore_err).or(park_err).map_or(retired, Err);
         }
     }
@@ -3713,19 +3715,21 @@ fn boot_maxwell_pascal_pre_gsp_inner(
     }
 }
 
-/// Releases what `gp100_signed_gr::start` holds.
+/// Releases what `gp100_signed_gr::start` holds. `graphics_failed`: FECS and GPCCS had started but gave
+/// no golden context.
 #[cfg(not(nv_rs_edu_guest))]
 #[inline(never)]
 fn retire_signed_gr(
     lease: &GpuLease,
     signed_gr: Option<crate::gp100_signed_gr::SignedGr>,
+    graphics_failed: bool,
 ) -> Result<(), i32> {
     let Some(signed_gr) = signed_gr else {
         return Ok(());
     };
     // SAFETY: process context, and the caller dropped its register guard.
     match unsafe { lease.lock_register_io() } {
-        Ok(mut guard) => crate::gp100_signed_gr::retire(&mut guard, signed_gr),
+        Ok(mut guard) => crate::gp100_signed_gr::retire(&mut guard, signed_gr, graphics_failed),
         Err(error) => {
             crate::gp100_signed_gr::not_released(lease.pci_token(), error);
             Err(error)
@@ -4721,6 +4725,39 @@ mod pm_verify_tests {
         assert_eq!(with_working_start(|| start_gp100(PCIE_16GB).0), (Err(-19), 0));
     }
 
+    /// The runtime gets no golden context from FECS and GPCCS that run: the release says so, and that
+    /// keeps the PMU's firmware from a second start. A runtime that fails before it asks them does not.
+    #[test]
+    fn a_start_without_a_golden_context_is_released_as_failed_graphics() {
+        use crate::gp100_signed_gr::tests::{graphics_failed, with_working_start, Files};
+        use crate::rmapi_engine::{with_silent_pgraph, NO_GOLDEN_CONTEXT};
+        use crate::rmapi_node::{lock_test_engine_pool, test_engine_pool, test_rmapi_node};
+        use nv_rs_core::gpu::legacy_hal::chip::{profile_for_chip, ChipId};
+        unsafe extern "C" {
+            safe fn nv_rs_test_pci_gpu_id_set(gpu_id: u32);
+        }
+        let _pool = lock_test_engine_pool();
+        let files = Files::with_golden_lists();
+        let start = || {
+            let gpu = GpuFixture::new_board(DevinitProgress::Fresh, 0, 0x1300_0000, PCIE_16GB);
+            let gp100 = profile_for_chip(ChipId::Gp100);
+            let boot = || super::boot_maxwell_pascal_pre_gsp_inner(&gpu.lease(), gp100, 1, true);
+            with_silent_pgraph(gpu.pci, || files.installed(boot))
+        };
+        // Without an RM node the engine is not asked.
+        assert_eq!(with_working_start(start), (Err(-19), 1));
+        assert!(!graphics_failed());
+
+        let _node = test_rmapi_node();
+        nv_rs_test_pci_gpu_id_set(0x4200);
+        let ended = with_working_start(start);
+        nv_rs_test_pci_gpu_id_set(u32::MAX);
+        // SAFETY: the pool lock makes this test the only user of the engines.
+        unsafe { (&mut *test_engine_pool()).clear_test_engine() };
+        assert_eq!(ended, (Err(NO_GOLDEN_CONTEXT), 1));
+        assert!(graphics_failed());
+    }
+
     /// The registers cannot be locked: the log says what is left on the card, and the card does not
     /// open again.
     #[test]
@@ -4730,7 +4767,7 @@ mod pm_verify_tests {
         let lease = gpu.lease();
         let retire = || {
             log_lines();
-            let result = Files::good().with_running(|gr| super::retire_signed_gr(&lease, Some(gr)));
+            let result = Files::good().with_running(|gr| super::retire_signed_gr(&lease, Some(gr), false));
             let log = log_lines();
             let lines = ["STILL PROTECTED", "PMU was NOT STOPPED", "every later open of this card"];
             (result, lines.map(|line| log.contains(line)), take_stop(gpu.pci))
@@ -4739,7 +4776,7 @@ mod pm_verify_tests {
         // SAFETY: the fixture's own GPU, which `Drop` marks again.
         unsafe { gpu::nv_rs_gpu_mark_removed(gpu.raw) };
         assert_eq!(retire(), (Err(-19), [true; 3], 4));
-        assert_eq!(super::retire_signed_gr(&lease, None), Ok(()));
+        assert_eq!(super::retire_signed_gr(&lease, None, false), Ok(()));
     }
 
     /// A GP100 whose PMU firmware must not run again is refused before its first register write,
