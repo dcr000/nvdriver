@@ -232,6 +232,10 @@ impl FatalFaultBatch {
         for i in 0..count {
             let slot = unsafe { self.faults[i].assume_init_mut() };
             if slot.inst_ptr == inst_ptr && slot.xid_code == xid_code {
+                if xid_code == nv_rs_core::gpu::rc_recovery::xid::FIFO_MMU_FAULT {
+                    // The address of the first fault: two addresses do not add up to one.
+                    return;
+                }
                 slot.ex_mask |= summary.exception;
                 if xid_code == XID_PBDMA_ERROR {
                     slot.detail |= summary.gpc_detail;
@@ -486,6 +490,7 @@ struct LiveIrqContext {
     total_serviced: AtomicU32,
     /// SM errors of contexts that the recovery has not stopped yet.
     sm_errors: SmErrors,
+    pascal_mmu_records: AtomicBool,
     cilp_saves: AtomicBool,
     /// Finished instruction-level saves that FECS reported.
     cilp_saves_reported: AtomicU32,
@@ -502,6 +507,7 @@ impl LiveIrqContext {
             stuck_mask: AtomicU32::new(0),
             total_serviced: AtomicU32::new(0),
             sm_errors: SmErrors::new(),
+            pascal_mmu_records: AtomicBool::new(false),
             cilp_saves: AtomicBool::new(false),
             cilp_saves_reported: AtomicU32::new(0),
         }
@@ -520,6 +526,8 @@ impl LiveIrqContext {
         self.stuck_mask.store(servicer.stuck_mask, Ordering::Release);
         self.total_serviced
             .store(servicer.total_serviced, Ordering::Release);
+        self.pascal_mmu_records
+            .store(servicer.pascal_mmu_records, Ordering::Release);
         self.cilp_saves.store(servicer.cilp_saves, Ordering::Release);
         self.pci.store(pci, Ordering::Release);
     }
@@ -529,6 +537,7 @@ impl LiveIrqContext {
             active_mask: self.active_mask.load(Ordering::Acquire),
             stuck_mask: self.stuck_mask.load(Ordering::Acquire),
             total_serviced: self.total_serviced.load(Ordering::Acquire),
+            pascal_mmu_records: self.pascal_mmu_records.load(Ordering::Acquire),
             cilp_saves: self.cilp_saves.load(Ordering::Acquire),
         }
     }
@@ -2399,6 +2408,7 @@ impl LiveEngine {
         }
         self.disarm_pgraph_irq();
         let mut servicer = StormGuardedServicer::new(PMC_BIT_PFIFO | PMC_BIT_PGRAPH)
+            .with_pascal_mmu_records(self.signed_gr)
             .with_cilp_saves(self.signed_gr);
         let _ = StormGuardedServicer::mask_all(self);
         let mut outcome = ServiceOutcome::default();
@@ -2541,6 +2551,7 @@ impl LiveEngine {
             return;
         }
         let mut servicer = StormGuardedServicer::new(PMC_BIT_PFIFO | PMC_BIT_PGRAPH)
+            .with_pascal_mmu_records(self.signed_gr)
             .with_cilp_saves(self.signed_gr);
         let _ = StormGuardedServicer::mask_all(self);
         batch.set_gpu_id(self.gpu_id);
