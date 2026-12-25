@@ -627,6 +627,7 @@ pub mod bar2;
 pub mod bar1_dynamic;
 pub mod bar1_setup;
 pub mod bar2_setup;
+pub mod gp100_bar2;
 pub mod gp106;
 pub mod gp106_bar2_tables;
 pub mod gp106_bootstrap;
