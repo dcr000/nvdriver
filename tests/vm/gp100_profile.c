@@ -325,7 +325,6 @@ void vm_gp100_profile(struct pci_dev *pdev)
      * the open files. The kernel releases the files of this task only after the probe, and
      * such a reference does not keep `pci`. Then no node, no register access, no owner. The
      * unload shows that no page or reference is left, because each would hold the module. */
-    nv_rs_pci_pm_holds_retire_all(pci);
     CHECK(vm_pci_power_usage(pci) == power_usage);
     nv_rs_gpu_owner_remove(owner);
     CHECK(open_gp100(node) == -ENOENT);
