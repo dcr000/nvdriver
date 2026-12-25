@@ -490,7 +490,7 @@ The kernel log has one `bringup note` per step. `4c47035d` is the result:
 
 | `xx` | Reason |
 | :--- | :--- |
-| `01`, `02`, `07` | A register was unstable, read as a PRI error, or could not be read. |
+| `01`, `02`, `07` | A register was unstable, read as a PRI error, or could not be read. `07` can also come after the start, when the result is checked. |
 | `03` | Not a GP100 A1. |
 | `04`, `05` | Neither initialized nor in the power-on state, for example because something else used the PMU since power-on, or not a `10de:15f8` (detail `088000`). |
 | `06` | The card already had its attempt since the module was loaded. |
@@ -500,7 +500,7 @@ The kernel log has one `bringup note` per step. `4c47035d` is the result:
 
 The power-on state was measured after the power had been cut. A card that was reset in another way, for example by VFIO between two guests, may not match it and is then refused with `05`.
 
-After `20` or higher, shut the machine down and cut its power before the next attempt. A reboot may leave the card as it is, and after a module reload a card whose start failed late can pass for an initialized one.
+When the kernel log says `Tesla P100 cold start failed after it began`, shut the machine down and cut its power before the next attempt. Go by this line, not by the number: it comes with every reason from `20` up, and with a late `07`. Later opens log another line, for example that the start is not repeated (`06`); the advice still holds. A reboot may leave the card as it is, and after a module reload a card whose start failed late can pass for an initialized one.
 
 ### `nvidia_rs` stays in use after `GSP-RM not confirmed stopped`
 
