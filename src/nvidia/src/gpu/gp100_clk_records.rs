@@ -18,8 +18,8 @@
 //!   and each has points of its own.
 //!
 //! The internal clock IDs are nvgpu's (`CLKWHICH_*`, `include/nvgpu/pmu/clk/clk.h`), with two
-//! exceptions. GPC2CLK is 0x0d as on GP107 (Michael S. Tsirkin in #332); nvgpu has 17 there. For
-//! LTC2CLK no open source has an ID, so the caller gives it.
+//! exceptions. GPC2CLK is 0x0d as on GP107 (Michael S. Tsirkin in #332); nvgpu has 17 there. LTC2CLK
+//! is 0x15, and no open source has it: NVIDIA's driver 580.178.04 sent two P100s this ID [O].
 //!
 //! nvgpu is here OE4T/linux-nvgpu (MIT). The clock IDs are from its branch `patches-rel-36`, the rows
 //! of the VBIOS and of the records from the older `l4t/l4t-r32.7.4`.
@@ -37,25 +37,22 @@ use super::{
     gp100_perf_tables::Pstate,
     gp100_vbios_tables::{self as vbios, Error, Gp100Rom, Gp100Tables},
     pmu_clk_groups::{
-        aux_domains, clk_entry, encode_domains, encode_programs, frequency_point,
-        set_program_points, voltage_point, write_clk_header, ClkGroup, DomainChip, Table,
+        aux_domains, encode_domains, encode_programs, frequency_point, set_program_points,
+        voltage_point, write_clk_header, ClkGroup, DomainChip, Table,
     },
 };
-use crate::le::{idx, set};
+use crate::le::idx;
 
 const NVDCLK: u32 = 0x10_0000;
 const PWRCLK: u32 = 0x8_0000;
 const DISPCLK: u32 = 0x40;
 const PCIEGENCLK: u32 = 0x20_0000;
 
-/// Index of LTC2CLK in the clocks table.
-const LTC: usize = 2;
-
 const DOMAINS: DomainChip = DomainChip {
     meta: [
         (0x0d, GPC2CLK, true),
         (0x0e, XBAR2CLK, true),
-        (0, LTC2CLK, true), // the ID is an argument of `ClkRecords::domains`
+        (0x15, LTC2CLK, true),
         (0x05, MCLK, false),
         (0x0f, SYS2CLK, true),
         (0x10, HUB2CLK, false),
@@ -102,8 +99,6 @@ pub enum Refused {
     Program(u8),
     /// The programs give no point, or more than a group holds (their number).
     Points(usize),
-    /// This is no ID for LTC2CLK, or another domain has it.
-    LtcId(u8),
     /// The output is shorter than the group's window.
     Buffer,
 }
@@ -244,16 +239,10 @@ impl<'a> ClkRecords<'a> {
         self.curves().map(|curve| curve.count).sum()
     }
 
-    /// Class 1. `ltc_id` is the firmware's internal ID of LTC2CLK.
-    pub fn domains(&self, ltc_id: u8, out: &mut [u8]) -> Result<(), Refused> {
-        // The entry of LTC2CLK itself has 0 here, which is no ID either.
-        if DOMAINS.meta.iter().any(|domain| domain.0 == ltc_id) {
-            return Err(Refused::LtcId(ltc_id));
-        }
+    /// Class 1.
+    pub fn domains(&self, out: &mut [u8]) -> Result<(), Refused> {
         let out = window(ClkGroup::Domain, out)?;
         encode_domains(&self.domains, &DOMAINS, out);
-        let entry = clk_entry(out, ClkGroup::Domain.set_window(), LTC);
-        set::u32(entry, 4, u32::from(ltc_id));
         Ok(())
     }
 
