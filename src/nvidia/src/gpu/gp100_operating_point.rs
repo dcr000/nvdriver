@@ -6,18 +6,25 @@
 //! - The clocks come from the card's plan, so none is above the P0 maximum of its VBIOS.
 //! - A voltage is one that the rail's regulator can make, within its limits. Any other is refused,
 //!   not rounded.
-//! - No clock is asked for before both rails were read back in the same move.
-//! - A rail that rises does so before the clocks. A rail that falls does so after the GPC clock was
-//!   measured at its new value. One that rises while the other falls is refused.
+//! - Both rails are read back after the firmware's own controllers were stopped. If one is not
+//!   where the caller read it last, nothing is changed: it may have to go the other way.
+//! - A higher voltage is asked for before the clocks, and read back before them. A lower one is
+//!   asked for after the GPC clock was measured at its new value. A rail that has to rise while
+//!   the other one has to fall is refused.
 //! - After a refusal nothing more is sent. The caller has to go back to the boot clocks.
 //!
 //! Whether the voltages are enough for the clocks can't be seen here. They have to come from the
 //! voltage curve that the firmware calculates for the card it runs on.
 //!
-//! [O] The messages and their order are those of NVIDIA's 580 driver, recorded on two P100s
+//! [O] The messages are those of NVIDIA's 580 driver, recorded on two P100s
 //! (`gp100_operating_point` in #2277). The tests compare them with checksums of the recorded ones.
-//! NVIDIA sends the clocks before a rising voltage; here the voltage always goes first. Reading the
-//! rails back before the clocks is an addition too.
+//! The order differs: NVIDIA sends the clocks before a rising voltage and after a falling one, here
+//! it is the other way round. Reading the rails back is an addition too.
+//!
+//! [O] A clock message also has the voltages of its own point in it. On the way down these are the
+//! lower ones already, in NVIDIA's messages as in the ones here. Whether the firmware does something
+//! with them before the clock has settled is not known. If it did, the voltage would fall first, as
+//! in NVIDIA's order.
 
 use super::{
     gp100_clock_plan::{ClockPlan, CLOCKS},
@@ -77,8 +84,12 @@ pub enum Error {
     Mixed,
     /// The PMU refused or did not answer this function.
     Reply(u8),
-    /// This rail does not have the voltage it should have.
-    ReadBack(u8),
+    /// This rail does not have the voltage it should have, or the PMU has no value for it.
+    ReadBack {
+        rail: u8,
+        expected_uv: u32,
+        read_uv: u32,
+    },
     /// The GPC clock did not get to its new value.
     NotReached,
 }
@@ -123,9 +134,10 @@ fn nearest(device: &VoltageDevice, uv: u32) -> Option<i64> {
         let period = device.pwm_period()?;
         return device.pwm_uv(device.pwm_duty_for(uv, period)?, period);
     }
-    // Each code is one step below the base.
-    let step = u32::try_from(device.scale_uv.checked_neg()?).ok()?;
-    let code = device.base_uv.checked_sub(uv)?.checked_div(step)?;
+    // Each code is one step above or below the base. Without a step there is only the base.
+    let above_base = i64::from(uv) - i64::from(device.base_uv);
+    let step = i64::from(device.scale_uv);
+    let code = if step == 0 { 0 } else { above_base / step };
     device.gpio_vid_uv(u8::try_from(code).ok()?)
 }
 
@@ -190,11 +202,6 @@ struct Run<'a, F> {
 
 impl<F: Firmware> Run<'_, F> {
     fn steps(&mut self, now_uv: [u32; RAILS], to: &Point) -> Result<(), Error> {
-        for (rail, uv) in now_uv.iter().enumerate() {
-            if *uv == 0 {
-                return Err(Error::ReadBack(rail as u8));
-            }
-        }
         let pairs = || now_uv.iter().zip(&to.rails_uv);
         let rises = pairs().any(|(now, to)| to > now);
         let falls = pairs().any(|(now, to)| to < now);
@@ -203,8 +210,9 @@ impl<F: Firmware> Run<'_, F> {
         }
         self.stop_controllers()?;
         self.voltage(FUNC_VOLT_SANITY_CHECK, to)?;
+        // The controllers may have moved a rail after the caller read it. Then `falls` is wrong.
+        self.read_back(now_uv)?;
         if falls {
-            self.read_back(now_uv)?;
             self.clocks(to, true)?;
             self.measure(to)?;
             self.set_voltage(to)?;
@@ -266,16 +274,20 @@ impl<F: Firmware> Run<'_, F> {
         self.voltage(FUNC_VOLT_SET_VOLTAGE, to)
     }
 
-    fn read_back(&mut self, wanted_uv: [u32; RAILS]) -> Result<(), Error> {
-        for (rail, wanted) in wanted_uv.into_iter().enumerate() {
+    fn read_back(&mut self, rails_uv: [u32; RAILS]) -> Result<(), Error> {
+        for (rail, expected_uv) in rails_uv.into_iter().enumerate() {
             let mut message = build_volt_rail_get_voltage_rpc(rail as u8);
             let function = message[2];
             if !self.firmware.call(&mut message) {
                 return Err(Error::Reply(function));
             }
-            let uv = parse_volt_rail_get_voltage_reply(&message);
-            if uv != wanted {
-                return Err(Error::ReadBack(rail as u8));
+            let read_uv = parse_volt_rail_get_voltage_reply(&message);
+            if read_uv == 0 || read_uv != expected_uv {
+                return Err(Error::ReadBack {
+                    rail: rail as u8,
+                    expected_uv,
+                    read_uv,
+                });
             }
         }
         Ok(())
@@ -389,6 +401,8 @@ mod tests {
         refused: usize,
         /// A rail that does not change.
         stuck: usize,
+        /// Where the firmware's controllers bring the card before they stop.
+        until_stopped: Option<(u32, [u32; RAILS])>,
     }
 
     impl Pmu {
@@ -402,6 +416,7 @@ mod tests {
                 sent: Vec::new(),
                 refused: usize::MAX,
                 stuck: usize::MAX,
+                until_stopped: None,
             }
         }
 
@@ -432,7 +447,13 @@ mod tests {
                 return false;
             }
             match kind {
-                STOP_CONTROLLERS | CHECK => {}
+                STOP_CONTROLLERS => {
+                    if let Some((khz, uv)) = self.until_stopped {
+                        (self.gpc2_khz, self.wanted_khz) = (khz, khz);
+                        self.rails_uv = uv;
+                    }
+                }
+                CHECK => {}
                 SET_VOLTAGE => {
                     for rail in (0..RAILS).filter(|rail| *rail != self.stuck) {
                         self.rails_uv[rail] = idx::u32(message, 0x1c + 0x18 * rail);
@@ -495,6 +516,7 @@ mod tests {
         let up = [
             STOP_CONTROLLERS,
             CHECK,
+            READ_RAIL,
             SET_VOLTAGE,
             READ_RAIL,
             SET_CLOCKS,
@@ -554,30 +576,35 @@ mod tests {
 
     #[test]
     fn gp100_move_needs_the_rails_where_they_should_be() {
+        let stopped = |rail: usize, expected_uv, read_uv, changed| {
+            let error = Error::ReadBack {
+                rail: rail as u8,
+                expected_uv,
+                read_uv,
+            };
+            Err(Stopped { error, changed })
+        };
+        let (low, high) = (point(0, LOW_UV), point(u32::MAX, HIGH_UV));
         for rail in 0..RAILS {
-            let error = Error::ReadBack(rail as u8);
             // A rail that does not rise: no clocks.
             let mut pmu = Pmu::at(810_000, LOW_UV);
             pmu.stuck = rail;
-            let changed = true;
-            assert_eq!(
-                pmu.go(&point(u32::MAX, HIGH_UV)),
-                Err(Stopped { error, changed })
-            );
+            let failed = stopped(rail, HIGH_UV[rail], LOW_UV[rail], true);
+            assert_eq!(pmu.go(&high), failed);
             assert_eq!(pmu.checksum_of(SET_CLOCKS), None);
-            // Before the way down a rail is not where it was, or there is no value.
-            let mut pmu = Pmu::at(2_657_000, HIGH_UV);
-            let mut now_uv = HIGH_UV;
-            let low = point(0, LOW_UV);
-            let changed = false;
-            for (uv, sent) in [(HIGH_UV[rail] + 6_250, 3 + rail), (0, 0)] {
+            // Before the move a rail is not where it was, or the caller has no value for it.
+            for (uv, to) in [(HIGH_UV[rail] + 6_250, &low), (0, &high)] {
+                let mut pmu = Pmu::at(2_657_000, HIGH_UV);
+                let mut now_uv = HIGH_UV;
                 now_uv[rail] = uv;
-                pmu.sent.clear();
-                let moved = move_to(&mut pmu, &mut [0; MESSAGE_BYTES], now_uv, &low);
-                assert_eq!(moved, Err(Stopped { error, changed }));
-                assert_eq!(pmu.sent.len(), sent);
+                let moved = move_to(&mut pmu, &mut [0; MESSAGE_BYTES], now_uv, to);
+                assert_eq!(moved, stopped(rail, uv, HIGH_UV[rail], false));
+                assert_eq!(pmu.sent.len(), 3 + rail);
             }
         }
+        // The PMU has no value.
+        let mut pmu = Pmu::at(BOOT_KHZ, [0; RAILS]);
+        assert_eq!(pmu.go(&low), stopped(0, 0, 0, false));
         // One up and one down.
         let mut pmu = Pmu::at(810_000, [681_250, 675_000]);
         let stopped = Stopped {
@@ -586,6 +613,34 @@ mod tests {
         };
         assert_eq!(pmu.go(&point(0, LOW_UV)), Err(stopped));
         assert!(pmu.sent.is_empty());
+    }
+
+    #[test]
+    fn gp100_move_sees_a_rail_that_moved_before_the_controllers_stopped() {
+        // The caller read `LOW_UV`. Then the controllers raise one rail, or both and the clock.
+        // For a raised rail each of these points is a way down.
+        for (khz, uv) in [
+            (810_000, [HIGH_UV[0], LOW_UV[1]]),
+            (810_000, [LOW_UV[0], HIGH_UV[1]]),
+            (2_657_000, HIGH_UV),
+        ] {
+            let rail = usize::from(uv[0] == LOW_UV[0]);
+            let stopped = Stopped {
+                error: Error::ReadBack {
+                    rail: rail as u8,
+                    expected_uv: LOW_UV[rail],
+                    read_uv: HIGH_UV[rail],
+                },
+                changed: false,
+            };
+            for to in [LOW_UV, [712_500, 718_750], [675_000; RAILS]] {
+                let mut pmu = Pmu::at(810_000, LOW_UV);
+                pmu.until_stopped = Some((khz, uv));
+                assert_eq!(pmu.go(&point(810_000, to)), Err(stopped));
+                assert_eq!(pmu.order(), [STOP_CONTROLLERS, CHECK, READ_RAIL]);
+                assert_eq!(pmu.rails_uv, uv);
+            }
+        }
     }
 
     #[test]
@@ -648,6 +703,26 @@ mod tests {
             (&unlimited, [1_200_000, 1_306_250], 1),
         ] {
             assert_eq!(refused(rails, uv), Some(Error::Voltage(rail)));
+        }
+    }
+
+    #[test]
+    fn gp100_point_takes_steps_above_and_below_the_base() {
+        let plan = p100_plan();
+        let mut rails = rails(u32::MAX);
+        let base = 800_000_u32;
+        rails.devices[0].base_uv = base;
+        // The mask leaves the codes 0 to 7.
+        rails.devices[0].frequency_hz = 0x07;
+        for (step, steps) in [(6_250, 0..=7), (-6_250, -7..=0), (0, 0..=0)] {
+            rails.devices[0].scale_uv = step;
+            for tenths in -160..=160 {
+                let uv = base.saturating_add_signed(tenths * 625);
+                let fits = tenths % 10 == 0 && steps.contains(&(tenths / 10));
+                let refused = Point::new(&plan, 0, &rails, [uv, 800_000]).err();
+                let expected = (!fits).then_some(Error::Voltage(0));
+                assert_eq!(refused, expected, "{step} {uv}");
+            }
         }
     }
 }
