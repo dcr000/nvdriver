@@ -257,7 +257,10 @@ finally:
     if loaded:
         report["steps"].append(run("rmmod", "nvidia_rs"))
     if released:
-        step = binding("restore")
+        try:
+            step = binding("restore")
+        except subprocess.TimeoutExpired as error:  # the report and an earlier failure must not be lost
+            step = {"command": list(error.cmd), "exit_code": None, "error": str(error)}
         report["steps"].append(step)
         if step["exit_code"] != 0 and failure is None:
             failure = "restore failed"

@@ -73,8 +73,10 @@ class FirstOpenVerdict(unittest.TestCase):
             elif command[:2] == [expected_python, str(ROOT / 'tools/gpu_binding.py')]:
                 self.assertIn(command[2], ('release', 'restore'))
                 self.assertGreater(kwargs['timeout'], gpu_binding.LOCK_WAIT + 120)  # a restore can wait, then rmmod
-                rc = int(restore_error and command[2] == 'restore')
+                rc = int(bool(restore_error) and command[2] == 'restore')
                 output = '{}'
+                if command[2] == 'restore' and isinstance(restore_error, Exception):
+                    raise restore_error
                 if command[2] == 'release' and failed_release is not None:
                     if isinstance(failed_release, Exception):
                         raise failed_release
@@ -145,6 +147,14 @@ class FirstOpenVerdict(unittest.TestCase):
     def test_runtime_success_does_not_bypass_other_gates(self):
         self.assertFalse(self.exercise(runtime=True, restore_error=True)['passed'])
         self.assertFalse(self.exercise(runtime=True, inventory=False)['passed'])
+
+    def test_restore_that_times_out_keeps_the_report_and_the_first_failure(self):
+        timeout = subprocess.TimeoutExpired(['gpu_binding.py', 'restore'], 900)
+        report = self.exercise(runtime=True, restore_error=timeout)
+        self.assertEqual((report['passed'], report['error']), (False, 'restore failed'))
+        self.assertIn('timed out after 900 seconds', report['steps'][-1]['error'])
+        report = self.exercise(runtime=True, open_errno=errno.EIO, restore_error=timeout)
+        self.assertIn('unexpected first open result', report['error'])
 
     def test_uses_sys_executable_for_gpu_binding(self):
         # Non-FHS hosts (e.g. NixOS) do not have /usr/bin/python3; the helper
