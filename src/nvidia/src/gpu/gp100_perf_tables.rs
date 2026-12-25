@@ -123,12 +123,11 @@ impl Pstates {
     }
 }
 
-/// The version 0x20 base-clock table at P+0x38. Header `[0x20, header
-/// size, 1, rows, 4, 10, ...]`: one level byte and four ten-byte slots per
-/// row (`gp107_clock_pstate` reads the same counts; bytes 3 and 5 are
-/// equal on both P100 images, so the nouveau v0x10 order would give the
-/// same shape). The header bytes after byte 5 are row indices or 0xff; what
-/// each names is not known.
+/// The version 0x20 base-clock table at P+0x38, NVIDIA's virtual P-states. Header `[0x20, header
+/// size, 1, rows, 4, 10, ...]`: a row is the level of its P-state and ten four-byte words, one for each
+/// clock domain (`gp107_clock_pstate` reads the same counts). The header bytes after byte 5 are row
+/// indices or 0xff. `nvml_ctrl` knows four of them: 6 (RATED_TDP), 7 (TURBO_BOOST), 8 (BOOST) and
+/// 11 (CUDA_MAX).
 pub struct BaseClocks<'a> {
     pub header_size: u8,
     header: &'a [u8],
@@ -174,7 +173,7 @@ impl<'a> BaseClocks<'a> {
         })
     }
 
-    /// Header bytes 6.., the row indices of unknown meaning.
+    /// Header bytes 6.., row indices or 0xff.
     pub fn index_bytes(&self) -> &'a [u8] {
         &self.header[6..]
     }
