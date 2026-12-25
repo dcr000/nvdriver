@@ -165,7 +165,7 @@ fn v100_facts() -> GpuFacts {
 /// (host physical addresses and the BAR1 address of the capture machine: inputs taken from
 /// the capture, not results); everything else succeeds.
 #[derive(Default)]
-struct CaptureOs {
+pub(super) struct CaptureOs {
     address: u64,
     tokens: u64,
 }
