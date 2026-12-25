@@ -1457,10 +1457,7 @@ pub fn emit_with_pmgr_support<S: FnMut(u32, u8)>(
         len: g.region,
     };
     match g.class {
-        0x1c => pstate(vb, &mut o),
-        0x1b => vpstate(vb, &mut o),
-        0x19 => vfe_var(vb, &mut o),
-        0x1a => vfe_equ(vb, &mut o),
+        0x19..=0x1c => perf_group(vb, &PerfChip::GV100, fuse, g.class, &mut o),
         0x2a => i2c_dev(vb, &mut o),
         0x26 => pwr_equation(vb, &mut o),
         0x27 => pwr_sensor(vb, support?, &mut o),
@@ -1480,6 +1477,71 @@ pub fn validate_groups(vb: &Vbios<'_>, support: Option<PmgrSensorSupport>) -> Re
     Ok(())
 }
 
+// ------------------------------------------------------------------- PERF unit
+
+/// What is not the same on every chip in the four groups of the PERF unit. The layouts are.
+pub(super) struct PerfChip {
+    /// Clock domains of the P-state table that are clocks: their values become kHz.
+    pub clocks: usize,
+    /// Byte +0x0e of the P-state group.
+    pub volt_rails: u8,
+    /// A virtual P-state without a usable P-state gets no object, as in stock. Rows of the group go by
+    /// the row number of the table, so such rows may only be the last ones.
+    pub drops_unusable: bool,
+    /// Header byte of the virtual P-state table for slot 15 of the named rows, and what the slots
+    /// hold that have no header byte.
+    pub named_15: usize,
+    pub unnamed: u8,
+    /// The bits of a virtual P-state's low clock.
+    pub low_mask: u32,
+    pub max_equations: usize,
+}
+
+impl PerfChip {
+    const GV100: Self = Self {
+        clocks: 8,
+        volt_rails: 1,
+        // stock divergence SD-210: such a row stays, with level 0. None is known on a GV100.
+        drops_unusable: false,
+        named_15: 9,
+        unnamed: 0xff,
+        low_mask: 0x7ff,
+        max_equations: 64,
+    };
+}
+
+/// Writes one group of the PERF unit for `chip`, like [`emit`]. `fuse` gives the bits and the
+/// register of a fuse field, see [`vfe_var`].
+pub(super) fn emit_perf<S: FnMut(u32, u8)>(
+    vb: &Vbios<'_>,
+    chip: &PerfChip,
+    fuse: impl Fn(u8) -> Option<(u32, u32)>,
+    group: Group,
+    sink: &mut S,
+) -> Option<()> {
+    let mut o = Out {
+        sink,
+        len: group.region,
+    };
+    perf_group(vb, chip, fuse, group.class, &mut o)
+}
+
+fn perf_group<S: FnMut(u32, u8)>(
+    vb: &Vbios<'_>,
+    chip: &PerfChip,
+    fuse: impl Fn(u8) -> Option<(u32, u32)>,
+    class: u8,
+    o: &mut Out<'_, S>,
+) -> Option<()> {
+    match class {
+        0x1c => pstate(vb, chip, o),
+        0x1b => vpstate(vb, chip, o),
+        0x19 => vfe_var(vb, chip, fuse, o),
+        0x1a => vfe_equ(vb, chip, o),
+        _ => None,
+    }
+}
+
 // ------------------------------------------------------------------- VFE (P slot 0x20)
 
 struct Vfe {
@@ -1493,7 +1555,7 @@ struct Vfe {
     ne: usize,
 }
 
-fn vfe(vb: &Vbios<'_>) -> Option<Vfe> {
+fn vfe(vb: &Vbios<'_>, chip: &PerfChip) -> Option<Vfe> {
     let at = vb.table(0x20)?;
     let mut v = Vfe {
         at,
@@ -1510,9 +1572,9 @@ fn vfe(vb: &Vbios<'_>) -> Option<Vfe> {
     // [O] stock's count is every non-zero entry, and the serializers index entries
     // 0..count, which is only right for a table with no type-0 gaps (as on the reference
     // VBIOS). How stock lays out a sparse table is unknown, so refuse one. The dependency
-    // masks are 64-bit.
+    // masks are 128-bit.
     v.ne = contiguous_count(v.equ_n, |k| vb.b(v.equ(k)))?;
-    if v.ne > 64 || contiguous_count(v.var_n, |k| vb.b(v.var(k))).is_none() {
+    if v.ne > chip.max_equations || contiguous_count(v.var_n, |k| vb.b(v.var(k))).is_none() {
         return None;
     }
     Some(v)
@@ -1569,8 +1631,8 @@ fn var_dependents(vb: &Vbios<'_>, f: &Vfe, x: usize) -> Option<u32> {
 }
 
 /// A quadratic's `next` byte links a summed chain: the chain from i as a mask.
-fn eq_chain(vb: &Vbios<'_>, f: &Vfe, mut i: usize) -> Option<u64> {
-    let mut m = 0u64;
+fn eq_chain(vb: &Vbios<'_>, f: &Vfe, mut i: usize) -> Option<u128> {
+    let mut m = 0u128;
     while i < f.ne && m & (1 << i) == 0 {
         m |= 1 << i;
         let e = f.equ(i);
@@ -1586,8 +1648,8 @@ fn eq_chain(vb: &Vbios<'_>, f: &Vfe, mut i: usize) -> Option<u64> {
 
 /// Equations reading a variable of `vars` directly (types 1/3, byte 1), or a min/max/
 /// compare whose referenced equation's chain contains one.
-fn eq_dependents(vb: &Vbios<'_>, f: &Vfe, vars: u32) -> Option<u64> {
-    let mut d = 0u64;
+fn eq_dependents(vb: &Vbios<'_>, f: &Vfe, vars: u32) -> Option<u128> {
+    let mut d = 0u128;
     let mut i = 0;
     while i < f.ne {
         let e = f.equ(i);
@@ -1629,7 +1691,7 @@ fn eq_dependents(vb: &Vbios<'_>, f: &Vfe, vars: u32) -> Option<u64> {
     Some(d)
 }
 
-/// GV100 fuse id -> (bitfield word = width << 8 | shift, register). [O] only the ids this
+/// GV100 fuse id -> (bits = last << 8 | first, register). [O] only the ids this
 /// VBIOS uses; an unknown id refuses the group.
 const FUSE: [(u8, u32, u32); 6] = [
     (0x07, 0x0b00, 0x214a8),
@@ -1651,8 +1713,16 @@ fn fuse(id: u8) -> Option<(u32, u32)> {
     None
 }
 
-fn vfe_var<S: FnMut(u32, u8)>(vb: &Vbios<'_>, o: &mut Out<'_, S>) -> Option<()> {
-    let f = vfe(vb)?;
+/// `fuse` gives the fuse field with an ID as (last bit << 8 | first bit, register). The record has them
+/// as nvgpu's `ctrl_bios_vfield_register_segment` (`ctrl/ctrlperf.h`): the number of segments (1), the
+/// type (1, a plain register), `low_bit`, `high_bit` and `addr`.
+fn vfe_var<S: FnMut(u32, u8)>(
+    vb: &Vbios<'_>,
+    chip: &PerfChip,
+    fuse: impl Fn(u8) -> Option<(u32, u32)>,
+    o: &mut Out<'_, S>,
+) -> Option<()> {
+    let f = vfe(vb, chip)?;
     const HDR: usize = 0x30;
     const STRIDE: usize = 0x1e0;
     let mut n = 0usize;
@@ -1689,13 +1759,15 @@ fn vfe_var<S: FnMut(u32, u8)>(vb: &Vbios<'_>, o: &mut Out<'_, S>) -> Option<()> 
         if t != 5 && t != 6 {
             let deps = var_dependents(vb, &f, i)?;
             o.u16(e + 0x0c, deps as u16)?;
-            o.u64(e + 0x2c, eq_dependents(vb, &f, deps)?)?;
+            let equations = eq_dependents(vb, &f, deps)?;
+            o.u64(e + 0x2c, equations as u64)?;
+            o.u64(e + 0x34, (equations >> 64) as u64)?;
         }
         if t == 0x03 {
             o.u8(e + 0x13c, vb.b(v + 9)?)?;
             o.u32(e + 0x140, u32::from(vb.b(v + 10)?) << 5)?;
             o.u32(e + 0x144, u32::from(vb.b(v + 11)?) << 5)?;
-            o.u32(e + 0x14c, 0x9600)?; // [O] constant, unexplained
+            o.u32(e + 0x14c, 0x9600)?; // [O] nvgpu's `temp_default` (`pmu_perf/vfe_var.c`)
         }
         if t == 0x05 || t == 0x06 {
             o.u8(e + 0x130, vb.b(v + 9)?)?;
@@ -1726,13 +1798,13 @@ fn vfe_var<S: FnMut(u32, u8)>(vb: &Vbios<'_>, o: &mut Out<'_, S>) -> Option<()> 
     Some(())
 }
 
-fn vfe_equ<S: FnMut(u32, u8)>(vb: &Vbios<'_>, o: &mut Out<'_, S>) -> Option<()> {
-    let f = vfe(vb)?;
+fn vfe_equ<S: FnMut(u32, u8)>(vb: &Vbios<'_>, chip: &PerfChip, o: &mut Out<'_, S>) -> Option<()> {
+    let f = vfe(vb, chip)?;
     const HDR: usize = 0x110;
     const STRIDE: usize = 0x90;
     o.u32(0, 0x05 | 0xff << 8 | 0x1a << 16)?;
     o.u32(4, f.ne as u32)?; // count includes the unsent type-4 entries [O]
-    let mut mask = [0u8; 8];
+    let mut mask = [0u8; 16];
     let mut i = 0;
     while i < f.ne {
         let v = f.equ(i);
@@ -1790,7 +1862,7 @@ fn vfe_equ<S: FnMut(u32, u8)>(vb: &Vbios<'_>, o: &mut Out<'_, S>) -> Option<()> 
         i += 1;
     }
     let mut k = 0;
-    while k < 8 {
+    while k < 16 {
         o.u8(8 + k, mask[k])?;
         k += 1;
     }
@@ -1799,7 +1871,7 @@ fn vfe_equ<S: FnMut(u32, u8)>(vb: &Vbios<'_>, o: &mut Out<'_, S>) -> Option<()> 
 
 // ------------------------------------------------------------------- PERF
 
-fn vpstate<S: FnMut(u32, u8)>(vb: &Vbios<'_>, o: &mut Out<'_, S>) -> Option<()> {
+fn vpstate<S: FnMut(u32, u8)>(vb: &Vbios<'_>, chip: &PerfChip, o: &mut Out<'_, S>) -> Option<()> {
     let t = vb.table(0x38)?;
     const HDR: usize = 0x40;
     const STRIDE: usize = 0x110;
@@ -1813,18 +1885,25 @@ fn vpstate<S: FnMut(u32, u8)>(vb: &Vbios<'_>, o: &mut Out<'_, S>) -> Option<()> 
     if ss < 4 || sn > 32 {
         return None;
     }
+    let usable = |id: u8| id != 0 && id <= 0x0f;
+    let rows = if chip.drops_unusable {
+        let row = |i| t + hs + i * (es + ss * sn);
+        contiguous_count(n, |i| vb.b(row(i)).map(|id| u8::from(usable(id))))?
+    } else {
+        n
+    };
     o.u32(0, 0x02 | 0x03 << 8 | 0x1b << 16)?; // E255; byte 1 = 3 here [O]
-    o.u32(4, n as u32)?;
-    o.mask_bits(8, n)?;
-    // [O] AMBIGUOUS named-vpstate array (16 x u8 at +0x28, 0xff = unset), see the tool.
+    o.u32(4, rows as u32)?;
+    o.mask_bits(8, rows)?;
+    // [O] AMBIGUOUS named-vpstate array (16 x u8 at +0x28), see the tool.
     let mut k = 0;
     while k < 16 {
         let v = match k {
             0 => vb.b(t + 8)?,
             2 => vb.b(t + 7)?,
-            15 => vb.b(t + 9)?,
+            15 => vb.b(t + chip.named_15)?,
             1 | 3 | 9 => vb.b(t + 6)?,
-            _ => 0xff,
+            _ => chip.unnamed,
         };
         o.u8(0x28 + k, v)?;
         k += 1;
@@ -1832,13 +1911,13 @@ fn vpstate<S: FnMut(u32, u8)>(vb: &Vbios<'_>, o: &mut Out<'_, S>) -> Option<()> 
     o.u8(0x38, n as u8)?;
     let mut rec = t + hs;
     let mut i = 0;
-    while i < n {
+    while i < rows {
         let e = HDR + i * STRIDE;
         o.u32(e, 3)?;
         // stock divergence SD-210: stock builds no object for a row of P15 or without a P-state;
-        // here such a row stays, with level 0. None is known on a GV100.
+        // see `PerfChip::drops_unusable`.
         let id = vb.b(rec)?;
-        if id != 0 && id <= 0x0f {
+        if usable(id) {
             o.u8(e + 6, vpstate_level(vb, id)?)?;
         }
         let mut mask = 0u32;
@@ -1847,7 +1926,7 @@ fn vpstate<S: FnMut(u32, u8)>(vb: &Vbios<'_>, o: &mut Out<'_, S>) -> Option<()> 
             let sub = vb.u32(rec + es + d * ss)?;
             if sub != 0 {
                 mask |= 1 << d;
-                let (f, lo) = (sub & 0xfff, (sub >> 14) & 0x7ff);
+                let (f, lo) = (sub & 0xfff, (sub >> 14) & chip.low_mask);
                 o.u32(e + 0x0c + d * 8, lo << 16 | f)?;
                 o.u32(e + 0x10 + d * 8, f << 16 | f)?;
             }
@@ -1860,7 +1939,7 @@ fn vpstate<S: FnMut(u32, u8)>(vb: &Vbios<'_>, o: &mut Out<'_, S>) -> Option<()> 
     Some(())
 }
 
-fn pstate<S: FnMut(u32, u8)>(vb: &Vbios<'_>, o: &mut Out<'_, S>) -> Option<()> {
+fn pstate<S: FnMut(u32, u8)>(vb: &Vbios<'_>, chip: &PerfChip, o: &mut Out<'_, S>) -> Option<()> {
     let t = vb.table(0x00)?;
     const HDR: usize = 0x10;
     const STRIDE: usize = 0x420;
@@ -1899,7 +1978,7 @@ fn pstate<S: FnMut(u32, u8)>(vb: &Vbios<'_>, o: &mut Out<'_, S>) -> Option<()> {
                 let mm = vb.u32(sb + 2)?;
                 if nom != 0 || mm != 0 {
                     let (lo, hi) = (mm & 0x3fff, (mm >> 14) & 0x3fff);
-                    let k = if d < 8 { 1000 } else { 1 }; // [O] domain 8 is not a clock
+                    let k = if d < chip.clocks { 1000 } else { 1 }; // [O] the last is not a clock
                     o.u32(e + 0x14 + d * 12, nom * k)?;
                     o.u32(e + 0x18 + d * 12, lo * k)?;
                     o.u32(e + 0x1c + d * 12, hi * k)?;
@@ -1917,8 +1996,8 @@ fn pstate<S: FnMut(u32, u8)>(vb: &Vbios<'_>, o: &mut Out<'_, S>) -> Option<()> {
     // Quadros (two).
     o.u8(0x0d, lowest)?;
     // [A] 0x87f55b: the size of a group of the voltage object (`gpu+0x20e0`), not the number
-    // of P-states. [O] 1 on all three boards; GV100 has one voltage rail.
-    o.u8(0x0e, 1)
+    // of P-states. [O] 1 on all three boards; GV100 has one voltage rail. 2 on two P100s, with two.
+    o.u8(0x0e, chip.volt_rails)
 }
 
 /// P-state number of a P-state or VPSTATE row: the ROM stores `0x0f - number`, and stock
