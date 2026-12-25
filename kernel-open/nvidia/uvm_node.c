@@ -315,7 +315,7 @@ void nv_rs_uvm_free_fault_ring(void *dev_ptr, void *cpu_ptr, u64 dma_addr,
 u64 nv_rs_uvm_cpu_to_phys(void *cpu_ptr);
 u64 nv_rs_uvm_cpu_to_dma(u32 gpu_id, void *cpu_ptr);
 void nv_rs_uvm_fault_poll_start(void);
-void nv_rs_uvm_fault_poll_stop(void);
+bool nv_rs_uvm_fault_poll_stop(void);
 void nv_rs_uvm_fault_poll_r620(bool on);
 void nv_rs_uvm_write64_for_dev(void *dev_ptr, void *cpu_ptr, u64 dma_addr,
                                bool coherent, u32 offset, u64 val);
@@ -456,10 +456,14 @@ void nv_rs_uvm_fault_poll_start(void)
 
 /* The legacy fault rings no longer want the worker: it stops unless an R620 buffer is still registered, and then
  * passes without the legacy rings. Either way no pass that may service them is in flight on return: the cancel
- * waits for a running one, or, with the worker kept for R620, `nv_rs_uvm_fault_legacy_mutex` does. */
-void nv_rs_uvm_fault_poll_stop(void)
+ * waits for a running one, or, with the worker kept for R620, `nv_rs_uvm_fault_legacy_mutex` does. Returns whether
+ * they wanted it until now: the rings of all GPUs share the worker, so a caller that stops one GPU starts it again. */
+bool nv_rs_uvm_fault_poll_stop(void)
 {
+    bool wanted;
+
     mutex_lock(&nv_rs_uvm_fault_poll_mutex);
+    wanted = (atomic_read(&nv_rs_uvm_fault_poll_active) & NV_RS_UVM_FAULT_POLL_LEGACY) != 0;
     nv_rs_uvm_fault_poll_set_locked(atomic_read(&nv_rs_uvm_fault_poll_active) &
                                     ~NV_RS_UVM_FAULT_POLL_LEGACY);
     if (atomic_read(&nv_rs_uvm_fault_poll_active)) {
@@ -467,6 +471,7 @@ void nv_rs_uvm_fault_poll_stop(void)
         mutex_unlock(&nv_rs_uvm_fault_legacy_mutex);
     }
     mutex_unlock(&nv_rs_uvm_fault_poll_mutex);
+    return wanted;
 }
 
 /* One GA10x R620 replayable buffer registered with GSP-RM (`on`), or unregistered: the worker runs while any is. */
