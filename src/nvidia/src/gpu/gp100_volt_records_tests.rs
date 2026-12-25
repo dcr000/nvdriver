@@ -57,7 +57,7 @@ fn build(rom: &[u8]) -> Result<Vec<Vec<u8>>, Refused> {
     let groups = Group::ALL.map(|group| {
         // What was in the buffer does not matter.
         let mut out = vec![0xa5; group.region().size as usize];
-        records.write(group, &mut out).map(|()| out)
+        records.fill(group, &mut out).map(|()| out)
     });
     groups.into_iter().collect()
 }
@@ -118,8 +118,7 @@ fn gp100_volt_records_devices() {
         Group::VoltDevices,
         &[
             (0x00, &[1, 0xff, 0x13, 0, 2, 0, 0, 0, 0b11]),
-            // LOGIC: seven GPIO lines.
-            (0x10, &[2]),
+            // LOGIC: seven GPIO lines. Its type (+0x10) is not known.
             (0x18, &logic),
             (0x2c, &words(&[1_200_000, -6_250])),
             (0x34, &[10, 11, 12, 13, 14, 15, 16, 0xff, 0x7f]),
@@ -201,7 +200,7 @@ fn gp100_volt_records_follow_the_domain() {
     devices.rotate_left(24);
     let groups = build(&image.rom).unwrap();
     let (devices, rails) = (&groups[0], &groups[1]);
-    assert_eq!((devices[0x10], devices[0x50]), (3, 2));
+    assert_eq!((devices[0x10], devices[0x50]), (3, DEVICE_TYPE_INVALID));
     assert_eq!((rails[0x31], rails[0x38], rails[0x5d]), (1, 0b10, 1));
     assert_eq!((rails[0x81], rails[0x88], rails[0xad]), (0, 0b01, 2));
 }
@@ -306,8 +305,27 @@ fn gp100_volt_records_need_the_exact_buffer() {
         let size = group.region().size as usize;
         for size in [0, size - 1, size + 1] {
             let mut out = vec![0xa5; size];
-            assert_eq!(records.write(group, &mut out), Err(Refused::Size));
+            assert_eq!(records.fill(group, &mut out), Err(Refused::Size));
             assert!(out.iter().all(|&byte| byte == 0xa5));
+        }
+    }
+}
+
+/// The regulators are refused as long as a type is missing in them. The other groups are written.
+#[test]
+fn gp100_volt_records_refuse_a_regulator_without_a_type() {
+    let image = board();
+    let rom = Gp100Rom::new(&image.rom).unwrap();
+    let tables = Gp100Tables::from_rom(&rom).unwrap();
+    let records = VoltRecords::from_tables(&rom, &tables).unwrap();
+    for (group, built) in Group::ALL.into_iter().zip(build(&image.rom).unwrap()) {
+        let mut out = vec![0xa5; built.len()];
+        let result = records.write(group, &mut out);
+        if group == Group::VoltDevices {
+            assert_eq!(result, Err(Refused::RegulatorType));
+            assert!(out.iter().all(|&byte| byte == 0xa5));
+        } else {
+            assert_eq!((result, out), (Ok(()), built));
         }
     }
 }
@@ -370,6 +388,94 @@ fn gp100_volt_records_recording_reader() {
     assert_eq!(differences(&member, &recorded(&file, group)), [7]);
 }
 
+/// The bytes in which a card's own records differ from its recording, for two cards: the offset, and
+/// whether the two recordings have the same byte there.
+fn unexplained(built: [&[u8]; 2], stock: [&[u8]; 2]) -> Vec<(usize, bool)> {
+    let mut offsets = differences(built[0], stock[0]);
+    offsets.extend(differences(built[1], stock[1]));
+    offsets.sort_unstable();
+    offsets.dedup();
+    let same = |at: usize| stock[0][at] == stock[1][at];
+    offsets.into_iter().map(|at| (at, same(at))).collect()
+}
+
+/// The version byte of the power equation table, which `check_power_equations` does not check.
+fn power_equations_version(rom: &[u8]) -> u8 {
+    let rom = Gp100Rom::new(rom).expect("no BIT table");
+    rom.perf_table(Table::PowerEquations, POWER_EQUATIONS_POINTER)
+        .expect("no power equation table")[0]
+}
+
+#[test]
+fn gp100_volt_records_two_card_helpers() {
+    // Byte 0 is right on both cards. 1 is missing on both, 2 on one, 3 is another one on each.
+    let found = unexplained(
+        [&[7, 0, 0, 0], &[8, 0, 0, 0]],
+        [&[7, 5, 0, 1], &[8, 5, 6, 2]],
+    );
+    assert_eq!(found, [(1, true), (2, false), (3, false)]);
+    assert_eq!(power_equations_version(&board().rom), 0x20);
+}
+
+/// A private file: the environment variable has its path.
+fn private_file(name: &str) -> Vec<u8> {
+    let path = std::env::var_os(name).unwrap_or_else(|| panic!("{name} is not set"));
+    std::fs::read(path).unwrap_or_else(|error| panic!("{name}: {}", error.kind()))
+}
+
+/// Says of each byte that differs from a recording whether two recordings agree on it. A byte that
+/// they do not agree on is no constant. One that they agree on can be a value that is missing here.
+///
+/// The files are those of `gp100_volt_records_match_recording`, for the second card with `_2` after
+/// the name. The output has no value of a card, but for the version byte of the power equation table.
+/// With `GP100_SHOW_REGULATOR_TYPE` set it also has the type number of the GPIO regulator.
+#[test]
+#[ignore = "needs the VBIOS images and the recordings of two real cards"]
+fn gp100_volt_records_compare_two_cards() {
+    let roms = ["GP100_BOARD_ROM", "GP100_BOARD_ROM_2"].map(private_file);
+    let recordings = ["GP100_STOCK_IMAGE", "GP100_STOCK_IMAGE_2"].map(private_file);
+    assert!(recordings[0] != recordings[1], "twice the same recording");
+    let built = [0, 1].map(|card: usize| build(&roms[card]).expect("the records are refused"));
+    let word = |same| if same { "same" } else { "different" };
+
+    for (index, group) in Group::ALL.into_iter().enumerate() {
+        let stock = [0, 1].map(|card: usize| recorded(&recordings[card], group));
+        let found = unexplained([&built[0][index], &built[1][index]], [&stock[0], &stock[1]]);
+        if found.is_empty() {
+            eprintln!("{group:?}: equal on both");
+        }
+        for (at, same) in found {
+            eprintln!("{group:?} +{at:#x}: {}", word(same));
+        }
+    }
+
+    let sensors = [0, 1].map(|card: usize| {
+        let rom = Gp100Rom::new(&roms[card]).unwrap();
+        Gp100Tables::from_rom(&rom).unwrap().thermal.devices().to_vec()
+    });
+    let same = sensors[0] == sensors[1];
+    eprintln!("sensor table in the VBIOS: {}", word(same));
+
+    let versions = [0, 1].map(|card: usize| power_equations_version(&roms[card]));
+    let same = versions[0] == versions[1];
+    let answer = if same { "yes" } else { "no" };
+    eprintln!("power equation table: version byte is the same on both cards: {answer}");
+    if same {
+        eprintln!("power equation table: version {:#04x}", versions[0]);
+    }
+
+    if std::env::var_os("GP100_SHOW_REGULATOR_TYPE").is_some() {
+        for card in [0, 1] {
+            let rom = Gp100Rom::new(&roms[card]).unwrap();
+            let tables = Gp100Tables::from_rom(&rom).unwrap();
+            let logic = VoltRecords::from_tables(&rom, &tables).unwrap().logic.index;
+            let row = 0x10 + 0x40 * usize::from(logic);
+            let stock = recorded(&recordings[card], Group::VoltDevices);
+            eprintln!("GPIO regulator, card {}: type {}", card + 1, stock[row]);
+        }
+    }
+}
+
 /// Compares every byte with what NVIDIA's driver sent to the same card. Both files stay private: the
 /// output has group, offset and "equal" or "not equal", and no value.
 ///
@@ -377,12 +483,8 @@ fn gp100_volt_records_recording_reader() {
 #[test]
 #[ignore = "needs the VBIOS and a recording of a real card"]
 fn gp100_volt_records_match_recording() {
-    let read = |name: &str| {
-        let path = std::env::var_os(name).unwrap_or_else(|| panic!("{name} is not set"));
-        std::fs::read(path).unwrap_or_else(|error| panic!("{name}: {}", error.kind()))
-    };
-    let built = build(&read("GP100_BOARD_ROM")).expect("the records are refused");
-    let recording = read("GP100_STOCK_IMAGE");
+    let built = build(&private_file("GP100_BOARD_ROM")).expect("the records are refused");
+    let recording = private_file("GP100_STOCK_IMAGE");
     let mut different = 0;
     for (group, built) in Group::ALL.into_iter().zip(&built) {
         let offsets = differences(built, &recorded(&recording, group));

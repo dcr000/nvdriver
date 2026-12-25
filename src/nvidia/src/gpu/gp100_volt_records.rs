@@ -17,11 +17,18 @@
 //!   are those of `pmu_volt`. GP107 has the same ones in #332, which has tests that compare them with
 //!   NVIDIA's records. The last part of a rail, the ranges of the temperature channels and byte 1 of
 //!   the two temperature headers are from there too.
+//! - The fields of a GPIO regulator and of a policy for two rails, in this order, are in nvgpu
+//!   (`gpmuifvolt.h`, MIT). The numbers of the two rails are in its `ctrlvolt.h`.
 //! - [O] NVIDIA's 580 driver sends these five groups to a P100 with these sizes, at these offsets and
-//!   in this order (`gp100_replay` in #2277).
-//! - **Assumed, not seen on a P100:** everything marked "Assumed" below, and that a P100 has GP107's
-//!   layout where the two are not known to be equal. The ignored test `gp100_volt_records_match_recording`
-//!   compares every byte with a recording. Nothing may be sent to a card before it passes.
+//!   in this order (`gp100_replay` in #2277). The ignored test `gp100_volt_records_match_recording`
+//!   compares every byte. On two P100s the rails, the policy and the temperature channels are equal,
+//!   and so are the regulators but for the byte below.
+//!
+//! What is not known, so nothing may be sent to a card yet:
+//! - The type of a GPIO regulator, byte 0 of its row. nvgpu has a number for the PWM type only.
+//!   `VoltRecords::write` refuses the regulators until it is known.
+//! - Some bytes in the row of the temperature sensor, which are 0 here and not 0 in the recordings.
+//!   They are in the part of the row that NVIDIA's driver leaves uninitialised on GP107 (#332).
 
 use super::{
     gp100_clock_tables::FIXED,
@@ -32,12 +39,13 @@ use super::{
 };
 use crate::le;
 
-/// Assumed: the type of a GPIO regulator, one below the PWM type (3).
-const DEVICE_TYPE_GPIO_VID: u8 = 2;
-/// A GPIO line that is not there. Assumed, from the same byte value in the row of a PWM regulator.
+/// No type (nvgpu `CTRL_VOLT_DEVICE_TYPE_INVALID`). It stands where the type of a GPIO regulator
+/// belongs, see the module's text.
+const DEVICE_TYPE_INVALID: u8 = 0;
+/// A GPIO line that is not there. [O] As in NVIDIA's record.
 const NO_LINE: u8 = 0xff;
 /// The PWM of the SRAM rail, channel 1 of the voltage PWMs (`VoltageDevice::pwm_registers`).
-/// `fan_cooler` has the number; that a P100 uses it is assumed.
+/// `fan_cooler` has the number. [O] As in NVIDIA's record.
 const PWM_SOURCE_THERM_VID_1: u32 = volt::PWM_SOURCE_THERM_VID_0 + 1;
 /// Byte 1 of a temperature group. The other groups have 0xff there. As on GP107.
 const THERM_HEADER_BYTE_1: u8 = 1;
@@ -49,6 +57,8 @@ const POWER_EQUATIONS_POINTER: usize = 0x40;
 pub enum Refused {
     /// The regulator of this VBIOS voltage domain has another type, or voltages that do not fit.
     Regulator(u8),
+    /// The firmware's number for the type of a GPIO regulator is not known.
+    RegulatorType,
     /// The regulator and the GPIO table do not name the same VID lines.
     VidLines,
     /// The table of power equations cannot be read, or this rail names a row that is not in it.
@@ -134,8 +144,7 @@ impl Group {
     }
 }
 
-/// The checked tables of one card. All checks are in `from_tables`, so there are records for all five
-/// groups or for none.
+/// The checked tables of one card. All checks of the tables are in `from_tables`.
 pub struct VoltRecords<'t, 'rom> {
     tables: &'t Gp100Tables<'rom>,
     logic: &'t VoltageDevice,
@@ -221,6 +230,15 @@ impl<'t, 'rom> VoltRecords<'t, 'rom> {
 
     /// Writes a group. `out` has exactly the size of its region.
     pub fn write(&self, group: Group, out: &mut [u8]) -> Result<(), Refused> {
+        if group == Group::VoltDevices {
+            return Err(Refused::RegulatorType);
+        }
+        self.fill(group, out)
+    }
+
+    /// `write`, also for the regulators, with no type in the row of the GPIO regulator. The tests
+    /// compare its other bytes.
+    fn fill(&self, group: Group, out: &mut [u8]) -> Result<(), Refused> {
         if out.len() != group.region().size as usize {
             return Err(Refused::Size);
         }
@@ -239,10 +257,10 @@ impl<'t, 'rom> VoltRecords<'t, 'rom> {
         let (logic, sram) = (self.logic, self.sram);
         volt::write_volt_device_grp_hdr(header, (1 << logic.index) | (1 << sram.index));
 
-        // Assumed: the fields of a GPIO regulator have the order they have for a PWM (base, scale),
-        // then come its lines and the mask of the lines that are there.
+        // nvgpu `nv_pmu_volt_volt_device_vid_boardobj_set`: base, scale, the lines and the mask of the
+        // lines that are there.
         let row = slot(rows, logic.index)?;
-        device_row(logic, logic.scale_uv.unsigned_abs()).write(row, DEVICE_TYPE_GPIO_VID);
+        device_row(logic, logic.scale_uv.unsigned_abs()).write(row, DEVICE_TYPE_INVALID);
         le::set::u32(row, 0x1c, logic.base_uv);
         le::set::u32(row, 0x20, logic.scale_uv as u32);
         for (line, vid) in row[0x24..0x2c].iter_mut().zip(&self.tables.gpio.vids) {
@@ -265,7 +283,7 @@ impl<'t, 'rom> VoltRecords<'t, 'rom> {
         let voltage = &self.tables.voltage;
         volt::write_volt_rail_grp_hdr(header, 0b11, voltage.domain_hal);
 
-        // As on GP107: every clock that is not fixed. Assumed for both rails.
+        // As on GP107: every clock that is not fixed. [O] The same for both rails.
         let clock_domains = mask(self.tables.clocks.domains.domains(), |d| d.usage != FIXED);
         for (rail, device) in voltage.rails().iter().zip([self.logic, self.sram]) {
             // The firmware does not get the boot voltage and its equation (GP107).
@@ -279,7 +297,7 @@ impl<'t, 'rom> VoltRecords<'t, 'rom> {
                 clock_domains,
             }
             .write(row);
-            // The rail: 1 is LOGIC. Assumed: 2 is SRAM.
+            // The rail: 1 is LOGIC, 2 is SRAM (nvgpu `CTRL_VOLT_DOMAIN_*`).
             row[0x3d] = device.volt_domain + 1;
             le::set::u32(row, 0x46, u32::MAX);
         }
@@ -292,8 +310,9 @@ impl<'t, 'rom> VoltRecords<'t, 'rom> {
         volt::write_volt_policy_grp_hdr(header, 1, voltage.perf_core_policy);
 
         // A policy for one rail has the type of its VBIOS row, and its rail at +6 (GP107, GV100).
-        // Assumed: the same type rule, then the second rail, the two equations, two offsets that stay
-        // 0, and the time between the steps of the two rails.
+        // For two rails nvgpu's `nv_pmu_volt_volt_policy_srms_boardobj_set` has the second rail, the two
+        // equations, two offsets that stay 0, and the time between the steps of the two rails. [O] The
+        // equations have 16 bits here, 8 in nvgpu.
         let policy = &voltage.policy;
         let row: &mut [u8; volt::VOLT_POLICY_ENTRY_BYTES] = slot(rows, 0)?;
         row[0x00] = policy.kind;
