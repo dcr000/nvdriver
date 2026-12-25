@@ -3682,11 +3682,12 @@ fn takes_owner_mappings(tree: &SysmemPageTree, owner: usize) -> bool {
 }
 
 /// Whether `gpu_id` services replayable MMU faults for eager coherent-sysmem `ManagedRange`s
-/// (GV100 `LIVE_ENGINES` hardware fault buffer). GPUs without an active replayable fault servicer
-/// (e.g. Turing/Ampere/Ada on 580 GSP-RM, Maxwell, Pascal) must keep coherent sysmem PTEs mapped
-/// across `UVM_MIGRATE(CPU)` (matching stock 580.178.04 `uvm_va_block_make_resident_copy`,
-/// `uvm_va_block.c:4919-4928`: already CPU-resident pages and non-faultable GPUs are never
-/// unmapped, preventing `Xid 31 FAULT_PTE` when a subsequent GPU kernel reads without re-prefetch).
+/// (the hardware fault buffer of a GV100, or of a GP100 with `gp100_bar2=1`, in `LIVE_ENGINES`). GPUs
+/// without an active replayable fault servicer (e.g. Turing/Ampere/Ada on 580 GSP-RM, Maxwell, other
+/// Pascal chips) must keep coherent sysmem PTEs mapped across `UVM_MIGRATE(CPU)` (matching stock
+/// 580.178.04 `uvm_va_block_make_resident_copy`, `uvm_va_block.c:4919-4928`: already CPU-resident
+/// pages and non-faultable GPUs are never unmapped, preventing `Xid 31 FAULT_PTE` when a subsequent
+/// GPU kernel reads without re-prefetch).
 fn gpu_can_service_eager_replayable_faults(gpu_id: u32) -> bool {
     #[cfg(test)]
     if let Some(forced) = tests::eager_fault_buffer_override(gpu_id) {

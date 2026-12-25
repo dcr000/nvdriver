@@ -303,6 +303,51 @@ fn the_ring_follows_the_steps_seen_on_a_tesla_p100() {
     assert_eq!((gpu.lo, gpu.get, gpu.put), (0x200_0000, 0x6d3, 0x6d3));
 }
 
+/// At rest `GET` and `PUT` stay behind the last fault, on two Tesla P100 for example at `0x3c1`. A driver that
+/// had the ring in between gives it back with the registers where it left them.
+#[test]
+fn a_ring_given_back_goes_on_at_the_registers() {
+    let mut gpu = Pascal::new();
+    (gpu.get, gpu.put) = (0x3c1, 0x3c1);
+    let (mut ring, mut entries) = running(&mut gpu);
+    assert_eq!(ring.hand_over(&mut gpu), Ok(()));
+    assert_eq!(ring.resync(&mut gpu), Ok(()));
+    assert_eq!((ring.cached_get, ring.cached_put), (0x3c1, 0x3c1));
+    assert_eq!(ring.has_pending_faults(&mut gpu, &entries), Ok(false));
+    assert!(gpu.writes.is_empty());
+
+    // It took five faults. Two are left, and the flag of a lost one waits for the next pass.
+    (gpu.get, gpu.put, gpu.info) = (0x3c6, 0x3c8, INFO_OVERFLOW);
+    entries[0x3c6] = packet(0x5000, 0x1000);
+    entries[0x3c7] = packet(0x5000, 0x2000);
+    assert_eq!(ring.resync(&mut gpu), Ok(()));
+    assert!(gpu.writes.is_empty());
+    let mut batch = [CoalescedFault::empty(); 8];
+    let got = ring.fetch_and_coalesce(&mut gpu, &mut entries, &mut batch, 64);
+    assert_eq!((got.unwrap().raw_fetched, gpu.get), (2, 0x3c8));
+    assert_eq!(ring.has_pending_faults(&mut gpu, &entries), Ok(false));
+    assert_eq!((ring.overflow_count, gpu.info), (1, 0));
+
+    // A `GET` that is still owed is written before the ring goes away.
+    gpu.writes.clear();
+    (ring.pending_get_sync, ring.hw_get) = (true, 0x3c6);
+    assert_eq!(ring.hand_over(&mut gpu), Ok(()));
+    assert_eq!(gpu.writes, vec![(GET, 0x3c8)]);
+
+    // Nothing is taken from registers that do not answer.
+    for (get, put) in [
+        (ENTRIES, 0x3c8),
+        (0x3c8, ENTRIES),
+        (0xbadf_1100, 0x3c8),
+        (u32::MAX, u32::MAX),
+    ] {
+        (gpu.get, gpu.put) = (get, put);
+        assert_eq!(ring.resync(&mut gpu), Err(INVALID_STATE));
+        assert!(ring.needs_resync);
+        assert_eq!((ring.cached_get, ring.cached_put), (0x3c8, 0x3c8));
+    }
+}
+
 #[test]
 fn a_lost_fault_is_counted_once_and_its_flag_cleared_by_writing_it_back() {
     for flag in [INFO_OVERFLOW, INFO_WRITE_NACK, INFO_FAULT_WHILE_DISABLED] {
