@@ -261,7 +261,7 @@ a new entry starts at SD-26.
   voltage change every later open of a GP100 fails with `-EIO` until the module is loaded again. After the other marks,
   or when FECS then saves no golden context, only the later opens of that card do.
   When the machine goes down (reboot, power off, kexec), a card that holds a region gets up to 10 s instead of 3 s to
-  release it.
+  release it, and no GP100 is opened any more.
 - **Why:** nothing here can check yet what this firmware does with a clock or voltage request, and a wrong voltage can
   damage the card. No unload image for GP100 is known in 580.178.04.
 - **Stock's likely reason:** Guess: the firmware is there for power management, and loading the falcons is one more task.
