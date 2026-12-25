@@ -4451,11 +4451,7 @@ fn map_global_ctx_buffers_with_flags(
     globals: &[(u64, u64, u64); 3],
     privileged: bool,
 ) -> bool {
-    let priv_flag = if privileged {
-        mmu_v2::PTE_PRIVILEGE_TRUE
-    } else {
-        0
-    };
+    let priv_flag = mmu_v2::pte_privilege_flag(privileged);
     for (buf_idx, &(va, phys, size)) in globals.iter().enumerate() {
         if va != 0 && phys != 0 && size != 0 {
             let pages = size / PAGE_4K;

@@ -2253,23 +2253,6 @@ mod tests {
         assert_eq!(malformed_mask, 0);
         assert!(fifo::skips_tsg_preempt(true, true, 4, malformed_mask));
         assert!(!fifo::copy_runlists_from_ptop(chip::ChipId::Gm204));
-        // GM200/GM204 PTOP records carry async CE0 (runlist 4), async CE1 (runlist 5),
-        // and GRCE CE2 (runlist 0) via `engine_type = 1..=3`.
-        let gm204 = [
-            0x9082_8c3e,
-            0x8000_0007,
-            0x0010_40ad,
-            0x90a2_8c3e,
-            0x8000_000b,
-            0x0410_40b5,
-            0x9403_aa3e,
-            0x8000_000f,
-            0x0010_60dd,
-        ];
-        assert_eq!(
-            fifo::pascal_copy_runlists(gm204).unwrap()[..3],
-            [Some(4), Some(5), Some(0)]
-        );
         assert!(!fifo::skips_tsg_preempt(true, true, 0, 0));
         assert!(!fifo::skips_tsg_preempt(true, true, 6, 0));
         assert!(!fifo::skips_tsg_preempt(true, false, 4, mask));

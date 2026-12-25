@@ -6087,11 +6087,7 @@ impl LiveEngine {
         }
         self.last_map_unconfirmed = false;
         self.last_map_touched_ptes = false;
-        let priv_flag = if self.uses_privileged_global_ctx_ptes() {
-            mmu_v2::PTE_PRIVILEGE_TRUE
-        } else {
-            0
-        };
+        let priv_flag = mmu_v2::pte_privilege_flag(self.uses_privileged_global_ctx_ptes());
         let st = self.map_ptes_in_pdb(pde3, &ranges, pages, false, |range, page| {
             mmu_v2::make_pte_4k(
                 globals[range].1 + page * mmu_v2::PAGE_4K,
@@ -6145,11 +6141,8 @@ impl LiveEngine {
         self.pagepool_phys = pagepool_phys;
         self.attrib_cb_phys = attrib_phys;
 
-        let priv_flag = if self.uses_privileged_global_ctx_ptes() {
-            nv_rs_core::uvm::mmu_v2::PTE_PRIVILEGE_TRUE
-        } else {
-            0
-        };
+        let priv_flag =
+            nv_rs_core::uvm::mmu_v2::pte_privilege_flag(self.uses_privileged_global_ctx_ptes());
         self.map_v2_range_in_pde0(pde0, GOLDEN_CTX_VA, ctx_vram, ctx_size, 0)?;
         self.map_v2_range_in_pde0(
             pde0,
@@ -8741,7 +8734,18 @@ impl LiveEngine {
                 .all(|&(off, expected)| self.pramin_read32_checked(data + off) == Some(expected));
         unsafe { nv_rs_bringup_note(self.pci, 0x4c47_007a, u32::from(valid)) };
         let mapped = if valid {
-            unsafe { nv_rs_pci_bar1_map(self.pci, Span::VA, bytes) }
+            #[cfg(test)]
+            if tests::mock_pci_bar1_map_ok(self.pci) {
+                0
+            } else {
+                // SAFETY: `self.pci` is the live owned PCI handle; `Span::VA` and `bytes` passed aperture bounds.
+                unsafe { nv_rs_pci_bar1_map(self.pci, Span::VA, bytes) }
+            }
+            #[cfg(not(test))]
+            // SAFETY: `self.pci` is the live owned PCI handle; `Span::VA` and `bytes` passed aperture bounds.
+            unsafe {
+                nv_rs_pci_bar1_map(self.pci, Span::VA, bytes)
+            }
         } else {
             -5
         };
@@ -8796,7 +8800,16 @@ impl LiveEngine {
             }
             Ok(())
         })();
-        unsafe { nv_rs_pci_bar1_unmap(self.pci) };
+        #[cfg(test)]
+        if !tests::mock_pci_bar1_map_ok(self.pci) {
+            // SAFETY: unmaps the BAR1 window mapped above on `self.pci`.
+            unsafe { nv_rs_pci_bar1_unmap(self.pci) };
+        }
+        #[cfg(not(test))]
+        // SAFETY: unmaps the BAR1 window mapped above on `self.pci`.
+        unsafe {
+            nv_rs_pci_bar1_unmap(self.pci)
+        };
         for (off, _) in samples {
             self.pramin_write32(data + off, 0);
         }
@@ -14779,6 +14792,7 @@ mod tests {
         latching_regs: Vec<u64>,
         bar1_bytes: Option<u64>,
         bar1_bytes_queries: usize,
+        mock_bar1_map_ok: bool,
         bar1_block: u32,
         bar2_block: u32,
         bar2_unbind_stalled: bool,
@@ -14857,6 +14871,7 @@ mod tests {
                 latching_regs: Vec::new(),
                 bar1_bytes: None,
                 bar1_bytes_queries: 0,
+                mock_bar1_map_ok: false,
                 bar1_block: 0,
                 bar2_block: 0,
                 bar2_unbind_stalled: false,
@@ -15231,6 +15246,13 @@ mod tests {
             return None;
         }
         MOCK_PRAMIN.with(|m| m.borrow().as_ref().map(|p| p.removed))
+    }
+
+    pub(super) fn mock_pci_bar1_map_ok(pci: *mut c_void) -> bool {
+        if ACTIVE_MOCK_PCI.with(|c| c.get() != pci) {
+            return false;
+        }
+        MOCK_PRAMIN.with(|m| m.borrow().as_ref().is_some_and(|p| p.mock_bar1_map_ok))
     }
 
     pub(super) fn mock_pci_read32(pci: *mut c_void, offset: u64) -> Option<Result<u32, NvStatus>> {
@@ -26281,6 +26303,83 @@ mod tests {
         eng.clear_and_free();
     }
 
+    #[test]
+    fn activate_legacy_rolls_back_partial_pascal_bar1_modification() {
+        let gp106 = legacy_hal::chip::profile_for_chip(ChipId::Gp106);
+
+        // Case 1: `bind_pascal_userd_bar1` writes `BAR1_BLOCK` (0x1704) and then fails
+        // TLB invalidation; rollback restores `BAR1_BLOCK` to 0 and activation continues
+        // in degraded driver-USERD mode.
+        {
+            let mock = MockPraminGuard::install();
+            mock.with(|m| {
+                m.plain_regs.insert(0x200, 1 << 8);
+                m.bar1_bytes = Some(0x1000_0000);
+                m.mock_bar1_map_ok = true;
+                m.bar1_block = 0;
+                m.fail_tlb_flush = true;
+            });
+            let mut eng = LiveEngine::new();
+            assert_eq!(
+                eng.activate_legacy(72, mock.pci(), gp106, 0x1000, 0x1_8000_0000, true),
+                Ok(())
+            );
+            assert!(eng.active);
+            assert!(!eng.has_pascal_userd_bar1());
+            assert!(eng.is_pascal_driver_userd_degraded());
+            let (final_block, bar1_writes): (u32, Vec<u32>) = mock.with(|m| {
+                (
+                    m.bar1_block,
+                    m.reg_writes
+                        .iter()
+                        .filter(|&&(reg, _)| reg == 0x1704)
+                        .map(|&(_, val)| val)
+                        .collect(),
+                )
+            });
+            assert_eq!(final_block, 0);
+            assert!(
+                bar1_writes.len() >= 2
+                    && (bar1_writes[0] & (1 << 31)) != 0
+                    && *bar1_writes.last().unwrap() == 0,
+                "expected partial BAR1_BLOCK bind followed by restore to 0, got {bar1_writes:#x?}"
+            );
+            eng.clear_and_free();
+        }
+
+        // Case 2: `bind_pascal_userd_bar1` modifies `BAR1_BLOCK` (0x1704), TLB invalidation
+        // fails, and subsequent rollback flush also fails: `activate_legacy` aborts with
+        // `Err(-5)` and quarantines the slot (`has_pascal_userd_bar1() == true`, `!active`).
+        {
+            let mock = MockPraminGuard::install();
+            mock.with(|m| {
+                m.plain_regs.insert(0x200, 1 << 8);
+                m.bar1_bytes = Some(0x1000_0000);
+                m.mock_bar1_map_ok = true;
+                m.bar1_block = 0;
+                m.fail_tlb_flush = true;
+                m.fail_bus_flush_after = Some(1);
+            });
+            let mut eng = LiveEngine::new();
+            assert_eq!(
+                eng.activate_legacy(73, mock.pci(), gp106, 0x1000, 0x1_8000_0000, true),
+                Err(-5)
+            );
+            assert!(!eng.active);
+            assert!(eng.pci.is_null());
+            assert!(eng.has_pascal_userd_bar1());
+            assert_eq!(eng.gpu_id, 73);
+            let saw_bind = mock.with(|m| {
+                m.reg_writes
+                    .iter()
+                    .any(|&(reg, val)| reg == 0x1704 && (val & (1 << 31)) != 0)
+            });
+            assert!(saw_bind, "expected BAR1_BLOCK bind write before failed rollback");
+            eng.pascal_userd_bar1 = None;
+            eng.clear_and_free();
+        }
+    }
+
     #[cfg(not(nv_rs_edu_guest))]
     #[test]
     fn gp106_startup_failed_bar1_rollback_preserves_quarantine_until_explicit_recovery() {
@@ -27176,7 +27275,59 @@ mod tests {
                 .is_some(),
             "Pascal golden setup must succeed once checked TLB invalidation passes"
         );
+        let walk_v2_pte = |mock: &MockPraminGuard, inst: u64, va: u64| -> u64 {
+            mock.with(|m| {
+                let pde3 = m.read64(inst + 0x200) & !0xfff;
+                let pde2 = (m.read64(pde3 + ((va >> 47) & 0x3) * 8) >> 8) << 12;
+                let pde1 = (m.read64(pde2 + ((va >> 38) & 0x1ff) * 8) >> 8) << 12;
+                let pde0 = (m.read64(pde1 + ((va >> 29) & 0x1ff) * 8) >> 8) << 12;
+                let pte4k = (m.read64(pde0 + ((va >> 21) & 0xff) * 16 + 8) >> 8) << 12;
+                m.read64(pte4k + ((va >> 12) & 0x1ff) * 8)
+            })
+        };
+        // Pascal marks global GR circular buffers privileged while leaving the golden ctx unprivileged.
+        assert_eq!(
+            walk_v2_pte(&mock, scratch, GOLDEN_CTX_VA) & nv_rs_core::uvm::mmu_v2::PTE_PRIVILEGE_TRUE,
+            0
+        );
+        for va in [GOLDEN_BUNDLE_CB_VA, GOLDEN_PAGEPOOL_VA, GOLDEN_ATTRIB_CB_VA] {
+            assert_eq!(
+                walk_v2_pte(&mock, scratch, va) & nv_rs_core::uvm::mmu_v2::PTE_PRIVILEGE_TRUE,
+                nv_rs_core::uvm::mmu_v2::PTE_PRIVILEGE_TRUE,
+                "Pascal golden global buffer VA {va:#x} must set PTE_PRIVILEGE_TRUE"
+            );
+        }
         eng.clear_and_free();
+
+        // GV100 leaves all four golden-instance ranges unprivileged (matching stock Volta behavior).
+        let mut gv100 = LiveEngine::new();
+        gv100.active = true;
+        gv100.pci = mock.pci();
+        gv100.arch_mode = EngineArchMode::VoltaGv100;
+        let (v_cursor, v_floor, _) = nv_rs_core::mmu::vram::gv100_vram_window(16u64 << 30);
+        gv100.vram_cursor = v_cursor;
+        gv100.vram_cursor_init = v_cursor;
+        gv100.vram_floor = v_floor;
+        let v_scratch = gv100.alloc_vram(0x1000, 0x1000).expect("gv100 scratch inst");
+        let v_ctx = gv100.alloc_vram(0x1000, 0x1000).expect("gv100 ctx vram");
+        assert!(
+            gv100
+                .setup_golden_instance_block(v_scratch, v_ctx, 0x1000)
+                .is_some()
+        );
+        for va in [
+            GOLDEN_CTX_VA,
+            GOLDEN_BUNDLE_CB_VA,
+            GOLDEN_PAGEPOOL_VA,
+            GOLDEN_ATTRIB_CB_VA,
+        ] {
+            assert_eq!(
+                walk_v2_pte(&mock, v_scratch, va) & nv_rs_core::uvm::mmu_v2::PTE_PRIVILEGE_TRUE,
+                0,
+                "GV100 golden VA {va:#x} must not set PTE_PRIVILEGE_TRUE"
+            );
+        }
+        gv100.clear_and_free();
     }
 
     #[test]

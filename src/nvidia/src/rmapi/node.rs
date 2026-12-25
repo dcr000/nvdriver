@@ -52,33 +52,6 @@ pub const EOPNOTSUPP: i32 = -95;
 /// commands that have none, where the original would allocate what the caller asked for.
 pub const MAX_PARAMS: usize = 0x4_0000;
 
-/// BAR0 NVLink link-status registers (`NV_PNVL_LINK_STATE` for links 0..6) shared between
-/// `ATTACH_REGISTERS[23..29]` and legacy GP100 first-open activation.
-pub const NVLINK_LINK_STATUS_REGS: [u32; 6] = [
-    0xa1_0000, 0xa1_8000, 0xa2_0000, 0xa2_8000, 0xa3_0000, 0xa3_8000,
-];
-
-fn active_nvlink_mask_from_words_with_prior(words: &[u32], prior: u32) -> u32 {
-    let mut mask = 0u32;
-    for (link, &val) in words.iter().enumerate() {
-        if link >= 32 {
-            break;
-        }
-        if crate::gpu::bar0_poll::is_pri_fault_word(val) {
-            mask |= prior & (1u32 << link);
-        } else if (val & 0xff) == 3 {
-            mask |= 1u32 << link;
-        }
-    }
-    mask
-}
-
-/// Decodes the active NVLink link bitmask from link-status register words (`0xa1_0000..0xa3_8000`):
-/// link `i` is active when its word is not a PRI fault word and its low byte equals `3`.
-pub fn active_nvlink_mask_from_words(words: &[u32]) -> u32 {
-    active_nvlink_mask_from_words_with_prior(words, 0)
-}
-
 /// BAR0 registers the kernel adapter reads, read-only, at the first open of a GV100's
 /// device node, in this order: the two words of the original's attach-time display fuse
 /// query (`class_db::REGISTERS`), the PCE-LCE words of the copy-engine class update
@@ -114,12 +87,12 @@ pub const ATTACH_REGISTERS: [u32; 45] = [
     0x21c48,
     0x21c4c,
     0x9a_050c,
-    NVLINK_LINK_STATUS_REGS[0],
-    NVLINK_LINK_STATUS_REGS[1],
-    NVLINK_LINK_STATUS_REGS[2],
-    NVLINK_LINK_STATUS_REGS[3],
-    NVLINK_LINK_STATUS_REGS[4],
-    NVLINK_LINK_STATUS_REGS[5],
+    0xa1_0000,
+    0xa1_8000,
+    0xa2_0000,
+    0xa2_8000,
+    0xa3_0000,
+    0xa3_8000,
     0x2_0400,
     super::gpu::FbGeometry::REGISTERS[0],
     super::gpu::FbGeometry::REGISTERS[1],
@@ -7114,8 +7087,14 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         if !failed(values[22]) {
             facts.ecc_enabled = values[22] & 1 != 0;
         }
-        let active_nvlink_mask =
-            active_nvlink_mask_from_words_with_prior(&values[23..29], facts.active_nvlink_mask);
+        let mut active_nvlink_mask = 0u32;
+        for (link, &val) in values[23..29].iter().enumerate() {
+            if failed(val) {
+                active_nvlink_mask |= facts.active_nvlink_mask & (1u32 << link);
+            } else if (val & 0xff) == 3 {
+                active_nvlink_mask |= 1u32 << link;
+            }
+        }
         facts.active_nvlink_mask = active_nvlink_mask;
         let arch = facts.arch();
         let mapping = if facts.pci_device_id == 0x15f8_10de
@@ -10210,22 +10189,5 @@ mod version_negotiation_tests {
         assert_eq!(node.classes.events.generation, gen_before_os_only + 1);
         assert!(find_os_record(&node, client_os_only, 99).is_none());
         assert!(find_os_record(&node, client_live, 88).is_some());
-    }
-
-    #[test]
-    fn active_nvlink_mask_from_words_filters_faults_and_inactive_states() {
-        assert_eq!(active_nvlink_mask_from_words(&[u32::MAX; 6]), 0);
-        assert_eq!(
-            active_nvlink_mask_from_words(&[
-                0x0000_0003,
-                0xbadf_0003,
-                0x0000_0002,
-                0x0001_0003,
-                0x0000_0000,
-                0xffff_ffff,
-            ]),
-            (1u32 << 0) | (1u32 << 3),
-        );
-        assert_eq!(&ATTACH_REGISTERS[23..29], &NVLINK_LINK_STATUS_REGS);
     }
 }

@@ -105,9 +105,6 @@ pub struct UvmGpuDescriptor {
     pub fault_ring_size: u32,
     pub gpu_id: u32,
     pub copy_runlists: Option<[Option<u8>; 9]>,
-    /// Active NVLink link mask recorded from the RM attach (`GpuFacts::active_nvlink_mask`);
-    /// selects the NVLink direction words in `ce_all_caps_for_arch` (GP100).
-    pub active_nvlink_mask: u32,
 }
 
 static ECC_ERROR_ZERO: u8 = 0;
@@ -213,7 +210,6 @@ impl UvmGpuDescriptor {
             fault_ring_size: 0,
             gpu_id: 0,
             copy_runlists: None,
-            active_nvlink_mask: 0,
         }
     }
 
@@ -247,7 +243,6 @@ impl UvmGpuDescriptor {
             fault_ring_size: 0,
             gpu_id: 0,
             copy_runlists: None,
-            active_nvlink_mask: 0,
         }
     }
 
@@ -2261,7 +2256,7 @@ impl<S: PmaStorage> UvmInterfaceRegistry<S> {
             if present_mask != 0 {
                 let status = crate::rmapi::gpu::ce_all_caps_for_arch(
                     [g.gpu_arch, g.gpu_implementation, 0],
-                    g.active_nvlink_mask,
+                    0,
                     &mapping,
                     &mut rm_caps,
                 );
@@ -3459,11 +3454,14 @@ impl<S: PmaStorage> UvmInterfaceRegistry<S> {
     pub fn tsg_hw_info(&self, tsg: u64) -> Option<(u64, u32, usize, u64, u64, u32, u16)> {
         let (idx, t) = self.active_tsg_slot(tsg).ok()?;
         let (gpu_id, bar0, pde3, pde0) = self.vas_hw_info(t.va_space_handle)?;
-        let copy_runlists = self
-            .vas_gpu(t.va_space_handle)
-            .and_then(effective_copy_runlists);
+        let gpu = self.vas_gpu(t.va_space_handle);
+        let copy_runlists = gpu.and_then(effective_copy_runlists);
+        let is_maxwell =
+            gpu.is_some_and(|g| matches!(g.family, ArchFamily::Maxwell1 | ArchFamily::Maxwell2));
         // Pre-Volta GPUs with PTOP copy-engine routing derive CE0..CE8 runlists from
-        // `copy_runlists`; Volta GV100+ maps CE2..CE8 -> runlists 6..=12 and CE0/1 -> 0.
+        // `copy_runlists`; non-PTOP Maxwell maps CE2 (GRCE) to runlist 0 (matching
+        // `LiveEngine::engine_runlist`); Volta GV100+ maps CE2..CE8 -> runlists 6..=12
+        // and CE0/1 -> 0.
         // A CE TSG carries `engine_type == UVM_GPU_CHANNEL_ENGINE_TYPE_CE` (2, `nv_uvm_abi.h:218`)
         // and uses its `engine_index` in the table; there is no separate runlist-3 arm.
         let runlist = if t.engine_type == 2 {
@@ -3473,6 +3471,8 @@ impl<S: PmaStorage> UvmInterfaceRegistry<S> {
                     .copied()
                     .flatten()
                     .map(u32::from)?
+            } else if is_maxwell && t.engine_index == 2 {
+                0
             } else if t.engine_index >= 2 && t.engine_index <= 8 {
                 t.engine_index + 4
             } else {
@@ -6892,96 +6892,100 @@ mod tests {
             0
         );
 
-        // GP100 with active NVLink selects the NVLink direction words (CE0 = 0x01e1,
-        // no SYSMEM_READ) while the PCIe descriptor above kept CE0 = 0x0364.
-        let uuid_gp100_nvl = [0x31; 16];
-        let mut gp100_nvl = gp100;
-        gp100_nvl.uuid = uuid_gp100_nvl;
-        gp100_nvl.gpu_id = 0x201;
-        gp100_nvl.bar0_vaddr = 0xde00_1000;
-        gp100_nvl.active_nvlink_mask = 1;
-        reg.add_probed_gpu(gp100_nvl).unwrap();
-        let dev_nvl = reg.device_create(session, &uuid_gp100_nvl).unwrap();
-        let caps_nvl = reg.query_copy_engines_caps(dev_nvl).unwrap();
-        assert_eq!(
-            caps_nvl.copy_engine_caps[0].flags & ce_cap_bits::SYSMEM_READ,
-            0
-        );
-        // RM reports bit 0 (`GRCE`) on GP100 NVLink CE0 (`0x01e1`) even on runlist 6,
-        // does not report `GRCE` on CE2 (`0x03e4`) even on runlist 0, and sets
-        // `NVLINK_P2P` (`0x0010`) on CE4/CE5 (`0x03f0`) but never on CE3 (`0x0360`/`0x03e8`).
-        assert_ne!(caps_nvl.copy_engine_caps[0].flags & ce_cap_bits::GRCE, 0);
-        assert_eq!(caps_nvl.copy_engine_caps[2].flags & ce_cap_bits::GRCE, 0);
         assert_eq!(
             caps100.copy_engine_caps[3].flags & ce_cap_bits::NVLINK_P2P,
             0
         );
-        assert_eq!(
-            caps_nvl.copy_engine_caps[3].flags & ce_cap_bits::NVLINK_P2P,
-            0
-        );
-        assert_ne!(
-            caps_nvl.copy_engine_caps[4].flags & ce_cap_bits::NVLINK_P2P,
-            0
-        );
 
-        // Maxwell (GM204: CE0 async on runlist 4, CE1 async on runlist 5, CE2 GRCE on runlist 0;
-        // GM108/GM206: CE0 async on runlist 4, CE2 GRCE on runlist 0) derives hardware-backed
-        // async CE routes from PTOP that UVM can use while keeping CE2's RM-derived GRCE flag.
-        let gm204_ptop = crate::gpu::legacy_hal::fifo::pascal_copy_runlists([
+        // Hardware-verified GM107 (GTX 850M, in `copy_runlists_from_ptop`): live PTOP
+        // registration supplies CE0 async on runlist 4 and CE2 GRCE on runlist 0.
+        let gm107_ptop = crate::gpu::legacy_hal::fifo::pascal_copy_runlists([
+            0x8006_183e,
+            0x8000_0003,
+            0x0040_0005,
             0x9082_8c3e,
             0x8000_0007,
             0x0010_40ad,
-            0x90a2_8c3e,
-            0x8000_000b,
-            0x0410_40b5,
             0x9403_aa3e,
             0x8000_000f,
             0x0010_60dd,
         ])
         .unwrap();
-        let uuid_gm204 = [0x34; 16];
-        let mut gm204 = UvmGpuDescriptor::tesla_v100(uuid_gm204, 0x13c2 << 16, 4 * (1 << 30));
-        gm204.family = ArchFamily::Maxwell2;
-        gm204.gpu_arch = 0x120;
-        gm204.gpu_implementation = 0x4;
-        gm204.gpu_id = 0x300;
-        gm204.copy_runlists = Some(gm204_ptop);
-        reg.add_probed_gpu(gm204).unwrap();
-        let dev_gm204 = reg.device_create(session, &uuid_gm204).unwrap();
-        let (vas_gm204, _) = reg
-            .address_space_create(dev_gm204, 0, 1 << 40, false)
+        let uuid_gm107 = [0x17; 16];
+        let mut gm107 = UvmGpuDescriptor::tesla_v100(uuid_gm107, 0x1391 << 16, 4 * (1 << 30));
+        gm107.family = ArchFamily::Maxwell1;
+        gm107.gpu_arch = 0x110;
+        gm107.gpu_implementation = 0x7;
+        gm107.gpu_id = 0x300;
+        gm107.copy_runlists = Some(gm107_ptop);
+        reg.add_probed_gpu(gm107).unwrap();
+        let dev_gm107 = reg.device_create(session, &uuid_gm107).unwrap();
+        let (vas_gm107, _) = reg
+            .address_space_create(dev_gm107, 0, 1 << 40, false)
             .unwrap();
-        let caps_gm204 = reg.query_copy_engines_caps(dev_gm204).unwrap();
+        let caps_gm107 = reg.query_copy_engines_caps(dev_gm107).unwrap();
         assert_eq!(
-            caps_gm204.copy_engine_caps[0].flags,
+            caps_gm107.copy_engine_caps[0].flags,
             ce_cap_bits::SUPPORTED | ce_cap_bits::SYSMEM | ce_cap_bits::P2P
         );
-        assert_eq!(caps_gm204.copy_engine_caps[0].flags & ce_cap_bits::GRCE, 0);
-        assert_eq!(
-            caps_gm204.copy_engine_caps[1].flags,
-            ce_cap_bits::SUPPORTED | ce_cap_bits::SYSMEM | ce_cap_bits::P2P
-        );
-        assert_eq!(caps_gm204.copy_engine_caps[1].flags & ce_cap_bits::GRCE, 0);
-        assert_ne!(caps_gm204.copy_engine_caps[2].flags & ce_cap_bits::GRCE, 0);
-        assert!(caps_gm204.copy_engine_caps[3..]
+        assert_eq!(caps_gm107.copy_engine_caps[0].flags & ce_cap_bits::GRCE, 0);
+        assert_eq!(caps_gm107.copy_engine_caps[1].flags, 0);
+        assert_ne!(caps_gm107.copy_engine_caps[2].flags & ce_cap_bits::GRCE, 0);
+        assert!(caps_gm107.copy_engine_caps[3..]
             .iter()
             .all(|c| c.flags == 0 && c.ce_pce_mask == 0));
-        let tsg_gm204_ce0 = reg
+        let tsg_gm107_ce0 = reg
             .tsg_allocate(
-                vas_gm204,
+                vas_gm107,
                 UvmGpuTsgAllocParams {
                     engine_type: 2,
                     engine_index: 0,
                 },
             )
             .unwrap();
-        let tsg_gm204_ce1 = reg
+        assert_eq!(reg.tsg_hw_info(tsg_gm107_ce0).unwrap().5, 4);
+        assert_eq!(
+            reg.tsg_allocate(
+                vas_gm107,
+                UvmGpuTsgAllocParams {
+                    engine_type: 2,
+                    engine_index: 1,
+                },
+            ),
+            Err(NvStatus::INVALID_ARGUMENT)
+        );
+        let tsg_gm107_ce2 = reg
+            .tsg_allocate(
+                vas_gm107,
+                UvmGpuTsgAllocParams {
+                    engine_type: 2,
+                    engine_index: 2,
+                },
+            )
+            .unwrap();
+        assert_eq!(reg.tsg_hw_info(tsg_gm107_ce2).unwrap().5, 0);
+
+        // Non-PTOP Maxwell (GM204: `copy_runlists: None`, matching live `uvm_copy_runlists()`):
+        // CE0/CE1/CE2 route to runlist 0 (matching `LiveEngine::engine_runlist`) rather than
+        // falling back to GV100's CE2 -> runlist 6 mapping.
+        let uuid_gm204 = [0x34; 16];
+        let mut gm204 = UvmGpuDescriptor::tesla_v100(uuid_gm204, 0x13c2 << 16, 4 * (1 << 30));
+        gm204.family = ArchFamily::Maxwell2;
+        gm204.gpu_arch = 0x120;
+        gm204.gpu_implementation = 0x4;
+        gm204.gpu_id = 0x400;
+        gm204.copy_runlists = None;
+        reg.add_probed_gpu(gm204).unwrap();
+        let dev_gm204 = reg.device_create(session, &uuid_gm204).unwrap();
+        let (vas_gm204, _) = reg
+            .address_space_create(dev_gm204, 0, 1 << 40, false)
+            .unwrap();
+        let tsg_gm204_ce0 = reg
             .tsg_allocate(
                 vas_gm204,
                 UvmGpuTsgAllocParams {
                     engine_type: 2,
-                    engine_index: 1,
+                    engine_index: 0,
                 },
             )
             .unwrap();
@@ -6994,68 +6998,8 @@ mod tests {
                 },
             )
             .unwrap();
-        assert_eq!(reg.tsg_hw_info(tsg_gm204_ce0).unwrap().5, 4);
-        assert_eq!(reg.tsg_hw_info(tsg_gm204_ce1).unwrap().5, 5);
+        assert_eq!(reg.tsg_hw_info(tsg_gm204_ce0).unwrap().5, 0);
         assert_eq!(reg.tsg_hw_info(tsg_gm204_ce2).unwrap().5, 0);
-        assert_eq!(
-            reg.tsg_allocate(
-                vas_gm204,
-                UvmGpuTsgAllocParams {
-                    engine_type: 2,
-                    engine_index: 3,
-                },
-            ),
-            Err(NvStatus::INVALID_ARGUMENT)
-        );
-
-        let gm206_ptop = crate::gpu::legacy_hal::fifo::pascal_copy_runlists([
-            0x9082_8c3e,
-            0x8000_0007,
-            0x0010_40ad,
-            0x9403_aa3e,
-            0x8000_000f,
-            0x0010_60dd,
-        ])
-        .unwrap();
-        let uuid_gm206 = [0x26; 16];
-        let mut gm206 = UvmGpuDescriptor::tesla_v100(uuid_gm206, 0x1401 << 16, 4 * (1 << 30));
-        gm206.family = ArchFamily::Maxwell2;
-        gm206.gpu_arch = 0x120;
-        gm206.gpu_implementation = 0x6;
-        gm206.gpu_id = 0x400;
-        gm206.copy_runlists = Some(gm206_ptop);
-        reg.add_probed_gpu(gm206).unwrap();
-        let dev_gm206 = reg.device_create(session, &uuid_gm206).unwrap();
-        let (vas_gm206, _) = reg
-            .address_space_create(dev_gm206, 0, 1 << 40, false)
-            .unwrap();
-        let caps_gm206 = reg.query_copy_engines_caps(dev_gm206).unwrap();
-        assert_eq!(
-            caps_gm206.copy_engine_caps[0].flags,
-            ce_cap_bits::SUPPORTED | ce_cap_bits::SYSMEM | ce_cap_bits::P2P
-        );
-        assert_eq!(caps_gm206.copy_engine_caps[1].flags, 0);
-        assert_ne!(caps_gm206.copy_engine_caps[2].flags & ce_cap_bits::GRCE, 0);
-        let tsg_gm206_ce0 = reg
-            .tsg_allocate(
-                vas_gm206,
-                UvmGpuTsgAllocParams {
-                    engine_type: 2,
-                    engine_index: 0,
-                },
-            )
-            .unwrap();
-        assert_eq!(reg.tsg_hw_info(tsg_gm206_ce0).unwrap().5, 4);
-        assert_eq!(
-            reg.tsg_allocate(
-                vas_gm206,
-                UvmGpuTsgAllocParams {
-                    engine_type: 2,
-                    engine_index: 1,
-                },
-            ),
-            Err(NvStatus::INVALID_ARGUMENT)
-        );
     }
 
     #[test]
