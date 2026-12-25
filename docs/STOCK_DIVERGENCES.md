@@ -258,8 +258,8 @@ a new entry starts at SD-26.
   row stops the PMU too, but marks only `unreadable`, for this card alone. The region is released with
   `acr/ucode_unload.bin` and `acr/bl.bin` of linux-firmware's `nvidia/gp100`. The runtime start of a Tesla P100 does
   this with `gp100_signed_gr=1` (default 0) and calls `check_in_use` every 200 ms while the card is open. After a
-  voltage change every later open of a GP100 fails with `-EIO` until the module is loaded again. After the other marks
-  only the later opens of that card do.
+  voltage change every later open of a GP100 fails with `-EIO` until the module is loaded again. After the other marks,
+  or when FECS then saves no golden context, only the later opens of that card do.
 - **Why:** nothing here can check yet what this firmware does with a clock or voltage request, and a wrong voltage can
   damage the card. No unload image for GP100 is known in 580.178.04.
 - **Stock's likely reason:** Guess: the firmware is there for power management, and loading the falcons is one more task.

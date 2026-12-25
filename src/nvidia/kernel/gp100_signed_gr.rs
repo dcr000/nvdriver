@@ -35,6 +35,7 @@ use nv_rs_core::gpu::{
         pmu::debug_mode,
         Error, Host, Session,
     },
+    gr_golden::GoldenRegions,
     gr_netlist::{self, Netlist},
     pmu_fbq::Transport,
     registers::RegisterIo,
@@ -193,8 +194,11 @@ fn decode(
     }
 }
 
-/// The netlist region `sw_non_ctx_load`.
+/// Netlist regions: `sw_bundle_init`, `sw_ctx_load`, `sw_non_ctx_load` and `sw_method_init`.
+const REGION_BUNDLE_INIT: u32 = 4;
+const REGION_CTX: u32 = 5;
 const REGION_NONCTX: u32 = 6;
+const REGION_METHOD_INIT: u32 = 7;
 
 impl Host for LockedGpuRegisters {
     fn delay_us(&mut self, microseconds: u32) {
@@ -254,6 +258,23 @@ struct State {
     session: Session,
     topology: Topology,
     sizes: ContextSizes,
+}
+
+impl SignedGr {
+    /// The active GPCs, TPCs, PPCs and ROP units, read from the live registers.
+    pub(super) fn topology(&self) -> &Topology {
+        &self.state.as_ref().topology
+    }
+
+    /// The input of `gr_golden::gp100`: the geometry with `sw_ctx`, `sw_bundle_init` and
+    /// `sw_method_init`.
+    pub(super) fn golden_regions(&self) -> GoldenRegions<'_> {
+        let mut regions = self.topology().regions();
+        regions.sw_ctx_load = self.records.list(REGION_CTX);
+        regions.sw_bundle_init = self.records.list(REGION_BUNDLE_INIT);
+        regions.sw_method_init = self.records.list(REGION_METHOD_INIT);
+        regions
+    }
 }
 
 fn note_failure(pci: *mut c_void, step: u32, error: i32) -> i32 {
@@ -665,9 +686,14 @@ pub(super) unsafe fn check_in_use(lease: &GpuLease, gr: &mut SignedGr) {
 }
 
 /// Stops the falcons and releases the region. The caller has stopped every channel. No error
-/// returns before the falcons are stopped.
+/// returns before the falcons are stopped. After `graphics_failed`, FECS and GPCCS did not do their
+/// work though they had started, and the PMU's firmware is not started again.
 #[inline(never)]
-pub(super) fn retire(guard: &mut LockedGpuRegisters, gr: SignedGr) -> Result<(), i32> {
+pub(super) fn retire(
+    guard: &mut LockedGpuRegisters,
+    gr: SignedGr,
+    graphics_failed: bool,
+) -> Result<(), i32> {
     let SignedGr {
         unload_image,
         mut state,
@@ -684,7 +710,11 @@ pub(super) fn retire(guard: &mut LockedGpuRegisters, gr: SignedGr) -> Result<(),
         bytes: unload_image.as_slice(),
         firmware,
     });
-    let result = secure_boot::stop(guard, session, unload);
+    let result = if graphics_failed {
+        secure_boot::stop_after_failure(guard, session, unload)
+    } else {
+        secure_boot::stop(guard, session, unload)
+    };
     if let Err(error) = result {
         let what = match error {
             Error::Voltage => {
