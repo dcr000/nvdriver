@@ -9,6 +9,7 @@
 //! - `uvm_gpu_replayable_faults.c`: pending check, batch fetch, duplicate coalescing, replay.
 use crate::gpu::registers::RegisterIo;
 use crate::uvm::fault_packet::{AccessType, FaultPacket, InstAperture};
+use crate::uvm::gp100_fault_ring;
 use nv_rs_abi::NvStatus;
 
 /// Hardware queue index for the GV100 replayable fault buffer (`0` = non-replayable, `1` = replayable).
@@ -564,9 +565,20 @@ pub struct ServiceSummary {
     pub first_cancelled: Option<CoalescedFault>,
 }
 
-/// Stateful GV100 replayable fault buffer ring consumer.
+/// Which registers and packets the ring has.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RingModel {
+    /// `0x100e38..0x100e48`, class `0xc369`.
+    Gv100,
+    /// `0x2a70..0x2a84`, class `0xb069` ([`gp100_fault_ring`]).
+    Gp100,
+}
+
+/// Stateful replayable fault buffer ring consumer: GV100's ring after `enable`, Pascal's after
+/// `enable_gp100`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ReplayableFaultRing {
+    model: RingModel,
     pub enabled: bool,
     pub max_entries: u32,
     pub cached_get: u32,
@@ -608,6 +620,7 @@ impl Default for ReplayableFaultRing {
 impl ReplayableFaultRing {
     pub const fn new() -> Self {
         Self {
+            model: RingModel::Gv100,
             enabled: false,
             max_entries: 0,
             cached_get: 0,
@@ -806,7 +819,10 @@ impl ReplayableFaultRing {
         let mut cancelled = 0u32;
         let mut first_cancelled = None;
         if self.pending_replay_start {
-            let target_pdb = if self.pending_replay_multi_pdb {
+            // Pascal's MMU drops a replay that names a PDB outside its PDB_ID cache (NVIDIA's
+            // `uvm_pascal_host.c`), so it gets one for all PDBs, as in nouveau's
+            // `gp100_vmm_fault_replay`. That also needs no aperture for a PDB in video memory.
+            let target_pdb = if self.pending_replay_multi_pdb || self.model == RingModel::Gp100 {
                 None
             } else {
                 self.pending_replay_pdb
@@ -845,7 +861,7 @@ impl ReplayableFaultRing {
     ) -> Result<(ReplayType, u32, Option<CoalescedFault>), NvStatus> {
         let mut get_sync_err: Option<NvStatus> = None;
         if self.pending_get_sync {
-            match write_get(io, self.cached_get, true) {
+            match self.write_get(io, self.cached_get) {
                 Ok(()) => self.pending_get_sync = false,
                 Err(err) => get_sync_err = Some(err),
             }
@@ -897,6 +913,26 @@ impl ReplayableFaultRing {
         let rb = enable_replayable_fault_buffer(io, phys_addr, max_entries, enable_hub_intr)?;
         let get = read_get(io)?;
         let put = read_put(io)?.index;
+        self.start(RingModel::Gv100, max_entries, get, put);
+        Ok(rb)
+    }
+
+    /// Like [`Self::enable`] for Pascal's ring. `bar2_va` is the ring's address in BAR2 and
+    /// `ring_entries` its size, which must be [`gp100_fault_ring::hardware_entries`].
+    pub fn enable_gp100(
+        &mut self,
+        io: &mut impl RegisterIo,
+        bar2_va: u64,
+        ring_entries: u32,
+        enable_intr: bool,
+    ) -> Result<(), NvStatus> {
+        let index = gp100_fault_ring::enable(io, bar2_va, ring_entries, enable_intr)?;
+        self.start(RingModel::Gp100, ring_entries, index, index);
+        Ok(())
+    }
+
+    fn start(&mut self, model: RingModel, max_entries: u32, get: u32, put: u32) {
+        self.model = model;
         self.enabled = true;
         self.max_entries = max_entries;
         self.cached_get = get;
@@ -904,16 +940,33 @@ impl ReplayableFaultRing {
         self.pending_get_sync = false;
         self.clear_pending_replay_start();
         self.clear_pending_cancel();
-        Ok(rb)
     }
 
-    /// Disables the hardware fault buffer and resets software enable state.
+    fn read_put(&self, io: &mut impl RegisterIo) -> Result<PutStatus, NvStatus> {
+        match self.model {
+            RingModel::Gv100 => read_put(io),
+            RingModel::Gp100 => gp100_fault_ring::read_put(io, self.max_entries),
+        }
+    }
+
+    fn write_get(&self, io: &mut impl RegisterIo, index: u32) -> Result<(), NvStatus> {
+        match self.model {
+            RingModel::Gv100 => write_get(io, index, true),
+            RingModel::Gp100 => gp100_fault_ring::write_get(io, index),
+        }
+    }
+
+    /// Disables the hardware fault buffer and resets software enable state. When this fails, the
+    /// hardware may still write to the ring.
     pub fn disable(&mut self, io: &mut impl RegisterIo) -> Result<(), NvStatus> {
         self.enabled = false;
         self.pending_get_sync = false;
         self.clear_pending_replay_start();
         self.clear_pending_cancel();
-        disable_replayable_fault_buffer(io)
+        match self.model {
+            RingModel::Gv100 => disable_replayable_fault_buffer(io),
+            RingModel::Gp100 => gp100_fault_ring::disable(io),
+        }
     }
 
     /// Checks whether replayable faults are pending (`uvm_parent_gpu_replayable_faults_pending`,
@@ -944,7 +997,7 @@ impl ReplayableFaultRing {
         if idx < ring.len() && FaultPacket::is_valid_raw(&ring[idx]) {
             return Ok(true);
         }
-        let put = read_put(io)?;
+        let put = self.read_put(io)?;
         if put.overflow {
             self.overflow_count = self.overflow_count.saturating_add(1);
         }
@@ -990,7 +1043,7 @@ impl ReplayableFaultRing {
         let mut getptr_corrupted_seen = false;
 
         if self.cached_get == self.cached_put {
-            let put = read_put(io)?;
+            let put = self.read_put(io)?;
             overflow_seen = put.overflow;
             getptr_corrupted_seen = put.getptr_corrupted;
             if overflow_seen {
@@ -1011,7 +1064,10 @@ impl ReplayableFaultRing {
                 // Match `FAULT_FETCH_MODE_BATCH_READY`: stop and service what we have.
                 break;
             }
-            let pkt = FaultPacket::decode(slot);
+            let pkt = match self.model {
+                RingModel::Gv100 => FaultPacket::decode(slot),
+                RingModel::Gp100 => FaultPacket::decode_b069(slot),
+            };
             FaultPacket::clear_valid_raw(slot);
 
             let candidate = CoalescedFault::from_packet(&pkt);
@@ -1060,7 +1116,7 @@ impl ReplayableFaultRing {
 
         if raw_fetched > 0 || overflow_seen || getptr_corrupted_seen {
             self.cached_get = get;
-            if let Err(err) = write_get(io, get, true) {
+            if let Err(err) = self.write_get(io, get) {
                 self.pending_get_sync = true;
                 if !defer_get_write_err || raw_fetched == 0 {
                     return Err(err);
