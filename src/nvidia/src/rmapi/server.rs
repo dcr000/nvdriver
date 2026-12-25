@@ -2662,11 +2662,11 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
     /// stack, so it keeps no more than its place in the list; the passes over the table are in
     /// [`Self::collect_related`].
     fn update_pending<O: Objects>(&mut self, target: WalkTarget, objects: &O, depth: u8) {
-        if let WalkTarget::Resource(slot) = target {
-            self.move_to_front(slot as usize);
-        }
         if depth >= MAX_WALK_DEPTH {
             return;
+        }
+        if let WalkTarget::Resource(slot) = target {
+            self.move_to_front(slot as usize);
         }
         let start = self.order.len();
         let mut dependants = false;

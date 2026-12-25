@@ -367,6 +367,24 @@ fn a_large_client_is_freed_in_order_without_allocating() {
     }
 }
 
+/// A chain of dependants that is longer than the walk is deep: the walk lists nothing at `MAX_WALK_DEPTH`, since what
+/// depends on such an object would stay behind it.
+#[test]
+fn the_walk_lists_nothing_below_its_last_level() {
+    let handle = |n: u32| 0x1_0000 + n * 0x11;
+    let mut server = std::boxed::Box::new(Server::<4, 0>::new());
+    let mut objects = Edges::new(0, |candidate, object| {
+        object >= handle(0) && candidate == object + 0x11
+    });
+    let (root, _) = memory_client(&mut server, &mut objects, 20);
+    let freed = server.free(&CALLER, root, handle(0), &mut objects);
+    assert_eq!(freed.status, status::OK);
+    // the freed object is at depth 1
+    let listed = u32::from(MAX_WALK_DEPTH) - 1;
+    let expected: Vec<u32> = (0..listed).rev().map(handle).collect();
+    assert_eq!(objects.destroyed, expected);
+}
+
 /// What the free of a client costs by its size: `memory` has one VA space with memory objects that depend on it,
 /// `channels` a third of its objects each as channels, their engine objects and memory. Timing, so not run by default:
 /// `cargo test --release -p nv-rs-core client_free_cost_by_size -- --ignored --nocapture`.
