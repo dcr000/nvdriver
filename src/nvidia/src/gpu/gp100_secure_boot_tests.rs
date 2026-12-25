@@ -2,8 +2,8 @@
 extern crate std;
 use super::{
     card::{
-        with_start, with_start_after, Card, FB_MMU_BUFFER_SIZE, FB_MMU_CTRL, FB_MMU_READ,
-        FB_MMU_WRITE, MMU_COPY, PMC, PMC_BITS, PMU,
+        with_images, with_start, with_start_after, Card, FB_MMU_BUFFER_SIZE, FB_MMU_CTRL,
+        FB_MMU_READ, FB_MMU_WRITE, MMU_COPY, PMC, PMC_BITS, PMU,
     },
     *,
 };
@@ -11,6 +11,7 @@ use crate::gpu::legacy_hal::pre_gsp_boot::NV_PMC_ENABLE_PMU_BIT;
 use std::vec::Vec;
 
 const DEVICE_TABLE: u32 = 0x2_2700;
+const LOST: Error = Error::Register(crate::gpu::stage::GPU_IS_LOST);
 
 #[test]
 fn start_protects_the_region_and_stop_releases_it() {
@@ -77,12 +78,19 @@ fn a_failed_step_is_named_and_rolled_back() {
             assert_eq!(card.note_values(note::FAILED_STAGE), [stage as u32]);
             let errno = error.errno() as u32;
             assert_eq!(card.note_values(note::FAILED_ERROR), [errno]);
+            // Only the refused reset of GR is in the way of the rollback too.
+            let unfinished = error == LOST && stage == Stage::Reset;
+            assert_eq!(session.needs_stop(), unfinished);
+            if unfinished {
+                card.refused = None;
+                assert_eq!(stop(card, session, Some(unload)), Ok(()));
+                card.assert_restored();
+            }
             card.writes.clear();
             assert_eq!(stop(card, session, Some(unload)), Ok(()));
             assert_eq!(card.writes, []);
         });
     };
-    let lost = Error::Register(crate::gpu::stage::GPU_IS_LOST);
     let refuse = |register, value| move |card: &mut Card| card.refused = Some((register, value));
     check(
         &|card| card.stuck = Some(0x3_fe00_0100),
@@ -94,10 +102,10 @@ fn a_failed_step_is_named_and_rolled_back() {
         Error::Firmware,
         Stage::PmuProof,
     );
-    check(&refuse(PMC_ENABLE, PMC & !0x1100), lost, Stage::Reset);
-    check(&refuse(PMC_ENABLE, u32::MAX), lost, Stage::Enable);
+    check(&refuse(PMC_ENABLE, PMC & !0x1100), LOST, Stage::Reset);
+    check(&refuse(PMC_ENABLE, u32::MAX), LOST, Stage::Enable);
     for register in [FB_MMU_READ, FB_MMU_READ + MMU_COPY] {
-        check(&refuse(register, 0x03fe_2400), lost, Stage::MmuBuffers);
+        check(&refuse(register, 0x03fe_2400), LOST, Stage::MmuBuffers);
     }
     check(
         &|card| card.load_mailbox = 0x10,
@@ -252,16 +260,56 @@ fn a_register_that_does_not_answer_is_named_by_the_stop() {
 }
 
 #[test]
+fn a_restore_that_failed_is_left_for_the_next_stop() {
+    // The first read before the MMU's registers are written, and the last write of all.
+    let unread = |card: &mut Card| card.bad_reads = Some((FB_MMU_CTRL, 0xbad0_0200, 1));
+    let refused = |card: &mut Card| card.refused = Some((PMC_ENABLE, PMC));
+    let cases: [(&dyn Fn(&mut Card), Error, u32); 2] =
+        [(&unread, Error::Fault, 1 << 1), (&refused, LOST, 1 << 4)];
+    for (change, error, failures) in cases {
+        let mut card = Card::new();
+        let card = &mut card;
+        with_images(|layout, images| {
+            let mut session = Session::default();
+            let session = &mut session;
+            let init = |_: &mut Card| Ok(());
+            assert_eq!(start(card, session, layout, images, init), Ok(()));
+            assert!(session.needs_stop());
+            change(card);
+            assert_eq!(stop(card, session, Some(images.unload)), Err(error));
+            assert_eq!(card.note_values(note::STOP_FAILURES), [failures]);
+            assert!(!card.protected() && !session.still_protected());
+
+            // A start now would save the wrong values.
+            assert!(session.needs_stop());
+            card.writes.clear();
+            let result = start(card, session, layout, images, init);
+            assert_eq!(result, Err(Error::Busy));
+            assert_eq!(card.writes, []);
+
+            card.refused = None;
+            assert_eq!(stop(card, session, Some(images.unload)), Ok(()));
+            card.assert_restored();
+            assert!(!session.needs_stop());
+            // The region was free, so the unload image did not run again.
+            assert_eq!(card.note_values(note::UNLOAD_RESULT), [0]);
+            assert_eq!(start(card, session, layout, images, init), Ok(()));
+        });
+    }
+}
+
+#[test]
 fn a_pmu_that_was_off_is_off_after_a_failed_start() {
     let off = PMC & !NV_PMC_ENABLE_PMU_BIT;
     let mut card = Card::new();
     card.set(PMC_ENABLE, off);
     // No room for the bootloader: the start ends before GR and PFIFO are cycled.
     card.set(PMU + 0x108, 0);
-    with_start(&mut card, |card, _, _, result| {
+    with_start(&mut card, |card, session, _, result| {
         assert_eq!(result, Err(Error::Firmware));
         assert_eq!(card.note_values(note::STOP_FAILURES), [0]);
         assert_eq!(card.get(PMC_ENABLE), off);
+        assert!(!session.needs_stop());
     });
 }
 

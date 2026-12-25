@@ -109,7 +109,8 @@ pub enum Error {
     Timeout,
     /// A region was protected before the start, or stays protected after the unload.
     Protected,
-    /// PFIFO is in use: a runlist has entries, or BAR1 or its USERD window is bound.
+    /// PFIFO is in use: a runlist has entries, or BAR1 or its USERD window is bound. Or the session
+    /// of a [`start`] [needs a stop](Session::needs_stop) first.
     Busy,
     /// The PMU is off, or the device table names no graphics engine.
     Absent,
@@ -164,7 +165,7 @@ impl Error {
 /// What has to be undone.
 #[derive(Debug, Default)]
 pub struct Session {
-    /// Where everything lies, once the PMU was used.
+    /// Where everything lies, from the first use of the PMU until everything is put back.
     layout: Option<Layout>,
     regions: [Bounds; 2],
     pmc_enable: u32,
@@ -172,11 +173,19 @@ pub struct Session {
     reset_mask: u32,
     /// What the MMU's buffers were, once they were changed.
     mmu_buffers: Option<MmuBuffers>,
+    /// The ACR ran, and no region was seen free since.
     acr_ran: bool,
     protected: bool,
 }
 
 impl Session {
+    /// Whether [`stop`] has work left: after a good [`start`], and after a start or stop that could
+    /// not put everything back. The session keeps what the registers were until that is done, also
+    /// when no region is protected any more.
+    pub fn needs_stop(&self) -> bool {
+        self.layout.is_some()
+    }
+
     /// Whether a region outlived a failed [`start`] or [`stop`], or may have, because the bounds did
     /// not read. NVIDIA's driver cannot start the card then. A power cut frees the region; whether
     /// less does is not known. After a good `start` this is false: `stop` releases that region.
@@ -324,7 +333,7 @@ fn run<H: Host>(
 /// ([`gp100_gr_init::init`](super::gp100_gr_init::init)). No channel may exist.
 ///
 /// On an error [`stop`] has run already, and its own error is only in the notes. So the caller asks
-/// [`Session::still_protected`] after every error.
+/// [`Session::needs_stop`] and [`Session::still_protected`] after every error.
 #[inline(never)]
 pub fn start<H: Host>(
     host: &mut H,
@@ -333,6 +342,10 @@ pub fn start<H: Host>(
     images: &Images<'_>,
     init_graphics: impl FnOnce(&mut H) -> Result<(), Error>,
 ) -> Result<(), Error> {
+    if session.needs_stop() {
+        // It would take what the last start left behind for the card's own values.
+        return Err(Error::Busy);
+    }
     let (regions, pmc_enable) = step(host, Stage::Check, |host| {
         // Until the bounds are read.
         session.protected = true;
@@ -413,8 +426,9 @@ fn restore_enables<H: Host>(host: &mut H, value: u32) -> Result<(), Error> {
 
 /// Puts GR into reset, releases the region and restores the registers. The caller has stopped every
 /// channel. Every step runs even when an earlier one failed; the first error is returned. Without
-/// `unload` everything else is put back, but the region stays protected. Another call tries all of
-/// it again while the region is protected, and does nothing once it is free.
+/// `unload` everything else is put back, but the region stays protected. While the session
+/// [needs a stop](Session::needs_stop), another call tries all of it again, but without the unload
+/// image once the region is free.
 #[inline(never)]
 pub fn stop<H: Host>(
     host: &mut H,
@@ -450,7 +464,8 @@ pub fn stop<H: Host>(
     // Also when GR was not cycled: the reset of the PMU leaves it on.
     keep(4, restore_enables(host, session.pmc_enable));
     session.protected = released.is_err();
-    if !session.protected {
+    session.acr_ran &= session.protected;
+    if failures == 0 {
         *session = Session::default();
     }
     host.note(note::STOP_FAILURES, failures);
