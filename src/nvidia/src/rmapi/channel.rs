@@ -5674,6 +5674,19 @@ impl<A: RmAlloc> Table<A> {
         self.live_instance_tsg(gpu, instance_address).is_some()
     }
 
+    /// The instance block of a channel on `runlist` that is still on, if there is one. A recovery of
+    /// it switches its whole group off.
+    pub fn running_instance(&self, gpu: u32, runlist: u32) -> Option<u64> {
+        let mut channels = self.channels.iter().flatten();
+        let running = channels.find(|ch| {
+            ch.runlist == runlist
+                && ch.enabled
+                && !ch.flag_3b0
+                && Self::is_live_rc_channel(ch, gpu, ch.instance.address)
+        });
+        running.map(|ch| ch.instance.address)
+    }
+
     /// Hardware id of the TSG that [`Self::has_live_instance`] found.
     pub fn live_instance_tsg(&self, gpu: u32, instance_address: u64) -> Option<u32> {
         self.channels.iter().flatten().find_map(|ch| {

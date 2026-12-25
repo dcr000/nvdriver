@@ -377,6 +377,36 @@ pub(crate) unsafe fn schedule_pgraph_rc_batch(
     batch.release_unused_reservations();
 }
 
+/// Queues the recovery of one group that still waits for the lost graphics engine of `gpu_id`, as
+/// Xid 45: its program ends with an error instead of waiting for ever. Its recovery asks for the
+/// next poll, which queues the next group.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) fn end_group_of_lost_graphics(
+    engines: &LiveEnginePool,
+    channels: &nv_rs_core::rmapi::channel::Table<impl nv_rs_core::rmapi::slab::RmAlloc>,
+    gpu_id: u32,
+) {
+    const XID: u32 = nv_rs_core::gpu::rc_recovery::xid::PREEMPTIVE_REMOVAL;
+    let Some(engine) = engines.by_gpu(gpu_id).filter(|engine| engine.graphics_lost(gpu_id)) else {
+        return;
+    };
+    if let Some(instance) = channels.running_instance(gpu_id, 0) {
+        // SAFETY: it only puts the values into the queue of the RC worker, under the queue's lock.
+        unsafe {
+            nv_rs_rmapi_schedule_pgraph_rc_fault(
+                gpu_id,
+                engine.runtime_gen,
+                instance,
+                XID,
+                0,
+                0,
+                0,
+                0,
+            )
+        };
+    }
+}
+
 /// Returns the scratch instance block VRAM physical address and global CB layout
 /// used to recreate golden GR state after an RC `NV_PMC_ENABLE` GR reset.
 pub(crate) fn golden_reset_params() -> Option<(u64, nv_rs_core::gpu::gr_golden::GlobalCtxBuffers)> {
@@ -29311,6 +29341,45 @@ mod tests {
             assert!(!eng.graphics_lost(0x100));
             eng.clear_and_free();
         }
+    }
+
+    #[test]
+    fn the_other_groups_of_a_lost_gp100_are_ended_one_by_one() {
+        let _host_time = HostTimeStopped::new();
+        RC_RING_FULL.set(false);
+        SCHEDULED_RC.take();
+        let gp100 = legacy_hal::chip::profile_for_chip(ChipId::Gp100);
+        let mock = MockPraminGuard::install();
+        let mut pool = LiveEnginePool::new();
+        let mut table = RmTable::new_in();
+        let active = pool.activate_legacy(TSG_GPU, mock.pci(), gp100, 0x1000, 0x1_0000_0000, false, None);
+        assert_eq!(active, Ok(()));
+        // Copy engine 0 has runlist 6. Two groups on the graphics engine, one on the copy engine.
+        pool.engines[0].ptop_copy = Some(core::array::from_fn(|ce| (ce == 0).then_some(6)));
+        for (engine, handle) in [(1, 0x100), (9, 0x200), (1, 0x300)] {
+            open_tsg_on(&mut table, &mut pool, engine, handle, 2);
+        }
+        pool.engines[0].signed_gr = true;
+        pool.engines[0].gr_recovery = true;
+        end_group_of_lost_graphics(&pool, &table, TSG_GPU);
+        assert_eq!(SCHEDULED_RC.take(), []);
+
+        mark_graphics_lost(mock.pci());
+        let mut ended = vec![];
+        for _ in 0..4 {
+            end_group_of_lost_graphics(&pool, &table, TSG_GPU);
+            let Some((instance, xid, ..)) = SCHEDULED_RC.take().pop() else {
+                break;
+            };
+            let mut os = nv_rs_core::rmapi::memory::NoOs;
+            let found = table.rc_recover_by_instance(&mut pool, &mut os, TSG_GPU, instance, xid, 1);
+            ended.push((found.unwrap().1, xid));
+        }
+        let group = |handle| table.group(1, handle).unwrap().id;
+        assert_eq!(ended, [(group(0x100), 45), (group(0x300), 45)]);
+        assert!(table.channel(1, 0x201).unwrap().enabled);
+        clear_graphics_lost(mock.pci());
+        pool.clear_and_free();
     }
 
     #[test]
