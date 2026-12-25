@@ -9133,6 +9133,7 @@ unsafe fn rc_recover_fault_inner(
     expected_runtime_gen: u64,
     inst_ptr: u64,
     xid_code: u32,
+    mmu_fault_info: u32,
     ch_out: *mut u32,
     tsg_out: *mut u32,
     diag_out: *mut u32,
@@ -9301,6 +9302,10 @@ unsafe fn rc_recover_fault_inner(
                         }
                     }
                     node.classes.channels.keep_sm_errors(eng, gpu_id, inst_ptr);
+                    if xid_code == nv_rs_core::gpu::rc_recovery::xid::FIFO_MMU_FAULT {
+                        let channels = &mut node.classes.channels;
+                        channels.keep_mmu_fault(gpu_id, inst_ptr, mmu_fault_info);
+                    }
                     (res, diag)
                 };
                 (
@@ -9384,6 +9389,10 @@ pub unsafe extern "C" fn nv_rs_rmapi_rc_recover_fault(
     diag_out: *mut u32,
     retry_out: *mut bool,
 ) -> u32 {
+    /// What a debugger session reads for an Xid 31 of this path, which has no INFO word: the same
+    /// for every fault. Laid out as `kgmmuGetFaultInfoFromFaultPckt_GV100` (open-gpu-kernel-modules)
+    /// does: valid (31), HUB client (20), atomic access (19:16), replayable (7), no PDE (4:0).
+    const NO_MMU_FAULT_INFO: u32 = 0x8012_0080;
     if !retry_out.is_null() {
         // SAFETY: caller passed an optional writable `bool` out-pointer.
         unsafe { ptr::write(retry_out, false) };
@@ -9410,6 +9419,7 @@ pub unsafe extern "C" fn nv_rs_rmapi_rc_recover_fault(
             0,
             inst_ptr,
             xid_code,
+            NO_MMU_FAULT_INFO,
             ch_out,
             tsg_out,
             diag_out,
@@ -9446,6 +9456,8 @@ pub unsafe extern "C" fn nv_rs_rmapi_requeue_replayable_cancelled(
     }
 }
 
+/// `mmu_fault_info` is the INFO word of the fault for an Xid 31; the other Xids do not use it.
+///
 /// # Safety
 /// Caller holds `nv_rs_rmapi_lock`. `ch_out`, `tsg_out`, `diag_out`, `stale_out`, and `retry_out`
 /// are optional writable pointers.
@@ -9457,6 +9469,7 @@ pub unsafe extern "C" fn nv_rs_rmapi_rc_recover_pgraph_fault(
     runtime_gen: u64,
     inst_ptr: u64,
     xid_code: u32,
+    mmu_fault_info: u32,
     ch_out: *mut u32,
     tsg_out: *mut u32,
     diag_out: *mut u32,
@@ -9470,6 +9483,7 @@ pub unsafe extern "C" fn nv_rs_rmapi_rc_recover_pgraph_fault(
             runtime_gen,
             inst_ptr,
             xid_code,
+            mmu_fault_info,
             ch_out,
             tsg_out,
             diag_out,
@@ -9487,6 +9501,7 @@ pub unsafe extern "C" fn nv_rs_rmapi_rc_recover_pgraph_fault(
             runtime_gen,
             inst_ptr,
             xid_code,
+            mmu_fault_info,
             ch_out,
             tsg_out,
             diag_out,
