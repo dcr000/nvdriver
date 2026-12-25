@@ -4,7 +4,9 @@
 This is replacement-driver hardware execution. It releases the GPU from the
 original driver, loads nvidia_rs for that one function with the read-only
 register inventory enabled, opens its device node once, unloads the module and
-rebinds the GPU to the original driver. The restore step always runs.
+rebinds the GPU to the original driver. The restore step always runs, unless the
+release was refused before it changed anything: then the GPU stays as it was,
+with its driver_override.
 
 Settings made on that GPU with nvidia-smi under the original driver (persistence
 mode, compute mode, application clocks, power limit) are neither saved nor put back.
@@ -186,11 +188,16 @@ except OSError as error:
     report["kernel_log_anchor"] = f"line count: /dev/kmsg not writable ({error})"
 failure = None
 loaded = False
+refused = False
 try:
     step = binding("release")
     report["steps"].append(step)
     if step["exit_code"] != 0:
-        raise RuntimeError("release failed")
+        # gpu_binding.py puts `released` into its report right before its first write. No report
+        # at all (it was killed, or crashed) says nothing, so that is not a refusal.
+        refused = "report" in step and "released" not in step["report"]
+        raise RuntimeError(f"release refused, nothing was changed: {step['report'].get('error')}"
+                           if refused else "release failed")
     step = run("insmod", str(MODULE), f"pci_target={bdf}", "hardware_inventory=1",
                f"bringup={arguments.bringup}",
                *(["runtime_engines=0"] if "runtime_engines" not in extra else []),
@@ -240,10 +247,11 @@ except Exception as error:  # the restore below must still run
 finally:
     if loaded:
         report["steps"].append(run("rmmod", "nvidia_rs"))
-    step = binding("restore")
-    report["steps"].append(step)
-    if step["exit_code"] != 0 and failure is None:
-        failure = "restore failed"
+    if not refused:
+        step = binding("restore")
+        report["steps"].append(step)
+        if step["exit_code"] != 0 and failure is None:
+            failure = "restore failed"
 dmesg_status, dmesg_error, lines = kernel_log()
 if dmesg_status != 0:
     lines = []

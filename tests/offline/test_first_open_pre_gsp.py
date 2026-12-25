@@ -1,12 +1,14 @@
 #!/usr/bin/env python3
-"""tools/run_hardware_first_open.py on Maxwell and Pascal: the verdict follows the driver's own notes.
+"""tools/run_hardware_first_open.py: a refused release, and the verdict on Maxwell and Pascal.
 
-The kernel log lines are those of runs on real cards (GP100: `000a00` 130a1000 and the notes of
-the pre-GSP start). Device and process I/O is the fixture of tests/first-open-verdict.
+That verdict follows the driver's own notes. The kernel log lines are those of runs on real
+cards (GP100: `000a00` 130a1000 and the notes of the pre-GSP start). Device and process I/O is
+the fixture of tests/first-open-verdict.
 """
 import ast
 import errno
 import importlib.util
+import json
 from pathlib import Path
 import re
 import unittest
@@ -88,6 +90,27 @@ class PreGspFirstOpen(unittest.TestCase):
         tool = (ROOT / "tools/run_hardware_first_open.py").read_text()
         literal = re.search(r"^PRE_GSP_HAL = (\{.*?\})", tool, re.S | re.M)[1]
         self.assertEqual(ast.literal_eval(literal), driver)
+
+
+class FailedRelease(unittest.TestCase):
+    def run_with(self, output):
+        """The report and the actions of gpu_binding.py when its release fails with `output`."""
+        report = RUNNER.FirstOpenVerdict().exercise(failed_release=output)
+        self.assertFalse(report["passed"])
+        return report, [step["command"][2] for step in report["steps"]]
+
+    def test_a_refusal_is_not_followed_by_a_restore(self):
+        # The restore clears a driver_override, also on a GPU that never left the original driver.
+        report, actions = self.run_with(json.dumps({"error": "held open by nvtop (pid 7)", "passed": False}))
+        self.assertEqual(actions, ["release"])
+        self.assertEqual(report["error"], "release refused, nothing was changed: held open by nvtop (pid 7)")
+
+    def test_a_release_that_may_have_changed_something_is_followed_by_a_restore(self):
+        for output in (json.dumps({"released": {}, "error": "unexpected bindings"}), "Traceback"):
+            with self.subTest(output=output):
+                report, actions = self.run_with(output)
+                self.assertEqual(actions, ["release", "restore"])
+                self.assertEqual(report["error"], "release failed")
 
 
 if __name__ == "__main__":

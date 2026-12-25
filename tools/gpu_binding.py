@@ -22,6 +22,7 @@ import subprocess
 import sys
 import time
 
+DEV = Path("/dev")
 DEVICES = Path("/sys/bus/pci/devices")
 ORIGINAL = Path("/sys/bus/pci/drivers/nvidia")
 REPLACEMENT = Path("/sys/module/nvidia_rs")
@@ -123,18 +124,25 @@ def compute_processes(bdf):
 
 def open_holders(bdf):
     """Processes that hold this GPU's own /dev/nvidia<minor> open, as (pid, name, node)."""
-    sys.path.insert(0, str(Path(__file__).resolve().parent / "vm"))
+    tools = Path(__file__).resolve().parent
+    sys.path[:0] = [str(tools), str(tools / "vm")]
     try:
-        from run_vfio_guest import find_nvidia_dev_holders, target_gpu_dev_nodes
+        from probe_fb_stats import device_minor
+        from run_vfio_guest import find_nvidia_dev_holders
     finally:
-        sys.path.pop(0)
-    nodes = [node for node in target_gpu_dev_nodes(bdf) if re.search(r"/nvidia\d+$", node)]
-    if len(nodes) != 1:
-        raise SystemExit(f"cannot tell which /dev/nvidia<minor> belongs to {bdf}: {nodes}")
+        del sys.path[:2]
+    minor = device_minor(bdf)
+    if minor is None:
+        raise SystemExit(f"cannot tell which /dev/nvidia<minor> belongs to {bdf}: "
+                         "/proc/driver/nvidia/gpus does not give its Device Minor")
+    node = DEV / f"nvidia{minor}"
     try:
-        return find_nvidia_dev_holders(node=nodes[0])
+        return find_nvidia_dev_holders(node=str(node))
     except RuntimeError as error:
-        raise SystemExit(f"cannot tell who has {nodes[0]} open: {error}") from error
+        # Only the cause: the scanner's own text recommends --force-unbind, which its other callers have.
+        raise SystemExit(f"cannot tell who has {node} open: {error.__cause__ or error}. "
+                         "Try again as root of the host, not of a container: every "
+                         "/proc/<pid>/fd and /proc/<pid>/task must be readable") from error
 
 
 def write(path, text):
@@ -161,6 +169,7 @@ def release(bdf, report):
     if holders:
         raise SystemExit(f"{bdf} is held open by " + ", ".join(
             f"{name} (pid {pid})" for pid, name, _ in holders) + "; stop it first")
+    # Not before this line: without `released`, run_hardware_first_open.py knows that nothing was changed.
     report["released"] = {"device": row, "bindings_before": before}
     write(ORIGINAL / "unbind", bdf)
     after = functions()

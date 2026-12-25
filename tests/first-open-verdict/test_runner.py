@@ -18,7 +18,8 @@ sys.path.insert(0, str(ROOT / 'tools'))
 
 class FirstOpenVerdict(unittest.TestCase):
     def exercise(self, runtime=False, bringup=0, open_errno=None, restore_error=False, inventory=True,
-                 stock_driver=True, python_executable=None, log='nvidia_rs inventory 000a00 140000a1\n'):
+                 stock_driver=True, python_executable=None, log='nvidia_rs inventory 000a00 140000a1\n',
+                 failed_release=None):
         # No real child process, device open, sysfs access or file write is allowed.
         expected_python = python_executable or sys.executable
         state = {'loaded': False, 'logs': 0, 'calls': [], 'report': None}
@@ -72,6 +73,8 @@ class FirstOpenVerdict(unittest.TestCase):
                 self.assertIn(command[2], ('release', 'restore'))
                 rc = int(restore_error and command[2] == 'restore')
                 output = '{}'
+                if command[2] == 'release' and failed_release is not None:
+                    rc, output = 1, failed_release
             else:
                 raise AssertionError(f'unexpected command: {command}')
             return subprocess.CompletedProcess(command, rc, output, '')
@@ -99,8 +102,11 @@ class FirstOpenVerdict(unittest.TestCase):
             with self.assertRaises(SystemExit) as result:
                 runpy.run_path(str(SCRIPT), run_name='__main__')
         self.assertIsNotNone(state['report'])
-        self.assertIn(['rmmod', 'nvidia_rs'], state['calls'])
-        self.assertEqual(state['calls'][-2][2], 'restore')
+        if failed_release is None:
+            self.assertIn(['rmmod', 'nvidia_rs'], state['calls'])
+            self.assertEqual(state['calls'][-2][2], 'restore')
+        else:
+            self.assertFalse({'insmod', 'rmmod'} & {call[0] for call in state['calls']})
         self.assertEqual(result.exception.code, 0 if state['report']['passed'] else 1)
         return state['report']
 
