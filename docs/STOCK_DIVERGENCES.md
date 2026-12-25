@@ -260,17 +260,20 @@ a new entry starts at SD-26.
   this with `gp100_signed_gr=1` (default 0) and calls `check_in_use` every 200 ms while the card is open. After a
   voltage change every later open of a GP100 fails with `-EIO` until the module is loaded again. After the other marks,
   or when FECS then saves no golden context, only the later opens of that card do.
+  When the machine goes down (reboot, power off, kexec), a card that holds a region gets up to 10 s instead of 3 s to
+  release it.
 - **Why:** nothing here can check yet what this firmware does with a clock or voltage request, and a wrong voltage can
   damage the card. No unload image for GP100 is known in 580.178.04.
 - **Stock's likely reason:** Guess: the firmware is there for power management, and loading the falcons is one more task.
 - **Suspect it when:** a P100 is slower than with the stock driver or stays at one clock; `NV_PMC_ENABLE` bit 13 is off
   while graphics still runs; the bring-up notes have `4c47037c` (a voltage word changed), `4c47037d` (one did not
   read) or a nonzero `4c470360` (a step of the teardown failed; bit 3 means that the region is still protected and the
-  stock driver cannot start the card); the log says `a voltage register CHANGED`, `STOPPED` or `open REFUSED`.
+  stock driver cannot start the card); the log says `a voltage register CHANGED`, `STOPPED`, `open REFUSED` or
+  `STILL PROTECTED`; a reboot takes up to 10 s longer per P100.
 - **Code:** `src/nvidia/src/gpu/gp100_secure_boot/firmware.rs` (`REQUESTS`), `src/nvidia/src/gpu/gp100_secure_boot/voltage.rs`
   (`check`), `src/nvidia/src/gpu/gp100_secure_boot.rs` (`stop`, `Session::distrusted`, `Session::voltage_changed`,
-  `Session::unreadable`), `src/nvidia/kernel/gp100_signed_gr.rs` (`FILES`, `Stops`), `kernel-open/nvidia/gpu_owner.c`
-  (`nv_rs_gp100_check_stopped`).
+  `Session::unreadable`), `src/nvidia/kernel/gp100_signed_gr.rs` (`FILES`, `Stops`, `Regions`),
+  `kernel-open/nvidia/gpu_owner.c` (`nv_rs_gp100_check_stopped`, `nv_rs_gpu_owner_runtime_stop_at_shutdown`).
 - **Status:** open.
 
 ## GSP-RM events and RC
