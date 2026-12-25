@@ -157,6 +157,8 @@ static void nv_rs_pci_power_put(struct nv_rs_pci *pci)
     power_put_calls++;
 }
 
+static int gp100_stopped;
+static int nv_rs_gp100_check_stopped(struct nv_rs_pci *pci) { (void)pci; return gp100_stopped; }
 static bool nv_rs_pci_is_suspended(struct nv_rs_pci *pci) { (void)pci; return false; }
 static bool nv_rs_pci_is_pm_resume_caller(struct nv_rs_pci *pci) { (void)pci; return false; }
 static bool nv_rs_pci_is_pm_resuming_current(struct nv_rs_pci *pci) { (void)pci; return false; }
@@ -277,6 +279,19 @@ int main(void)
     assert(kthread_create_calls == 1);
     assert(owner.runtime_started);
     assert(!owner.runtime_lock.locked);
+
+    /* 6. A GP100 whose signed firmware must not run again is refused before
+     *    the runtime-PM reference, also while a session still runs on it. */
+    gp100_stopped = -EIO;
+    for (int started = 0; started < 2; started++) {
+        reset_counters();
+        owner = (struct nv_rs_gpu_owner){ .pci = &pci, .gpu = &pci, .runtime_started = started };
+        assert(nv_rs_gpu_owner_runtime_start(&owner) == -EIO);
+        assert(pci_get_calls == 1 && pci_put_calls == 1);
+        assert(power_get_calls == 0 && power_put_calls == 0);
+        assert(kthread_create_calls == 0);
+        assert(!owner.runtime_lock.locked);
+    }
     return 0;
 }
 """
