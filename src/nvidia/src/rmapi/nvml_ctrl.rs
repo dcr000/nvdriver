@@ -4100,9 +4100,12 @@ pub fn gm107_thermal_events(chip: [u32; 2], rd32: impl Fn(u64) -> Option<u32>) -
         .map(|value| value & 0x1ff)
 }
 
+/// The `0x20808542` event mask of GP100: the answer of stock 580.178.04 on a Tesla P100 PCIe [O].
+pub const GP100_THERMAL_EVENTS: u32 = 0x004c_3406;
+
 /// 0x20808542 `_nv058650rm` (504 bytes): the mask of the supported thermal events. `events` is
-/// [`gm107_thermal_events`]; without it the GV100 mask. No event record is filled: stock divergence
-/// SD-188.
+/// [`gm107_thermal_events`] or [`GP100_THERMAL_EVENTS`]; without it the GV100 mask. No event record is
+/// filled: stock divergence SD-188.
 #[inline(never)]
 pub fn thermal_event_stats(events: Option<u32>, params: &mut [u8]) -> NvStatus {
     if params.len() < 504 {

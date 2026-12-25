@@ -14859,7 +14859,9 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 crate::rmapi::nvml_ctrl::thermal_channel_status_for_gpu(gpu, params)
             }
             CMD_THERMAL_EVENT_STATS => {
-                crate::rmapi::nvml_ctrl::thermal_event_stats(gpu.thermal_events, params)
+                let gp100 = crate::rmapi::nvml_ctrl::GP100_THERMAL_EVENTS;
+                let events = gpu.is_gp100().then_some(gp100).or(gpu.thermal_events);
+                crate::rmapi::nvml_ctrl::thermal_event_stats(events, params)
             }
             CMD_THERMAL_EVENT_TEMP => {
                 crate::rmapi::nvml_ctrl::thermal_event_temp_for_gpu(gpu, params)

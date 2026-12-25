@@ -20221,12 +20221,13 @@ fn gpu_info_v2_tesla_capability_follows_product_brand() {
     }
 }
 
-/// The thermal answers of GP100 are those of stock 580.178.04 on a Tesla P100 PCIe [O]: one device and two
-/// channels. All words that are not named here are 0.
+/// The thermal answers of GP100 are those of stock 580.178.04 on a Tesla P100 PCIe [O]: one device, two channels
+/// and the event mask. All words that are not named here are 0.
 #[test]
 fn gp100_thermal_tables_match_stock() {
     type Words<'a> = &'a [(usize, u32)];
     const DEVICES: Words = &[(0x000, 0x1), (0x004, 0x1), (0x014, 0x1), (0x018, 0x100)];
+    const EVENTS: Words = &[(0x000, 0x004c_3406)];
     // 0x078 is the offset of GPU_MAX, from register 0x204a0.
     let channels = |offset: u32| {
         [
@@ -20265,6 +20266,7 @@ fn gp100_thermal_tables_match_stock() {
         }
     };
     check(0x2080_8536, 1812, DEVICES);
+    check(0x2080_8542, 504, EVENTS);
     // The register was not read, a read that the bus refused, and +20 C as on the recorded card.
     check(0x2080_853a, 1456, &channels(0));
     for (value, offset) in [(0xbadf_5040, 0), (0x1400, 0x1400)] {
