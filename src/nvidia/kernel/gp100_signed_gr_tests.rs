@@ -562,23 +562,27 @@ const PMC_ENABLE: u32 = 0x200;
 /// With the PMU off.
 const PMC: u32 = 0x4c00_002d;
 
-/// A card that is only memory: no region is protected, and its PMU binds no instance block.
+/// A card that is only memory. Its PMU binds no instance block, so no image runs on it.
 struct Plain {
     /// By the base of the PRAMIN window, for registers outside it 0, and the register.
     words: HashMap<(u32, u32), u32>,
     /// The writes of `NV_PMC_ENABLE` that work, and how many fail after them.
     pmc_writes: u32,
     refused: u32,
+    /// How often the limit of region 1 was read. From the second read on it is protected, and from
+    /// this one on it is free again.
+    limit_reads: u32,
+    free_at: u32,
     clock: u64,
 }
 
 impl Plain {
-    fn new(refused: u32) -> Self {
+    fn new(refused: u32, free_at: u32) -> Self {
         // One engine, graphics, with reset bit 12 on runlist 0.
         let words = [(PMC_ENABLE, PMC), (0x2_2700, 0x8000_1816), (0x2_2704, 3)];
         // Three resets of the PMU come before `start` puts the register back.
         let words = words.map(|(at, word)| ((0, at), word)).into();
-        Self { words, pmc_writes: 6, refused, clock: 0 }
+        Self { words, pmc_writes: 6, refused, limit_reads: 0, free_at, clock: 0 }
     }
 
     fn key(&self, register: u32) -> (u32, u32) {
@@ -590,7 +594,13 @@ impl Plain {
 
 impl RegisterIo for Plain {
     fn read32(&mut self, register: u32) -> Result<u32, NvStatus> {
-        Ok(self.words.get(&self.key(register)).copied().unwrap_or(0))
+        let word = self.words.get(&self.key(register)).copied().unwrap_or(0);
+        if (register, word) != (0x10_0cd4, 3) {
+            return Ok(word);
+        }
+        self.limit_reads += 1;
+        let protected = (2..self.free_at).contains(&self.limit_reads);
+        Ok(word | u32::from(protected) << 8)
     }
     fn write32(&mut self, register: u32, value: u32) -> Result<(), NvStatus> {
         if register == PMC_ENABLE {
@@ -622,7 +632,7 @@ impl Host for Plain {
 #[test]
 fn a_privilege_error_is_not_the_configuration_of_the_pmu() {
     for (word, expected) in [(0x8100, Ok(0x8100)), (0xbadf_1100, Err(-5)), (u32::MAX, Err(-5))] {
-        let mut card = Plain::new(0);
+        let mut card = Plain::new(0, 0);
         card.words.insert((0, PMU_HWCFG), word);
         let before = card.words.clone();
         assert_eq!(pmu_hwcfg(&mut card), expected);
@@ -633,9 +643,9 @@ fn a_privilege_error_is_not_the_configuration_of_the_pmu() {
 /// `end` after a start that failed on a [`Plain`] card, and what the log and the later opens say.
 fn end_a_failed_start<T>(
     firmware: &Firmware,
-    refused: u32,
+    mut card: Plain,
     reason: u32,
-    end: impl FnOnce(*mut c_void, &mut Plain, &mut Session) -> T,
+    end: impl FnOnce(*mut c_void, &mut Plain, &mut Session, Option<AcrImage<'_>>) -> T,
 ) -> (T, String) {
     let (region, tables) = (vec![0; REGION_BYTES as usize], vec![0; TABLE_BYTES]);
     let (load, unload) = (firmware.load_acr().ok().unwrap(), firmware.unload_acr().ok().unwrap());
@@ -647,30 +657,38 @@ fn end_a_failed_start<T>(
         unload: AcrImage { bytes: &unload_bytes, firmware: &unload },
     };
     let layout = Layout::new(16 << 30, &[]).unwrap();
-    let (mut card, mut session) = (Plain::new(refused), Session::default());
+    let (mut session, left) = (Session::default(), card.refused > 0 || card.free_at > 0);
     let pmu = PmuFirmware { boot_vector: 0, transport: &mut Transport::default() };
     let started = secure_boot::start(&mut card, &mut session, layout, &images, pmu, |_| Ok(()));
-    assert!(started.is_err() && !session.still_protected());
-    assert_eq!(session.needs_stop(), refused > 0);
+    assert!(started.is_err());
+    assert_eq!(session.still_protected(), card.free_at > 0);
+    assert_eq!(session.needs_stop(), left);
 
     let pci = ptr::null_mut();
     log_lines();
-    let result = end(pci, &mut card, &mut session);
+    let result = end(pci, &mut card, &mut session, Some(images.unload));
     assert_eq!(session.needs_stop(), reason != 0);
-    assert_eq!(card.words[&(0, PMC_ENABLE)] == PMC, reason == 0);
+    assert_eq!(card.words[&(0, PMC_ENABLE)] == PMC, card.refused == 0);
     assert_eq!(take_stop(pci), reason);
     let log = log_lines();
-    assert_eq!(log.contains("NOT PUT BACK") && log.contains("STOPPED"), reason != 0);
-    assert!(!log.contains("STILL PROTECTED"));
+    assert_eq!(log.contains("STOPPED"), reason != 0);
+    let protected = session.still_protected();
+    assert_eq!(log.contains("STILL PROTECTED"), protected);
+    assert_eq!(log.contains("NOT PUT BACK"), reason != 0 && !protected);
     (result, log)
 }
 
 #[test]
-fn a_register_that_was_not_put_back_gets_one_more_try_and_then_stops_the_card() {
+fn what_was_not_put_back_gets_one_more_try_and_then_stops_the_card() {
     Files::good().installed(|| {
         let firmware = Files::collected().ok().unwrap();
-        for (refused, reason) in [(0, 0), (1, 0), (u32::MAX, Stop::Restore as u32)] {
-            end_a_failed_start(&firmware, refused, reason, finish);
+        let stopped = Stop::Restore as u32;
+        // The failed start reads the limit five times: before it writes anything, after each of the
+        // two tries to release the region, and twice for the notes.
+        for (refused, free_at, reason) in
+            [(0, 0, 0), (1, 0, 0), (u32::MAX, 0, stopped), (0, 6, 0), (0, u32::MAX, stopped)]
+        {
+            end_a_failed_start(&firmware, Plain::new(refused, free_at), reason, finish);
         }
     });
 }
@@ -681,17 +699,20 @@ fn a_register_that_was_not_put_back_gets_one_more_try_and_then_stops_the_card() 
 fn a_release_that_works_at_the_second_try_is_no_error() {
     Files::good().installed(|| {
         let firmware = Files::collected().ok().unwrap();
-        let end = |pci, card: &mut Plain, session: &mut Session| release(pci, card, session, None);
         let stopped = Stop::Restore as u32;
-        for (refused, reason, expected, line) in [
-            (1, 0, Ok(()), ""),
-            (4, 0, Ok(()), "the second try put everything back"),
-            (u32::MAX, stopped, Err(-5), "NOT PUT BACK"),
+        let again = "the second try put everything back";
+        for (refused, free_at, reason, expected, line) in [
+            (1, 0, 0, Ok(()), ""),
+            (4, 0, 0, Ok(()), again),
+            (u32::MAX, 0, stopped, Err(-5), "NOT PUT BACK"),
+            // The first call of the release reads the limit three times more.
+            (0, 9, 0, Ok(()), again),
         ] {
-            let (result, log) = end_a_failed_start(&firmware, refused, reason, end);
-            assert_eq!(result, expected, "{refused}");
-            assert!(log.contains(line), "{refused}: {log}");
-            assert_eq!(log.contains("second try"), refused == 4);
+            let card = Plain::new(refused, free_at);
+            let (result, log) = end_a_failed_start(&firmware, card, reason, release);
+            assert_eq!(result, expected, "{refused} {free_at}");
+            assert!(log.contains(line), "{refused} {free_at}: {log}");
+            assert_eq!(log.contains(again), line == again);
         }
     });
 }

@@ -428,12 +428,18 @@ pub unsafe extern "C" fn nv_rs_gp100_stop_reason(pci: *mut c_void) -> u32 {
 }
 
 /// The end of a session that failed or was stopped. Only the session knows what the registers were,
-/// so one that was not put back gets one more try here.
+/// so what was not put back gets one more try here. A region that is still protected does too: the
+/// unload image does not run after a reset of GR that failed, and this call tries that reset again.
 #[inline(never)]
-fn finish<H: Host>(pci: *mut c_void, host: &mut H, session: &mut Session) {
-    if session.needs_stop() && !session.still_protected() {
+fn finish<H: Host>(
+    pci: *mut c_void,
+    host: &mut H,
+    session: &mut Session,
+    unload: Option<AcrImage<'_>>,
+) {
+    if session.needs_stop() {
         // The session says below what is left.
-        let _ = secure_boot::stop(host, session, None);
+        let _ = secure_boot::stop(host, session, unload);
     }
     if session.still_protected() {
         log_protected(pci);
@@ -800,7 +806,8 @@ pub(super) fn start(
         gp100_gr_init::init(&mut RegsGoldenIo(guard), firmware.sw_nonctx())?;
         Ok(())
     });
-    let sizes = started.map_err(|error| start_failed(guard, session.get(), error))?;
+    let unload = images.unload;
+    let sizes = started.map_err(|error| start_failed(guard, session.get(), unload, error))?;
     Ok(SignedGr {
         ctx_size: sizes.main,
         sizes,
@@ -812,7 +819,12 @@ pub(super) fn start(
 
 /// Logs why the library's start failed. It has undone by then what it could.
 #[inline(never)]
-fn start_failed(guard: &mut LockedGpuRegisters, session: &mut Session, error: Error) -> i32 {
+fn start_failed(
+    guard: &mut LockedGpuRegisters,
+    session: &mut Session,
+    unload: AcrImage<'_>,
+    error: Error,
+) -> i32 {
     let pci = guard.pci_token();
     let what = match error {
         Error::Refused => {
@@ -836,7 +848,7 @@ fn start_failed(guard: &mut LockedGpuRegisters, session: &mut Session, error: Er
         _ => c"gp100_signed_gr: FECS and GPCCS did not start, see bringup notes 4c47033x",
     };
     log(pci, what, error.errno());
-    finish(pci, guard, session);
+    finish(pci, guard, session, Some(unload));
     error.errno()
 }
 
@@ -930,7 +942,7 @@ fn release<H: Host>(
         };
         log(pci, what, error.errno());
     }
-    finish(pci, host, session);
+    finish(pci, host, session, unload);
     match (result, Stop::of(session)) {
         (Err(error), Some(_)) => Err(error.errno()),
         (Err(_), None) => {
