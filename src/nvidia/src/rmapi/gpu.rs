@@ -14830,7 +14830,7 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 .rusd
                 .remove_object(object.client, object.handle);
         }
-        self.release_freed_memory(object, held_by_channel, keep_sparse_orphan);
+        let _ = Self::release_freed_memory;
         if object.client == object.handle {
             self.classes.remove_client(self.os, object.client);
             return;
