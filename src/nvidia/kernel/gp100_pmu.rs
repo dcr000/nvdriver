@@ -1767,7 +1767,7 @@ impl Rtos {
         if self.snapshot.is_none() {
             return;
         }
-        let restored = gp100_guard::restore(guard, &self.window);
+        let restored = gp100_guard::restore(guard, &self.window, self.window.boot());
         let pci = self.pci;
         note(pci, note::RESTORE, if restored.back() { 1 } else { 2 });
         note(pci, note::RESTORE_DETAIL, u32::from(restored.vid_first));
@@ -5390,9 +5390,10 @@ impl Rtos {
         if self.snapshot.is_none() {
             return;
         }
+        let boot = self.window.boot();
         let equal = read_rails(guard, &self.window).is_ok_and(|now| {
             let now = &now[..self.window.watched().len()];
-            self.window.verify(now) == 0 && self.window.pins(now) == 0
+            self.window.verify(now, boot) == 0 && self.window.pins(now, boot) == 0
         });
         // A step 15 walk down that ended above rung 0 (transport dead or a move refused), or at
         // a rung 0 whose clock was never seen to arrive: the GPC clock may still be above the

@@ -283,7 +283,7 @@ fn trip(
     record.pmc_after = read(pci, PMC_ENABLE).unwrap_or(u32::MAX);
     record.stopped_ns = now_ns();
     // Both regulators back to the snapshot, the one whose voltage must come down first.
-    record.restored = gp100_guard::restore(&mut IrqIo(pci), &data.window);
+    record.restored = gp100_guard::restore(&mut IrqIo(pci), &data.window, data.window.boot());
     record.restored_ns = now_ns();
     data.state.fetch_or(state::TRIPPED, Ordering::Release);
 }

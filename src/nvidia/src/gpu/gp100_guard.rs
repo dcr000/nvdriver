@@ -1,6 +1,6 @@
 //! GP100 PMU RTOS voltage guard: the pure window over both of the P100's regulators, applied by
 //! the always-on guard (`kernel/gp100_guard.rs`) every pass and by the in-line checks, and the
-//! restore that puts both back.
+//! restore that puts both back to a `Setting` (which one: `gp100_way_back`).
 //!
 //! Regulators (report 17 and the measurement on both cards):
 //! - the PWM regulator, PTHERM PWM_VID 1 (0x20348 period, 0x2034c duty; 0x20340/0x20344 PWM 0
@@ -52,7 +52,9 @@ pub const VID_CODE_FLOOR: u32 = 32;
 /// per-card PWM caps give (62 on 0a, 68 on 09: snapshot duty + 3 = +18.75 mV).
 pub const VID_MARGIN: u32 = 3;
 
-/// Index of the channel 1 duty (0x2034c) and of VID0 in the window's watched list.
+/// Index of the channel 1 period (0x20348), its duty (0x2034c) and of VID0 in the window's
+/// watched list.
+const PWM_PERIOD_INDEX: usize = 1;
 pub const PWM_DUTY_INDEX: usize = 3;
 pub const VID_FIRST: usize = 4;
 const VID_END: usize = VID_FIRST + 7;
@@ -130,6 +132,46 @@ pub struct Write {
     pub value: u32,
 }
 
+/// What both regulators are set to: the PWM channel 1 duty and the GPIO-VID code. One word, so
+/// that process context can replace it while the guard's timer callback reads it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Setting(u32);
+
+impl Setting {
+    /// Both fit their halves: a window's duty is at most `PWM_DUTY_CEILING`, a code has 7 bits.
+    pub const fn new(duty: u32, code: u32) -> Self {
+        Self((duty & 0xffff) << 16 | (code & 0x7f))
+    }
+
+    pub const fn from_word(word: u32) -> Self {
+        Self::new(word >> 16, word)
+    }
+
+    pub const fn word(self) -> u32 {
+        self.0
+    }
+
+    pub const fn duty(self) -> u32 {
+        self.0 >> 16
+    }
+
+    pub const fn code(self) -> u32 {
+        self.0 & 0x7f
+    }
+
+    /// The higher voltage of the two on each regulator: the larger duty, the lower code.
+    pub const fn higher(self, other: Self) -> Self {
+        let (mut duty, mut code) = (self.duty(), self.code());
+        if other.duty() > duty {
+            duty = other.duty();
+        }
+        if other.code() < code {
+            code = other.code();
+        }
+        Self::new(duty, code)
+    }
+}
+
 /// Why `Window::rails` refuses a snapshot (the bring-up then fails before the ACR).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Refusal {
@@ -195,15 +237,15 @@ pub fn vid_floor(parameter: u32, snapshot_code: u32) -> u32 {
 pub struct Window {
     watched: [Watched; MAX_WATCHED],
     count: usize,
-    /// The PWM restore writes (Nouveau gk104_volt_set order).
+    /// The PWM restore writes (Nouveau gk104_volt_set order), the channel 1 duty the snapshot's
+    /// (`each_pwm` puts the asked one in).
     pwm: [Write; 4],
     /// 1 when the GPIO-VID regulator is watched (lines at `VID_FIRST..VID_FIRST + 7`).
     vid: u32,
     vid_snapshot: [u32; 7],
     vid_code: u32,
     vid_floor: u32,
-    /// The channel 1 duty at the snapshot, which `restore` writes back: what `verify` expects
-    /// once `allow_duty_rise` raised the watched value.
+    /// The channel 1 duty at the snapshot (`allow_duty_rise` raises the watched value).
     duty: u32,
     /// Restore writes of registers added with `push`, written last.
     extra: [Write; MAX_WATCHED],
@@ -305,7 +347,7 @@ impl Window {
 
     /// Stage 3 step 3.4c: the channel 1 duty may rise `steps` above the snapshot before
     /// `DUTY_ROSE` trips (the cap rule is unchanged, so a rise above the cap still trips first
-    /// as `ABOVE_CAP`). The restore writes, `verify` and `duty_snapshot` stay the snapshot's.
+    /// as `ABOVE_CAP`). `duty_snapshot` and `boot` stay the snapshot's.
     pub fn allow_duty_rise(&mut self, steps: u32) {
         let watched = &mut self.watched[PWM_DUTY_INDEX];
         let duty = (watched.expected & DUTY_MASK).saturating_add(steps) & DUTY_MASK;
@@ -328,6 +370,26 @@ impl Window {
 
     pub fn vid_floor(&self) -> u32 {
         self.vid_floor
+    }
+
+    /// The setting of the snapshot (`rails`): the boot voltages.
+    pub fn boot(&self) -> Setting {
+        Setting::new(self.duty, self.vid_code)
+    }
+
+    /// The setting `values` (read in `watched()` order) show, when both regulators are exactly
+    /// at `want_uv` (rail 0 GPIO-VID, rail 1 PWM) and nothing in them is a breach: so never
+    /// above the window's limits. None otherwise.
+    pub fn setting_at(&self, values: &[u32], want_uv: [u32; 2]) -> Option<Setting> {
+        if self.vid == 0 || self.check(values).is_some() {
+            return None;
+        }
+        let code = vid_code(values.get(VID_FIRST..VID_END)?)?;
+        let duty = values.get(PWM_DUTY_INDEX)? & DUTY_MASK;
+        // `check` held the period at the snapshot's.
+        let period = self.watched[PWM_PERIOD_INDEX].expected;
+        let at = vid_microvolts(code) == want_uv[0] && pwm_microvolts(duty, period) == want_uv[1];
+        at.then(|| Setting::new(duty, code))
     }
 
     /// Adds a watched register and, if given, its restore write (written after both
@@ -369,22 +431,28 @@ impl Window {
         None
     }
 
-    /// Mask of watched registers not back to the snapshot (bit n = `watched()[n]`; for a VID
-    /// line OUT counts too, and the channel 1 duty is the snapshot's, not the rise
-    /// `allow_duty_rise` lets it make), 0 when everything is back.
-    pub fn verify(&self, values: &[u32]) -> u32 {
+    /// The register word of VIDn (`bit`) for `code`: the snapshot's, OUT at the code's level.
+    fn line(&self, bit: usize, code: u32) -> u32 {
+        let line = self.vid_snapshot[bit];
+        let out = ((code >> bit) & 1) ^ ((line & LINE_OUT_NEG) >> 15);
+        (line & !LINE_OUT) | (out << 12)
+    }
+
+    /// Mask of watched registers not back at `to` (bit n = `watched()[n]`; for a VID line OUT
+    /// counts too, and the channel 1 duty is the one of `to`, not the rise `allow_duty_rise`
+    /// lets it make), 0 when everything is back.
+    pub fn verify(&self, values: &[u32], to: Setting) -> u32 {
         let mut mismatch = 0;
         for (index, (watched, value)) in self.watched().iter().zip(values).enumerate() {
-            let line = self.vid != 0 && (VID_FIRST..VID_END).contains(&index);
-            let mask = if line {
-                watched.mask | LINE_OUT
+            let (expected, mask) = if self.vid != 0 && (VID_FIRST..VID_END).contains(&index) {
+                (
+                    self.line(index - VID_FIRST, to.code()),
+                    watched.mask | LINE_OUT,
+                )
+            } else if self.vid != 0 && index == PWM_DUTY_INDEX {
+                (to.duty(), watched.mask)
             } else {
-                watched.mask
-            };
-            let expected = if self.vid != 0 && index == PWM_DUTY_INDEX {
-                self.duty
-            } else {
-                watched.expected
+                (watched.expected, watched.mask)
             };
             if (value ^ expected) & mask != 0 {
                 mismatch |= 1 << index;
@@ -393,14 +461,14 @@ impl Window {
         mismatch
     }
 
-    /// Mask of VID lines (bit n = VIDn) whose sensed pin (IN) is not the snapshot's level.
-    pub fn pins(&self, values: &[u32]) -> u32 {
+    /// Mask of VID lines (bit n = VIDn) whose sensed pin (IN) is not the level of `to`.
+    pub fn pins(&self, values: &[u32], to: Setting) -> u32 {
         if self.vid == 0 {
             return 0;
         }
         let mut mismatch = 0;
-        for (bit, &line) in self.vid_snapshot.iter().enumerate() {
-            let expected = vid_level(line).unwrap_or(0);
+        for bit in 0..VID_LINES.len() {
+            let expected = (to.code() >> bit) & 1;
             let seen = values
                 .get(VID_FIRST + bit)
                 .map_or(2, |v| (v & LINE_IN) >> 14);
@@ -411,54 +479,63 @@ impl Window {
         mismatch
     }
 
-    fn each_vid<F: FnMut(Write)>(&self, put: &mut F) {
+    fn each_vid<F: FnMut(Write)>(&self, code: u32, put: &mut F) {
         if self.vid == 0 {
             return;
         }
         for level in [1, 0] {
-            for (&register, &line) in VID_LINES.iter().zip(&self.vid_snapshot) {
-                if vid_level(line) == Some(level) {
+            for (bit, &register) in VID_LINES.iter().enumerate() {
+                if (code >> bit) & 1 == level {
                     put(Write {
                         register,
                         mask: LINE_RESTORE,
-                        value: line,
+                        value: self.line(bit, code),
                     });
                 }
             }
         }
     }
 
-    fn each_pwm<F: FnMut(Write)>(&self, put: &mut F) {
+    fn each_pwm<F: FnMut(Write)>(&self, duty: u32, put: &mut F) {
         for &write in &self.pwm {
-            if write.register != 0 {
+            if write.register == PWM[3] {
+                put(Write {
+                    value: (write.value & !DUTY_MASK) | duty,
+                    ..write
+                });
+            } else if write.register != 0 {
                 put(write);
             }
         }
     }
 
-    /// The restore writes, in a safe order for the present readings (`values` in `watched()`
-    /// order; an unreadable word as 0xffffffff), handed to `put` one by one (no plan array: the
-    /// kernel forbids the memset a large zeroed array costs); returns whether the GPIO-VID
-    /// regulator goes first.
+    /// The writes that put both regulators back to `to`, in a safe order for the present
+    /// readings (`values` in `watched()` order; an unreadable word as 0xffffffff), handed to
+    /// `put` one by one (no plan array: the kernel forbids the memset a large zeroed array
+    /// costs); returns whether the GPIO-VID regulator goes first. Whatever `to` is, the
+    /// registers are the same; everything but the duty and the lines' OUT is the snapshot's.
     ///
     /// Order: the regulator whose voltage must come DOWN goes first. The GPIO-VID one goes first
-    /// when its present code is below the snapshot's (or unreadable, or a line not driven);
+    /// when its present code is below the one of `to` (or unreadable, or a line not driven);
     /// otherwise the PWM one does. With both too high that is master (GPIO-VID) before slave
     /// (PWM); with both too low the slave rises first; either way the PWM rail does not drop
-    /// below the VID rail on the way. Within the GPIO-VID regulator, lines whose snapshot level
+    /// below the VID rail on the way. Within the GPIO-VID regulator, lines whose level in `to`
     /// is 1 (they can only raise the code: lower the voltage) are written before lines whose
-    /// level is 0, so no intermediate code is below the lower of the present and the snapshot
-    /// codes. Within the PWM, Nouveau gk104_volt_set order (period, then the duty with the
+    /// level is 0, so no intermediate code is below the lower of the present code and the one of
+    /// `to`. Within the PWM, Nouveau gk104_volt_set order (period, then the duty with the
     /// trigger bit). Registers added with `push` come last.
-    pub fn each_restore_write<F: FnMut(Write)>(&self, values: &[u32], mut put: F) -> bool {
+    pub fn each_restore_write<F>(&self, values: &[u32], to: Setting, mut put: F) -> bool
+    where
+        F: FnMut(Write),
+    {
         let lines = values.get(VID_FIRST..VID_END).unwrap_or(&[]);
-        let vid_first = self.vid != 0 && vid_code(lines).is_none_or(|code| code < self.vid_code);
+        let vid_first = self.vid != 0 && vid_code(lines).is_none_or(|code| code < to.code());
         if vid_first {
-            self.each_vid(&mut put);
-            self.each_pwm(&mut put);
+            self.each_vid(to.code(), &mut put);
+            self.each_pwm(to.duty(), &mut put);
         } else {
-            self.each_pwm(&mut put);
-            self.each_vid(&mut put);
+            self.each_pwm(to.duty(), &mut put);
+            self.each_vid(to.code(), &mut put);
         }
         for &write in &self.extra[..self.extras] {
             put(write);
@@ -467,9 +544,14 @@ impl Window {
     }
 
     /// `each_restore_write` into `out`: how many, and whether the GPIO-VID regulator goes first.
-    pub fn restore_plan(&self, values: &[u32], out: &mut [Write; MAX_WRITES]) -> (usize, bool) {
+    pub fn restore_plan(
+        &self,
+        values: &[u32],
+        to: Setting,
+        out: &mut [Write; MAX_WRITES],
+    ) -> (usize, bool) {
         let mut count = 0;
-        let vid_first = self.each_restore_write(values, |write| {
+        let vid_first = self.each_restore_write(values, to, |write| {
             if count < MAX_WRITES {
                 out[count] = write;
                 count += 1;
@@ -517,17 +599,17 @@ fn read_all<I: RegisterIo>(io: &mut I, window: &Window, out: &mut [u32; MAX_WATC
     readable
 }
 
-/// Puts both regulators back to the window's snapshot (`Window::restore_plan`), reads back and
-/// verifies; if the VID pins do not follow the line registers, writes the PGPIO update trigger
-/// once (Nouveau gf119_gpio_drive) and reads again. No sleep, no lock: used in the guard's
-/// timer callback and in process context. The caller stops the PMU first.
-pub fn restore<I: RegisterIo>(io: &mut I, window: &Window) -> Restored {
+/// Puts both regulators back to `to` (`Window::each_restore_write`), reads back and verifies; if
+/// the VID pins do not follow the line registers, writes the PGPIO update trigger once (Nouveau
+/// gf119_gpio_drive) and reads again. No sleep, no lock: used in the guard's timer callback and
+/// in process context. The caller stops the PMU first.
+pub fn restore<I: RegisterIo>(io: &mut I, window: &Window, to: Setting) -> Restored {
     let n = window.watched().len();
     let mut values = [0u32; MAX_WATCHED];
     read_all(io, window, &mut values);
     let mut failed = 0u32;
     let mut index = 0;
-    let vid_first = window.each_restore_write(&values[..n], |write| {
+    let vid_first = window.each_restore_write(&values[..n], to, |write| {
         let value = if write.mask == u32::MAX {
             Ok(write.value)
         } else {
@@ -545,11 +627,11 @@ pub fn restore<I: RegisterIo>(io: &mut I, window: &Window) -> Restored {
     });
     let readable = read_all(io, window, &mut values);
     let verify = if readable {
-        window.verify(&values[..n])
+        window.verify(&values[..n], to)
     } else {
         u32::MAX
     };
-    let pins = window.pins(&values[..n]);
+    let pins = window.pins(&values[..n], to);
     let mut restored = Restored {
         vid_first,
         failed,
@@ -561,9 +643,9 @@ pub fn restore<I: RegisterIo>(io: &mut I, window: &Window) -> Restored {
     if pins != 0 {
         restored.triggered = io.write32(VID_TRIGGER, 1).is_ok();
         let readable = read_all(io, window, &mut values);
-        restored.pins_after = window.pins(&values[..n]);
+        restored.pins_after = window.pins(&values[..n], to);
         restored.verify = if readable {
-            window.verify(&values[..n])
+            window.verify(&values[..n], to)
         } else {
             u32::MAX
         };
@@ -588,7 +670,7 @@ pub const fn test_floor(code: u32) -> Option<u32> {
 
 /// Latch bits of the guard state, as noted.
 pub mod state {
-    /// The window tripped: PMU stopped, the snapshot written back and verified.
+    /// The window tripped: PMU stopped, both regulators put back (`gp100_way_back`), verified.
     pub const TRIPPED: u32 = 1;
     /// The PMU was found halted (CPUCTL bit 4) outside a planned reset.
     pub const HALTED: u32 = 2;
@@ -729,7 +811,7 @@ mod tests {
         );
         // The restore still writes the snapshot duty.
         let mut plan = [Write::default(); MAX_WRITES];
-        let (count, _) = window.restore_plan(&at(0x3c), &mut plan);
+        let (count, _) = window.restore_plan(&at(0x3c), window.boot(), &mut plan);
         assert!(plan[..count]
             .iter()
             .any(|write| write.register == PWM[3] && write.value & DUTY_MASK == 0x3b));
@@ -740,17 +822,19 @@ mod tests {
     fn an_allowed_rise_does_not_change_what_back_to_the_snapshot_means() {
         let mut window = window_0a();
         window.allow_duty_rise(62 - 0x3b);
+        let boot = window.boot();
         let at = |duty: u32| ordered(&Pwm([0xa0, 0x50, 0xa0, duty]), &LINES_0A);
         for duty in 0x3b..=62 {
             assert_eq!(window.check(&at(duty)), None);
             let expected = u32::from(duty != 0x3b) << PWM_DUTY_INDEX;
-            assert_eq!(window.verify(&at(duty)), expected, "{duty:x}");
-            assert_eq!(window.verify(&at(duty | TRIGGER)), expected, "{duty:x}");
+            for word in [duty, duty | TRIGGER] {
+                assert_eq!(window.verify(&at(word), boot), expected, "{word:x}");
+            }
         }
         assert_eq!(window.duty_snapshot(), 0x3b);
         // A restore from the raised duty is seen as complete.
         let mut board = Board::new(&Pwm([0xa0, 0x50, 0xa0, 62]), &LINES_0A, false);
-        let restored = restore(&mut board, &window);
+        let restored = restore(&mut board, &window, window.boot());
         assert!(restored.back(), "{restored:?}");
         assert_eq!(board.registers[&PWM[3]], TRIGGER | 0x3b);
         // The trip test's cap is below the snapshot's duty, so the unchanged duty trips it.
@@ -895,8 +979,8 @@ mod tests {
         );
         let mut plain = [Write::default(); MAX_WRITES];
         let mut tested = plain;
-        let normal = window_0a().restore_plan(&reading, &mut plain);
-        assert_eq!(vid.restore_plan(&reading, &mut tested), normal);
+        let normal = window_0a().restore_plan(&reading, vid.boot(), &mut plain);
+        assert_eq!(vid.restore_plan(&reading, vid.boot(), &mut tested), normal);
         assert_eq!(plain, tested);
     }
 
@@ -904,14 +988,16 @@ mod tests {
     fn verify_and_pins_mask_what_is_not_back() {
         let window = window_0a();
         let mut reading = ordered(&PWM_0A, &LINES_0A);
-        assert_eq!(window.verify(&reading), 0);
-        assert_eq!(window.pins(&reading), 0);
+        let boot = window.boot();
+        assert_eq!(window.verify(&reading, boot), 0);
+        assert_eq!(window.pins(&reading, boot), 0);
         reading[3] = 0x3a;
         reading[VID_FIRST + 1] = 0x3000; // OUT set in the register, pin still low
-        assert_eq!(window.verify(&reading), (1 << 3) | (1 << (VID_FIRST + 1)));
-        assert_eq!(window.pins(&reading), 0);
+        let wrong = (1 << 3) | (1 << (VID_FIRST + 1));
+        assert_eq!(window.verify(&reading, boot), wrong);
+        assert_eq!(window.pins(&reading, boot), 0);
         reading[VID_FIRST + 1] = 0x6000; // register back, pin high
-        assert_eq!(window.pins(&reading), 0b10);
+        assert_eq!(window.pins(&reading, boot), 0b10);
         assert_eq!(
             window
                 .watched()
@@ -998,7 +1084,7 @@ mod tests {
         let window = window_0a();
         let mut board = Board::new(&PWM_0A, &LINES_0A, false);
         let before = board.registers.clone();
-        let restored = restore(&mut board, &window);
+        let restored = restore(&mut board, &window, window.boot());
         assert!(restored.back(), "{restored:?}");
         assert!(!restored.vid_first && !restored.triggered);
         assert_eq!(board.log.len(), 11);
@@ -1028,11 +1114,101 @@ mod tests {
     }
 
     #[test]
+    fn a_setting_is_one_word_and_the_higher_one_is_taken_rail_by_rail() {
+        let boot = window_0a().boot();
+        assert_eq!((boot.duty(), boot.code()), (0x3b, 85));
+        assert_eq!(Setting::from_word(boot.word()), boot);
+        assert_eq!(Setting::default().word(), 0);
+        for duty in 0..=PWM_DUTY_CEILING {
+            for code in 0..=127 {
+                let setting = Setting::new(duty, code);
+                assert_eq!((setting.duty(), setting.code()), (duty, code));
+                assert_eq!(Setting::from_word(setting.word()), setting);
+                let higher = setting.higher(boot);
+                assert_eq!(higher, boot.higher(setting));
+                assert_eq!(higher.duty(), duty.max(0x3b));
+                assert_eq!(higher.code(), code.min(85));
+            }
+        }
+    }
+
+    /// Only both regulators at exactly the voltages asked for, inside the window, are a setting.
+    #[test]
+    fn a_setting_is_read_back_only_at_the_wanted_voltages_and_without_a_breach() {
+        let mut window = window_0a();
+        let at = |duty: u32, code: u32| ordered(&Pwm([0xa0, 0x50, 0xa0, duty]), &lines_for(code));
+        let boot = window.boot();
+        let boot_uv = [668_750, 668_750];
+        assert_eq!(window.setting_at(&at(0x3b, 85), boot_uv), Some(boot));
+        let raised = [681_250, 687_500];
+        // The rise is not allowed yet: a breach is never a setting.
+        assert_eq!(window.setting_at(&at(62, 83), raised), None);
+        window.allow_duty_rise(62 - 0x3b);
+        let read = window.setting_at(&at(62 | TRIGGER, 83), raised);
+        assert_eq!(read, Some(Setting::new(62, 83)));
+        // One regulator still on its way, or past the target.
+        for (duty, code) in [(61, 83), (62, 84), (0x3b, 83), (62, 85), (62, 82), (60, 82)] {
+            assert_eq!(window.setting_at(&at(duty, code), raised), None);
+        }
+        // Outside the window whatever is asked for; a changed period; a short reading.
+        assert_eq!(window.setting_at(&at(63, 83), [681_250, 693_750]), None);
+        assert_eq!(window.setting_at(&at(62, 81), [693_750, 687_500]), None);
+        let mut period = at(62, 83);
+        period[1] = 0xa1;
+        assert_eq!(window.setting_at(&period, raised), None);
+        assert_eq!(window.setting_at(&at(62, 83)[..10], raised), None);
+        assert_eq!(Window::default().setting_at(&at(62, 83), raised), None);
+    }
+
+    /// `restore` to any setting: the same eleven registers as to the boot voltages, only the
+    /// duty and the lines' OUT differ, inverted lines included.
+    #[test]
+    fn restore_goes_to_the_setting_asked_for_with_the_same_registers() {
+        let mut inverted = LINES_0A;
+        inverted[0] ^= LINE_OUT | LINE_OUT_NEG;
+        inverted[1] ^= LINE_OUT | LINE_OUT_NEG;
+        for lines in [LINES_0A, inverted] {
+            let mut window = Window::default();
+            window.rails(&PWM_0A, 80, &lines, 64).unwrap();
+            window.allow_duty_rise(80 - 0x3b);
+            for (duty, code) in [(80, 64), (74, 70), (0x3b, 85), (63, 81), (80, 127)] {
+                let to = Setting::new(duty, code);
+                for start in [64, 85, 70, 0, 127] {
+                    let mut board = Board::new(&PWM_0A, &lines, false);
+                    for (bit, register) in VID_LINES.into_iter().enumerate() {
+                        let line = window.line(bit, start);
+                        board.registers.insert(register, follow(line));
+                    }
+                    board.lowest = start;
+                    let restored = restore(&mut board, &window, to);
+                    assert!(restored.back(), "{restored:?}");
+                    assert_eq!(restored.vid_first, start < code);
+                    assert_eq!(board.code(), code);
+                    // No higher voltage on the way.
+                    assert_eq!(board.lowest, start.min(code));
+                    assert_eq!(board.registers[&PWM[3]], TRIGGER | duty);
+                    assert_eq!(board.registers[&PWM[2]], 0xa0);
+                    assert_eq!(board.registers[&PWM[1]], TRIGGER | 0x50);
+                    let mut written: Vec<u32> = board.log.iter().map(|w| w.0).collect();
+                    written.sort_unstable();
+                    let mut all: Vec<u32> = PWM.into_iter().chain(VID_LINES).collect();
+                    all.sort_unstable();
+                    assert_eq!(written, all);
+                    for (register, line) in VID_LINES.into_iter().zip(lines) {
+                        let kept = board.registers[&register] ^ line;
+                        assert_eq!(kept & !(LINE_OUT | LINE_IN), 0);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn a_raised_vid_rail_comes_down_first_and_never_through_a_lower_code() {
         let window = window_0a();
         for start in [64, 40, 0, 84, 21] {
             let mut board = Board::new(&PWM_0A, &lines_for(start), false);
-            let restored = restore(&mut board, &window);
+            let restored = restore(&mut board, &window, window.boot());
             assert!(
                 restored.back() && restored.vid_first,
                 "{start} {restored:?}"
@@ -1048,23 +1224,23 @@ mod tests {
     fn a_raised_pwm_rail_comes_down_first() {
         let window = window_0a();
         let mut board = Board::new(&Pwm([0xa0, 0x50, 0xa0, 0x50]), &LINES_0A, false);
-        let restored = restore(&mut board, &window);
+        let restored = restore(&mut board, &window, window.boot());
         assert!(restored.back() && !restored.vid_first);
         assert_eq!(board.log[0].0, 0x20340);
         assert_eq!(board.log[3], (0x2034c, TRIGGER | 0x3b));
         // Both high: master (VID) first.
         let mut board = Board::new(&Pwm([0xa0, 0x50, 0xa0, 0x50]), &lines_for(40), false);
-        assert!(restore(&mut board, &window).vid_first);
+        assert!(restore(&mut board, &window, window.boot()).vid_first);
         // Both low: the PWM (slave) rises first, the VID never goes below the snapshot.
         let mut board = Board::new(&Pwm([0xa0, 0x50, 0xa0, 0x30]), &lines_for(100), false);
-        let restored = restore(&mut board, &window);
+        let restored = restore(&mut board, &window, window.boot());
         assert!(restored.back() && !restored.vid_first);
         assert_eq!(board.lowest, 85);
         // A line no longer driven: VID first, and the line is an output again.
         let mut lines = LINES_0A;
         lines[0] = 0x1000;
         let mut board = Board::new(&PWM_0A, &lines, false);
-        let restored = restore(&mut board, &window);
+        let restored = restore(&mut board, &window, window.boot());
         assert!(restored.back() && restored.vid_first, "{restored:?}");
         assert_eq!(board.registers[&0xd610] & 0xb0df, 0x3000);
     }
@@ -1073,7 +1249,7 @@ mod tests {
     fn pins_that_wait_for_the_update_trigger_get_it_once() {
         let window = window_0a();
         let mut board = Board::new(&PWM_0A, &lines_for(70), true);
-        let restored = restore(&mut board, &window);
+        let restored = restore(&mut board, &window, window.boot());
         assert!(restored.triggered && restored.pins != 0, "{restored:?}");
         assert!(restored.back(), "{restored:?}");
         assert_eq!(board.log.iter().filter(|w| w.0 == VID_TRIGGER).count(), 1);
@@ -1110,7 +1286,7 @@ mod tests {
             })
         );
         let mut plan = [Write::default(); MAX_WRITES];
-        let (count, _) = window.restore_plan(&values, &mut plan);
+        let (count, _) = window.restore_plan(&values, window.boot(), &mut plan);
         assert_eq!(count, 12);
         assert_eq!(plan[11], write);
         for _ in 12..MAX_WATCHED {
