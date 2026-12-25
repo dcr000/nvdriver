@@ -1,0 +1,39 @@
+name: P100 extra checks
+on:
+  push:
+    branches: ["ci-extra/**"]
+permissions:
+  contents: read
+env:
+  CARGO_INCREMENTAL: "0"
+jobs:
+  codegen:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: packages and kernel headers
+        run: |
+          set -euo pipefail
+          sudo rm -f /etc/apt/sources.list.d/microsoft-prod.list*
+          sudo apt-get update -q
+          sudo apt-get install -y -q --no-install-recommends build-essential binutils bc bison flex libelf-dev dwarves zstd kmod linux-headers-generic 
+          hdr=$(ls -d /usr/src/linux-headers-*-generic | sort -V | tail -1)
+          echo "KERNEL_OUTPUT=$hdr" >> "$GITHUB_ENV"
+          echo "KERNEL_UNAME=${hdr##*/linux-headers-}" >> "$GITHUB_ENV"
+      - name: pinned Rust toolchain
+        run: |
+          set -euo pipefail
+          pin=$(sed -n 's/^channel *= *"\([^"]*\)".*/\1/p' rust-toolchain.toml)
+          rustup toolchain install "$pin" --profile minimal --target x86_64-unknown-none
+          rustc --version | grep "^rustc $pin"
+      - name: codegen
+        run: |
+          set -uo pipefail
+          r=FAIL; rm -f reports/native-path-codegen-validation.json
+          make -C src/nvidia audit-codegen && python3 tools/check_native_codegen.py && r=PASS
+          d=$(python3 -c "import json; d=json.load(open('reports/native-path-codegen-validation.json')); print('%d of %d rules, largest frame %d B' % (sum(d['checks'].values()), len(d['checks']), d['largest_conservative_function_stack_bytes']))") || d="no report"
+          echo "CI-EXTRA codegen $r: $d, kernel $KERNEL_UNAME"
+          [ "$r" = PASS ]
