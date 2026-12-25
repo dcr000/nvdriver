@@ -96,6 +96,21 @@ const LUT: Lut = Lut {
     gpc_rail: 1,
 };
 
+/// Whether the record of this program has the three words about smoothing the curve.
+fn has_smoothing(program: &ClockProgram) -> bool {
+    program.source == SOURCE_FLL && program.kind != PROGRAM_SLAVE
+}
+
+/// The highest step in MHz between two points of an FLL program's curve: the voltage step of the lookup
+/// table times the ramp rate, which has 12 bits behind the point, rounded down. The formula is nvgpu's
+/// for later chips (`clkVfRelInModel10Construct_4X_RATIO_VOLT` in `common/pmu/clk/clk_vf_rel.c`, "GPL-2.0-only
+/// OR MIT"). The result is the word that NVIDIA's driver sent to two P100s [O]. `None` for more
+/// than 16 bits, which nvgpu refuses too (`-EOVERFLOW`).
+fn max_step_mhz(program: &ClockProgram) -> Option<u16> {
+    let ramp_rate = u64::from(idx::u32(&program.reserved, 4));
+    u16::try_from((u64::from(LUT.step_uv) * ramp_rate) >> 12).ok()
+}
+
 /// Why there is no record. The output is then untouched.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Refused {
@@ -106,7 +121,8 @@ pub enum Refused {
     /// This domain has another usage or master than a P100's, a fixed clock that is not P0's, or FLL
     /// programs and no FLL.
     Domain(u8),
-    /// This program belongs to two domains, or it goes above a P0 maximum.
+    /// This program belongs to two domains, it goes above a P0 maximum, or its ramp rate is too high:
+    /// see `max_step_mhz`.
     Program(u8),
     /// The programs give no point, or more than a group holds (their number).
     Points(usize),
@@ -247,7 +263,8 @@ impl<'a> ClkRecords<'a> {
                     slave.domain == u8::MAX || slave.param <= limit
                 });
                 let above = program.source != SOURCE_FLL && program.max_mhz > max_mhz(domain.index);
-                if !owned || !slaves || above {
+                let step = !has_smoothing(program) || max_step_mhz(program).is_some();
+                if !owned || !slaves || above || !step {
                     return Err(Refused::Program(program.index));
                 }
             }
@@ -343,24 +360,25 @@ impl<'a> ClkRecords<'a> {
         Ok(())
     }
 
-    /// Class 2. The FLL program of a master has two words more, at +0x50: bytes 5 to 12 of its VBIOS
-    /// row, unchanged, in the records that NVIDIA's driver sent to two P100s [O]. nvgpu calls them
-    /// `rsvd` and `rsvd1` in the VBIOS, and `base_vfsmooth_volt_uv` and `max_vf_ramprate` in the record,
-    /// which it leaves at 0. A slave's record has no such fields.
+    /// Class 2. The FLL program of a master has three words more, at +0x50, which nvgpu names in the
+    /// record and leaves at 0. NVIDIA's driver sent these to two P100s [O]:
+    /// - `base_vfsmooth_volt_uv` and `max_vf_ramprate`: bytes 5 to 12 of the VBIOS row, unchanged.
+    ///   nvgpu calls them `rsvd` and `rsvd1` there.
+    /// - `max_freq_stepsize_mhz`: see `max_step_mhz`.
     ///
-    /// Two things stay 0 that NVIDIA's driver sets [O]:
-    /// - The third word, at +0x58, nvgpu's `max_freq_stepsize_mhz`. It is not in the VBIOS row. For later
-    ///   chips nvgpu calculates it from the ramp rate and the voltage step of the lookup table
-    ///   (`clk_vf_rel.c`). Whether a P100's comes from there too is not known.
-    /// - Padding: the second byte of a VF entry, and the one after the domain in a slave entry.
+    /// A slave's record has no such fields. Padding stays 0, NVIDIA's driver does not clear it [O]: the
+    /// second byte of a VF entry, and the one after the domain in a slave entry.
     pub fn programs(&self, out: &mut [u8]) -> Result<(), Refused> {
         let out = window(ClkGroup::Prog, out)?;
         encode_programs(&self.programs, out);
         for program in self.tables.clocks.programs.programs() {
-            if program.source == SOURCE_FLL && program.kind != PROGRAM_SLAVE {
+            if has_smoothing(program) {
+                // `new` has refused a program without a step.
+                let step = max_step_mhz(program).ok_or(Refused::Program(program.index))?;
                 let index = usize::from(program.index);
                 let entry = clk_entry(out, ClkGroup::Prog.set_window(), index);
                 idx::copy(&mut entry[0x50..0x58], &program.reserved);
+                set::u32(entry, 0x58, step.into());
             }
         }
         for curve in self.curves() {

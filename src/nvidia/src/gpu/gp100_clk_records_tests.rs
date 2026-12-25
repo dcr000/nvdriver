@@ -307,27 +307,42 @@ fn gp100_clk_records_programs() {
     );
 }
 
-/// Bytes 5 to 12 of a VBIOS row are in the record only for the FLL program of a master. The word after
-/// them stays 0: where NVIDIA's driver has it from is not known.
-#[test]
-fn gp100_clk_records_two_words_of_an_fll_program() {
-    let plain = with(&p100(), |r| record(&r.unwrap(), ClkGroup::Prog));
-    let mut image = p100();
-    // The program of GPC, and the one of XBAR: a slave on an FLL.
-    for (program, first) in [(4, 1), (6, 0x11)] {
-        let at = pointer(&image, PROGRAMS) + PROGRAM_ROW + program * 29 + 5;
-        for (byte, value) in image.rom[at..at + 8].iter_mut().zip(first..) {
-            *byte = value;
-        }
+/// The image with `words` in bytes 5 to 12 of the VBIOS row of `program`.
+fn with_words(mut image: Image, program: usize, words: [u32; 2]) -> Image {
+    let at = pointer(&image, PROGRAMS) + PROGRAM_ROW + program * 29 + 5;
+    for (n, word) in words.into_iter().enumerate() {
+        image.rom[at + 4 * n..][..4].copy_from_slice(&word.to_le_bytes());
     }
+    image
+}
+
+/// Only the FLL program of a master has these words, and the step calculated from the second one.
+#[test]
+fn gp100_clk_records_smoothing_of_an_fll_program() {
+    let plain = with(&p100(), |r| record(&r.unwrap(), ClkGroup::Prog));
+    // 10000 uV * 30 / 4096 is 73.2. The program of XBAR is a slave on an FLL.
+    let image = with_words(p100(), 4, [0x0403_0201, 30]);
+    let image = with_words(image, 6, [0x1413_1211, u32::MAX]);
     let changed = with(&image, |r| record(&r.unwrap(), ClkGroup::Prog));
     for index in 0..11 {
         let mut expected = row(&plain, ClkGroup::Prog, index).to_vec();
         if index == 4 {
-            expected[0x50..0x58].copy_from_slice(&[1, 2, 3, 4, 5, 6, 7, 8]);
-            assert_eq!(word(&expected, 0x58), 0);
+            expected[0x50..0x5c].copy_from_slice(&[1, 2, 3, 4, 30, 0, 0, 0, 73, 0, 0, 0]);
         }
         assert_eq!(row(&changed, ClkGroup::Prog, index), expected, "{index}");
+    }
+
+    let step = |ramp_rate| {
+        with(&with_words(p100(), 4, [0, ramp_rate]), |r| {
+            r.map(|r| word(row(&record(&r, ClkGroup::Prog), ClkGroup::Prog, 4), 0x58))
+        })
+    };
+    // 70.8 and 75.7 are rounded down as well.
+    assert_eq!([0, 29, 31].map(step), [Ok(0), Ok(70), Ok(75)]);
+    // The highest step of 16 bits, one above, and two that 32 bits would cut off.
+    assert_eq!(step(26_843), Ok(65_534));
+    for ramp_rate in [26_844, 429_497, u32::MAX] {
+        assert_eq!(step(ramp_rate), Err(Refused::Program(4)), "{ramp_rate}");
     }
 }
 
