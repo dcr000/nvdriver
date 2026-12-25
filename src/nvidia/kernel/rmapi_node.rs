@@ -5636,7 +5636,7 @@ mod recovery_tests {
             // The earlier session's stop is not confirmed, so the pool refuses the next one.
             assert!(!deactivate_runtime_gpu(GPU, engines));
             let error = engines
-                .activate_legacy(GPU, core::ptr::null_mut(), profile, 0, 8 << 30, false)
+                .activate_legacy(GPU, core::ptr::null_mut(), profile, 0, 8 << 30, false, None)
                 .unwrap_err();
             assert_eq!(
                 LegacyActivationFailure::from_engines(error, engines, GPU),
@@ -7413,6 +7413,42 @@ impl LegacyActivationFailure {
     }
 }
 
+/// Makes the engine for [`activate_legacy_runtime`], whose stack frame has no room for the regions
+/// of a signed GP100's golden context.
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn activate_legacy_engine(
+    engines: &mut LiveEnginePool,
+    gpu_id: u32,
+    pci: *mut core::ffi::c_void,
+    profile: &'static nv_rs_core::gpu::legacy_hal::chip::ChipProfile,
+    main_ctx_size: u64,
+    total_vram: u64,
+    vram_probed: bool,
+    signed_gr: Option<&crate::gp100_signed_gr::SignedGr>,
+) -> Result<(), LegacyActivationFailure> {
+    let regions = signed_gr.map(|gr| gr.golden_regions());
+    let graphics = match (&regions, signed_gr) {
+        (Some(regions), Some(gr)) => Some(crate::rmapi_engine::SignedGraphics {
+            regions,
+            pascal: &gr.topology().pascal,
+        }),
+        _ => None,
+    };
+    engines
+        .activate_legacy(
+            gpu_id,
+            pci,
+            profile,
+            main_ctx_size,
+            total_vram,
+            vram_probed,
+            graphics.as_ref(),
+        )
+        .map_err(|error| LegacyActivationFailure::from_engines(error, engines, gpu_id))
+}
+
 /// Activates a Maxwell (`GM107`–`GM206`) or Pascal (`GP100`–`GP108`) pre-GSP live engine
 /// using real hardware-probed `vram_bytes` (`_nv041678rm`: `0x1183a4 << 20`).
 ///
@@ -7425,6 +7461,7 @@ pub(crate) unsafe fn activate_legacy_runtime(
     main_ctx_size: u64,
     vram_bytes: u64,
     vram_probed: bool,
+    signed_gr: Option<&crate::gp100_signed_gr::SignedGr>,
 ) -> Result<(), LegacyActivationFailure> {
     if profile.id.is_kepler() {
         // The pre-GSP boot path refuses Kepler; keep this entry fail-closed too.
@@ -7447,16 +7484,16 @@ pub(crate) unsafe fn activate_legacy_runtime(
         // The caller measured this size and clamped it to `vram_limit_mb`.
         let total_vram = vram_bytes;
         let engines = &mut *ptr::addr_of_mut!(LIVE_ENGINES);
-        if let Err(error) = engines.activate_legacy(
+        activate_legacy_engine(
+            engines,
             gpu_id,
             pci,
             profile,
             main_ctx_size,
             total_vram,
             vram_probed,
-        ) {
-            return Err(LegacyActivationFailure::from_engines(error, engines, gpu_id));
-        }
+            signed_gr,
+        )?;
         let pes_masks = engines
             .by_gpu_mut(gpu_id)
             .and_then(|engine| engine.gp100_pes_masks());
