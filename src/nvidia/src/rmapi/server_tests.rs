@@ -367,8 +367,8 @@ fn a_large_client_is_freed_in_order_without_allocating() {
     }
 }
 
-/// A chain of dependants that is longer than the walk is deep: the walk lists nothing at `MAX_WALK_DEPTH`, since what
-/// depends on such an object would stay behind it.
+/// A chain of dependants that is longer than the walk is deep: the walk lists the freed object and what
+/// depends on it, `MAX_WALK_DEPTH` objects in all, and nothing below them.
 #[test]
 fn the_walk_lists_nothing_below_its_last_level() {
     let handle = |n: u32| 0x1_0000 + n * 0x11;
@@ -379,9 +379,7 @@ fn the_walk_lists_nothing_below_its_last_level() {
     let (root, _) = memory_client(&mut server, &mut objects, 20);
     let freed = server.free(&CALLER, root, handle(0), &mut objects);
     assert_eq!(freed.status, status::OK);
-    // the freed object is at depth 1
-    let listed = u32::from(MAX_WALK_DEPTH) - 1;
-    let expected: Vec<u32> = (0..listed).rev().map(handle).collect();
+    let expected: Vec<u32> = (0..u32::from(MAX_WALK_DEPTH)).rev().map(handle).collect();
     assert_eq!(objects.destroyed, expected);
 }
 

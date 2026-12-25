@@ -426,8 +426,10 @@ enum WalkTarget {
 
 /// Entries of `Server::order` that every level of the walk may use, however many the levels above it hold.
 const WALK_LEVEL_ROOM: usize = 2;
+/// Levels of the walk: the client and [`MAX_WALK_DEPTH`] resources below each other.
+const WALK_LEVELS: u8 = MAX_WALK_DEPTH + 1;
 /// Room in `Server::order` beyond one entry for every resource slot.
-const WALK_ROOM: usize = WALK_LEVEL_ROOM * MAX_WALK_DEPTH as usize;
+const WALK_ROOM: usize = WALK_LEVEL_ROOM * WALK_LEVELS as usize;
 
 pub struct Server<const C: usize, const R: usize, A: RmAlloc = DefaultAlloc> {
     clients: Slab<Client, C, A>,
@@ -2625,7 +2627,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         objects: &O,
     ) -> Option<(u32, u32)> {
         let room = self.resources.len() + WALK_ROOM - self.order.len();
-        let held = WALK_LEVEL_ROOM * usize::from(MAX_WALK_DEPTH - depth);
+        let held = WALK_LEVEL_ROOM * usize::from(WALK_LEVELS - depth);
         let limit = WALK_LEVEL_ROOM + room.saturating_sub(held) / 2;
         if dependants {
             let WalkTarget::Resource(slot) = target else {
@@ -2658,11 +2660,11 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
     /// its children in `(internal_class, handle)` order and its live dependants in `(internal_class, handle)` order.
     /// The one call without `bMove`, for the freed resource itself, finds an empty list, where it makes no difference.
     ///
-    /// `depth` is 0 for the client itself and 1 for a resource the walk starts with. This recurses on the kernel's
-    /// stack, so it keeps no more than its place in the list; the passes over the table are in
-    /// [`Self::collect_related`].
+    /// `depth` is 0 for the client itself and 1 for a resource the walk starts with, so a path has room for
+    /// [`MAX_WALK_DEPTH`] resources in both cases. This recurses on the kernel's stack, so it keeps no more than its
+    /// place in the list; the passes over the table are in [`Self::collect_related`].
     fn update_pending<O: Objects>(&mut self, target: WalkTarget, objects: &O, depth: u8) {
-        if depth >= MAX_WALK_DEPTH {
+        if depth >= WALK_LEVELS {
             return;
         }
         if let WalkTarget::Resource(slot) = target {
