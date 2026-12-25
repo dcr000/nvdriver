@@ -986,6 +986,7 @@ UNEXPECTED_KERNEL_CALL(int, nv_rs_irq_bind, void *, const struct nv_rs_irq_ops *
 UNEXPECTED_KERNEL_CALL(int, nv_rs_irq_close, void *)
 UNEXPECTED_KERNEL_CALL(int, nv_rs_irq_close_lost, void *)
 UNEXPECTED_KERNEL_CALL(int, nv_rs_irq_quiesce, void *)
+UNEXPECTED_KERNEL_CALL(int, nv_rs_pci_quiesce_dma, void *)
 UNEXPECTED_KERNEL_CALL(u64, nv_rs_os_cpu_clock, u32)
 UNEXPECTED_KERNEL_CALL(int, nv_rs_pci_bar1_map, void *, u64, u64)
 UNEXPECTED_KERNEL_CALL(int, nv_rs_pci_bar1_read32, void *, u64, u32 *)
@@ -1509,6 +1510,9 @@ u32 nv_rs_gp100_cold_fb(void) { return 0; }
 static bool fixture_gp100_signed_gr;
 void fixture_gp100_signed_gr_set(bool on) { fixture_gp100_signed_gr = on; }
 bool nv_rs_gp100_signed_gr(void) { return fixture_gp100_signed_gr; }
+u32 nv_rs_gp100_stop_reason(void *);
+int nv_rs_gp100_check_stopped(void *pci) { return nv_rs_gp100_stop_reason(pci) ? -5 : 0; }
+void nv_rs_gp100_signed_gr_log(void *, u32, u32, u32) { abort(); }
 bool nv_rs_uvm_pma_window_enabled(void) { return false; }
 int nv_rs_open_trace_enabled(void) { return 0; }
 u32 nv_rs_vram_limit_mb(void) { return 0; }
@@ -1519,7 +1523,23 @@ u32 nv_rs_gddr5x_timing_profile(void) { return 0; }
 size_t nv_rs_gddr5x_timing_map_copy(uint8_t *, size_t) { return 0; }
 void nv_rs_gddr5x_timing_log(u32, u32, u32, u32, u32) {}
 void nv_rs_hbm_clock_arch_log(u32, u32, u32, u32, u32, u32) {}
-void nv_rs_legacy_fw_log(void *, const uint8_t *, int) {}
+static char fixture_legacy_fw_log[512];
+/* The log lines since the last call, one after the other, cut at the end. */
+const char *fixture_legacy_fw_log_take(void)
+{
+    static char taken[sizeof(fixture_legacy_fw_log)];
+
+    memcpy(taken, fixture_legacy_fw_log, sizeof(taken));
+    fixture_legacy_fw_log[0] = 0;
+    return taken;
+}
+void nv_rs_legacy_fw_log(void *, const uint8_t *what, int err)
+{
+    size_t used = strlen(fixture_legacy_fw_log);
+
+    snprintf(fixture_legacy_fw_log + used, sizeof(fixture_legacy_fw_log) - used, "%s: %d\n",
+             (const char *)what, err);
+}
 void nv_rs_legacy_no_compute_log(void *, u32, int, u32) {}
 /* Only a start that activates its engines gets to these, and no kernel-unit test does. */
 void *nv_rs_pci_pdev(void *) { abort(); }
