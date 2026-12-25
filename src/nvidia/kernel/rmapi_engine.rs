@@ -959,6 +959,7 @@ unsafe extern "C" fn live_irq_mask(ctx: *mut c_void) -> i32 {
 }
 
 unsafe extern "C" fn live_irq_unmask(ctx: *mut c_void) -> i32 {
+    // SAFETY: a nonnull `ctx` is an element of the static `LIVE_IRQ_CONTEXTS`.
     unsafe {
         if ctx.is_null() {
             return -22;
@@ -970,10 +971,12 @@ unsafe extern "C" fn live_irq_unmask(ctx: *mut c_void) -> i32 {
         if pci.is_null() || active == 0 || stuck != 0 {
             return -5;
         }
+        // Armed first: the top half leaves an interrupt that comes before that to nobody, and its
+        // source is then masked until the next poll.
+        irq.armed.store(true, Ordering::SeqCst);
         let mut irq_io = IrqTopIo(pci);
         let _ = irq_io.write32(XVE_EOI, 0);
         let _ = irq_io.write32(PMC_INTR_EN_SET_0, active);
-        irq.armed.store(true, Ordering::SeqCst);
         0
     }
 }
