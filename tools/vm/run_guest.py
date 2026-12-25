@@ -74,7 +74,7 @@ def run_guest(R, O, options, build_busy=False):
         "-device", "edu,addr=01.0,dma_mask=4294967295",
         "-kernel", str(kernel),
         "-initrd", str(initrd),
-        "-append", "console=ttyS0 rdinit=/init panic=-1 nokaslr ignore_loglevel printk.devkmsg=on",
+        "-append", "console=ttyS0 rdinit=/init panic=-1 nokaslr ignore_loglevel printk.devkmsg=on slub_debug=FP oops=panic",
     ]
     if options.iommu:
         args[args.index("-append") + 1] += " intel_iommu=on iommu.strict=1"
