@@ -91,6 +91,10 @@ pub enum Stage {
 }
 
 /// Register access with time and notes. `monotonic_ns` must advance across `tick`.
+///
+/// A write may fail only when the card is gone for good, so that every later access fails too. The
+/// kernel's `nv_rs_pci_access` keeps to that: it refuses a register only once the device is removed
+/// or disconnected, and neither is ever taken back.
 pub trait Host: RegisterIo {
     fn delay_us(&mut self, microseconds: u32);
     fn monotonic_ns(&mut self) -> u64;
@@ -252,7 +256,8 @@ fn wait<H: Host>(
 /// CPUCTL and SCTL; GPCCS CPUCTL and SCTL; FECS mailbox 0; `NV_PMC_ENABLE`; PMU DMACTL.
 #[inline(never)]
 fn readouts<H: Host>(host: &mut H) {
-    let index = read(host, WPR_INFO).map_or(0, |word| word & 0xf);
+    // Without it the index could not be put back, so the bounds are left out.
+    let index = read(host, WPR_INFO).ok().map(|word| word & 0xf);
     for (code, (select, register)) in (note::READOUTS..).zip([
         (0, CPUCTL),
         (0, MAILBOX0),
@@ -270,12 +275,17 @@ fn readouts<H: Host>(host: &mut H) {
         (0, DMACTL),
     ]) {
         if select != 0 {
+            if index.is_none() {
+                continue;
+            }
             let _ = host.write32(WPR_INFO, select);
         }
         let value = host.read32(register).unwrap_or(u32::MAX);
         host.note(code, value);
     }
-    let _ = host.write32(WPR_INFO, index);
+    if let Some(index) = index {
+        let _ = host.write32(WPR_INFO, index);
+    }
 }
 
 /// Runs one step under its stage number.

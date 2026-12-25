@@ -299,6 +299,25 @@ fn a_restore_that_failed_is_left_for_the_next_stop() {
 }
 
 #[test]
+fn an_index_that_does_not_read_is_not_written() {
+    // The check of the regions fails first, then the notes read the index once more.
+    for (times, bounds) in [(1, 1), (2, 0)] {
+        let mut card = Card::new();
+        card.set(WPR_INFO, 5);
+        card.bad_reads = Some((WPR_INFO, 0xbadf_1100, times));
+        with_start(&mut card, |card, _, _, result| {
+            assert_eq!(result, Err(Error::Fault));
+            assert_eq!(card.get(WPR_INFO), 5);
+            card.assert_left_alone();
+            for (code, notes) in [(3, 1), (4, bounds), (5, bounds), (6, 1), (13, 1)] {
+                assert_eq!(card.note_values(note::READOUTS + code).len(), notes);
+            }
+            assert_eq!(card.writes.is_empty(), bounds == 0);
+        });
+    }
+}
+
+#[test]
 fn a_pmu_that_was_off_is_off_after_a_failed_start() {
     let off = PMC & !NV_PMC_ENABLE_PMU_BIT;
     let mut card = Card::new();
