@@ -2611,7 +2611,8 @@ enum LegacyIna3221Poll {
     /// Monitor responded with valid TI INA3221 Mfg/Die IDs; sample is `Some(mw)` when in range.
     Identified(Option<u32>),
     /// Bus error, NACK, or unexpected Mfg/Die IDs, with a compact diagnostic reason and
-    /// `NV_PMGR_I2C_OVERRIDE` readback byte after attempting bit-bang enable (`0x07`).
+    /// `NV_PMGR_I2C_OVERRIDE` readback byte after attempting bit-bang enable (`0x07`). With code 9
+    /// the CPU may not write the port: nothing was tried, and the byte is the port's access mask.
     Unavailable {
         code: u8,
         override_rb: u8,
@@ -2624,11 +2625,12 @@ enum LegacyIna3221Poll {
 fn poll_legacy_ina3221(
     lease: &GpuLease,
     cfg: nv_rs_core::rmapi::nvml_ctrl::VbiosIna3221,
+    pascal: bool,
     probe_override: bool,
 ) -> LegacyIna3221Poll {
     use nv_rs_core::gpu::pmgr_i2c::{
-        ina3221_read_board_power_fxp8_8, port_reg, I2cError, OFF_OVERRIDE, OVERRIDE_SCL_OUT,
-        OVERRIDE_SDA_OUT, OVERRIDE_SIGNALS_ENABLE,
+        ina3221_read_board_power_fxp8_8, pascal_port_locked, port_reg, I2cError, OFF_OVERRIDE,
+        OVERRIDE_SCL_OUT, OVERRIDE_SDA_OUT, OVERRIDE_SIGNALS_ENABLE,
     };
     use nv_rs_core::gpu::registers::RegisterIo;
 
@@ -2639,6 +2641,13 @@ fn poll_legacy_ina3221(
             retryable: true,
         };
     };
+    if pascal && let Some(mask) = pascal_port_locked(&mut regs, u32::from(cfg.port)) {
+        return LegacyIna3221Poll::Unavailable {
+            code: 9,
+            override_rb: mask as u8,
+            retryable: false,
+        };
+    }
     match ina3221_read_board_power_fxp8_8(
         &mut regs,
         u32::from(cfg.port),
@@ -3334,7 +3343,8 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                 _ => None,
             };
             let mut park_err: Option<i32> = pmu_i2c_err;
-            let pascal_ecc_mask = if profile.id.is_pascal() {
+            let pascal = profile.id.is_pascal();
+            let pascal_ecc_mask = if pascal {
                 crate::rmapi_node::gpu_ecc_partition_mask(pci)
             } else {
                 0
@@ -3356,7 +3366,7 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                             );
                             mw
                         } else {
-                            match poll_legacy_ina3221(lease, cfg, true) {
+                            match poll_legacy_ina3221(lease, cfg, pascal, true) {
                                 LegacyIna3221Poll::Identified(mw) => {
                                     nv_rs_bringup_note(pci, NOTE_LEGACY_INA3221, hdr);
                                     mw
@@ -3400,7 +3410,7 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                                 if let Some(session) = pmu_i2c.as_mut() {
                                     session.poll_power_mw(lease, cfg)
                                 } else {
-                                    match poll_legacy_ina3221(lease, cfg, false) {
+                                    match poll_legacy_ina3221(lease, cfg, pascal, false) {
                                         LegacyIna3221Poll::Identified(mw) => mw,
                                         LegacyIna3221Poll::Unavailable { .. } => None,
                                     }
