@@ -51,10 +51,7 @@ impl<'a> ClkVfStatus<'a> {
     /// `MIN_READ_BYTES`. GPC frequencies may plateau as voltage increases.
     pub fn parse(status: &'a [u8]) -> Option<Self> {
         let (header, entries) = status.get(..MIN_READ_BYTES)?.split_at(HEADER_BYTES);
-        if header[0] != GROUP_TYPE
-            || header[2] != CLASS_ID
-            || !(POINT_COUNT..=MAX_SLOTS).contains(&usize::from(idx::u16(header, 4)))
-        {
+        if slots(header)? < POINT_COUNT {
             return None;
         }
 
@@ -64,8 +61,7 @@ impl<'a> ClkVfStatus<'a> {
         for (slot, entry) in entries.iter().enumerate() {
             let gpc = slot < GPC_POINTS;
             let expected_type = if gpc { 3 } else { 2 };
-            if entry[0] != expected_type || header[MASK_OFFSET + slot / 8] & (1 << (slot % 8)) == 0
-            {
+            if entry[0] != expected_type || !in_use(header, slot) {
                 return None;
             }
             let point = decode_vf_status(entry);
@@ -127,6 +123,27 @@ impl<'a> ClkVfStatus<'a> {
     }
 }
 
+/// The number of slots, from the header of a window with VF points.
+fn slots(header: &[u8]) -> Option<usize> {
+    let slots = usize::from(idx::u16(header, 4));
+    let fits = header[0] == GROUP_TYPE && header[2] == CLASS_ID && slots <= MAX_SLOTS;
+    fits.then_some(slots)
+}
+
+fn in_use(header: &[u8], slot: usize) -> bool {
+    header[MASK_OFFSET + slot / 8] & (1 << (slot % 8)) != 0
+}
+
+/// One point of a completed window, on a chip whose slots are not those of [`ClkVfStatus`]. The
+/// caller knows what the slot is for.
+pub fn point(status: &[u8], slot: usize) -> Option<ClkVfPoint> {
+    let (header, entries) = status.split_at_checked(HEADER_BYTES)?;
+    if slot >= slots(header)? || !in_use(header, slot) {
+        return None;
+    }
+    entries.as_chunks().0.get(slot).map(decode_vf_status)
+}
+
 fn decode_vf_status(entry: &[u8; ENTRY_STRIDE]) -> ClkVfPoint {
     // Falcon pmu-23.bin, 0x27001 and 0x27007.
     ClkVfPoint {
@@ -186,6 +203,7 @@ mod tests {
             let point = vf.mclk_point();
             assert_eq!((point.freq_mhz, point.volt_uv), mclk);
             assert_eq!(vf.mclk_logic_vmin_uv(), mclk.1);
+            assert_eq!(super::point(&status, GPC_POINTS), Some(point));
             assert_eq!(
                 vf.disp_points().map(|p| (p.freq_mhz, p.volt_uv)),
                 [(810, 643_750), (1080, 693_750), (1325, 768_750)]
@@ -235,6 +253,7 @@ mod tests {
             );
             status[offset] = saved;
         }
+        assert_eq!(point(&status, POINT_COUNT), None);
         for slots in [131, 513] {
             idx::put_u16(&mut status, 4, slots);
             assert!(ClkVfStatus::parse(&status).is_none());
