@@ -2176,13 +2176,14 @@ fn run_legacy_acr_hs_falcon(
         }
     }
 
-    // Every range that is uploaded lies in the image. Checked before the first write to the falcon.
+    // Every range that is uploaded lies in the image, up to the end of its last 4-byte word.
+    // Checked before the first write to the falcon.
     for (start, len) in [
         (os_code_off, os_code_sz),
         (app_code_off, app_code_sz),
         (os_data_off, os_data_sz),
     ] {
-        if start + len > img_len {
+        if start + len.next_multiple_of(4) > img_len {
             return Err(-22);
         }
     }
@@ -4560,10 +4561,11 @@ mod pm_verify_tests {
         assert!(!reset_seen());
     }
 
-    /// The image has 8 bytes. A header that names more leaves the PMU as `gp100_cold_post` left it.
+    /// The image has 8 bytes. A header that names more, or a last word that ends beyond it, leaves
+    /// the PMU as `gp100_cold_post` left it.
     #[test]
     fn an_acr_header_beyond_its_image_leaves_the_pmu_alone() {
-        for sizes in [[12, 4, 4], [4, 4, 8], [4, 12, 0]] {
+        for sizes in [[12, 4, 4], [4, 4, 8], [4, 12, 0], [4, 7, 1], [4, 5, 3]] {
             let pack = acr_pack(ChipId::Gp100, sizes);
             let result = run_acr_pack_on_pmu(ChipId::Gp100, true, 0x4000_2020, &pack);
             assert_eq!(result, Err(-22), "{sizes:?}");
