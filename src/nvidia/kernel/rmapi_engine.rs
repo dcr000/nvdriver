@@ -1865,6 +1865,8 @@ pub struct LiveEngine {
     pub ce_topo_hw_dirty: bool,
     /// One bit per 12-bit TSG id: remembering a timeout must not allocate during teardown.
     preempt_overdue: [u8; 4096 / 8],
+    /// The group last written to `TSG_PREEMPT`: a request that is still pending there is its.
+    preempt_asked: u32,
     /// Bitmask of client/UVM/GR runlists preempted for a CE topology switch whose post-switch
     /// resubmission has not yet been confirmed.
     pub ce_topo_resubmit_mask: u32,
@@ -2127,6 +2129,7 @@ impl LiveEngine {
             ce_topo_switch_pending: false,
             ce_topo_hw_dirty: false,
             preempt_overdue: [0; 4096 / 8],
+            preempt_asked: 0,
             ce_topo_resubmit_mask: 0,
             ce_topo_gr0_sched_restore: None,
             ce_topo_async_sched_restore_mask: 0,
@@ -6530,20 +6533,74 @@ impl LiveEngine {
 
     /// Waits until the preempt of `group` written to `TSG_PREEMPT` is done: TIMEOUT (0x65) after
     /// `timeout_us`, by default [`MAXWELL_PREEMPT_LIMIT_US`]; INVALID_STATE when the register
-    /// cannot be read.
-    fn maxwell_wait_preempt(&mut self, group: u32, timeout_us: Option<u32>) -> NvStatus {
+    /// cannot be read. `waited_us` of that time went to an earlier preempt; a retry's time is left
+    /// in any case.
+    fn maxwell_wait_preempt(
+        &mut self,
+        group: u32,
+        timeout_us: Option<u32>,
+        waited_us: u32,
+    ) -> NvStatus {
         let (byte, bit) = Self::preempt_bit(group);
         let overdue = self.preempt_overdue[byte] & bit != 0;
         let default = if overdue { MAXWELL_PREEMPT_RETRY_US } else { MAXWELL_PREEMPT_LIMIT_US };
-        let st = wait_while(timeout_us.unwrap_or(default), || {
-            self.read_pri_register(TSG_PREEMPT_REG as u32).map(|word| word & TSG_PREEMPT_PENDING != 0)
-        });
+        let limit = timeout_us.unwrap_or(default);
+        let left = limit
+            .saturating_sub(waited_us)
+            .max(limit.min(MAXWELL_PREEMPT_RETRY_US));
+        let st = wait_while(left, || self.tsg_preempt_pending());
         if st == status::OK {
             self.preempt_overdue[byte] &= !bit;
         } else if st == status::TIMEOUT && timeout_us.is_none() {
             self.preempt_overdue[byte] |= bit;
         }
         st
+    }
+
+    /// Whether `TSG_PREEMPT` holds a request that is not done, or `None` when it cannot be read.
+    fn tsg_preempt_pending(&self) -> Option<bool> {
+        self.read_pri_register(TSG_PREEMPT_REG as u32)
+            .map(|word| word & TSG_PREEMPT_PENDING != 0)
+    }
+
+    /// `TSG_PREEMPT` holds one request. On a GP100 that runs channels an earlier one can still be
+    /// pending: a stop may end with a preempt that nobody waited for, and one that ran out of time
+    /// stays. Waits for it before a preempt of `group` is written, as long as for `group` itself,
+    /// or 50 ms while any group is known to be overdue. Returns the microseconds it took, which count
+    /// against the wait for `group`. An error: nothing may be written over the earlier one. Then the
+    /// group that was asked before is overdue, not `group`, which gets its whole time later.
+    ///
+    /// UVM takes the TIMEOUT for a stop (`live_stop_unconfirmed`), though `group` itself was not asked to
+    /// leave: the channel was disabled before, and one that still runs faults once UVM has unmapped it.
+    fn wait_earlier_preempt(
+        &mut self,
+        group: u32,
+        timeout_us: Option<u32>,
+    ) -> Result<u32, NvStatus> {
+        if !self.signed_gr {
+            return Ok(0);
+        }
+        let overdue = self.preempt_overdue.iter().any(|&bits| bits != 0);
+        let default = if overdue { MAXWELL_PREEMPT_RETRY_US } else { MAXWELL_PREEMPT_LIMIT_US };
+        let start = crate::clock::LinuxClock.monotonic_ns();
+        let st = wait_while(timeout_us.unwrap_or(default), || self.tsg_preempt_pending());
+        let waited = crate::clock::LinuxClock.monotonic_ns().saturating_sub(start) / 1_000;
+        if st == status::OK {
+            let (byte, bit) = Self::preempt_bit(group);
+            // Nothing is pending, so every other group is done. The bit of `group` can be the one
+            // that `preempt_faulted_group` has just set.
+            let own = self.preempt_overdue[byte] & bit;
+            nv_rs_core::le::idx::zero(&mut self.preempt_overdue);
+            self.preempt_overdue[byte] = own;
+        } else if st == status::TIMEOUT && timeout_us.is_none() {
+            let (byte, bit) = Self::preempt_bit(self.preempt_asked);
+            self.preempt_overdue[byte] |= bit;
+        }
+        if st == status::OK {
+            Ok(u32::try_from(waited).unwrap_or(u32::MAX))
+        } else {
+            Err(st)
+        }
     }
 
     fn preempt_bit(group: u32) -> (usize, u8) {
@@ -6560,6 +6617,11 @@ impl LiveEngine {
         if let Some(rl) = self.tsg_preempt_skipped_runlist(group) {
             return self.cycle_runlist_scheduling_checked(rl);
         }
+        let waited_us = match self.wait_earlier_preempt(group, None) {
+            Ok(waited_us) => waited_us,
+            Err(st) => return st,
+        };
+        self.preempt_asked = group & 0xfff;
         if self
             .pci_write32_checked(TSG_PREEMPT_REG, 0x0100_0000 | (group & 0xfff))
             .is_err()
@@ -6571,7 +6633,7 @@ impl LiveEngine {
             return if self.flush_bus_checked().is_ok() { st } else { status::INVALID_STATE };
         }
         if self.arch_mode.is_legacy_8b_runlist() {
-            let st = self.maxwell_wait_preempt(group, None);
+            let st = self.maxwell_wait_preempt(group, None, waited_us);
             return if self.flush_bus_checked().is_ok() { st } else { status::INVALID_STATE };
         }
         let lost = core::cell::Cell::new(false);
@@ -11584,6 +11646,13 @@ impl Engine for LiveEngine {
             self.flush_bus();
             return status::OK;
         }
+        // A caller that does not wait for its own preempt gives an earlier one 50 ms, not 4 s.
+        let earlier_us = if wait { timeout_us } else { Some(MAXWELL_PREEMPT_RETRY_US) };
+        let waited_us = match self.wait_earlier_preempt(group, earlier_us) {
+            Ok(waited_us) => waited_us,
+            Err(st) => return st,
+        };
+        self.preempt_asked = group & 0xfff;
         if self
             .pci_write32_checked(TSG_PREEMPT_REG, 0x0100_0000 | (group & 0xfff))
             .is_err()
@@ -11597,7 +11666,7 @@ impl Engine for LiveEngine {
                 return st;
             }
             if self.arch_mode.is_legacy_8b_runlist() {
-                let st = self.maxwell_wait_preempt(group, timeout_us);
+                let st = self.maxwell_wait_preempt(group, timeout_us, waited_us);
                 self.flush_bus();
                 return st;
             }
@@ -15418,6 +15487,8 @@ mod tests {
         read_seq: BTreeMap<u64, std::collections::VecDeque<u32>>,
         /// Registers that read as the value until the test clock reaches the time.
         busy_until: BTreeMap<u64, (u64, u32)>,
+        /// `TSG_PREEMPT` stays pending once a preempt is written.
+        hang_after_preempt: bool,
         reg_writes: Vec<(u64, u32)>,
         /// Register offsets whose writes fail.
         fail_reg_writes: Vec<u64>,
@@ -15500,6 +15571,7 @@ mod tests {
                 plain_regs: BTreeMap::new(),
                 read_seq: BTreeMap::new(),
                 busy_until: BTreeMap::new(),
+                hang_after_preempt: false,
                 reg_writes: Vec::new(),
                 fail_reg_writes: Vec::new(),
                 fail_ccsr_command: None,
@@ -15731,6 +15803,9 @@ mod tests {
             }
             if self.latching_regs.contains(&offset) {
                 self.plain_regs.insert(offset, val);
+            }
+            if offset == TSG_PREEMPT_REG && self.hang_after_preempt {
+                self.busy_until.insert(offset, (u64::MAX, TSG_PREEMPT_PENDING));
             }
             if offset as u32 == gg::FECS_METHOD_PUSH {
                 self.fecs_last_method = val;
@@ -28815,6 +28890,150 @@ mod tests {
         });
         assert!(pool.deactivate_gpu(81));
         pool.clear_and_free();
+    }
+
+    /// Engine on a mock GP100 that runs channels.
+    fn signed_gp100_engine(mock: &MockPraminGuard) -> LiveEngine {
+        let mut eng = LiveEngine::new();
+        eng.active = true;
+        eng.signed_gr = true;
+        eng.gpu_id = 0x100;
+        eng.pci = mock.pci();
+        eng.arch_mode = EngineArchMode::Pascal(ChipId::Gp100);
+        eng
+    }
+
+    #[test]
+    fn signed_gp100_keeps_the_context_pointer_of_a_channel_that_did_not_stop() {
+        use nv_rs_core::rmapi::channel::Instance;
+        const POINTER: u64 = 0x10_0210;
+        let _host_time = HostTimeStopped::new();
+        let evict = |preempt: u32, channel: u32| {
+            let mock = MockPraminGuard::install();
+            set_reg(TSG_PREEMPT_REG, preempt);
+            set_reg(CCSR_BASE + 4 + 8 * 5, channel);
+            mock.with(|m| m.vram.insert(POINTER, 0x1234_5004));
+            let mut eng = signed_gp100_engine(&mock);
+            let instance = Instance {
+                address: 0x10_0000,
+                aperture: Aperture::Video,
+            };
+            let result = eng.evict_ctx_checked(0x100, 3, 5, instance);
+            eng.active = false;
+            eng.clear_and_free();
+            let pointer = mock.with(|m| m.vram[&POINTER]);
+            (result, pointer, mock_writes_to(TSG_PREEMPT_REG).len())
+        };
+        assert_eq!(evict(0, 1), (status::OK, 4, 1));
+        // An earlier preempt stays pending: the context may still be resident.
+        assert_eq!(evict(TSG_PREEMPT_PENDING, 1), (status::TIMEOUT, 0x1234_5004, 0));
+        // The channel could not be disabled.
+        assert_eq!(evict(0, u32::MAX), (status::INVALID_STATE, 0x1234_5004, 1));
+    }
+
+    #[test]
+    fn signed_gp100_never_writes_over_a_pending_preempt() {
+        use nv_rs_core::rmapi::channel::Engine;
+        const PENDING: u32 = TSG_PREEMPT_PENDING;
+        let _host_time = HostTimeStopped::new();
+        let preempt = |signed: bool, reads: &[u32], then: u32, wait: bool| {
+            let mock = MockPraminGuard::install();
+            mock.with(|m| m.read_seq.insert(TSG_PREEMPT_REG, reads.iter().copied().collect()));
+            set_reg(TSG_PREEMPT_REG, then);
+            let mut eng = signed_gp100_engine(&mock);
+            eng.signed_gr = signed;
+            let result = eng.preempt_group(0x100, 3, wait, Some(10));
+            eng.active = false;
+            eng.clear_and_free();
+            (result, mock_writes_to(TSG_PREEMPT_REG))
+        };
+        let command = 0x0100_0003;
+        // The earlier one ends in time, then this one is written and waited for.
+        let reads = [PENDING, PENDING, 0, PENDING];
+        assert_eq!(preempt(true, &reads, 0, true), (status::OK, vec![command]));
+        assert_eq!(preempt(true, &[PENDING, 0], PENDING, false), (status::OK, vec![command]));
+        // It does not end, or the register does not read.
+        assert_eq!(preempt(true, &[], PENDING, true), (status::TIMEOUT, vec![]));
+        assert_eq!(preempt(true, &[], PENDING, false), (status::TIMEOUT, vec![]));
+        assert_eq!(preempt(true, &[], 0xbadf_1100, true), (status::INVALID_STATE, vec![]));
+        // Without the signed firmware the preempt is written as before.
+        assert_eq!(preempt(false, &[], PENDING, true), (status::TIMEOUT, vec![command]));
+    }
+
+    /// One hung preempt holds the register for all groups: only the first of them waits 4 s for it.
+    #[test]
+    fn signed_gp100_waits_long_only_once_for_a_hung_preempt() {
+        let _host_time = HostTimeStopped::new();
+        let mock = MockPraminGuard::install();
+        let mut eng = signed_gp100_engine(&mock);
+        set_reg(TSG_PREEMPT_REG, TSG_PREEMPT_PENDING);
+        for (group, limit_us) in [(3, 4_000_000), (4, 50_000), (3, 50_000), (5, 50_000)] {
+            let (st, us) = waited_us(|| eng.preempt_group_checked(0x100, group));
+            assert_eq!(st, status::TIMEOUT);
+            assert!((limit_us..limit_us + 10_000).contains(&us), "{group} {us}");
+        }
+        assert!(mock_writes_to(TSG_PREEMPT_REG).is_empty());
+        eng.active = false;
+        eng.clear_and_free();
+    }
+
+    /// The group that hangs is the overdue one, not the next one, which could not be asked meanwhile.
+    #[test]
+    fn signed_gp100_counts_a_hung_preempt_against_the_group_that_hangs() {
+        use nv_rs_core::rmapi::channel::Engine;
+        const HUNG: u32 = 3;
+        const NEXT: u32 = 4;
+        let _host_time = HostTimeStopped::new();
+        let mock = MockPraminGuard::install();
+        mock.with(|m| m.hang_after_preempt = true);
+        let mut eng = signed_gp100_engine(&mock);
+        assert_eq!(eng.preempt_group(0x100, HUNG, false, None), status::OK);
+        // Without a wait of its own, NEXT gives the earlier preempt 50 ms and blames nobody.
+        for (wait, limit_us, overdue) in [(false, 50_000, 0), (true, 4_000_000, 1 << HUNG)] {
+            let (st, us) = waited_us(|| eng.preempt_group(0x100, NEXT, wait, None));
+            assert_eq!(st, status::TIMEOUT);
+            assert!((limit_us..limit_us + 10_000).contains(&us), "{wait} {us}");
+            assert_eq!(eng.preempt_overdue[0], overdue);
+        }
+        assert_eq!(mock_writes_to(TSG_PREEMPT_REG), [0x0100_0000 | HUNG]);
+        // HUNG leaves after all. NEXT is asked for the first time and gets its whole time.
+        mock.with(|m| m.busy_until.clear());
+        set_reg(TSG_PREEMPT_REG, 0);
+        let (st, us) = waited_us(|| eng.preempt_group_checked(0x100, NEXT));
+        assert_eq!(st, status::TIMEOUT);
+        assert!((4_000_000..4_010_000).contains(&us), "{us}");
+        assert_eq!(eng.preempt_overdue[0], 1 << NEXT);
+        eng.active = false;
+        eng.clear_and_free();
+    }
+
+    /// The wait for an earlier preempt counts against the 4 s of the group, but a retry's time is
+    /// left for it. Once nothing is pending, another group that ran out of time shortens no wait.
+    #[test]
+    fn signed_gp100_shares_one_time_limit_between_both_preempt_waits() {
+        const GROUP: u32 = 3;
+        let _host_time = HostTimeStopped::new();
+        let mock = MockPraminGuard::install();
+        mock.with(|m| m.hang_after_preempt = true);
+        let mut eng = signed_gp100_engine(&mock);
+        for (overdue, earlier_us, total_us) in [
+            (0, 3_000_000, 4_000_000),
+            (0, 3_990_000, 4_040_000),
+            (1 << 4, 0, 4_000_000),
+            (1 << GROUP, 0, 50_000),
+        ] {
+            eng.preempt_overdue[0] = overdue;
+            // The earlier preempt ends in time, the one of the group never does.
+            let end = crate::clock::LinuxClock.monotonic_ns() + earlier_us * 1_000;
+            mock.with(|m| m.busy_until.insert(TSG_PREEMPT_REG, (end, TSG_PREEMPT_PENDING)));
+            let (st, us) = waited_us(|| eng.preempt_group_checked(0x100, GROUP));
+            assert_eq!(st, status::TIMEOUT);
+            assert!((total_us..total_us + 20_000).contains(&us), "{overdue} {us}");
+            assert_eq!(eng.preempt_overdue[0], 1 << GROUP);
+        }
+        assert_eq!(mock_writes_to(TSG_PREEMPT_REG).len(), 4);
+        eng.active = false;
+        eng.clear_and_free();
     }
 
     #[test]
