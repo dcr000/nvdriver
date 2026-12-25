@@ -198,7 +198,8 @@ pub struct ClockProgram {
     pub param0: u8,
     pub param1: u8,
     /// Bytes 5..13, reserved in nvgpu. Nonzero only in the P100 FLL
-    /// programs; meaning unknown.
+    /// programs. NVIDIA's driver gives them to the PMU: see
+    /// `gp100_clk_records::ClkRecords::programs`.
     pub reserved: [u8; 8],
     pub slaves: [SlaveEntry; 4],
     /// Two VF entries on P100. That they follow the two voltage rails is

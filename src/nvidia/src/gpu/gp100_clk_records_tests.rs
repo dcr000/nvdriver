@@ -285,8 +285,9 @@ fn gp100_clk_records_programs() {
     );
     assert_eq!(gpc[0x0e..0x1a], [0, 0, 0, 0, 79, 0, 0, 0, 80, 0, 159, 0]);
     assert_eq!(gpc[0x5d..0x65], [1, 0x40, 2, 0x30, 4, 0x20, 0xff, 0]);
-    // The reserved bytes of its VBIOS row are left out.
-    assert!(gpc[0x1a..0x5d].iter().all(|byte| *byte == 0));
+    // Byte 5 of its VBIOS row, and nothing else before the slaves.
+    let words = nonzero(&gpc[0x1a..0x5d]);
+    assert_eq!(words, [(0x50 - 0x1a, 0x40)]);
 
     // The first DISP program: a clock for HUB, equations 2 and 3, a point on each rail.
     let disp = row(0);
@@ -304,6 +305,30 @@ fn gp100_clk_records_programs() {
         row(9)[0x0e..0x1a],
         [0xff, 0, 0xff, 0xff, 0xff, 0xff, 0xff, 0, 0xff, 0xff, 0xff, 0xff]
     );
+}
+
+/// Bytes 5 to 12 of a VBIOS row are in the record only for the FLL program of a master. The word after
+/// them stays 0: where NVIDIA's driver has it from is not known.
+#[test]
+fn gp100_clk_records_two_words_of_an_fll_program() {
+    let plain = with(&p100(), |r| record(&r.unwrap(), ClkGroup::Prog));
+    let mut image = p100();
+    // The program of GPC, and the one of XBAR: a slave on an FLL.
+    for (program, first) in [(4, 1), (6, 0x11)] {
+        let at = pointer(&image, PROGRAMS) + PROGRAM_ROW + program * 29 + 5;
+        for (byte, value) in image.rom[at..at + 8].iter_mut().zip(first..) {
+            *byte = value;
+        }
+    }
+    let changed = with(&image, |r| record(&r.unwrap(), ClkGroup::Prog));
+    for index in 0..11 {
+        let mut expected = row(&plain, ClkGroup::Prog, index).to_vec();
+        if index == 4 {
+            expected[0x50..0x58].copy_from_slice(&[1, 2, 3, 4, 5, 6, 7, 8]);
+            assert_eq!(word(&expected, 0x58), 0);
+        }
+        assert_eq!(row(&changed, ClkGroup::Prog, index), expected, "{index}");
+    }
 }
 
 #[test]
