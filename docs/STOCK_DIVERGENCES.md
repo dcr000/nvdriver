@@ -1134,6 +1134,25 @@ a new entry starts at SD-26.
   `kernel-open/nvidia/uvm_node.c` (`nv_rs_uvm_fault_work_fn`, `nv_rs_uvm_r620_fault_mutex`).
 - **Status:** open.
 
+### SD-251: a copy channel on runlist 0 of a GP100 with signed graphics is not reported as graphics
+
+- **Stock:** a channel has the engine that comes first on its runlist: `kchannelGetEngine_GM107`
+  (open-gpu-kernel-modules 580.95.05, `kernel_channel_gm107.c:706-730`: "may not be the only one"), asked by
+  `nvGpuOpsGetChannelEngineType` (`nv_gpu_ops.c:9700`) when UVM retains a channel. On a GP100 graphics comes first on
+  runlist 0, so a channel of the copy engine LCE 2 there counts as graphics too. This was read in the open modules,
+  which are for Turing and later, and not seen with the closed driver on a GP100.
+- **nvdriver:** on a GP100 started with `gp100_signed_gr=1`, `lookup_channel` calls a channel graphics, and gives it
+  the context buffer of its group, only when it has a graphics or compute object. Without that parameter, and on
+  every other chip, runlist 0 is graphics.
+- **Why:** nvdriver makes a graphics context for a group that has none, and a group of copy channels needs none.
+  This is the rule that ran on Tesla P100 cards; no failure without it was seen.
+- **Stock's likely reason:** guess: the runlist is enough, because nothing gets a new context there.
+- **Suspect it when:** on a GP100 a channel is registered with UVM before it has its compute object, and then runs
+  without its context buffers mapped, or its faults are handled as those of a copy engine.
+- **Code:** `src/nvidia/kernel/rmapi_node.rs` (`lookup_channel`, comment `stock divergence SD-251`),
+  `src/nvidia/src/rmapi/channel.rs` (`ChannelInfo::has_graphics_object`).
+- **Status:** open.
+
 ## GSP
 
 ### SD-55: DMA buffers never start at an address that looks like a failed register read

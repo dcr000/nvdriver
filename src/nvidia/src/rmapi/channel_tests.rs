@@ -2541,6 +2541,11 @@ fn schedule_needs_bound_graphics_channels() {
         (info.share, info.space, info.context_bound),
         (copy_group.legacy_shares[0], SPACE, false)
     );
+    // Of the two, only the channel with a compute object has a graphics context.
+    let channels = &world.node.classes.channels;
+    assert!(!info.has_graphics_object);
+    let compute = channels.channel_info(client, CH0).unwrap();
+    assert!(compute.has_graphics_object);
 }
 
 /// The 580 Vulkan driver names a context DMA (class 0x0002) at 0x50 into a system-memory page
