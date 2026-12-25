@@ -28396,6 +28396,31 @@ mod tests {
         assert!(notes(false, &[], PENDING).is_empty());
     }
 
+    /// What `nv_rs_rmapi_service_interrupts_for_gpu` does with a quiesced IRQ of a GP100.
+    #[test]
+    fn a_polled_service_arms_a_quarantined_gp100_interrupt_again() {
+        const BITS: u32 = PMC_BIT_PFIFO | PMC_BIT_PGRAPH;
+        let mock = MockPraminGuard::install();
+        LIVE_PCI_IRQ.with(|on| on.set(true));
+        let mut eng = signed_gp100_engine(&mock);
+        eng.irq_servicer.active_mask = PMC_BIT_PFIFO;
+        eng.irq_servicer.stuck_mask = PMC_BIT_PGRAPH;
+        let mut batch = FatalFaultBatch::new(0x100);
+        // PGRAPH is still asserted: it stays out of the armed set.
+        mock.with(|m| m.plain_regs.insert(u64::from(PMC_INTR_0), PMC_BIT_PGRAPH));
+        eng.refresh_pgraph_irq_servicer(true, &mut batch);
+        assert_eq!(eng.irq_servicer.stuck_mask, PMC_BIT_PGRAPH);
+        // It was cleared: both are armed again, and the next poll changes nothing.
+        mock.with(|m| m.plain_regs.insert(u64::from(PMC_INTR_0), 0));
+        for _ in 0..2 {
+            eng.refresh_pgraph_irq_servicer(true, &mut batch);
+        }
+        LIVE_PCI_IRQ.with(|on| on.set(false));
+        assert_eq!((eng.irq_servicer.active_mask, eng.irq_servicer.stuck_mask), (BITS, 0));
+        assert_eq!(mock_writes_to(u64::from(PMC_INTR_EN_SET_0)), [PMC_BIT_PFIFO, BITS]);
+        eng.clear_and_free();
+    }
+
     /// Retires a GP100 with channel 5 of TSG 3 on runlist 0 after `hang` has set up the mock.
     /// Returns the result and the reset writes, and checks that the channel was unbound.
     fn retire_hung_gp100(signed: bool, hang: impl FnOnce(&mut MockPramin)) -> (bool, Vec<u32>) {
