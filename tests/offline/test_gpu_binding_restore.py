@@ -325,6 +325,14 @@ class RestoreTargetTests(unittest.TestCase):
                 self.assertTrue(report["error"].endswith(f"nothing was changed. Repeat: {again}"), report["error"])
                 self.assertIn(again, self.stderr)
 
+    def test_restore_rechecks_even_when_the_first_flock_succeeds(self):
+        snapshots = [{self.target: None}, {self.target: "nvidia_rs"}]
+        with tempfile.TemporaryDirectory() as td, \
+                mock.patch.object(gpu_binding, "HOST_LOCK", Path(td) / "lock"), \
+                mock.patch.object(gpu_binding, "functions", side_effect=snapshots):
+            with self.assertRaisesRegex(SystemExit, "is now bound to nvidia_rs"):
+                os.close(gpu_binding.lock_host([self.target]))
+
     def test_restore_leaves_a_gpu_that_got_a_driver_during_the_wait(self):
         for bdfs in ([self.target], [self.peer, self.target]):
             with self.subTest(bdfs=bdfs):
