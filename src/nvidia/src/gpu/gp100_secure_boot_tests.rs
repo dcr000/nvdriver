@@ -3,7 +3,7 @@ extern crate std;
 use super::{
     card::{
         with_images, with_start, with_start_after, Card, FB_MMU_BUFFER_SIZE, FB_MMU_CTRL,
-        FB_MMU_READ, FB_MMU_WRITE, MMU_COPY, PMC, PMC_BITS, PMU,
+        FB_MMU_READ, FB_MMU_WRITE, MMU_COPY, PMC, PMC_BITS, PMU, VRAM,
     },
     *,
 };
@@ -265,6 +265,41 @@ fn a_failed_reset_after_the_unload_does_not_run_the_image_again() {
             assert_eq!(session.needs_stop(), result.is_err());
 
             assert_eq!(stop(card, session, Some(unload)), Ok(()));
+            card.assert_restored();
+        });
+    }
+}
+
+/// The load does not halt, and the PMU cannot be reset. The region reads as free, but that proves
+/// nothing while the load may still run.
+#[test]
+fn a_region_that_the_load_protects_late_is_still_released() {
+    let wpr = Layout::new(VRAM, &[]).unwrap().wpr();
+    let late = [wpr, wpr + 0xe_0000].map(|bound| (bound >> 8) as u32);
+    for protects in [true, false] {
+        let mut card = Card::new();
+        card.load_hangs = true;
+        // It protects nothing yet.
+        card.load_mailbox = 1;
+        // From its start on every reset fails.
+        card.bad_after = Some(((PMU + 0x100, 2), (PMC_ENABLE, 0xbadf_1100, usize::MAX)));
+        with_start(&mut card, |card, session, unload, started| {
+            assert_eq!(started, Err(Error::Timeout));
+            assert_eq!(stop(card, session, Some(unload)), Err(Error::Fault));
+            assert!(card.pmu_live && !card.protected());
+            assert!(session.needs_stop() && !session.still_protected());
+
+            if protects {
+                card.regions[..2].copy_from_slice(&late);
+            }
+            card.bad_reads = None;
+            card.notes.clear();
+            assert_eq!(stop(card, session, Some(unload)), Ok(()));
+            // Without a region the image does not run.
+            let runs: &[u32] = if protects { &[0] } else { &[] };
+            assert_eq!(card.note_values(note::ACR_MAILBOX), runs);
+            assert_eq!(card.note_values(note::UNLOAD_RESULT), runs);
+            assert!(!session.needs_stop());
             card.assert_restored();
         });
     }

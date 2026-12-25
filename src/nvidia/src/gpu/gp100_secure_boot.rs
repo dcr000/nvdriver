@@ -180,8 +180,10 @@ pub struct Session {
     reset_mask: u32,
     /// What the MMU's buffers were, once they were changed.
     mmu_buffers: Option<MmuBuffers>,
-    /// The ACR ran, and no region was seen free since.
+    /// The ACR ran, and no region was read as free since after a reset of the PMU that worked.
     acr_ran: bool,
+    /// The last try of a [`stop`] read the regions as free.
+    regions_free: bool,
     protected: bool,
 }
 
@@ -404,32 +406,45 @@ fn check_released<H: Host>(host: &mut H, before: [Bounds; 2]) -> Result<(), Erro
 }
 
 /// Takes the PMU back, and with it the region if the ACR ran. Returns how that went and whether the
-/// regions are free. A failed try is repeated once, without the image when the regions are free by
-/// then. It is not repeated when the board refuses the image: that answer does not change.
+/// regions are free. A failed try is repeated once, but not when the board refuses the image: that
+/// answer does not change.
+///
+/// Once a try has read the regions as free, the image has nothing to release. So the next try, also
+/// in a later [`stop`], only resets the PMU and reads them again. But while no reset has worked,
+/// the ACR may still run and protect the region after all. The try after that runs the image.
 #[inline(never)]
 fn release<H: Host>(
     host: &mut H,
-    session: &Session,
+    session: &mut Session,
     layout: Layout,
     unload: Option<AcrImage<'_>>,
 ) -> (Result<(), Error>, Result<(), Error>) {
-    let mut attempt = |run_image: bool| {
-        let unloaded = if run_image {
-            let unloaded = match &unload {
-                Some(unload) => pmu::unload_acr(host, layout, unload),
-                None => pmu::reset(host).and(Err(Error::Firmware)),
-            };
+    let mut attempt = || {
+        let run_image = session.acr_ran && !session.regions_free;
+        let unloaded = match &unload {
+            _ if !run_image => Ok(()),
+            Some(unload) => pmu::unload_acr(host, layout, unload),
+            None => Err(Error::Firmware),
+        };
+        // In any case. Its error is returned only when there is no earlier one, so a refusal by the
+        // board stays one.
+        let stopped = pmu::reset(host);
+        let unloaded = unloaded.and(stopped);
+        if run_image {
+            if let Err(error) = stopped {
+                host.note(note::UNLOAD_RESET, error.errno() as u32);
+            }
             let errno = unloaded.map_or_else(Error::errno, |()| 0);
             host.note(note::UNLOAD_RESULT, errno as u32);
-            unloaded
-        } else {
-            pmu::reset(host)
-        };
-        (unloaded, check_released(host, session.regions))
+        }
+        let released = check_released(host, session.regions);
+        session.regions_free = released.is_ok();
+        session.acr_ran &= stopped.is_err() || released.is_err();
+        (unloaded, released)
     };
-    match attempt(session.acr_ran) {
+    match attempt() {
         done @ ((Ok(()), Ok(())) | (Err(Error::Refused), _)) => done,
-        (_, released) => attempt(session.acr_ran && released.is_err()),
+        _ => attempt(),
     }
 }
 
@@ -444,8 +459,8 @@ fn restore_enables<H: Host>(host: &mut H, value: u32) -> Result<(), Error> {
 /// Puts GR into reset, releases the region and restores the registers. The caller has stopped every
 /// channel. Every step runs even when an earlier one failed; the first error is returned. Without
 /// `unload` everything else is put back, but the region stays protected. While the session
-/// [needs a stop](Session::needs_stop), another call tries all of it again, but without the unload
-/// image once the region is free.
+/// [needs a stop](Session::needs_stop), another call tries all of it again. When the last one read
+/// the region as free, the unload image runs only if it reads as protected after all.
 #[inline(never)]
 pub fn stop<H: Host>(
     host: &mut H,
@@ -481,7 +496,6 @@ pub fn stop<H: Host>(
     // Also when GR was not cycled: the reset of the PMU leaves it on.
     keep(4, restore_enables(host, session.pmc_enable));
     session.protected = released.is_err();
-    session.acr_ran &= session.protected;
     if failures == 0 {
         *session = Session::default();
     }
