@@ -3992,11 +3992,20 @@ impl GpuFacts {
         !self.props.is_virtual && !self.props.simulation[3] && !self.props.simulation[4]
     }
     /// 0x20801109 `NV2080_CTRL_CMD_FIFO_GET_INFO` (`_nv057711rm`) on a chip without GSP-RM.
-    /// `channels` is the number of channel ids of the GPU. The indices without a proven
-    /// value (0, 4, 6 to 9) give 0, as before.
-    fn fifo_info_value(&self, index: u32, channels: u32) -> u32 {
+    /// `channels` is the number of channel ids of the GPU, `groups` the number of group ids in use.
+    /// These chips have one set of ids for all runlists, so an engine with a runlist has the same two
+    /// numbers. The index without a proven value (0) gives 0, as before.
+    ///
+    /// 4 and 6 to 9 are from NVIDIA's open source (580.178.04 `subdeviceCtrlCmdFifoGetInfo_IMPL`).
+    fn fifo_info_value(
+        &self,
+        index: u32,
+        channels: u32,
+        groups: u32,
+        has_runlist: bool,
+    ) -> Result<u32, NvStatus> {
         let gv100 = self.is_gv100();
-        match index {
+        Ok(match index {
             1 => channels,
             // Channels in one group: `_nv040313rm`, `_nv040314rm`.
             2 if gv100 => channel::MAX_GROUP_CHANNELS as u32,
@@ -4007,10 +4016,19 @@ impl GpuFacts {
             3 | 10 if gv100 => channel::MAX_SUBCONTEXTS,
             3 | 10 if self.arch()[0] == 0x110 => 1,
             3 | 10 => 2,
+            // BAR1_USERD_START_OFFSET has an answer only on a host of virtual GPUs.
+            4 => return Err(status::INVALID_REQUEST),
             // Default time slice in microseconds: `_nv040210rm`, `_nv040211rm`.
             5 => channel::DEFAULT_TIMESLICE_US as u32,
+            6 => groups,
+            // Channel RAM for each runlist: not on these chips.
+            7 => 0,
+            // The ids, and the group ids in use, of the runlist of the request's engine.
+            8 | 9 if !has_runlist => return Err(status::OBJECT_NOT_FOUND),
+            8 => channels,
+            9 => groups,
             _ => 0,
-        }
+        })
     }
     /// MCLK (kHz) reported for a virtual P-state (`0x2080a026`): the VBIOS P0 rating until a
     /// live sample arrives, then that rating (or the architecture default), unless the live
@@ -18158,8 +18176,13 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
                 max_supported_page_size_control(params, gpu.max_supported_page_size())
             }
             ctrl_ext6::CMD_FIFO_1109 if gpu.maxwell_pascal_chip().is_some() || gpu.is_gv100() => {
-                let channels = self.engine.kernel_ids(entry.gpu_id).channels;
-                ctrl_ext6::fifo_info(params, &|index| gpu.fifo_info_value(index, channels))
+                let ids = self.engine.kernel_ids(entry.gpu_id);
+                let groups = self.classes.channels.group_ids_in_use(entry.gpu_id, &ids);
+                // `engineType` is behind the table of 256 entries.
+                let engine = get(params, 4 + 8 * 0x100);
+                let has_runlist = self.engine.engine_runlist(entry.gpu_id, engine).is_some();
+                let value = |index| gpu.fifo_info_value(index, ids.channels, groups, has_runlist);
+                ctrl_ext6::fifo_info(params, &value)
             }
             // `_nv057760rm`: channel ids of the GPU, then the group ids in use. Without channel ids
             // (no running engine) it gives 0xffffffff and 0.

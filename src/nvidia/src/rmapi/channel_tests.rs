@@ -10136,6 +10136,42 @@ fn fifo_info_gives_the_capacities_of_stock() {
     }
 }
 
+/// The other indexes of NV2080_CTRL_CMD_FIFO_GET_INFO in NVIDIA's open source (580.178.04
+/// `subdeviceCtrlCmdFifoGetInfo_IMPL`): the group ids in use, and both numbers for the runlist of one engine.
+#[test]
+fn fifo_info_gives_the_group_ids_in_use_and_the_ids_of_one_engine() {
+    for (boot, pci, channels) in [
+        (0x1170_00a2, 0x1380, 0x800),
+        (0x1300_00a1, 0x15f8, 0x1000),
+        (0x1400_00a1, 0x1db5, 0x1000),
+    ] {
+        let mut world = chip_world(boot, pci, channels);
+        world.engine.kernel.groups = 0b110;
+        let mut ask = |engine: u32, index: u32| {
+            let mut params = [0u8; 2056];
+            put(&mut params, 0, 1);
+            put(&mut params, 4, index);
+            put(&mut params, 8, 0xa5a5_a5a5);
+            put(&mut params, 2052, engine);
+            let (status, reply) = world.control(SUBDEVICE, 0x2080_1109, &params);
+            (status, word(&reply, 8))
+        };
+        // GR0 and COPY0.
+        for engine in [1, 9] {
+            let values = [6, 7, 8, 9].map(|index| ask(engine, index));
+            assert_eq!(values, [(0, 2), (0, 0), (0, channels), (0, 2)], "{boot:#x}");
+        }
+        // No engine, and one that these GPUs do not have.
+        for engine in [0, 0x2b] {
+            let values = [6, 8, 9].map(|index| ask(engine, index));
+            let missing = (0x57, 0xa5a5_a5a5);
+            assert_eq!(values, [(0, 2), missing, missing], "{boot:#x}");
+        }
+        // USERD in BAR1 is for a host of virtual GPUs.
+        assert_eq!(ask(1, 4), (0x3f, 0xa5a5_a5a5), "{boot:#x}");
+    }
+}
+
 /// NV2080_CTRL_CMD_FB_GET_FB_REGION_INFO: replies of stock 580.178.04 (`_nv057663rm`) to a block of
 /// 0xa5 bytes, executed offline after stock's start, with the number of L2 partitions and `HEAP_SIZE`
 /// in KiB that stock gives in 0x20801303 (indices 0x22 and 9). GV100: 16 partitions as in stock, but
