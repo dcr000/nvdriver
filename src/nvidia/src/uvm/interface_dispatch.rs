@@ -114,11 +114,15 @@ static ECC_ERROR_ZERO: u8 = 0;
 
 fn effective_copy_runlists(g: &UvmGpuDescriptor) -> Option<[Option<u8>; 9]> {
     g.copy_runlists.or_else(|| {
-        matches!(
-            g.family,
-            ArchFamily::Maxwell1 | ArchFamily::Maxwell2 | ArchFamily::Pascal
-        )
-        .then_some([None; 9])
+        let uses_ptop = (g.gpu_arch & 0x0f == 0)
+            && (g.gpu_arch >> 4) <= u8::MAX as u32
+            && g.gpu_implementation <= u8::MAX as u32
+            && crate::gpu::legacy_hal::chip::profile_for_arch_impl(
+                (g.gpu_arch >> 4) as u8,
+                g.gpu_implementation as u8,
+            )
+            .is_some_and(|p| crate::gpu::legacy_hal::fifo::copy_runlists_from_ptop(p.id));
+        uses_ptop.then_some([None; 9])
     })
 }
 
@@ -7119,5 +7123,60 @@ mod tests {
             .copy_engine_caps
             .iter()
             .all(|c| c.flags == 0 && c.ce_pce_mask == 0));
+
+        // An allowlisted chip with `copy_runlists: None` also fails closed.
+        let uuid_none = [0x36; 16];
+        let mut gp106_none = UvmGpuDescriptor::tesla_v100(uuid_none, 0x1c20 << 16, 6 * (1 << 30));
+        gp106_none.family = ArchFamily::Pascal;
+        gp106_none.gpu_arch = 0x130;
+        gp106_none.gpu_implementation = 0x6;
+        gp106_none.gpu_id = 0x101;
+        gp106_none.copy_runlists = None;
+        reg.add_probed_gpu(gp106_none).unwrap();
+        let dev_none = reg.device_create(session, &uuid_none).unwrap();
+        let (vas_none, _) = reg
+            .address_space_create(dev_none, 0, 1 << 40, false)
+            .unwrap();
+        assert_eq!(
+            reg.tsg_allocate(
+                vas_none,
+                UvmGpuTsgAllocParams {
+                    engine_type: 2,
+                    engine_index: 0,
+                },
+            ),
+            Err(NvStatus::INVALID_ARGUMENT)
+        );
+        let caps_none = reg.query_copy_engines_caps(dev_none).unwrap();
+        assert!(caps_none
+            .copy_engine_caps
+            .iter()
+            .all(|c| c.flags == 0 && c.ce_pce_mask == 0));
+
+        // A chip outside `copy_runlists_from_ptop` (e.g. GM204) with `copy_runlists: None`
+        // keeps family-default CE reporting and admission.
+        let uuid_gm204 = [0x34; 16];
+        let mut gm204 = UvmGpuDescriptor::tesla_v100(uuid_gm204, 0x13c2 << 16, 4 * (1 << 30));
+        gm204.family = ArchFamily::Maxwell2;
+        gm204.gpu_arch = 0x120;
+        gm204.gpu_implementation = 0x4;
+        gm204.gpu_id = 0x102;
+        gm204.copy_runlists = None;
+        reg.add_probed_gpu(gm204).unwrap();
+        let dev_gm204 = reg.device_create(session, &uuid_gm204).unwrap();
+        let (vas_gm204, _) = reg
+            .address_space_create(dev_gm204, 0, 1 << 40, false)
+            .unwrap();
+        let caps_gm204 = reg.query_copy_engines_caps(dev_gm204).unwrap();
+        assert_ne!(caps_gm204.copy_engine_caps[0].flags, 0);
+        assert!(reg
+            .tsg_allocate(
+                vas_gm204,
+                UvmGpuTsgAllocParams {
+                    engine_type: 2,
+                    engine_index: 0,
+                },
+            )
+            .is_ok());
     }
 }

@@ -6265,12 +6265,8 @@ pub(crate) unsafe fn activate_legacy_runtime(
         let mut bios = None;
         let mut decoded_thermal_device = None;
         let mut decoded_thermal_policy = None;
-        let mut legacy_arch = if profile.id.is_pascal() {
-            0x130u32
-        } else {
-            0x120u32
-        };
-        let mut legacy_impl = 0u32;
+        let mut legacy_arch = u32::from(profile.arch) << 4;
+        let mut legacy_impl = u32::from(profile.impl_id);
         let mut legacy_ecc = false;
         let rd = |off: u64| -> u32 {
             let mut v = 0u32;
@@ -6385,22 +6381,21 @@ pub(crate) unsafe fn activate_legacy_runtime(
             }
             legacy_ecc = facts.ecc_enabled;
         }
-        let (legacy_ecc_enabled, flash_list, legacy_nvlink_mask) = (&*node)
+        let (legacy_ecc_enabled, flash_list) = (&*node)
             .gpus
             .facts(gpu_id)
-            .map_or((false, false, 0), |f| {
-                (f.ecc_enabled, f.has_flash_page_list(), f.active_nvlink_mask)
-            });
+            .map_or((false, false), |f| (f.ecc_enabled, f.has_flash_page_list()));
+        let legacy_nvlink_mask = (&*node)
+            .gpus
+            .facts(gpu_id)
+            .map_or(0, |f| f.active_nvlink_mask);
         let retired_pages =
             apply_live_inforom_retired_pages(&mut *node, gpu_id, legacy_ecc_enabled, pci, flash_list);
         let (has_pascal_userd_bar1, legacy_copy_runlists) =
             (&mut *ptr::addr_of_mut!(LIVE_ENGINES))
                 .by_gpu_mut(gpu_id)
-                .map_or((false, Some([None; 9])), |engine| {
-                    (
-                        engine.has_pascal_userd_bar1(),
-                        Some(engine.uvm_copy_runlists().unwrap_or([None; 9])),
-                    )
+                .map_or((false, None), |engine| {
+                    (engine.has_pascal_userd_bar1(), engine.uvm_copy_runlists())
                 });
         if retired_pages.is_ok()
             && let Some(facts) = (&mut *node).gpus.facts_mut(gpu_id)

@@ -20572,28 +20572,36 @@ mod tests {
         });
         {
             let t = find_tree_mut(TOKEN).unwrap();
-            assert!(locked(|| map_global_ctx_buffers(t, &globals)));
-            let (p0, i0) = t.pde0_of(chan_va).unwrap();
-            let sp = t.find_child(p0, i0).unwrap();
-            for &(gva, gphys, gsize) in &globals {
-                let start_ip = ((gva - chan_va) / PAGE_4K) as u32;
-                for i in 0..(gsize / PAGE_4K) {
-                    assert_eq!(
-                        t.read64(sp, (start_ip + i as u32) * 8).unwrap(),
-                        mmu_v2::make_pte_4k_kind(
-                            gphys + i * PAGE_4K,
-                            true,
-                            Protection::ReadWriteAtomic,
-                            true,
-                            mmu_v2::PTE_KIND_PITCH,
-                        )
-                    );
+            let assert_global_ptes = |t: &SysmemPageTree, priv_flag: u64| {
+                let (p0, i0) = t.pde0_of(chan_va).unwrap();
+                let sp = t.find_child(p0, i0).unwrap();
+                for &(gva, gphys, gsize) in &globals {
+                    let start_ip = ((gva - chan_va) / PAGE_4K) as u32;
+                    for i in 0..(gsize / PAGE_4K) {
+                        assert_eq!(
+                            t.read64(sp, (start_ip + i as u32) * 8).unwrap(),
+                            mmu_v2::make_pte_4k_kind(
+                                gphys + i * PAGE_4K,
+                                true,
+                                Protection::ReadWriteAtomic,
+                                true,
+                                mmu_v2::PTE_KIND_PITCH,
+                            ) | priv_flag
+                        );
+                    }
                 }
-            }
+            };
+            assert!(locked(|| map_global_ctx_buffers(t, &globals)));
+            assert_global_ptes(t, 0);
+            // Privileged mode sets `PTE_PRIVILEGE_TRUE` on every mapped global-buffer PTE.
+            assert!(locked(|| map_global_ctx_buffers_with_flags(t, &globals, true)));
+            assert_global_ptes(t, mmu_v2::PTE_PRIVILEGE_TRUE);
+            // Restore unprivileged control mappings for subsequent assertions.
+            assert!(locked(|| map_global_ctx_buffers(t, &globals)));
         }
         fake_vid_mem::with(|f| {
             assert_eq!(f.scalar_writes, 0);
-            assert_eq!(f.batch_writes, 3);
+            assert_eq!(f.batch_writes, 9);
         });
 
         // 3. semaphore_pool_map_user (32 pages) -> 1 write64_batch; unmap -> 1 zero64_batch.

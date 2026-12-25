@@ -10321,6 +10321,9 @@ impl Engine for LiveEngine {
             {
                 self.ptop_copy_runlists()?[(engine - 9) as usize].map(u32::from)
             }
+            // Maxwell chips outside `copy_runlists_from_ptop` (e.g. GM200/GM204/GM206):
+            // CE2 (engine 11) is GRCE and shares runlist 0 with GR0.
+            11 if matches!(self.arch_mode, EngineArchMode::Maxwell(_)) => Some(0),
             1 | 9 | 10 => Some(0),
             11..=17 => Some(engine - 5),
             0x13 => Some(1),
@@ -17056,6 +17059,12 @@ mod tests {
             for (engine, runlist) in VIDEO.into_iter().chain(OTHER) {
                 assert_eq!(eng.engine_runlist(0, engine), Some(runlist), "{mode:?} {engine:#x}");
             }
+        }
+
+        // Maxwell chips outside `copy_runlists_from_ptop` keep the CE2 (engine 11) -> runlist 0 fallback.
+        for chip in [ChipId::Gm108, ChipId::Gm200, ChipId::Gm204, ChipId::Gm206] {
+            eng.arch_mode = EngineArchMode::Maxwell(chip);
+            assert_eq!(eng.engine_runlist(0, 11), Some(0), "{chip:?} CE2");
         }
     }
 
