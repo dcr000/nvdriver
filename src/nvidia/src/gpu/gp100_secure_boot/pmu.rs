@@ -2,7 +2,7 @@
 //! The PMU falcon: its reset, its instance block, and the runs of the ACR's two images.
 use super::{
     checks::regions,
-    mask,
+    gone, mask,
     memory::{write_code, AcrImage, Layout, CODE_VA, REGION_BYTES},
     note, read, settle, touch, wait, Error, Host, Session,
 };
@@ -25,11 +25,12 @@ const DEBUG_INDEX: u32 = PMU_BASE + 0x200;
 const DEBUG_DATA: u32 = PMU_BASE + 0x20c;
 const FUSES: u32 = PMU_BASE + 0xc08;
 const START: u32 = 1 << 1;
-const HALTED: u32 = 1 << 4;
+pub const HALTED: u32 = 1 << 4;
 /// `INSTANCE`: the block in 27:0, valid.
-const INSTANCE_VALID: u32 = 1 << 30;
-/// The transfer indices: video memory, virtual, three of system memory.
-const TRANSFERS: [u32; 5] = [4, 0, 4, 5, 6];
+pub const INSTANCE_VALID: u32 = 1 << 30;
+/// The transfer indices: video memory, virtual, three of system memory. The PMU's firmware expects
+/// the same ones.
+pub const TRANSFERS: [u32; 5] = [4, 0, 4, 5, 6];
 const PORT_WRITE: u32 = 1 << 24;
 const PORT_READ: u32 = 1 << 25;
 /// ACR mailbox 0: the board accepts none of the signatures.
@@ -66,6 +67,16 @@ pub fn reset<H: Host>(host: &mut H) -> Result<(), Error> {
     Ok(host.write32(PMU_BASE + FALCON_RM, boot0)?)
 }
 
+/// [`reset`] as the end of the PMU's firmware. `Error::Unreadable` when it fails because the card
+/// answers nothing at all.
+pub fn stop_firmware<H: Host>(host: &mut H) -> Result<(), Error> {
+    let stopped = reset(host);
+    if stopped.is_err() && gone(host) {
+        return Err(Error::Unreadable);
+    }
+    stopped
+}
+
 /// `gm200_pmu_flcn_bind_stat`: this PMU shows its context state in a debug register, not at 0x0dc
 /// as the GP102 PMU does.
 fn wait_bind<H: Host>(host: &mut H, state: u32) -> Result<(), Error> {
@@ -75,15 +86,25 @@ fn wait_bind<H: Host>(host: &mut H, state: u32) -> Result<(), Error> {
     })
 }
 
-/// The bind part of `gm200_flcn_fw_load` with `gm200_pmu_flcn_bind_inst`.
-#[inline(never)]
-fn bind<H: Host>(host: &mut H, instance: u64) -> Result<(), Error> {
-    mask(host, ITFEN, 1, 1)?;
+/// The word of `INSTANCE` for an instance block in video memory.
+pub fn instance_word(instance: u64) -> u32 {
+    INSTANCE_VALID | (instance >> 12) as u32
+}
+
+pub fn write_transfers<H: Host>(host: &mut H) -> Result<(), Error> {
     for (register, value) in (TRANSFER_INDEX..).step_by(4).zip(TRANSFERS) {
         host.write32(register, value)?;
     }
+    Ok(())
+}
+
+/// The bind part of `gm200_flcn_fw_load` with `gm200_pmu_flcn_bind_inst`.
+#[inline(never)]
+pub fn bind<H: Host>(host: &mut H, instance: u64) -> Result<(), Error> {
+    mask(host, ITFEN, 1, 1)?;
+    write_transfers(host)?;
     mask(host, DEBUG1, 1 << 16, 1 << 16)?;
-    host.write32(INSTANCE, INSTANCE_VALID | (instance >> 12) as u32)?;
+    host.write32(INSTANCE, instance_word(instance))?;
     wait_bind(host, 5)?;
     // A write-only register of interrupts to clear.
     touch(host, IRQSCLR, 8)?;
