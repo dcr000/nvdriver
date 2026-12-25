@@ -105,6 +105,7 @@ pub mod gp100_vbios_devinit;
 #[cfg(test)]
 mod gp100_vbios_rom_tests;
 pub mod gp100_vbios_tables;
+pub mod gp100_volt_records;
 pub mod gp100_voltage;
 pub mod gp106_acr;
 pub mod gp106_acr_verify;
