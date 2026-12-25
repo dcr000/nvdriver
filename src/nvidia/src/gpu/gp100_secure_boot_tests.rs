@@ -252,6 +252,20 @@ fn a_register_that_does_not_answer_is_named_by_the_stop() {
 }
 
 #[test]
+fn a_pmu_that_was_off_is_off_after_a_failed_start() {
+    let off = PMC & !NV_PMC_ENABLE_PMU_BIT;
+    let mut card = Card::new();
+    card.set(PMC_ENABLE, off);
+    // No room for the bootloader: the start ends before GR and PFIFO are cycled.
+    card.set(PMU + 0x108, 0);
+    with_start(&mut card, |card, _, _, result| {
+        assert_eq!(result, Err(Error::Firmware));
+        assert_eq!(card.note_values(note::STOP_FAILURES), [0]);
+        assert_eq!(card.get(PMC_ENABLE), off);
+    });
+}
+
+#[test]
 fn without_an_unload_image_the_rest_is_put_back() {
     let mut card = Card::new();
     with_start(&mut card, |card, session, unload, started| {

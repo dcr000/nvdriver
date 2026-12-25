@@ -447,9 +447,8 @@ pub fn stop<H: Host>(
     let (unloaded, released) = release(host, session, layout, unload);
     keep(2, unloaded);
     keep(3, released);
-    if session.reset_mask != 0 {
-        keep(4, restore_enables(host, session.pmc_enable));
-    }
+    // Also when GR was not cycled: the reset of the PMU leaves it on.
+    keep(4, restore_enables(host, session.pmc_enable));
     session.protected = released.is_err();
     if !session.protected {
         *session = Session::default();
