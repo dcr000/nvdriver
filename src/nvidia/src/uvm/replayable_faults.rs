@@ -10,6 +10,7 @@
 use crate::gpu::registers::RegisterIo;
 use crate::uvm::fault_packet::{AccessType, FaultPacket, InstAperture};
 use crate::uvm::gp100_fault_ring;
+use crate::uvm::status::INVALID_STATE;
 use nv_rs_abi::NvStatus;
 
 /// Hardware queue index for the GV100 replayable fault buffer (`0` = non-replayable, `1` = replayable).
@@ -248,15 +249,12 @@ pub const fn access_type_mask_bit(access: AccessType) -> u8 {
 ///    `GETPTR_CORRUPTED`).
 /// 4. Write `SIZE(1)` with `max_entries | OVERFLOW_INTR_ENABLE | ENABLE` (`SET_DEFAULT = 0`).
 /// 5. Read back `SIZE(1)` to flush, and optionally enable `HUB_INTR_REPLAYABLE` in `0x100a2c`.
-pub fn enable_replayable_fault_buffer(
+fn enable_replayable_fault_buffer(
     io: &mut impl RegisterIo,
     phys_addr: u64,
     max_entries: u32,
     enable_hub_intr: bool,
 ) -> Result<u32, NvStatus> {
-    if (phys_addr & 0xfff) != 0 || max_entries == 0 || max_entries > PTR_MASK {
-        return Err(NvStatus::INVALID_ARGUMENT);
-    }
     // 1. Ensure disabled before reprogramming base address and size.
     io.write32(FAULT_BUFFER_SIZE, 0)?;
     let _ = io.read32(FAULT_BUFFER_SIZE)?;
@@ -287,10 +285,14 @@ pub fn enable_replayable_fault_buffer(
 }
 
 /// Disables the GV100 hardware replayable fault buffer (`queue 1`) and masks its HUB interrupt.
-pub fn disable_replayable_fault_buffer(io: &mut impl RegisterIo) -> Result<(), NvStatus> {
+/// Fails when the buffer does not read as disabled. All ones (a lost card) and a PRI error have the
+/// enable bit set too.
+fn disable_replayable_fault_buffer(io: &mut impl RegisterIo) -> Result<(), NvStatus> {
     io.write32(HUB_INTR_EN_CLEAR, HUB_INTR_REPLAYABLE)?;
     io.write32(FAULT_BUFFER_SIZE, 0)?;
-    let _ = io.read32(FAULT_BUFFER_SIZE)?;
+    if io.read32(FAULT_BUFFER_SIZE)? & SIZE_ENABLE != 0 {
+        return Err(INVALID_STATE);
+    }
     Ok(())
 }
 
@@ -580,6 +582,8 @@ enum RingModel {
 pub struct ReplayableFaultRing {
     model: RingModel,
     pub enabled: bool,
+    /// See [`Self::off_unconfirmed`].
+    off_unconfirmed: bool,
     pub max_entries: u32,
     pub cached_get: u32,
     pub cached_put: u32,
@@ -622,6 +626,7 @@ impl ReplayableFaultRing {
         Self {
             model: RingModel::Gv100,
             enabled: false,
+            off_unconfirmed: false,
             max_entries: 0,
             cached_get: 0,
             cached_put: 0,
@@ -902,7 +907,21 @@ impl ReplayableFaultRing {
         Ok((replay_issued, cancelled, first_cancelled))
     }
 
-    /// Initializes the ring software state and enables the hardware fault buffer.
+    /// The last [`Self::disable`] failed, also the one that undoes a failed start. The ring is not in
+    /// use, but the hardware may still write to its memory, which must stay until a `disable` succeeds.
+    /// Until then the ring does not start again.
+    pub const fn off_unconfirmed(&self) -> bool {
+        self.off_unconfirmed
+    }
+
+    /// The device was removed and can do no DMA any more, so nobody writes to the ring.
+    pub fn device_removed(&mut self) {
+        self.enabled = false;
+        self.off_unconfirmed = false;
+    }
+
+    /// Initializes the ring software state and enables the hardware fault buffer. After an error it is
+    /// disabled again, unless [`Self::off_unconfirmed`] says otherwise.
     pub fn enable(
         &mut self,
         io: &mut impl RegisterIo,
@@ -910,10 +929,14 @@ impl ReplayableFaultRing {
         max_entries: u32,
         enable_hub_intr: bool,
     ) -> Result<u32, NvStatus> {
-        let rb = enable_replayable_fault_buffer(io, phys_addr, max_entries, enable_hub_intr)?;
-        let get = read_get(io)?;
-        let put = read_put(io)?.index;
-        self.start(RingModel::Gv100, max_entries, get, put);
+        if (phys_addr & 0xfff) != 0 || max_entries == 0 || max_entries > PTR_MASK {
+            return Err(NvStatus::INVALID_ARGUMENT);
+        }
+        self.select(RingModel::Gv100)?;
+        let started = enable_replayable_fault_buffer(io, phys_addr, max_entries, enable_hub_intr)
+            .and_then(|rb| Ok((rb, read_get(io)?, read_put(io)?.index)));
+        let (rb, get, put) = self.undo_failed(io, started)?;
+        self.start(max_entries, get, put);
         Ok(rb)
     }
 
@@ -926,13 +949,36 @@ impl ReplayableFaultRing {
         ring_entries: u32,
         enable_intr: bool,
     ) -> Result<(), NvStatus> {
-        let index = gp100_fault_ring::enable(io, bar2_va, ring_entries, enable_intr)?;
-        self.start(RingModel::Gp100, ring_entries, index, index);
+        gp100_fault_ring::check(io, bar2_va, ring_entries)?;
+        self.select(RingModel::Gp100)?;
+        let started = gp100_fault_ring::start(io, bar2_va, ring_entries, enable_intr);
+        let index = self.undo_failed(io, started)?;
+        self.start(ring_entries, index, index);
         Ok(())
     }
 
-    fn start(&mut self, model: RingModel, max_entries: u32, get: u32, put: u32) {
+    /// Sets the registers of a start that comes next, and of the `disable` that undoes it.
+    fn select(&mut self, model: RingModel) -> Result<(), NvStatus> {
+        if self.off_unconfirmed {
+            return Err(INVALID_STATE);
+        }
         self.model = model;
+        Ok(())
+    }
+
+    fn undo_failed<T>(
+        &mut self,
+        io: &mut impl RegisterIo,
+        started: Result<T, NvStatus>,
+    ) -> Result<T, NvStatus> {
+        if started.is_err() {
+            // `off_unconfirmed` keeps the result.
+            let _ = self.disable(io);
+        }
+        started
+    }
+
+    fn start(&mut self, max_entries: u32, get: u32, put: u32) {
         self.enabled = true;
         self.max_entries = max_entries;
         self.cached_get = get;
@@ -957,16 +1003,18 @@ impl ReplayableFaultRing {
     }
 
     /// Disables the hardware fault buffer and resets software enable state. When this fails, the
-    /// hardware may still write to the ring.
+    /// hardware may still write to the ring ([`Self::off_unconfirmed`]).
     pub fn disable(&mut self, io: &mut impl RegisterIo) -> Result<(), NvStatus> {
         self.enabled = false;
         self.pending_get_sync = false;
         self.clear_pending_replay_start();
         self.clear_pending_cancel();
-        match self.model {
+        let disabled = match self.model {
             RingModel::Gv100 => disable_replayable_fault_buffer(io),
             RingModel::Gp100 => gp100_fault_ring::disable(io),
-        }
+        };
+        self.off_unconfirmed = disabled.is_err();
+        disabled
     }
 
     /// Checks whether replayable faults are pending (`uvm_parent_gpu_replayable_faults_pending`,
@@ -1457,6 +1505,9 @@ mod tests {
         size: u32,
         inv_status: u32,
         fb_flush: u32,
+        fail_get_read: bool,
+        /// What `SIZE` reads as, whatever was written.
+        size_reads: Option<u32>,
     }
 
     impl MockGpu {
@@ -1468,6 +1519,8 @@ mod tests {
                 size: 0,
                 inv_status: 0x0020_8001, // FIFO space + ACK ready
                 fb_flush: 0,
+                fail_get_read: false,
+                size_reads: None,
             }
         }
     }
@@ -1475,9 +1528,10 @@ mod tests {
     impl RegisterIo for MockGpu {
         fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
             Ok(match offset {
+                FAULT_BUFFER_GET if self.fail_get_read => return Err(INVALID_STATE),
                 FAULT_BUFFER_GET => self.get,
                 FAULT_BUFFER_PUT => self.put,
-                FAULT_BUFFER_SIZE => self.size,
+                FAULT_BUFFER_SIZE => self.size_reads.unwrap_or(self.size),
                 MMU_INVALIDATE_STATUS => self.inv_status,
                 FB_FLUSH_REG => self.fb_flush,
                 _ => 0,
@@ -1605,6 +1659,46 @@ mod tests {
                 (FAULT_BUFFER_SIZE, 0),
             ]
         );
+    }
+
+    #[test]
+    fn a_start_that_fails_turns_the_gv100_ring_off_again() {
+        let mut gpu = MockGpu::new();
+        gpu.fail_get_read = true;
+        let mut ring = ReplayableFaultRing::new();
+        let start = |ring: &mut ReplayableFaultRing, gpu: &mut MockGpu| {
+            gpu.writes.clear();
+            ring.enable(gpu, 0x1000, 128, true)
+        };
+        assert_eq!(start(&mut ring, &mut gpu), Err(INVALID_STATE));
+        assert_eq!(
+            gpu.writes[5..],
+            [
+                (
+                    FAULT_BUFFER_SIZE,
+                    128 | SIZE_OVERFLOW_INTR_ENABLE | SIZE_ENABLE
+                ),
+                (HUB_INTR_EN_SET, HUB_INTR_REPLAYABLE),
+                (HUB_INTR_EN_CLEAR, HUB_INTR_REPLAYABLE),
+                (FAULT_BUFFER_SIZE, 0),
+            ]
+        );
+        assert!(!ring.enabled && !ring.off_unconfirmed());
+
+        // The ring stays on, a PRI error, a lost card: nothing starts it again until it is off.
+        for size in [128 | SIZE_ENABLE, 0xbadf_1100, u32::MAX] {
+            gpu.size_reads = Some(size);
+            assert_eq!(start(&mut ring, &mut gpu), Err(INVALID_STATE));
+            assert!(!ring.enabled && ring.off_unconfirmed());
+            assert_eq!(start(&mut ring, &mut gpu), Err(INVALID_STATE));
+            assert!(gpu.writes.is_empty());
+            assert_eq!(ring.disable(&mut gpu), Err(INVALID_STATE));
+            gpu.size_reads = None;
+            assert_eq!(ring.disable(&mut gpu), Ok(()));
+            assert!(!ring.off_unconfirmed());
+        }
+        gpu.fail_get_read = false;
+        assert!(start(&mut ring, &mut gpu).is_ok());
     }
 
     #[test]
