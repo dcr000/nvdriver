@@ -4823,6 +4823,82 @@ fn ce_all_caps_volta_derives_from_programmed_mapping() {
     assert_eq!(u16::from_le_bytes([params[14], params[15]]), 0x03f0);
 }
 
+/// `0x20802a01` (CE_GET_CAPS) and `0x20802a03` (CE_GET_CAPS_V2) give one copy engine of `0x20802a0a` (CE_GET_ALL_CAPS).
+/// An engine that is no copy engine, or that the chip does not have, is NOT_SUPPORTED. Another table size than two bytes,
+/// or a null pointer, is INVALID_ARGUMENT for every engine: the open source looks at them first.
+#[test]
+fn ce_caps_of_one_engine_are_those_of_ce_all_caps() {
+    for (boot0, pci, first) in [
+        // The Tesla P100 PCIe answer to CE_GET_ALL_CAPS is recorded (#286).
+        (0x1300_00a1, 0x15f8_10de, &[0x0364u16, 0x0368, 0x0361][..]),
+        (0x1400_00a1, 0x1db5_10de, &[]),
+        (0x1170_00a2, 0x1380_10de, &[0x0360]),
+    ] {
+        let mut gpu = Gp100Subdevice::with_chip(boot0, pci);
+        if boot0 == 0x1400_00a1 {
+            // Volta has no default mapping: the one of a V100 without NVLink.
+            gpu.facts().ce = CeState::Loaded(CeMapping::from_present_mask(0x0f, 0x03));
+        }
+        let mut all = std::vec![0u8; 136];
+        assert_eq!(gpu.control(CMD_CE_ALL_CAPS, &mut all), 0);
+        for (instance, caps) in first.iter().enumerate() {
+            assert_eq!(all[2 * instance..][..2], caps.to_le_bytes(), "{boot0:#x}");
+        }
+        let call = Call {
+            caller: gpu.who,
+            escape: escape::RM_CONTROL,
+            control_node: true,
+        };
+        for engine in 0..0x40u32 {
+            let instance = engine.wrapping_sub(9);
+            let present = instance < 8 && all[0x80] & (1 << instance) != 0;
+            let expected = if present {
+                (0, [0, 1].map(|byte| all[2 * instance as usize + byte]))
+            } else {
+                (status::NOT_SUPPORTED.0, [0xa5; 2])
+            };
+
+            let mut v2 = std::vec![0xa5u8; 8];
+            v2[..4].copy_from_slice(&engine.to_le_bytes());
+            let rc = gpu.control(CMD_CE_CAPS_V2, &mut v2);
+            assert_eq!((rc, [v2[4], v2[5]]), expected, "{boot0:#x} {engine:#x}");
+
+            let mut run = |size: u32, pointer: u64| {
+                let mut params = [0u8; 16];
+                params[..4].copy_from_slice(&engine.to_le_bytes());
+                params[4..8].copy_from_slice(&size.to_le_bytes());
+                params[8..].copy_from_slice(&pointer.to_le_bytes());
+                let mut top = [0u8; 32];
+                top[8..12].copy_from_slice(&CMD_CE_CAPS.to_le_bytes());
+                let len = Node::nested_plan(&top, &params).map_or(0, |plan| plan.len);
+                let mut table = std::vec![0xa5u8; len];
+                let rc = capability_control(
+                    &mut gpu.node,
+                    &mut super::channel::NoEngine,
+                    &call,
+                    [gpu.client, gpu.subdevice],
+                    CMD_CE_CAPS,
+                    &mut params,
+                    &mut table,
+                );
+                (rc, table)
+            };
+            let (rc, table) = run(2, 0x2000);
+            assert_eq!((rc, &table[..]), (expected.0, &expected.1[..]));
+            let refused = (status::INVALID_ARGUMENT.0, std::vec![]);
+            for (size, pointer) in [(0, 0x2000), (1, 0x2000), (3, 0x2000), (2, 0), (0, 0)] {
+                assert_eq!(run(size, pointer), refused, "{engine:#x} {size}");
+            }
+        }
+        gpu.facts().ce = CeState::Invalidated;
+        let mut v2 = std::vec![9, 0, 0, 0, 0, 0, 0, 0];
+        assert_eq!(
+            gpu.control(CMD_CE_CAPS_V2, &mut v2),
+            status::INVALID_STATE.0
+        );
+    }
+}
+
 #[test]
 fn ce_all_caps_maxwell_and_pascal_match_stock_580_recordings() {
     let bad = [0xbadf_1000u32; kernel_ce::REGISTERS.len()];

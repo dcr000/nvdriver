@@ -1353,6 +1353,15 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 len: len as usize,
             });
         }
+        if cmd == crate::rmapi::gpu::CMD_CE_CAPS && params.len() == 16 {
+            // NV2080_CTRL_CMD_CE_GET_CAPS: { u32 ceEngineType; u32 capsTblSize; NvP64 capsTbl; }
+            let ptr = quad(params, 8);
+            return (word(params, 4) == 2 && ptr != 0).then_some(Nested {
+                input: ptr,
+                output: ptr,
+                len: 2,
+            });
+        }
         if cmd == 0x2080_0101 && params.len() == 16 {
             // NV2080_CTRL_CMD_GPU_GET_INFO: { u32 gpuInfoListSize; u32 pad; NvP64 gpuInfoList; }, up to the
             // interface's NV2080_CTRL_GPU_INFO_MAX_LIST_SIZE (0x46 in 580, 0x48 in 615)
