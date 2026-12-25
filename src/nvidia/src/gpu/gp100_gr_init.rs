@@ -49,6 +49,46 @@ impl Topology {
         gp100::pes_masks(self.gpc_count, &self.pascal)
     }
 
+    /// Whether `other` has the same units. `==` would be a call of `memcmp`, which the kernel object
+    /// must not have.
+    pub fn is_same(&self, other: &Self) -> bool {
+        // Taken apart, so that a new field cannot be forgotten.
+        let parts = |of: &Self| {
+            let Self {
+                pascal,
+                tpcs,
+                gpc_count,
+                tpc_count,
+                rop_count,
+            } = *of;
+            let PascalTopology {
+                ppc_tpc_counts,
+                ppc_tpc_masks,
+                ppc_masks,
+                max_tpc_per_ppc,
+                min_tpc_per_ppc,
+                gpc_max,
+                tpc_max,
+            } = pascal;
+            let counts = [
+                gpc_count,
+                tpc_count,
+                rop_count,
+                max_tpc_per_ppc,
+                min_tpc_per_ppc,
+                gpc_max,
+                tpc_max,
+            ];
+            (tpcs, ppc_masks, counts, ppc_tpc_counts, ppc_tpc_masks)
+        };
+        let (a, b) = (parts(self), parts(other));
+        idx::eq(&a.0, &b.0)
+            && idx::eq(&a.1, &b.1)
+            && idx::eq(&a.2, &b.2)
+            && idx::eq(a.3.as_flattened(), b.3.as_flattened())
+            && idx::eq(a.4.as_flattened(), b.4.as_flattened())
+    }
+
     fn gpcs(&self) -> impl Iterator<Item = (u32, u32)> + '_ {
         let active = usize::from(self.gpc_count).min(MAX_GPCS);
         (0..active).map(|gpc| (gpc as u32, u32::from(self.tpcs[gpc])))

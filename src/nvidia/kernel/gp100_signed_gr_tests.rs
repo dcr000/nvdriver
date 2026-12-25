@@ -46,6 +46,7 @@ pub(super) fn running(firmware: Firmware) -> SignedGr {
         firmware,
         unload_image: HeapBuf::alloc(4).unwrap(),
         session: on_heap().unwrap(),
+        transport: on_heap().unwrap(),
     }
 }
 
