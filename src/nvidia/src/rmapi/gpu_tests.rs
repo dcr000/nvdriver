@@ -2434,12 +2434,16 @@ fn rm_control_watchdog_perf_util_and_gpu_cache_info() {
     // 17. Controls 0x20801234, 0x20801237, 0x20800139, 0x2080300c, 0x2080300e, 0x20803023, 0x2080303a (116 controls).
     let fuses = GrFloorsweeping::from_registers(&[6, 7, 0, 0, 0, 0, 0, 1, 1]);
     node.gpus.facts_mut(0xb300).unwrap().gr_fs = Some(fuses);
-    let mut zc = std::vec![0u8; 8];
-    assert_eq!(ctrl(&mut node, CMD_GR_ZCULL_MASK, &mut zc), 0);
-    assert_eq!(word(&zc, 4), 0x7f);
-    zc[0..4].copy_from_slice(&6u32.to_le_bytes());
+    let mut tpcs = std::vec![0u8; 8];
+    assert_eq!(ctrl(&mut node, CMD_GR_NUM_TPCS_FOR_GPC, &mut tpcs), 0);
+    assert_eq!(word(&tpcs, 4), 7);
+    // The fuses take one TPC from each of the last two GPCs.
+    tpcs[0..4].copy_from_slice(&5u32.to_le_bytes());
+    assert_eq!(ctrl(&mut node, CMD_GR_NUM_TPCS_FOR_GPC, &mut tpcs), 0);
+    assert_eq!(word(&tpcs, 4), 6);
+    tpcs[0..4].copy_from_slice(&6u32.to_le_bytes());
     assert_eq!(
-        ctrl(&mut node, CMD_GR_ZCULL_MASK, &mut zc),
+        ctrl(&mut node, CMD_GR_NUM_TPCS_FOR_GPC, &mut tpcs),
         status::INVALID_ARGUMENT.0
     );
     let mut pes = std::vec![0u8; 8];
@@ -3665,7 +3669,7 @@ mod failed_attach_reads {
     /// The statuses of the controls that answer from the fuses. A refusal writes nothing.
     fn ask(node: &mut Node, call: &Call, object: [u32; 2]) -> [u32; 4] {
         [
-            (CMD_GR_ZCULL_MASK, 8),
+            (CMD_GR_NUM_TPCS_FOR_GPC, 8),
             (CMD_GR_PES_MASK, 8),
             (CMD_GPU_GET_FERMI_ZCULL_INFO, 8),
             (CMD_GR_TPC_MASK, 24),
@@ -15861,6 +15865,27 @@ fn gr_info_core_counts_follow_the_chip() {
         [0, 1, 2, 3].map(|i| word(&entries, 8 * i + 4))
     });
     assert_eq!(got, CHIPS.map(|(.., expected)| expected));
+}
+
+/// `0x20801234` counts the TPCs of a GPC, five or four on a Tesla P100, where `0x2080122b` gives their mask.
+#[test]
+fn num_tpcs_for_gpc_is_a_count_on_gp100() {
+    let mut sub = Gp100Subdevice::new();
+    sub.facts().gr_fs = Some(GrFloorsweeping {
+        gpc_mask: 0x3f,
+        tpc_masks: [0x1f, 0x1f, 0x1f, 0x1f, 0x0f, 0x0f, 0, 0],
+    });
+    let mut answers = [(0, 0); 7];
+    for (gpc, answer) in answers.iter_mut().enumerate() {
+        let mut params = std::vec![gpc as u8, 0, 0, 0, 0, 0, 0, 0];
+        let st = sub.control(CMD_GR_NUM_TPCS_FOR_GPC, &mut params);
+        *answer = (st, word(&params, 4));
+    }
+    let refused = (status::INVALID_ARGUMENT.0, 0);
+    assert_eq!(
+        answers,
+        [(0, 5), (0, 5), (0, 5), (0, 5), (0, 4), (0, 4), refused]
+    );
 }
 
 #[test]

@@ -256,7 +256,7 @@ pub const CMD_GR_GLOBAL_SM_ORDER: u32 = 0x2080_121b;
 pub const CMD_GR_CAPS_V2: u32 = 0x2080_1227;
 pub const CMD_GR_GPC_MASK: u32 = 0x2080_122a;
 pub const CMD_GR_TPC_MASK: u32 = 0x2080_122b;
-pub const CMD_GR_ZCULL_MASK: u32 = 0x2080_1234;
+pub const CMD_GR_NUM_TPCS_FOR_GPC: u32 = 0x2080_1234;
 pub const CMD_GR_PES_MASK: u32 = 0x2080_1237;
 pub const CMD_FB_INFO_V1: u32 = 0x2080_1301;
 pub const CMD_FB_INFO_V2: u32 = 0x2080_1303;
@@ -466,7 +466,7 @@ pub const IMPLEMENTED: [u32; 2075] = [
     CMD_GR_CAPS_V2,
     CMD_GR_GPC_MASK,
     CMD_GR_TPC_MASK,
-    CMD_GR_ZCULL_MASK,
+    CMD_GR_NUM_TPCS_FOR_GPC,
     CMD_GR_PES_MASK,
     CMD_FB_INFO_V2,
     CMD_FB_GET_GPU_CACHE_INFO,
@@ -17732,8 +17732,9 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 params[5] = 0;
                 status::NOT_SUPPORTED
             }
-            // `_nv058174rm` (`0x20801234`, 8 bytes): per-GPC ZCULL mask (`gpc_id < popcount(gpc_mask)` -> `tpc_masks[gpc_id]`).
-            CMD_GR_ZCULL_MASK => {
+            // `0x20801234` (8 bytes): `numTpcs` of `gpcId`, the number of its TPCs and not their mask
+            // (`subdeviceCtrlCmdKGrGetNumTpcsForGpc_IMPL`, 580.178.04 `kernel_graphics.c`).
+            CMD_GR_NUM_TPCS_FOR_GPC => {
                 if params.len() < 8 {
                     return NvStatus(0x3a);
                 }
@@ -17744,7 +17745,7 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 if gpc_id >= fs.gpc_mask.count_ones() as usize || gpc_id >= fs.tpc_masks.len() {
                     return status::INVALID_ARGUMENT;
                 }
-                put(params, 4, fs.tpc_masks[gpc_id]);
+                put(params, 4, fs.tpc_masks[gpc_id].count_ones());
                 status::OK
             }
             // `_nv058185rm` (`0x20801237`, 8 bytes) & `_nv057807rm` (`0x20800139`, 8 bytes, forwards to `0x20801237`):
