@@ -51,6 +51,7 @@
 //! Slice 6 adds the channel classes and their controls (`rmapi::channel`, hardware effects
 //! behind `channel::Engine`) and the event class (`rmapi::event`).
 use super::mem_mapper::{MemMapperNode, ObjectIdentities, MM_OBJ_ID_MISSING};
+use crate::gpu::gv100_ce_scrub::{CopyPath, ScrubCeOutcome};
 use crate::gpu::{
     chip_arch::{ArchFamily, MmuFormat},
     cpu_rm_info,
@@ -2547,6 +2548,9 @@ pub struct FbGeometry {
     pub ltc_count: u32,
     /// `NV2080_CTRL_FB_INFO_INDEX_LTS_COUNT` (`0x23`).
     pub lts_count: u32,
+    /// Active FBPA subpartition bitmask (`i * 2 + s` for non-floorswept FBPA `i`, excluding
+    /// disabled second subpartitions from `NV_FUSE_STATUS_OPT_HALF_FBPA`).
+    pub active_subp_mask: u32,
 }
 
 impl FbGeometry {
@@ -2576,7 +2580,75 @@ impl FbGeometry {
             l2_cache_bytes: 0x60_0000,
             ltc_count: 0x10,
             lts_count: 0x40,
+            active_subp_mask: 0xffff_ffff,
         }
+    }
+
+    #[inline]
+    const fn is_valid_fb_pri(v: u32) -> bool {
+        (v >> 20) != 0xbad && v != u32::MAX
+    }
+
+    #[inline]
+    fn pre_gsp_fb_arch(boot0: u32) -> Option<u32> {
+        let arch = (((boot0 >> 3) & 0x20) | ((boot0 >> 24) & 0x1f)) << 4;
+        matches!(arch, 0x110 | 0x120 | 0x130 | 0x140).then_some(arch)
+    }
+
+    /// Decodes active FBPA subpartition mask (`i * 2 + s`), subpartition count, and FBIO partition
+    /// mask (`NV_FUSE_STATUS_OPT_FBIO`) from `NV_PTOP_SCAL_NUM_FBPAS`, `NV_FUSE_STATUS_OPT_FBIO`,
+    /// and `NV_FUSE_STATUS_OPT_HALF_FBPA`.
+    fn decode_active_fbpa_subps(
+        boot0: u32,
+        num_fbpas_reg: u32,
+        opt_fbio: u32,
+        opt_half_fbpa: u32,
+    ) -> Option<(u32, u32, u32)> {
+        Self::pre_gsp_fb_arch(boot0)?;
+        if !Self::is_valid_fb_pri(num_fbpas_reg)
+            || !Self::is_valid_fb_pri(opt_fbio)
+            || !Self::is_valid_fb_pri(opt_half_fbpa)
+        {
+            return None;
+        }
+        let num_fbpas = num_fbpas_reg & 0x1f;
+        if num_fbpas == 0 || num_fbpas > 31 {
+            return None;
+        }
+        let fbio_mask = (!opt_fbio) & ((1u32 << num_fbpas) - 1);
+        if fbio_mask == 0 {
+            return None;
+        }
+        let mut active_subpartitions = 0u32;
+        let mut active_subp_mask = 0u32;
+        for i in 0..num_fbpas {
+            if (fbio_mask & (1u32 << i)) != 0 {
+                if i >= 16 {
+                    // Active FBPA indices >= 16 cannot be represented in the 32-bit
+                    // subpartition completeness mask (`i * 2 + s`); fail closed.
+                    return None;
+                }
+                let is_half = ((opt_half_fbpa >> i) & 1) != 0;
+                active_subpartitions += if is_half { 1 } else { 2 };
+                active_subp_mask |= 1u32 << (i * 2);
+                if !is_half {
+                    active_subp_mask |= 1u32 << (i * 2 + 1);
+                }
+            }
+        }
+        (active_subp_mask != 0).then_some((active_subp_mask, active_subpartitions, fbio_mask))
+    }
+
+    /// Decodes the active FBPA subpartition bitmask (`i * 2 + s`) directly from PTOP/FUSE
+    /// registers, independent of full DRAM/L2 `FbGeometry` decoding.
+    pub fn active_fbpa_subp_mask_from_fuses(
+        boot0: u32,
+        num_fbpas_reg: u32,
+        opt_fbio: u32,
+        opt_half_fbpa: u32,
+    ) -> Option<u32> {
+        Self::decode_active_fbpa_subps(boot0, num_fbpas_reg, opt_fbio, opt_half_fbpa)
+            .map(|(mask, _, _)| mask)
     }
 
     /// Decodes live pre-GSP framebuffer, L2, and bus-width geometry from [`Self::REGISTERS`].
@@ -2589,17 +2661,12 @@ impl FbGeometry {
     /// [`Self::from_registers`], and the words the result rests on (bit i for word i). The unicast L2 word
     /// (7) also counts as the broadcast word (8) that it goes before.
     pub fn decode(boot0: u32, words: &[u32; Self::REGISTERS.len()]) -> Option<(Self, u16)> {
-        let valid = |v: u32| (v >> 20) != 0xbad && v != u32::MAX;
-        let arch = (((boot0 >> 3) & 0x20) | ((boot0 >> 24) & 0x1f)) << 4;
-        if !matches!(arch, 0x110 | 0x120 | 0x130 | 0x140) {
-            return None;
-        }
-        if !valid(words[0]) || !valid(words[1]) || !valid(words[2]) || !valid(words[3]) {
+        let arch = Self::pre_gsp_fb_arch(boot0)?;
+        if !Self::is_valid_fb_pri(words[0]) || !Self::is_valid_fb_pri(words[2]) {
             return None;
         }
         let num_fbps = words[0] & 0x1f;
-        let num_fbpas = words[1] & 0x1f;
-        if num_fbps == 0 || num_fbps > 16 || num_fbpas == 0 || num_fbpas > 31 {
+        if num_fbps == 0 || num_fbps > 16 {
             return None;
         }
         let fbp_mask = (!words[2]) & ((1u32 << num_fbps) - 1);
@@ -2607,27 +2674,14 @@ impl FbGeometry {
         if fbp_count == 0 {
             return None;
         }
-        let fbio_mask = (!words[3]) & ((1u32 << num_fbpas) - 1);
-        if fbio_mask == 0 {
-            return None;
-        }
-        if !valid(words[4]) {
-            return None;
-        }
-        let opt_half_fbpa = words[4];
-        let mut active_subpartitions = 0u32;
-        for i in 0..num_fbpas {
-            if (fbio_mask & (1u32 << i)) != 0 {
-                let is_half = ((opt_half_fbpa >> i) & 1) != 0;
-                active_subpartitions += if is_half { 1 } else { 2 };
-            }
-        }
+        let (active_subp_mask, active_subpartitions, fbio_mask) =
+            Self::decode_active_fbpa_subps(boot0, words[1], words[3], words[4])?;
         let fbio_bc = if matches!(arch, 0x110 | 0x120) {
             words[10]
         } else {
             words[9]
         };
-        if !valid(fbio_bc) {
+        if !Self::is_valid_fb_pri(fbio_bc) {
             return None;
         }
         let ram_type =
@@ -2653,7 +2707,7 @@ impl FbGeometry {
         } else {
             active_subpartitions.saturating_mul(32)
         };
-        if !valid(words[5]) {
+        if !Self::is_valid_fb_pri(words[5]) {
             return None;
         }
         let ltc_count = words[5] & 0x1f;
@@ -2662,12 +2716,13 @@ impl FbGeometry {
         }
         let fbio_word = if matches!(arch, 0x110 | 0x120) { 10 } else { 9 };
         let mut rests_on = 0x3f | 1u16 << fbio_word;
-        if matches!(arch, 0x110 | 0x120) && valid(words[6]) && (words[6] >> 28) != 0 {
+        if matches!(arch, 0x110 | 0x120) && Self::is_valid_fb_pri(words[6]) && (words[6] >> 28) != 0
+        {
             rests_on |= 1 << 6;
         }
         let (lts_count, l2_cache_bytes) = if arch == 0x110 {
             // GM10x Maxwell 1 (`_nv044940rm` + `_nv044963rm`): 16 ways * 128 sets * 128 B = 256 KiB/slice.
-            let slices_per_ltc = if valid(words[6]) && (words[6] >> 28) != 0 {
+            let slices_per_ltc = if Self::is_valid_fb_pri(words[6]) && (words[6] >> 28) != 0 {
                 words[6] >> 28
             } else {
                 4
@@ -2676,7 +2731,7 @@ impl FbGeometry {
             (lts, lts.saturating_mul(256 * 1024))
         } else if arch == 0x120 {
             // GM20x Maxwell 2 (`_nv044940rm` + `_nv044964rm`): 16 ways * 64 sets * 128 B = 128 KiB/slice.
-            let slices_per_ltc = if valid(words[6]) && (words[6] >> 28) != 0 {
+            let slices_per_ltc = if Self::is_valid_fb_pri(words[6]) && (words[6] >> 28) != 0 {
                 words[6] >> 28
             } else {
                 4
@@ -2685,7 +2740,8 @@ impl FbGeometry {
             (lts, lts.saturating_mul(128 * 1024))
         } else {
             // Pascal / Volta (`_nv044942rm`): `TSTG_INFO_1` [20:16] = slices/LTC, [15:0] = KiB/slice.
-            let tstg1_ok = |v: u32| valid(v) && (v & 0xffff) != 0 && ((v >> 16) & 0x1f) != 0;
+            let tstg1_ok =
+                |v: u32| Self::is_valid_fb_pri(v) && (v & 0xffff) != 0 && ((v >> 16) & 0x1f) != 0;
             let tstg1 = if tstg1_ok(words[7]) {
                 rests_on |= 1 << 7 | 1 << 8;
                 words[7]
@@ -2712,8 +2768,276 @@ impl FbGeometry {
             l2_cache_bytes,
             ltc_count,
             lts_count,
+            active_subp_mask,
         };
         Some((geometry, rests_on))
+    }
+}
+
+/// Session-volatile BAR0 FBPA DRAM ECC counters and per-subpartition baselines.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LiveEccState {
+    pub dram_sbe: u64,
+    pub dram_dbe: u64,
+    pub per_fbpa_sbe: [u64; 16],
+    pub per_fbpa_dbe: [u64; 16],
+    pub per_subp_sbe: [[u64; 2]; 16],
+    pub per_subp_dbe: [[u64; 2]; 16],
+    pub base_subp_sbe: [[u64; 2]; 16],
+    pub base_subp_dbe: [[u64; 2]; 16],
+    pub established_subp_mask: u32,
+    pub valid_subp_mask: u32,
+    pub valid: bool,
+}
+
+impl Default for LiveEccState {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl LiveEccState {
+    pub const EMPTY: Self = Self {
+        dram_sbe: 0,
+        dram_dbe: 0,
+        per_fbpa_sbe: [0; 16],
+        per_fbpa_dbe: [0; 16],
+        per_subp_sbe: [[0; 2]; 16],
+        per_subp_dbe: [[0; 2]; 16],
+        base_subp_sbe: [[0; 2]; 16],
+        base_subp_dbe: [[0; 2]; 16],
+        established_subp_mask: 0,
+        valid_subp_mask: 0,
+        valid: false,
+    };
+
+    pub fn new() -> Self {
+        Self {
+            dram_sbe: 0,
+            dram_dbe: 0,
+            // hygiene-allow: black_box (prevent LLVM memset/memcpy lowering in forbid(unsafe_code) core)
+            per_fbpa_sbe: [core::hint::black_box(0); 16],
+            // hygiene-allow: black_box (prevent LLVM memset/memcpy lowering in forbid(unsafe_code) core)
+            per_fbpa_dbe: [core::hint::black_box(0); 16],
+            // hygiene-allow: black_box (prevent LLVM memset/memcpy lowering in forbid(unsafe_code) core)
+            per_subp_sbe: [[core::hint::black_box(0); 2]; 16],
+            // hygiene-allow: black_box (prevent LLVM memset/memcpy lowering in forbid(unsafe_code) core)
+            per_subp_dbe: [[core::hint::black_box(0); 2]; 16],
+            // hygiene-allow: black_box (prevent LLVM memset/memcpy lowering in forbid(unsafe_code) core)
+            base_subp_sbe: [[core::hint::black_box(0); 2]; 16],
+            // hygiene-allow: black_box (prevent LLVM memset/memcpy lowering in forbid(unsafe_code) core)
+            base_subp_dbe: [[core::hint::black_box(0); 2]; 16],
+            established_subp_mask: 0,
+            valid_subp_mask: 0,
+            valid: false,
+        }
+    }
+}
+
+struct LiveEccOutputs<'a> {
+    per_subp_sbe: &'a mut [[u64; 2]; 16],
+    per_subp_dbe: &'a mut [[u64; 2]; 16],
+    per_fbpa_sbe: &'a mut [u64; 16],
+    per_fbpa_dbe: &'a mut [u64; 16],
+    dram_sbe: &'a mut u64,
+    dram_dbe: &'a mut u64,
+    valid_subp_mask: &'a mut u32,
+}
+
+impl LiveEccState {
+    #[inline(never)]
+    fn publish_subpartition_outputs(
+        out: LiveEccOutputs<'_>,
+        effective_valid: u32,
+        mut read_subp: impl FnMut(usize, usize, u32, u64, u64) -> (u64, u64),
+    ) -> (u64, u64) {
+        let mut total_sbe = 0u64;
+        let mut total_dbe = 0u64;
+        let mut i = 0usize;
+        while i < 16 {
+            let mut part_sbe = 0u64;
+            let mut part_dbe = 0u64;
+            let mut s = 0usize;
+            while s < 2 {
+                let bit = 1u32 << (i * 2 + s);
+                if (effective_valid & bit) != 0 {
+                    let prev_s = out.per_subp_sbe[i][s];
+                    let prev_d = out.per_subp_dbe[i][s];
+                    let (subp_s, subp_d) = read_subp(i, s, bit, prev_s, prev_d);
+                    out.per_subp_sbe[i][s] = subp_s;
+                    out.per_subp_dbe[i][s] = subp_d;
+                }
+                // While a subpartition cannot be read, keep its last published counts so
+                // partition and device totals do not drop transiently (matching #2567/#2575).
+                part_sbe = part_sbe.saturating_add(out.per_subp_sbe[i][s]);
+                part_dbe = part_dbe.saturating_add(out.per_subp_dbe[i][s]);
+                s += 1;
+            }
+            out.per_fbpa_sbe[i] = part_sbe;
+            out.per_fbpa_dbe[i] = part_dbe;
+            total_sbe = total_sbe.saturating_add(part_sbe);
+            total_dbe = total_dbe.saturating_add(part_dbe);
+            i += 1;
+        }
+        *out.dram_sbe = total_sbe;
+        *out.dram_dbe = total_dbe;
+        *out.valid_subp_mask = effective_valid;
+        (total_sbe, total_dbe)
+    }
+
+    fn normalize_expected_subp_mask(expected_subp_mask: u32) -> u32 {
+        if expected_subp_mask == 0 {
+            u32::MAX
+        } else {
+            expected_subp_mask
+        }
+    }
+
+    fn has_all_expected_subps(expected_subp_mask: u32, effective_valid: u32) -> bool {
+        effective_valid != 0
+            && (expected_subp_mask == 0 || (expected_subp_mask & !effective_valid) == 0)
+    }
+
+    /// Updates volatile per-subpartition and aggregate ECC deltas from a BAR0 snapshot.
+    /// Known-inactive (`expected_subp_mask` bit `0`) and unreadable (`snap.valid_subp_mask` bit `0`)
+    /// subpartitions never initialize/reset baselines; unreadable established subpartitions keep
+    /// their last published counts so totals do not drop transiently. If no active subpartition is
+    /// valid, any expected active subpartition is missing, or any previously established active
+    /// subpartition failed in this poll, `self.valid` becomes `false`.
+    pub fn update_from_snapshot(
+        &mut self,
+        snap: &crate::gpu::hbm_clock::FbpaEccSnapshot,
+        expected_subp_mask: u32,
+    ) {
+        let active_subps = Self::normalize_expected_subp_mask(expected_subp_mask);
+        self.reconcile_expected_mask(expected_subp_mask);
+        let effective_valid = snap.valid_subp_mask & active_subps;
+        let out = LiveEccOutputs {
+            per_subp_sbe: &mut self.per_subp_sbe,
+            per_subp_dbe: &mut self.per_subp_dbe,
+            per_fbpa_sbe: &mut self.per_fbpa_sbe,
+            per_fbpa_dbe: &mut self.per_fbpa_dbe,
+            dram_sbe: &mut self.dram_sbe,
+            dram_dbe: &mut self.dram_dbe,
+            valid_subp_mask: &mut self.valid_subp_mask,
+        };
+        let established = &mut self.established_subp_mask;
+        let base_sbe = &mut self.base_subp_sbe;
+        let base_dbe = &mut self.base_subp_dbe;
+        let _ = Self::publish_subpartition_outputs(
+            out,
+            effective_valid,
+            |i, s, bit, prev_s, prev_d| {
+                let raw_s = snap.per_subp_sbe[i][s];
+                let raw_d = snap.per_subp_dbe[i][s];
+                if (*established & bit) == 0 {
+                    base_sbe[i][s] = raw_s;
+                    base_dbe[i][s] = raw_d;
+                    *established |= bit;
+                    (0, 0)
+                } else {
+                    // When the hardware count falls (external clear or second 32-bit overflow,
+                    // SD-120), keep the published count or drop to `raw` if smaller so old
+                    // pre-start errors are never published.
+                    if raw_s < base_sbe[i][s].saturating_add(prev_s) {
+                        base_sbe[i][s] = raw_s.saturating_sub(prev_s);
+                    }
+                    if raw_d < base_dbe[i][s].saturating_add(prev_d) {
+                        base_dbe[i][s] = raw_d.saturating_sub(prev_d);
+                    }
+                    (raw_s - base_sbe[i][s], raw_d - base_dbe[i][s])
+                }
+            },
+        );
+        self.established_subp_mask &= active_subps;
+        self.valid = Self::has_all_expected_subps(expected_subp_mask, effective_valid)
+            && ((self.established_subp_mask & active_subps) & !effective_valid) == 0;
+    }
+
+    /// Prunes established subpartition bits and baselines outside `expected_subp_mask` when a
+    /// previously unknown mask narrows after initial snapshots, and recomputes `per_fbpa_*` and
+    /// `dram_*` totals from the remaining subpartitions.
+    #[inline(never)]
+    pub fn reconcile_expected_mask(&mut self, expected_subp_mask: u32) {
+        if expected_subp_mask == 0 {
+            return;
+        }
+        self.established_subp_mask &= expected_subp_mask;
+        self.valid_subp_mask &= expected_subp_mask;
+        let mut dram_sbe = 0u64;
+        let mut dram_dbe = 0u64;
+        let mut i = 0usize;
+        while i < 16 {
+            let mut s = 0usize;
+            while s < 2 {
+                let bit = 1u32 << (i * 2 + s);
+                if (expected_subp_mask & bit) == 0 {
+                    self.per_subp_sbe[i][s] = 0;
+                    self.per_subp_dbe[i][s] = 0;
+                    self.base_subp_sbe[i][s] = 0;
+                    self.base_subp_dbe[i][s] = 0;
+                }
+                s += 1;
+            }
+            let part_sbe = self.per_subp_sbe[i][0].saturating_add(self.per_subp_sbe[i][1]);
+            let part_dbe = self.per_subp_dbe[i][0].saturating_add(self.per_subp_dbe[i][1]);
+            self.per_fbpa_sbe[i] = part_sbe;
+            self.per_fbpa_dbe[i] = part_dbe;
+            dram_sbe = dram_sbe.saturating_add(part_sbe);
+            dram_dbe = dram_dbe.saturating_add(part_dbe);
+            i += 1;
+        }
+        self.dram_sbe = dram_sbe;
+        self.dram_dbe = dram_dbe;
+        self.valid = Self::has_all_expected_subps(expected_subp_mask, self.valid_subp_mask);
+    }
+
+    /// Clears live BAR0 FBPA DRAM ECC telemetry and baselines on teardown.
+    #[inline(never)]
+    pub fn clear(&mut self) {
+        let mut i = 0usize;
+        while i < 16 {
+            self.per_fbpa_sbe[i] = 0;
+            self.per_fbpa_dbe[i] = 0;
+            let mut s = 0usize;
+            while s < 2 {
+                self.per_subp_sbe[i][s] = 0;
+                self.per_subp_dbe[i][s] = 0;
+                self.base_subp_sbe[i][s] = 0;
+                self.base_subp_dbe[i][s] = 0;
+                s += 1;
+            }
+            i += 1;
+        }
+        self.dram_sbe = 0;
+        self.dram_dbe = 0;
+        self.established_subp_mask = 0;
+        self.valid_subp_mask = 0;
+        self.valid = false;
+    }
+
+    /// Copies the published volatile outputs from `src` without `memcpy`, filtering to active
+    /// `expected_subp_mask` bits and enforcing completeness against floorswept partitions.
+    #[inline(never)]
+    pub fn copy_outputs_from(&mut self, src: &Self, expected_subp_mask: u32) {
+        let active_subps = Self::normalize_expected_subp_mask(expected_subp_mask);
+        self.reconcile_expected_mask(expected_subp_mask);
+        let effective_valid = src.valid_subp_mask & active_subps;
+        let copy_mask = (src.valid_subp_mask | src.established_subp_mask) & active_subps;
+        let out = LiveEccOutputs {
+            per_subp_sbe: &mut self.per_subp_sbe,
+            per_subp_dbe: &mut self.per_subp_dbe,
+            per_fbpa_sbe: &mut self.per_fbpa_sbe,
+            per_fbpa_dbe: &mut self.per_fbpa_dbe,
+            dram_sbe: &mut self.dram_sbe,
+            dram_dbe: &mut self.dram_dbe,
+            valid_subp_mask: &mut self.valid_subp_mask,
+        };
+        let _ = Self::publish_subpartition_outputs(out, copy_mask, |i, s, _, _, _| {
+            (src.per_subp_sbe[i][s], src.per_subp_dbe[i][s])
+        });
+        self.valid_subp_mask = effective_valid;
+        self.valid = src.valid && Self::has_all_expected_subps(expected_subp_mask, effective_valid);
     }
 }
 
@@ -2877,6 +3201,10 @@ pub struct GpuFacts {
     /// GM107: the event mask of `0x20808542` (`nvml_ctrl::gm107_thermal_events`), with the same
     /// fallback.
     pub thermal_events: Option<u32>,
+    /// GM107: stock's public video clock is SYS2CLK (`maxwell_clock::gm107_video_is_sys2clk`),
+    /// read when the GPU is activated. `0x20809004` then answers NVDCLK with the SYS clock
+    /// (stock divergence SD-140).
+    pub gm107_video_is_sys2clk: bool,
     /// Live clock frequencies (kHz), GPU utilization (%), and board power (mW) refreshed at 1 Hz.
     pub live_gpc_khz: u32,
     pub live_xbar_khz: u32,
@@ -2950,16 +3278,12 @@ pub struct GpuFacts {
     /// Non-zero activation generation binding this GPU's RM fan fields to its active runtime
     /// publication slot (`0` when stopped/retired so stale samples are never applied).
     pub live_fan_gen: u32,
-    /// Live BAR0 GV100 FBPA DRAM ECC counters refreshed at 1 Hz (volatile deltas since
+    /// Live BAR0 GV100/Pascal FBPA DRAM ECC counters refreshed at 1 Hz (volatile deltas since
     /// module load, baselined on first snapshot so sticky hardware latches clear on reload).
-    pub live_ecc_dram_sbe: u64,
-    pub live_ecc_dram_dbe: u64,
-    pub live_ecc_per_fbpa_sbe: [u64; 16],
-    pub live_ecc_per_fbpa_dbe: [u64; 16],
-    /// Subpartitions in the start value of their partition (bits as in `FbpaEccSnapshot::valid_subp_mask`).
-    pub live_ecc_base_subps: u32,
-    pub live_ecc_base_sbe: [u64; 16],
-    pub live_ecc_base_dbe: [u64; 16],
+    pub live_ecc: LiveEccState,
+    /// Active FBPA subpartition bitmask (`i * 2 + s`) decoded from PTOP/FUSE registers even when
+    /// full DRAM/L2 `fb_geo` decode is unavailable.
+    pub ecc_active_subp_mask: Option<u32>,
     /// Live PCIe Link Capabilities & Link Control/Status read from PCIe config space
     /// for pre-GSP GPUs (`0x2080_1802` / `0x2080_1823`). `None` falls back to static defaults.
     pub pcie_link_caps: Option<crate::gpu::cpu_rm_info::LinkCaps>,
@@ -3052,6 +3376,10 @@ pub struct GpuProps {
     pub inforom_marketing: [u8; 24],
     pub inforom_serial: [u8; 16],
     pub inforom_part: [u8; 20],
+    /// Generation-checked InfoROM `ECC` v4.1 per-partition aggregate counters (`16 × 8 u32`)
+    /// when present; uses `VbiosTableRef` rather than `&'static` so `Copy` `GpuProps` values
+    /// never alias cleared/rebound static storage.
+    pub inforom_ecc_v41: Option<crate::rmapi::nvml_ctrl::VbiosTableRef<[[u32; 8]; 16]>>,
     /// Per-GPU L2 persisting way reservation (`l2_cache`), CILP/GFXP preemption (`cilp_preempt`),
     /// Fan 2.0/3.0 PWM cooler (`fan_cooler`), and PCIe BIF/ASPM (`pcie_bif`).
     pub l2_cache: crate::gpu::l2_cache::L2CachePartition,
@@ -3096,6 +3424,7 @@ impl GpuProps {
             inforom_marketing: [0; 24],
             inforom_serial: [0; 16],
             inforom_part: [0; 20],
+            inforom_ecc_v41: None,
             l2_cache: crate::gpu::l2_cache::L2CachePartition::gv100(),
             preempt: crate::gpu::cilp_preempt::PreemptController::gv100(),
             fan: crate::gpu::fan_cooler::FanCoolerState::new(),
@@ -3124,6 +3453,7 @@ impl GpuProps {
         clear(&mut self.inforom_marketing);
         clear(&mut self.inforom_serial);
         clear(&mut self.inforom_part);
+        self.inforom_ecc_v41 = None;
         if !ir.valid {
             return;
         }
@@ -3273,6 +3603,7 @@ impl GpuFacts {
             vbios_no_customer_boost: false,
             vbios_perf_points: None,
             thermal_events: None,
+            gm107_video_is_sys2clk: false,
             live_gpc_khz: base_gpc_khz,
             live_xbar_khz: 0x0012_c4b0, // 1230 MHz
             live_sys_khz: if Self::video_clock_is_sys(boot0, device_id) {
@@ -3313,46 +3644,109 @@ impl GpuFacts {
             live_fan_cooler_identity: None,
             live_fan_pmu_status: None,
             live_fan_gen: 0,
-            live_ecc_dram_sbe: 0,
-            live_ecc_dram_dbe: 0,
-            live_ecc_per_fbpa_sbe: [core::hint::black_box(0); 16],
-            live_ecc_per_fbpa_dbe: [core::hint::black_box(0); 16],
-            live_ecc_base_subps: 0,
-            live_ecc_base_sbe: [core::hint::black_box(0); 16],
-            live_ecc_base_dbe: [core::hint::black_box(0); 16],
+            live_ecc: LiveEccState::new(),
+            ecc_active_subp_mask: None,
             pcie_link_caps: None,
             props: GpuProps::new(),
         }
     }
-    /// Updates the FBPA DRAM ECC counts since the driver start. The first stored sum of a partition is its start value,
-    /// so counts from before the start are left out. While a subpartition that is in it cannot be read, the partition
-    /// keeps its last counts and nothing is stored. When the other subpartition is added later, the sum of that poll
-    /// gives the new start value: errors of either one since the last stored poll are left out.
-    pub fn update_live_ecc_snapshot(&mut self, snap: &crate::gpu::hbm_clock::FbpaEccSnapshot) {
-        let update = |raw: u64, base: &mut u64, since: &mut u64, more: bool| {
-            // `base + since` is the sum of the last stored poll. When it falls, one subpartition alone may have been
-            // cleared while the other still holds errors from before the start, so a fall never raises the count.
-            if more || raw < *base + *since {
-                *base = raw.saturating_sub(*since);
+    /// Whether `0xc0e1` has verified hardware FB geometry (`is_gp100()` or decoded `fb_geo`).
+    pub fn has_verified_c0e1_geometry(&self) -> bool {
+        self.is_gp100() || self.fb_geo.is_some()
+    }
+    /// Collapses a 32-bit active FBPA subpartition mask (`i * 2 + s`) into a 16-bit active
+    /// physical FBPA partition mask. Shared across `subp_mask_ecc_layout` and kernel polling
+    /// (`rmapi_node::gpu_ecc_partition_mask`).
+    pub fn subp_mask_to_fbpa_mask(active_subp_mask: u32) -> u16 {
+        let mut active_fbpa_mask = 0u16;
+        let mut p = 0usize;
+        while p < 16 {
+            if (active_subp_mask & (0b11u32 << (p * 2))) != 0 {
+                active_fbpa_mask |= 1u16 << p;
             }
-            *since = raw - *base;
+            p += 1;
+        }
+        active_fbpa_mask
+    }
+    /// Derives `(partition_count, subpartition_count)` from a non-zero active FBPA subpartition
+    /// mask (`i * 2 + s`). Shared across `fb_geo_ecc_layout` and `c0e1_ecc_geometry`.
+    fn subp_mask_ecc_layout(active_subp_mask: u32) -> (u32, u32) {
+        let parts = u32::from(Self::subp_mask_to_fbpa_mask(active_subp_mask))
+            .count_ones()
+            .clamp(1, 16);
+        let subp = if (active_subp_mask & 0xaaaa_aaaa) != 0 {
+            2
+        } else {
+            1
         };
-        for i in 0..16 {
-            let read = snap.valid_subp_mask & (3 << (2 * i));
-            let known = self.live_ecc_base_subps & (3 << (2 * i));
-            if known & !read == 0 {
-                let more = read != known;
-                let (sbe, dbe) = (snap.per_fbpa_sbe[i], snap.per_fbpa_dbe[i]);
-                let base = &mut self.live_ecc_base_sbe[i];
-                update(sbe, base, &mut self.live_ecc_per_fbpa_sbe[i], more);
-                let base = &mut self.live_ecc_base_dbe[i];
-                update(dbe, base, &mut self.live_ecc_per_fbpa_dbe[i], more);
-                self.live_ecc_base_subps |= read;
+        (parts, subp)
+    }
+    /// Centralizes `(partition_count, subpartition_count, active_subp_mask)` derivation from
+    /// `FbGeometry` for both `c0e1_ecc_geometry` and `expected_live_ecc_subp_mask`.
+    ///
+    /// When `active_subp_mask == 0`, requires a valid 64-bit-aligned full-partition bus width
+    /// (`64..=1024` bits, `1..=16` 2-subpartition FBPAs) so asymmetric widths (e.g. 224-bit)
+    /// fail closed (`None`) instead of silently truncating a trailing 32-bit subpartition.
+    fn fb_geo_ecc_layout(geo: FbGeometry) -> Option<(u32, u32, u32)> {
+        if geo.active_subp_mask != 0 {
+            let (parts, subp) = Self::subp_mask_ecc_layout(geo.active_subp_mask);
+            return Some((parts, subp, geo.active_subp_mask));
+        }
+        if geo.bus_width == 0 || !geo.bus_width.is_multiple_of(64) {
+            return None;
+        }
+        let parts = geo.bus_width / 64;
+        if !(1..=16).contains(&parts) {
+            return None;
+        }
+        let mask = if parts == 16 {
+            u32::MAX
+        } else {
+            (1u32 << (parts * 2)) - 1
+        };
+        Some((parts, 2, mask))
+    }
+    /// Known active FBPA subpartition mask (`i * 2 + s`) derived from `fb_geo` or PTOP/FUSE, or
+    /// `None` when geometry has not yet been decoded. Note that `Some(u32::MAX)` is a valid
+    /// known mask (e.g. an un-floorswept 16-partition GV100/GP100 with 32 active subpartitions).
+    pub fn known_live_ecc_subp_mask(&self) -> Option<u32> {
+        if let Some(fb) = self.fb_geo {
+            if let Some((_, _, mask)) = Self::fb_geo_ecc_layout(fb) {
+                return Some(mask);
             }
         }
-        // Cannot overflow: 32 counts below 2^33 each.
-        self.live_ecc_dram_sbe = self.live_ecc_per_fbpa_sbe.iter().sum();
-        self.live_ecc_dram_dbe = self.live_ecc_per_fbpa_dbe.iter().sum();
+        self.ecc_active_subp_mask.filter(|&m| m != 0)
+    }
+    /// Expected active FBPA subpartition mask (`i * 2 + s`), excluding floorswept partitions.
+    /// When non-GP100 geometry (`fb_geo`) is unavailable or ambiguous, returns all 32
+    /// subpartitions (`u32::MAX`) rather than guessing a subset so incomplete polls cannot be
+    /// marked valid.
+    pub fn expected_live_ecc_subp_mask(&self) -> u32 {
+        self.known_live_ecc_subp_mask().unwrap_or(u32::MAX)
+    }
+    /// Updates session-volatile BAR0 FBPA DRAM ECC counts from a raw hardware register
+    /// snapshot (`per_fbpa_*` mapped onto subpartition 0 with all partitions valid).
+    pub fn update_live_ecc_snapshot(&mut self, raw_sbe: &[u64; 16], raw_dbe: &[u64; 16]) {
+        let mut snap = crate::gpu::hbm_clock::FbpaEccSnapshot::zero();
+        let mut i = 0usize;
+        while i < 16 {
+            snap.per_subp_sbe[i][0] = raw_sbe[i];
+            snap.per_subp_dbe[i][0] = raw_dbe[i];
+            snap.valid_subp_mask |= 1u32 << (i * 2);
+            i += 1;
+        }
+        self.live_ecc.update_from_snapshot(&snap, 0);
+    }
+    /// Updates session-volatile BAR0 FBPA DRAM ECC counts from a full `FbpaEccSnapshot`,
+    /// requiring all expected active subpartitions (excluding floorswept FBPAs) to succeed.
+    pub fn update_live_ecc_from_snapshot(&mut self, snap: &crate::gpu::hbm_clock::FbpaEccSnapshot) {
+        let expected = self.expected_live_ecc_subp_mask();
+        self.live_ecc.update_from_snapshot(snap, expected);
+    }
+    /// Clears live BAR0 FBPA DRAM ECC telemetry when the producer runtime retires so no
+    /// stale counts or prior baseline leak into a subsequent session.
+    pub fn clear_live_ecc(&mut self) {
+        self.live_ecc.clear();
     }
     /// State of the class database, when its inputs are known. After the sweep the display
     /// fuse decides which records are left; without a read of it the list is unavailable.
@@ -3693,6 +4087,10 @@ impl GpuFacts {
     pub fn has_flash_page_list(&self) -> bool {
         self.arch()[0] == 0x130 || self.is_gv100()
     }
+    /// Pascal family (`GP100`..`GP108`, `0x130`).
+    pub fn is_pascal(&self) -> bool {
+        self.arch()[0] == 0x130
+    }
     /// Tesla P100 (`GP100`, `0x130:0`).
     pub fn is_gp100(&self) -> bool {
         let [architecture, implementation, _] = self.arch();
@@ -3706,6 +4104,49 @@ impl GpuFacts {
             [0x130, 2 | 4 | 6 | 7 | 8, _] => 60,
             _ => 0,
         }
+    }
+    /// Hardware partition/subpartition/LTC geometry for Pascal `0xc0e1` (`GP100_SUBDEVICE_FB`)
+    /// controls (`_nv005807rm`, `_nv044860rm`, `_nv045244rm`, `_nv044867rm`..`_nv044869rm`).
+    pub fn c0e1_ecc_geometry(&self) -> crate::rmapi::nvml_ctrl::C0e1EccGeometry {
+        let (partition_count, subpartition_count, ltc_slice_count, geometry_valid) = match self
+            .fb_geo
+            .and_then(|geo| Self::fb_geo_ecc_layout(geo).map(|(parts, subp, _)| (geo, parts, subp)))
+        {
+            Some((geo, parts, subp)) => {
+                let slices = geo
+                    .lts_count
+                    .checked_div(geo.ltc_count)
+                    .map_or(2, |s| s.clamp(1, 2));
+                (parts, subp, slices, true)
+            }
+            None => match self.ecc_active_subp_mask.filter(|&m| m != 0) {
+                Some(mask) => {
+                    let (parts, subp) = Self::subp_mask_ecc_layout(mask);
+                    (parts, subp, 2, true)
+                }
+                None if self.is_gp100() => (16, 2, 2, true),
+                None => (0, 0, 0, false),
+            },
+        };
+        let is_gp100 = self.is_gp100();
+        crate::rmapi::nvml_ctrl::C0e1EccGeometry {
+            partition_count,
+            subpartition_count,
+            ltc_slice_count,
+            dram_ecc_enabled: self.ecc_enabled,
+            // `_nv005807rm` sets OBJFB+0x1332 (LTC ECC) only on GP100 (chip index 0x1d);
+            // GP102/GP104+ clear OBJFB+0x1332.
+            ltc_ecc_enabled: is_gp100 && self.ecc_enabled,
+            is_gp100,
+            geometry_valid,
+        }
+    }
+    /// Active FBPA subpartition mask used to map logical `0xc0e1` partition indices onto
+    /// physical FBPA BAR0 indices (or `0` when 1:1 physical == logical applies).
+    /// Shares `known_live_ecc_subp_mask` with `c0e1_ecc_geometry` so `partition_count` and
+    /// logical-to-physical mapping always derive from the same authoritative geometry source.
+    pub fn c0e1_active_subp_mask(&self) -> u32 {
+        self.known_live_ecc_subp_mask().unwrap_or(0)
     }
     /// The InfoROM read from the flash file system, which answers the board-info, image and
     /// object-version queries on Pascal and GV100; `None` on other architectures, or when it was
@@ -7282,8 +7723,24 @@ pub fn next_semsurf_waiter_order() -> u64 {
     SEMSURF_WAITER_ORDER.fetch_add(1, core::sync::atomic::Ordering::Relaxed)
 }
 
+/// Implement only for a quiesced GPU with coherent DMA and complete external pin tracking.
+pub trait EvictionEngine: Engine {
+    fn hardware_pinned(&self, source: &memory::Object) -> bool;
+    fn copy_eviction(
+        &mut self,
+        gpu: u32,
+        path: CopyPath<'_>,
+        runlists: &dyn channel::RunlistOwner,
+    ) -> ScrubCeOutcome;
+    fn eviction_retired(&mut self, gpu: u32, runlists: &dyn channel::RunlistOwner) -> bool;
+    /// Whether [`Self::copy_eviction`] can start a copy now. Without it a copy that has ended can still be retired.
+    fn copy_ready(&self, gpu: u32) -> bool;
+}
+
 /// State of the GPU-bound objects, beside the resource server's handle database.
 pub struct GpuClasses<const N: usize, A: RmAlloc = DefaultAlloc> {
+    // Owns the unpublished GTT allocation and an export pin on the source.
+    pending_evictions: Slab<(memory::Object, Backing), 0, A>,
     entries: Slab<Entry, N, A>,
     /// O(1) chained hash index over `entries` keyed by `(client, handle)`.
     entry_index: HandleIndex<A>,
@@ -7445,6 +7902,7 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
 
     pub const fn new() -> Self {
         Self {
+            pending_evictions: Slab::new(),
             entries: Slab::new(),
             entry_index: HandleIndex::new(),
             device_by_client_index: HandleIndex::new(),
@@ -7512,6 +7970,234 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
             s.refcount = s.refcount.saturating_add(1);
         }
     }
+    /// Called under RM serialization. A timed-out copy is never published.
+    #[inline(never)]
+    pub fn retire_eviction(
+        &mut self,
+        os: &mut dyn OsMemory,
+        engine: &mut dyn EvictionEngine,
+        gpu: u32,
+    ) -> Result<(), NvStatus> {
+        if self.pending_eviction(gpu).is_none() {
+            return Ok(());
+        }
+        if !engine.eviction_retired(gpu, &self.channels) {
+            return Err(status::BUSY_RETRY);
+        }
+        self.release_stopped_evictions(os, engine, gpu);
+        Ok(())
+    }
+
+    fn pending_eviction(&self, gpu: u32) -> Option<usize> {
+        self.pending_evictions
+            .iter()
+            .position(|entry| entry.is_some_and(|(source, _)| source.gpu == gpu))
+    }
+
+    /// Frees what unfinished copies on `gpu` held. The caller knows that its copy engine has stopped.
+    pub fn release_stopped_evictions(
+        &mut self,
+        os: &mut dyn OsMemory,
+        engine: &mut dyn Engine,
+        gpu: u32,
+    ) {
+        while let Some(slot) = self.pending_eviction(gpu)
+            && let Some((source, target)) = self.pending_evictions.clear_slot(slot)
+        {
+            self.unpin_and_release_backing(os, engine, gpu, source.size, target);
+            self.unpin_and_release_backing(os, engine, gpu, source.size, source.backing);
+        }
+    }
+
+    /// [`Self::retire_eviction`], then whether a new copy can start.
+    fn ready_to_copy(
+        &mut self,
+        os: &mut dyn OsMemory,
+        engine: &mut dyn EvictionEngine,
+        gpu: u32,
+    ) -> Result<(), NvStatus> {
+        self.retire_eviction(os, engine, gpu)?;
+        if engine.copy_ready(gpu) {
+            Ok(())
+        } else {
+            Err(status::NOT_SUPPORTED)
+        }
+    }
+
+    /// Drain before engine shutdown can discard CE retirement state.
+    pub fn retire_all_evictions(
+        &mut self,
+        os: &mut dyn OsMemory,
+        engine: &mut dyn EvictionEngine,
+    ) -> Result<(), NvStatus> {
+        for slot in 0..self.pending_evictions.len() {
+            if let Some((source, _)) = self.pending_evictions[slot] {
+                self.retire_eviction(os, engine, source.gpu)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Migrate one unmapped grant without changing the RM handle or its generation.
+    #[inline(never)]
+    pub fn evict_one(
+        &mut self,
+        os: &mut dyn OsMemory,
+        engine: &mut dyn EvictionEngine,
+        gpu: u32,
+    ) -> Result<bool, NvStatus> {
+        self.ready_to_copy(os, engine, gpu)?;
+        let Some(source) =
+            self.eviction_candidate(engine, gpu, |source| engine.hardware_pinned(source))?
+        else {
+            return Ok(false);
+        };
+        let Backing::Video {
+            offset, pte_kind, ..
+        } = source.backing
+        else {
+            return Err(status::INVALID_STATE);
+        };
+        let slot = self
+            .pending_evictions
+            .alloc_slot()
+            .ok_or(status::INSUFFICIENT_RESOURCES)?;
+        let (target, dma) = memory::System::prepare_eviction::<A>(os, gpu, source.size, pte_kind)?;
+        let path = CopyPath::Evict {
+            vram: offset,
+            pages: dma.as_slice(),
+        };
+        self.migrate(os, engine, slot, source, target, path)
+    }
+
+    #[inline(never)]
+    pub(super) fn promote_before_map(
+        &mut self,
+        os: &mut dyn OsMemory,
+        engine: &mut dyn EvictionEngine,
+        source: memory::Object,
+        heap: memory::VideoRegion,
+    ) -> Option<Backing> {
+        let Backing::System { pages, .. } = source.backing else {
+            return None;
+        };
+        self.ready_to_copy(os, engine, source.gpu).ok()?;
+        let target = self.memory.promotion_target(engine, source, heap)?;
+        let Backing::Video { offset, .. } = target else {
+            return None;
+        };
+        if engine.hardware_pinned(&memory::Object {
+            backing: target,
+            ..source
+        }) {
+            return None;
+        }
+        let slot = self.pending_evictions.alloc_slot()?;
+        let dma = memory::System::migration_dma::<A>(os, source.gpu, pages, source.size).ok()?;
+        let path = CopyPath::Promote {
+            vram: offset,
+            pages: dma.as_slice(),
+        };
+        self.migrate(os, engine, slot, source, target, path).ok()?;
+        Some(target)
+    }
+
+    fn copy(
+        &self,
+        os: &mut dyn OsMemory,
+        engine: &mut dyn EvictionEngine,
+        gpu: u32,
+        path: CopyPath<'_>,
+    ) -> ScrubCeOutcome {
+        if matches!(path, CopyPath::Promote { .. }) {
+            // The GPU may have written to these pages through its L2, which the copy goes past.
+            let written = os.flush_gpu_cache(gpu);
+            if written.and(engine.evict_sysmem_from_l2(gpu)).is_err() {
+                return ScrubCeOutcome::Unavailable;
+            }
+        }
+        engine.copy_eviction(gpu, path, &self.channels)
+    }
+
+    #[inline(never)]
+    fn migrate(
+        &mut self,
+        os: &mut dyn OsMemory,
+        engine: &mut dyn EvictionEngine,
+        slot: usize,
+        source: memory::Object,
+        target: Backing,
+        path: CopyPath<'_>,
+    ) -> Result<bool, NvStatus> {
+        let gpu = source.gpu;
+        if !self.memory.pin_export(gpu, source.backing) {
+            self.release_backing_if_unreferenced(os, engine, gpu, source.size, target);
+            return Err(status::INSUFFICIENT_RESOURCES);
+        }
+        if !self.memory.pin_export(gpu, target) {
+            self.memory.unpin_export(gpu, source.backing);
+            self.release_backing_if_unreferenced(os, engine, gpu, source.size, target);
+            return Err(status::INSUFFICIENT_RESOURCES);
+        }
+        let result = match self.copy(os, engine, gpu, path) {
+            ScrubCeOutcome::Done => self.memory.commit_eviction(source, target).map(|()| true),
+            ScrubCeOutcome::Unavailable => Err(status::NOT_SUPPORTED),
+            ScrubCeOutcome::RetirePending { submitted: false } => Err(status::BUSY_RETRY),
+            ScrubCeOutcome::RetirePending { submitted: true } => {
+                self.pending_evictions[slot] = Some((source, target));
+                return Err(status::BUSY_RETRY);
+            }
+        };
+        self.unpin_and_release_backing(os, engine, gpu, source.size, target);
+        self.unpin_and_release_backing(os, engine, gpu, source.size, source.backing);
+        result
+    }
+
+    /// Include references outside the memory table, even DMA reservations and pending cleanup.
+    #[inline(never)]
+    pub fn eviction_candidate(
+        &mut self,
+        engine: &dyn Engine,
+        gpu: u32,
+        hardware_pinned: impl Fn(&memory::Object) -> bool,
+    ) -> Result<Option<memory::Object>, NvStatus> {
+        let mut pins = super::slab::DynVec::<(u32, u32), A>::new();
+        let mut pin = |client, handle| {
+            if handle != 0 && !pins.try_push((client, handle)) {
+                return Err(status::INSUFFICIENT_RESOURCES);
+            }
+            Ok(())
+        };
+        for ch in self.channels.channels.iter().flatten() {
+            pin(ch.client, ch.userd_memory)?;
+            if let Some(notifier) = ch.notifier {
+                pin(ch.client, notifier.memory)?;
+            }
+        }
+        for group in self.channels.groups.iter().flatten() {
+            pin(group.client, group.error_notifier)?;
+        }
+        for entry in self.entries.iter().flatten() {
+            if entry.kind == Kind::ContextDma {
+                pin(entry.client, entry.instance)?;
+            }
+        }
+        for rec in self.dma_maps.iter().flatten() {
+            pin(rec.client, rec.dma)?;
+            pin(rec.client, rec.memory)?;
+            pin(rec.client, rec.resolved_mem)?;
+        }
+        memory::heapsort_by_key(pins.as_mut_slice(), |&key| key);
+        self.memory.select_eviction_victim(engine, gpu, |source| {
+            super::server::is_reserved_internal_client(source.client)
+                || pins
+                    .as_slice()
+                    .binary_search(&(source.client, source.handle))
+                    .is_ok()
+                || hardware_pinned(source)
+        })
+    }
+
     /// Scrubs a video backing (`channel::release_video_final`), frees any scatter chain, and releases OS
     /// resources once no live memory handle or export pin still references `(gpu, backing)`.
     ///
@@ -10598,13 +11284,20 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
         }
     }
     pub fn has_client_gpu_backing_ref(&self, client: u32, gpu_id: u32) -> bool {
-        if client == 0 || gpu_id == 0 || self.dma_maps_live == 0 {
+        if client == 0 || gpu_id == 0 {
             return false;
         }
-        self.dma_maps
-            .iter()
-            .flatten()
-            .any(|rec| rec.client == client && (rec.gpu == gpu_id || rec.phys_gpu == gpu_id))
+        (self.dma_maps_live > 0
+            && self
+                .dma_maps
+                .iter()
+                .flatten()
+                .any(|rec| rec.client == client && (rec.gpu == gpu_id || rec.phys_gpu == gpu_id)))
+            || self
+                .pending_evictions
+                .iter()
+                .flatten()
+                .any(|(source, _)| source.client == client && source.gpu == gpu_id)
     }
     pub fn remove_client(&mut self, os: &mut dyn OsMemory, client: u32) {
         if client == 0 {
@@ -11390,15 +12083,35 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
         copy_block(&mut reply, &params[..memory::PARAMS]);
         let compr_req = (get(params, 24) >> 12) & 3;
         let gpu_id = device.gpu_id;
-        let (granted, skip_vram_scrub) = match grant_client_video_for_geom(
-            &mut self.classes.memory,
-            self.engine,
-            gpu_id,
-            &mut reply,
-            &region,
-            turing_plus,
-            geom,
-        ) {
+        let eviction = self.engine.eviction_engine(gpu_id).is_some();
+        if eviction {
+            self.classes.memory.enable_eviction_tracking();
+        }
+        // Bound synchronous CE work to one victim and one allocator retry per request.
+        let mut retry = eviction;
+        let result = loop {
+            let result = grant_client_video_for_geom(
+                &mut self.classes.memory,
+                self.engine,
+                gpu_id,
+                &mut reply,
+                &region,
+                turing_plus,
+                geom,
+            );
+            if retry
+                && matches!(result, Err(status::NO_MEMORY))
+                && !self.classes.memory.video_held(gpu_id)
+                && let Some(engine) = self.engine.eviction_engine(gpu_id)
+                && self.classes.evict_one(self.os, engine, gpu_id) == Ok(true)
+            {
+                retry = false;
+                copy_block(&mut reply, &params[..memory::PARAMS]);
+                continue;
+            }
+            break result;
+        };
+        let (granted, skip_vram_scrub) = match result {
             Ok(memory::ScrubGrant::Clean(video)) => (video, true),
             Ok(memory::ScrubGrant::Fallback(video)) => (video, false),
             Err(status::NO_MEMORY) if !self.classes.memory.video_held(gpu_id) => {
@@ -11415,17 +12128,7 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
                     gpu_id,
                     pages,
                     &reply,
-                    memory::System {
-                        size: grant.size,
-                        page: 0x1000,
-                        contiguous: false,
-                        cache: 0,
-                        gpu_cacheable: false,
-                        kernel_mapping: false,
-                        node: -1,
-                        refused: None,
-                        smmu_refused: false,
-                    },
+                    memory::System::gtt(grant.size),
                     true,
                 );
                 if rc == status::OK {
@@ -11511,6 +12214,9 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
             },
         );
         if rc == status::OK {
+            self.classes
+                .memory
+                .track_video(object.client, object.handle, params, turing_plus);
             copy_block(&mut params[..memory::PARAMS], &reply);
         } else {
             self.classes.memory.free_scatter_id(granted.scatter_id);
@@ -11607,16 +12313,7 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
                 handle: object.handle,
                 gpu,
                 size: request.size,
-                backing: Backing::System {
-                    pages,
-                    contiguous: request.contiguous,
-                    cache: request.cache,
-                    gpu_cacheable: request.gpu_cacheable,
-                    kernel_mapped: request.kernel_mapping,
-                    shared: false,
-                    pte_kind: get(params, 32) as u8,
-                    spilled,
-                },
+                backing: request.backing(pages, get(params, 32) as u8, spilled),
                 p2p: 0,
                 device_read_only: get(params, 28) & memory::ATTR2_PROTECTION_DEVICE_READ_ONLY != 0,
                 duped: false,
@@ -13290,6 +13987,18 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             | 0xc3e0
             | 0xc3e1
             | channel::CLASS_FAULT_BUFFER_MAXWELL => self.child(object, Kind::BinaryApi),
+            // `GP100_SUBDEVICE_FB` (`0xc0e1`, present on Pascal GPUs; `0xc0e0` is absent on GP104
+            // so `libnvidia-ml` skips SRAM ECC and queries DRAM ECC via `0xc0e1`).
+            0xc0e1 => {
+                let is_pascal = self
+                    .device_above(object)
+                    .and_then(|d| self.gpus.facts_mut(d.gpu_id))
+                    .is_some_and(|f| f.is_pascal());
+                if !is_pascal {
+                    return status::NOT_SUPPORTED;
+                }
+                self.child(object, Kind::BinaryApi)
+            }
             // `NV_SEMAPHORE_SURFACE` (`0x00da`, `semsurfConstruct_IMPL`, 16 B):
             // `+0 hSemaphoreMem`, `+4 hMaxSubmittedMem`, `+8 flags (must be 0)`.
             CLASS_SEMAPHORE_SURFACE => self.construct_semsurf(object, params),
@@ -14192,9 +14901,7 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
         if !self.classes.channels.channels.is_empty()
             && self.classes.channels.channels.iter().flatten().any(|ch| {
                 ch.client == client
-                    && (ch.handle == handle
-                        || ch.share == handle
-                        || ch.notifier.is_some_and(|n| n.memory == handle))
+                    && (ch.share == handle || ch.notifier.is_some_and(|n| n.memory == handle))
             })
         {
             return true;
@@ -14262,15 +14969,8 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 return true;
             }
         }
-        // Physical channel (0xc572) depends on its channel (0xc36f).
-        if candidate.class == channel::CLASS_PHYSICAL_CHANNEL
-            && channels
-                .channel(client, object.handle)
-                .is_some_and(|ch| ch.physical == candidate.handle)
-        {
-            return true;
-        }
-        // Engine objects (0xc3b5, etc.) on a channel depend on its physical channel (0xc572).
+        // Engine objects (0xc3b5, etc.) on a channel depend on its physical channel (0xc572), which
+        // is a child of the channel like them.
         if object.class == channel::CLASS_PHYSICAL_CHANNEL
             && channels
                 .channel(client, candidate.parent)
@@ -14605,6 +15305,18 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             ctrl_ext6::CMD_BUS_1816 if pex_counter_reader_established(entry.kind, gpu) => {
                 self.engine.pex_lane_counters(entry.gpu_id, params)
             }
+            // The caller goes on as if its flush was done, so a failed one is an error. GPUs with GSP-RM and
+            // Kepler keep the reply that does nothing.
+            ctrl_ext7::CMD_SUBDEV_130E if gpu.is_pre_gsp() => {
+                match ctrl_ext7::flush_gpu_cache_evicts_sysmem(params) {
+                    Ok(true) => match self.engine.evict_sysmem_from_l2(entry.gpu_id) {
+                        Ok(()) => status::OK,
+                        Err(st) => st,
+                    },
+                    Ok(false) => status::OK,
+                    Err(st) => st,
+                }
+            }
             CMD_BUS_INFO | CMD_BUS_INFO_V2 => {
                 let family = ArchFamily::from_boot42_arch(gpu.arch()[0] >> 4);
                 if method.id == CMD_BUS_INFO_V2 {
@@ -14768,10 +15480,8 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 }
                 self.gpus.pbl_status(entry.gpu_id)
             }
-            ctrl_ext7::CMD_SUBDEV_9040
-                if gpu.maxwell_pascal_chip().is_some() && !gpu.is_gp100() =>
-            {
-                // The domain and rate of `0x20809064`. GP100 is left to #2277 and #1792.
+            ctrl_ext7::CMD_SUBDEV_9040 if gpu.maxwell_pascal_chip().is_some() => {
+                // The domain and rate of `0x20809064`.
                 let (domain, scale) = if uses_2x_clock_domains(gpu) {
                     (GP100_GPC2CLK, 2)
                 } else {
@@ -14782,6 +15492,12 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                     None => status::INVALID_STATE,
                 }
             }
+            ctrl_ext6::CMD_PERF20_2096 if gpu.maxwell_pascal_chip().is_some() => {
+                match self.gpus.util_log(entry.gpu_id) {
+                    Some(log) => log.reply(params),
+                    None => status::INVALID_STATE,
+                }
+            }
             CMD_NVLINK_GET_PLATFORM_INFO => {
                 clear(params);
                 status::OK
@@ -14789,8 +15505,9 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             CMD_ECC_GET_AGGREGATE_ERROR_COUNTS => {
                 crate::rmapi::nvml_ctrl::ecc_aggregate_error_counts_with_dram(
                     gpu.ecc_enabled,
-                    gpu.live_ecc_dram_sbe,
-                    gpu.live_ecc_dram_dbe,
+                    gpu.live_ecc.valid,
+                    gpu.live_ecc.dram_sbe,
+                    gpu.live_ecc.dram_dbe,
                     params,
                 )
             }
@@ -14803,13 +15520,21 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 });
                 let partitions = match gv100.and(fb_topology_for_gpu(gpu, gpu.fb_geo)) {
                     Some(fb) => fb.partition_mask,
-                    None => 0xffff,
+                    None => gpu.fb_geo.map_or_else(
+                        || {
+                            gpu.ecc_active_subp_mask
+                                .filter(|&m| m != 0)
+                                .map_or(0xffff, |m| u32::from(GpuFacts::subp_mask_to_fbpa_mask(m)))
+                        },
+                        |geo| geo.partition_mask,
+                    ),
                 };
                 let st = crate::rmapi::nvml_ctrl::ecc_detailed_error_counts_with_dram(
                     place == status::OK && (gpu.ecc_enabled || gv100.is_some()),
+                    gpu.live_ecc.valid,
                     partitions,
-                    &gpu.live_ecc_per_fbpa_sbe,
-                    &gpu.live_ecc_per_fbpa_dbe,
+                    &gpu.live_ecc.per_fbpa_sbe,
+                    &gpu.live_ecc.per_fbpa_dbe,
                     params,
                 );
                 if place == status::OK {
@@ -14825,7 +15550,8 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 status::NOT_SUPPORTED
             }
             CMD_THERMAL_CHANNEL_GET_INFO if gpu.is_gp100() => {
-                crate::rmapi::nvml_ctrl::thermal_channel_info_gp100(params)
+                let regs = gpu.thermal_event_regs.as_ref();
+                crate::rmapi::nvml_ctrl::thermal_channel_info_gp100(regs, params)
             }
             CMD_THERMAL_POLICY_GET_INFO => {
                 crate::rmapi::nvml_ctrl::thermal_policy_info_for_gpu(gpu, params)
@@ -14833,7 +15559,10 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             CMD_THERMAL_POLICY_GET_CONTROL => {
                 crate::rmapi::nvml_ctrl::thermal_policy_control_for_gpu(gpu, params)
             }
-            CMD_THERMAL_DEVICE_GET_INFO if gpu.is_gp100() || gpu.is_gv100() => {
+            CMD_THERMAL_DEVICE_GET_INFO if gpu.is_gp100() => {
+                crate::rmapi::nvml_ctrl::thermal_device_info_gp100(params)
+            }
+            CMD_THERMAL_DEVICE_GET_INFO if gpu.is_gv100() => {
                 crate::rmapi::nvml_ctrl::thermal_device_info(params)
             }
             CMD_THERMAL_DEVICE_GET_INFO => crate::rmapi::nvml_ctrl::thermal_device_info_with_vbios(
@@ -14850,7 +15579,9 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 crate::rmapi::nvml_ctrl::thermal_channel_status_for_gpu(gpu, params)
             }
             CMD_THERMAL_EVENT_STATS => {
-                crate::rmapi::nvml_ctrl::thermal_event_stats(gpu.thermal_events, params)
+                let gp100 = crate::rmapi::nvml_ctrl::GP100_THERMAL_EVENTS;
+                let events = gpu.is_gp100().then_some(gp100).or(gpu.thermal_events);
+                crate::rmapi::nvml_ctrl::thermal_event_stats(events, params)
             }
             CMD_THERMAL_EVENT_TEMP => {
                 crate::rmapi::nvml_ctrl::thermal_event_temp_for_gpu(gpu, params)
@@ -15014,10 +15745,23 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             }
             CMD_FB_ECC_GET_ERRORS => crate::rmapi::nvml_ctrl::fb_ecc_get_errors_with_dram(
                 gpu.ecc_enabled,
-                &gpu.live_ecc_per_fbpa_sbe,
-                &gpu.live_ecc_per_fbpa_dbe,
+                gpu.live_ecc.valid,
+                &gpu.live_ecc.per_fbpa_sbe,
+                &gpu.live_ecc.per_fbpa_dbe,
                 params,
             ),
+            ctrl_ext10::CMD_CLS_C0E1_0101
+            | ctrl_ext10::CMD_CLS_C0E1_0103
+            | ctrl_ext10::CMD_CLS_C0E1_0104
+            | ctrl_ext10::CMD_CLS_C0E1_0105
+            | ctrl_ext10::CMD_CLS_C0E1_0106
+            | ctrl_ext10::CMD_CLS_C0E1_0108
+            | ctrl_ext10::CMD_CLS_C0E1_0109
+            | ctrl_ext10::CMD_CLS_C0E1_010A
+            | ctrl_ext10::CMD_CLS_C0E1_010B
+            | ctrl_ext10::CMD_CLS_C0E1_010C => {
+                dispatch_c0e1_control(object.class, gpu, method.id, params)
+            }
             CMD_FB_INFO_V1 | CMD_FB_INFO_V2 => dispatch_fb_info(
                 gpu,
                 &mut self.classes.memory,
@@ -15415,7 +16159,10 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                         0x0000_0020 => (0x0, 0x0008_b678, 0x15),      // HOSTCLK 571 MHz
                         0x0004_0000 => (0x8, 0x0001_a5e0, 0x11),      // UTILSCLK 108 MHz
                         0x0008_0000 => (0x8, 0x0008_3d60, 0x07),      // PWRCLK 540 MHz
-                        0x0010_0000 if video_is_sys => (0x0, gpu.live_sys_khz, 0x00), // SD-140
+                        // SD-140, also on a GM107 whose board names SYS2CLK.
+                        0x0010_0000 if video_is_sys || gpu.gm107_video_is_sys2clk => {
+                            (0x0, gpu.live_sys_khz, 0x00)
+                        }
                         0x0010_0000 => (0x0, gpu.live_nvd_khz, 0x00), // NVDCLK
                         0x0020_0000 => {
                             let pcie_gen = gpu
@@ -17086,6 +17833,100 @@ fn max_supported_page_size_control(params: &mut [u8], value: u64) -> NvStatus {
     }
     crate::le::idx::put_u64(params, 0, value);
     status::OK
+}
+
+#[inline(never)]
+fn dispatch_c0e1_control(
+    object_class: u32,
+    gpu: &GpuFacts,
+    method_id: u32,
+    params: &mut [u8],
+) -> NvStatus {
+    if object_class != 0xc0e1 {
+        return status::INVALID_OBJECT;
+    }
+    static ZERO_ECC_V41: [[u32; 8]; 16] = [[0; 8]; 16];
+    let geo = gpu.c0e1_ecc_geometry();
+    let active_subp_mask = gpu.c0e1_active_subp_mask();
+    let with_v41 =
+        |f: &mut dyn FnMut(bool, &[[u32; 8]; 16]) -> NvStatus| match gpu.props.inforom_ecc_v41 {
+            Some(handle) => handle.with_table(|tbl| match tbl {
+                Some(v41) => f(true, v41),
+                None => f(false, &ZERO_ECC_V41),
+            }),
+            None => f(false, &ZERO_ECC_V41),
+        };
+    match method_id {
+        ctrl_ext10::CMD_CLS_C0E1_0101 => crate::rmapi::nvml_ctrl::fb_c0e1_get_ecc_counts(
+            geo,
+            active_subp_mask,
+            gpu.live_ecc.valid,
+            &gpu.live_ecc.per_subp_sbe,
+            &gpu.live_ecc.per_subp_dbe,
+            params,
+        ),
+        ctrl_ext10::CMD_CLS_C0E1_0103 | ctrl_ext10::CMD_CLS_C0E1_0104 => {
+            let counts = if method_id == ctrl_ext10::CMD_CLS_C0E1_0103 {
+                &gpu.live_ecc.per_subp_sbe
+            } else {
+                &gpu.live_ecc.per_subp_dbe
+            };
+            crate::rmapi::nvml_ctrl::fb_c0e1_get_ecc_addresses(
+                geo,
+                active_subp_mask,
+                gpu.live_ecc.valid,
+                counts,
+                params,
+            )
+        }
+        ctrl_ext10::CMD_CLS_C0E1_0105 => with_v41(&mut |ecc_v41_valid, ecc_v41| {
+            crate::rmapi::nvml_ctrl::fb_c0e1_get_aggregate_ecc_counts(
+                geo,
+                active_subp_mask,
+                ecc_v41_valid,
+                ecc_v41,
+                params,
+            )
+        }),
+        ctrl_ext10::CMD_CLS_C0E1_0106 => crate::rmapi::nvml_ctrl::fb_c0e1_get_latest_ecc_addresses(
+            geo,
+            active_subp_mask,
+            gpu.live_ecc.valid,
+            &gpu.live_ecc.per_subp_sbe,
+            &gpu.live_ecc.per_subp_dbe,
+            params,
+        ),
+        ctrl_ext10::CMD_CLS_C0E1_0108 => {
+            crate::rmapi::nvml_ctrl::fb_c0e1_get_ecc_enabled_mask(geo, params)
+        }
+        ctrl_ext10::CMD_CLS_C0E1_0109 | ctrl_ext10::CMD_CLS_C0E1_010B => {
+            with_v41(&mut |ecc_v41_valid, ecc_v41| {
+                crate::rmapi::nvml_ctrl::fb_c0e1_get_fbpa_ecc_counts(
+                    geo,
+                    active_subp_mask,
+                    method_id == ctrl_ext10::CMD_CLS_C0E1_010B,
+                    ecc_v41_valid,
+                    ecc_v41,
+                    gpu.live_ecc.valid,
+                    &gpu.live_ecc.per_subp_sbe,
+                    &gpu.live_ecc.per_subp_dbe,
+                    params,
+                )
+            })
+        }
+        ctrl_ext10::CMD_CLS_C0E1_010A | ctrl_ext10::CMD_CLS_C0E1_010C => {
+            with_v41(&mut |ecc_v41_valid, ecc_v41| {
+                crate::rmapi::nvml_ctrl::fb_c0e1_get_ltc_ecc_counts(
+                    geo,
+                    method_id == ctrl_ext10::CMD_CLS_C0E1_010C,
+                    ecc_v41_valid,
+                    ecc_v41,
+                    params,
+                )
+            })
+        }
+        _ => status::NOT_SUPPORTED,
+    }
 }
 
 #[inline(never)]
