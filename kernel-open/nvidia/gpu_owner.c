@@ -231,6 +231,13 @@ static bool gp100_signed_gr;
 module_param(gp100_signed_gr, bool, 0400);
 MODULE_PARM_DESC(gp100_signed_gr, "Opt in to starting FECS and GPCCS on a Tesla P100 PCIe 16 GB (10de:15f8) with the signed firmware of driver 580.178.04. CUDA does not run with it yet (default: 0)");
 bool nv_rs_gp100_signed_gr(void) { return gp100_signed_gr; }
+/* A reboot, a power off or a kexec has begun: no GP100 is opened any more, stock divergence SD-262. A sleep does not
+ * count: the machine runs again before its devices resume. */
+static bool nv_rs_going_down(void)
+{
+    return system_state == SYSTEM_HALT || system_state == SYSTEM_POWER_OFF || system_state == SYSTEM_RESTART;
+}
+
 /* Refuses the opens after a failure with the signed firmware (stock divergence SD-262). */
 int nv_rs_gp100_check_stopped(struct nv_rs_pci *pci)
 {
@@ -240,6 +247,11 @@ int nv_rs_gp100_check_stopped(struct nv_rs_pci *pci)
     /* 0x15f0 to 0x15ff are GP100 boards. */
     if (!dev || (to_pci_dev(dev)->device & 0xfff0) != 0x15f0)
         return 0;
+    /* Programs can still run then, after nv_rs_shutdown() too, and nobody would stop the firmware again. */
+    if (gp100_signed_gr && nv_rs_going_down()) {
+        dev_err_ratelimited(dev, "gp100_signed_gr: open REFUSED, the machine goes down\n");
+        return -ESHUTDOWN;
+    }
     switch (nv_rs_gp100_stop_reason(pci)) {
     case 0:
         return 0;
