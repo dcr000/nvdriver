@@ -2458,9 +2458,6 @@ impl LiveEngine {
     #[inline(never)]
     fn start_gp100_fault_ring(&mut self) -> Result<(), i32> {
         let plan = self.gp100_bar2.ok_or(-19)?;
-        if uvm_owns_fault_intr(self.gpu_id) {
-            return Err(-16);
-        }
         let mut io = IrqCheckedIo(self.pci, None);
         let entries = gp100_fault_ring::hardware_entries(&mut io).map_err(|_| -5)?;
         // SAFETY: the callee writes the three results only when it returns 0, and then this engine owns
