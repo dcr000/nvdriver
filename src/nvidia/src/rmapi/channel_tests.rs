@@ -10372,6 +10372,22 @@ fn physical_channel_count_follows_the_channel_table() {
     assert_eq!(world.free(TSG), 0);
     assert_eq!(count(&mut world), (0x1000, 0));
 
+    // Pre-Volta reserved UVM CE TSG ids (`32..160`) are unavailable to `allocate_group_id` and
+    // therefore count once toward `0x2080_1108`, without double-counting overlapping kernel ids.
+    world.engine.reserved_group_range = Some((32, 160));
+    assert_eq!(count(&mut world), (0x1000, 128));
+    world.engine.kernel.groups = (1u64 << 32) | (1u64 << 1);
+    assert_eq!(count(&mut world), (0x1000, 129));
+    world.compute_group(TSG, SHARE);
+    assert_eq!(count(&mut world), (0x1000, 130));
+    world.engine.kernel.channels = 0;
+    assert_eq!(count(&mut world), (u32::MAX, 0));
+    world.engine.kernel.channels = 0x1000;
+    world.engine.kernel.groups = 0;
+    world.engine.reserved_group_range = None;
+    assert_eq!(world.free(TSG), 0);
+    assert_eq!(count(&mut world), (0x1000, 0));
+
     // The id of a freed group stays in use while a channel of it can still be on the GPU.
     let mut world = World::new();
     world.compute_group(TSG, SHARE);
