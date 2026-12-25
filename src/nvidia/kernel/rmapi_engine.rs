@@ -8449,7 +8449,8 @@ impl LiveEngine {
     /// `reason`: 1 the drain timed out, 2 the unbind failed, 4 GR is not idle. The note gets
     /// `reason`, with bit 8 set when every enable bit read back set again.
     ///
-    /// Before the teardown nothing resets a hung engine: stock divergence SD-253.
+    /// Before the teardown a hung engine is only reset with `gp100_gr_recovery=1`: stock divergence
+    /// SD-253.
     #[inline(never)]
     fn reset_gp100_channel_hardware(&self, reason: u32) -> bool {
         use nv_rs_core::gpu::{gr_golden::PMC_ENABLE_GR, nvlink_gv100};
