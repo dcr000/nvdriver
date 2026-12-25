@@ -53,7 +53,7 @@ use crate::{
 const UNIT_PERF: u8 = 0x13;
 const UNIT_PMGR: u8 = 0x18;
 /// LOGIC and SRAM.
-const RAILS: usize = 2;
+pub const RAILS: usize = 2;
 
 /// Three bytes for each of 32 GPIO lines.
 pub const PIN_BYTES: usize = 32 * 3;
@@ -102,8 +102,9 @@ pub struct StartList<'a> {
     pub answers: &'a mut Option<Answers>,
 }
 
-/// What a rail may have, in microvolts. The firmware calculates it for this card. That the second
-/// one is the lowest voltage, and the others are upper limits, is inferred from the values.
+/// What a rail may have, in microvolts. The firmware calculates it for this card. [O] NVIDIA's list
+/// has the equations that the VBIOS gives for the rail's reliability limit, its lowest voltage and
+/// its over-voltage limit, in this order.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct RailLimits {
     /// Falls on a warm card [O].
