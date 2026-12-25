@@ -2574,9 +2574,9 @@ a new entry starts at SD-26.
 
 - **Stock:** `0x20802096` returns a ring of 72 samples. A sample has a time in ns and, for each of FB, GR, NVENC, NVDEC,
   NVJPG and NVOFA, the share of time that the engine was busy, the scale of a vGPU and the process on it
-  (`ctrl2080perf.h`, `ctrl2080gpumon.h` [D]). Observed on two Tesla P100 (580.178.04, 2026-12-25), one busy and one idle:
-  one sample every 167 ms, shares in 1/100 %, `count` 0, the tracker as the byte offset of the oldest sample, scale 1 in
-  every block. A busy engine has a process and process 0 in the vGPU, an idle one has -1 for both. A ring that is not full
+  (`ctrl2080perf.h`, `ctrl2080gpumon.h`, public source). Observed on two Tesla P100 (580.178.04, 2026-12-25), one busy
+  and one idle: one sample every 167 ms, shares in 1/100 %, `count` 0, the tracker as the byte offset of the oldest
+  sample, scale 1 in every block. A busy engine has a process and process 0 in the vGPU, an idle one has -1 for both. A ring that is not full
   was not observed. On GV100 the control gives `NOT_SUPPORTED`.
 - **nvdriver:** the live telemetry (`update_live_telemetry`) adds a sample about every 200 ms, with the PTIMER time and the
   shares that `0x2080a097` answers, in whole percent. Without a PMU sample the GR share is a running mean of "busy" and
