@@ -47,10 +47,11 @@ pub(crate) fn with_working_start<T>(test: impl FnOnce() -> T) -> (T, u32) {
 
 /// What [`start`] returns, without anything behind it on the card.
 pub(super) fn running(firmware: Firmware) -> SignedGr {
-    let sizes = ContextSizes { main: 0xb_0f00, zcull: 0, pm: 0 };
+    let mut graphics = Graphics::new().unwrap();
+    graphics.get().sizes.main = 0xb_0f00;
     SignedGr {
-        ctx_size: sizes.main,
-        sizes,
+        ctx_size: 0xb_0f00,
+        graphics,
         firmware,
         unload_image: HeapBuf::alloc(4).unwrap(),
         session: on_heap().unwrap(),
@@ -369,6 +370,30 @@ fn a_kernel_without_sha256_does_not_start_unchecked_firmware() {
     assert_eq!(failed, Some((Prepare::Checksum, -95)));
 }
 
+/// The golden context gets the register lists of the netlist, each under its own number.
+#[test]
+fn the_golden_context_gets_the_lists_of_the_netlist() {
+    let lists = [
+        (REGION_BUNDLE_INIT, [1, 2]),
+        (REGION_CTX, [3, 4]),
+        (REGION_NONCTX, [REGISTER, 0]),
+        (REGION_METHOD_INIT, [5, 6]),
+    ];
+    // The version and the count, then number, bytes and offset of each list, then the lists.
+    let mut netlist = vec![0, lists.len() as u32];
+    for (index, (id, _)) in (0..).zip(&lists) {
+        netlist.extend([*id, 8, 8 + 12 * lists.len() as u32 + 8 * index]);
+    }
+    lists.iter().for_each(|(_, list)| netlist.extend(list));
+    let files = Files::with_record(wpr_blob::GP100_NETLIST, words(&netlist));
+    files.with_running(|gr| {
+        let regions = gr.golden_regions();
+        assert_eq!(regions.sw_bundle_init, words(&[1, 2]));
+        assert_eq!(regions.sw_ctx_load, words(&[3, 4]));
+        assert_eq!(regions.sw_method_init, words(&[5, 6]));
+    });
+}
+
 #[test]
 fn only_the_board_that_ran_it_starts_with_it() {
     let boards = [0x15f7, 0x15f8, 0x15f9].map(|device| board_tested(ptr::null_mut(), device));
@@ -588,7 +613,7 @@ fn a_register_that_was_not_put_back_gets_one_more_try_and_then_stops_the_card() 
 fn a_release_that_works_at_the_second_try_is_no_error() {
     Files::good().installed(|| {
         let firmware = Files::collected().ok().unwrap();
-        let end = |pci, card: &mut Plain, session: &mut Session| release(pci, card, session, None);
+        let end = |pci, card: &mut Plain, session: &mut Session| release(pci, card, session, None, false);
         let stopped = Stop::Restore as u32;
         for (refused, reason, expected, line) in [
             (1, 0, Ok(()), ""),
