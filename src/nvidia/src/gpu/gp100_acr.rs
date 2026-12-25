@@ -28,7 +28,7 @@ const MAGIC: u32 = 0x10de;
 const SIGNATURE_BYTES: usize = 16;
 /// The ACR wants the start and the size of the region on this boundary, as Nouveau reserves it
 /// (`ALIGN(size, 0x40000)`).
-const REGION_ALIGN: u32 = 0x4_0000;
+pub const REGION_ALIGN: u32 = 0x4_0000;
 
 /// Words of `struct flcn_bl_dmem_desc_v1`, the bootloader's data.
 pub const BOOT_DESCRIPTOR_WORDS: usize = 19;
@@ -339,4 +339,4 @@ impl<'a> AcrFirmware<'a> {
 
 #[cfg(test)]
 #[path = "gp100_acr_tests.rs"]
-mod tests;
+pub(super) mod tests;
