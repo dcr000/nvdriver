@@ -36,8 +36,10 @@ const BETA_MAX: u32 = 0x660;
 const RECORD_BYTES: u32 = 32;
 
 /// Words of a copied MAIN image, `(offset, value)`, that make it the context of a new channel
-/// group. `0x84` is the compute preemption mode, 1 for CTA; `0xd0` to `0xdc` count the saves of
-/// each kind.
+/// group, except for the compute preemption mode of a group whose client asked for one
+/// ([`pascal_cilp::COMPUTE_MODE`], here 1 for CTA). `0xd0` to `0xdc` count the saves of each kind.
+///
+/// [`pascal_cilp::COMPUTE_MODE`]: crate::gpu::pascal_cilp::COMPUTE_MODE
 pub const CLONED_CONTEXT_HEADER: [(u64, u32); 16] = [
     (0x10, 0),
     (0x14, 0),
