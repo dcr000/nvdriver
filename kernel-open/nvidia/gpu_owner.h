@@ -44,6 +44,14 @@ bool nv_rs_pascal_cold_post_unverified(void);
 bool nv_rs_gp100_cold_post(void);
 unsigned int nv_rs_gp100_cold_fb(void);
 bool nv_rs_gp100_signed_gr(void);
+/* gp100_signed_gr, src/nvidia/kernel/gp100_signed_gr.rs: 0, or why the PMU firmware must not run again
+ * on this GP100: 1 a voltage register changed (holds for every GP100), 2 the firmware did not work as
+ * expected, 3 a voltage register did not read, 4 the last stop did not put the card back. Nothing but
+ * loading the module again clears it. */
+u32 nv_rs_gp100_stop_reason(struct nv_rs_pci *);
+/* 0, or an error with a log line for a GP100: -EIO when it has such a reason, -ESHUTDOWN with gp100_signed_gr=1 when
+ * the machine goes down. */
+int nv_rs_gp100_check_stopped(struct nv_rs_pci *);
 /* Policy only; callers still require the exact target/profile/hash admission. */
 bool nv_rs_preserve_tu106_bar1(void);
 /* Owned immutable CPU bytes, 1..64 MiB, process context only. Output is
