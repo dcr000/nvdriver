@@ -1122,22 +1122,30 @@ impl VfTlbInvalidate {
 pub fn gb20x_evict_sysmem(
     mut read: impl FnMut(u32) -> Option<u32>,
     mut expired: impl FnMut() -> bool,
-) {
+) -> bool {
+    let mut completed = true;
     let mut read = |reg| read(reg).filter(|&value| value != u32::MAX);
     for request in [XAL_UFLUSH_FB_FLUSH, 0x10_f810, 0xb8_0f10] {
-        let Some(start) = read(request) else { return };
+        let Some(start) = read(request) else {
+            return false;
+        };
         let mut last = false;
         loop {
             let Some(done) = read(request + 4) else {
-                return;
+                return false;
             };
-            if xal_uflush_completed(start, done) || last {
+            if xal_uflush_completed(start, done) {
+                break;
+            }
+            if last {
+                completed = false;
                 break;
             }
             last = expired();
             core::hint::spin_loop();
         }
     }
+    completed
 }
 
 /// The L2 operations of `kmemsysCacheOp_GM200` for a GPU-cacheable system-memory free (`FB_CACHE_EVICT`),
@@ -3807,6 +3815,26 @@ pub const fn pci_config_mirror_for_family(
 /// [`pci_config_mirror_for_family`] for a decoded boot ID. `GspFirmwareChipFamily::from_boot_id`
 /// folds Rubin (arch `0x1c`) into `Gb20x`, but 580.178.04 has no Rubin, so the GB20x evidence
 /// does not cover it and Rubin keeps `(0, 0)`.
+/// [`pci_config_mirror_for_family`] for an [`ArchFamily`](crate::gpu::chip_arch::ArchFamily).
+/// Reuses the single `pci_config_mirror_for_family` table so R580 and R620 bring-up agree on
+/// Turing/Ampere/Ada (`0x08_8000`), Hopper/Blackwell2 (`0x09_2000`), and Blackwell1/Rubin (`0`).
+pub const fn pci_config_mirror_for_arch_family(
+    family: crate::gpu::chip_arch::ArchFamily,
+) -> (u32, u32) {
+    use crate::gpu::chip_arch::ArchFamily;
+    use crate::gpu::gsp_boot::GspFirmwareChipFamily;
+    let fw_family = match family {
+        ArchFamily::Turing => GspFirmwareChipFamily::Tu10x,
+        ArchFamily::Ampere => GspFirmwareChipFamily::Ga10x,
+        ArchFamily::Ada => GspFirmwareChipFamily::Ad10x,
+        ArchFamily::Hopper => GspFirmwareChipFamily::Gh100,
+        ArchFamily::Blackwell1 => GspFirmwareChipFamily::Gb10x,
+        ArchFamily::Blackwell2 => GspFirmwareChipFamily::Gb20x,
+        _ => GspFirmwareChipFamily::Null,
+    };
+    pci_config_mirror_for_family(fw_family)
+}
+
 pub const fn pci_config_mirror_for_boot(boot: &crate::gpu::chip_arch::BootId) -> (u32, u32) {
     if matches!(
         boot.arch_family(),
@@ -4754,10 +4782,10 @@ mod tests {
     fn gb20x_evict_sysmem_stops_on_bus_loss() {
         for start in [u32::MAX, 201] {
             let mut reads = [start, u32::MAX].into_iter();
-            gb20x_evict_sysmem(
+            assert!(!gb20x_evict_sysmem(
                 |_| Some(reads.next().unwrap()),
                 || panic!("polled after bus loss"),
-            );
+            ));
             assert_eq!(reads.len(), usize::from(start == u32::MAX));
         }
     }
@@ -4772,11 +4800,11 @@ mod tests {
             (0x10_f814, 0x8000_0000), // newer token after wrap
             (0xb8_0f10, 7),
             (0xb8_0f14, 0x8000_0007),
-            (0xb8_0f14, 7), // final sample after timeout
+            (0xb8_0f14, 0x8000_0007), // final sample after timeout, still pending
         ]
         .into_iter();
         let mut timeouts = [false, true].into_iter();
-        gb20x_evict_sysmem(
+        let completed = gb20x_evict_sysmem(
             |reg| {
                 let (expected, value) = reads.next().unwrap();
                 assert_eq!(reg, expected);
@@ -4784,6 +4812,7 @@ mod tests {
             },
             || timeouts.next().unwrap(),
         );
+        assert!(!completed);
         assert_eq!((reads.len(), timeouts.len()), (0, 0));
     }
 
@@ -5981,6 +6010,51 @@ mod tests {
         for boot42 in [0x1a00_0000, 0x1a20_0000, 0x1a30_0000, 0x1a40_0000] {
             let gb10x = BootId::from_pmc_boot(0, boot42);
             assert_eq!(pci_config_mirror_for_boot(&gb10x), (0, 0), "{boot42:#x}");
+        }
+    }
+
+    #[test]
+    fn pci_config_mirror_for_arch_family_matches_boot_table() {
+        use crate::gpu::chip_arch::{ArchFamily, BootId};
+
+        assert_eq!(
+            pci_config_mirror_for_arch_family(ArchFamily::Turing),
+            (0x08_8000, 0x1000)
+        );
+        assert_eq!(
+            pci_config_mirror_for_arch_family(ArchFamily::Ampere),
+            (0x08_8000, 0x1000)
+        );
+        assert_eq!(
+            pci_config_mirror_for_arch_family(ArchFamily::Ada),
+            (0x08_8000, 0x1000)
+        );
+        assert_eq!(
+            pci_config_mirror_for_arch_family(ArchFamily::Hopper),
+            (0x09_2000, 0x1000)
+        );
+        assert_eq!(
+            pci_config_mirror_for_arch_family(ArchFamily::Blackwell1),
+            (0, 0)
+        );
+        assert_eq!(
+            pci_config_mirror_for_arch_family(ArchFamily::Blackwell2),
+            (0x09_2000, 0x1000)
+        );
+        assert_eq!(pci_config_mirror_for_arch_family(ArchFamily::Rubin), (0, 0));
+        // Cross-check against BootId path for GB206, GH100, GB100, and Rubin.
+        for boot in [
+            BootId::from_pmc_boot(0x1b60_00a1, 0x1b6a_1000), // GB206 (Blackwell2)
+            BootId::from_pmc_boot(0, 0x1800_0000),           // GH100 (Hopper)
+            BootId::from_pmc_boot(0, 0x1a00_0000),           // GB100 (Blackwell1)
+            BootId::from_pmc_boot(0, 0x1c0a_1000),           // Rubin
+        ] {
+            let family = boot.arch_family().expect("known GSP boot id");
+            assert_eq!(
+                pci_config_mirror_for_arch_family(family),
+                pci_config_mirror_for_boot(&boot),
+                "{family:?}"
+            );
         }
     }
 
@@ -9878,7 +9952,7 @@ mod tests {
                 "probe calls {call} with RTD3 off"
             );
         }
-        const ALLOWED: [(&str, &str, usize); 11] = [
+        const ALLOWED: [(&str, &str, usize); 12] = [
             (
                 // `release_retained_store`, balancing its own pm_runtime_resume_and_get on a GPU without a driver.
                 "kernel-open/nvidia/pci_driver.c",
@@ -9927,6 +10001,13 @@ mod tests {
                 "kernel-open/nvidia/platform_driver.c",
                 "pm_runtime_put_sync(",
                 2,
+            ),
+            (
+                // Child `"hdaudio"` codec devices of the function-1 HDA sibling,
+                // never the GPU PCI function, balancing pm_runtime_resume_and_get around ELD writes.
+                "kernel-open/nvidia/modeset_iface_exports.c",
+                "pm_runtime_put_autosuspend(",
+                1,
             ),
             (
                 // Function-1 sibling HDA audio controller (PCI_CLASS_MULTIMEDIA_HD_AUDIO),

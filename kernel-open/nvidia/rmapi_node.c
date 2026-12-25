@@ -231,8 +231,10 @@ extern u32 nv_rs_rmapi_rc_recover_fault(u32 gpu_id, u64 inst_ptr, u32 xid_code,
                                         bool mmu_already_cancelled, u32 *ch_out, u32 *tsg_out,
                                         u32 *diag_out, bool *retry_out);
 extern u32 nv_rs_rmapi_rc_recover_pgraph_fault(u32 gpu_id, u64 runtime_gen, u64 inst_ptr,
-                                               u32 xid_code, u32 *ch_out, u32 *tsg_out,
-                                               u32 *diag_out, bool *stale_out, bool *retry_out);
+                                               u32 xid_code, u32 mmu_fault_info, u32 *ch_out,
+                                               u32 *tsg_out, u32 *diag_out, bool *stale_out,
+                                               bool *retry_out);
+extern void nv_rs_rmapi_mmu_fault_text(u32 gpu_id, u64 va, u32 info, char *out, size_t len);
 extern void nv_rs_rmapi_service_interrupts_for_gpu(u32 gpu_id);
 extern void nv_rs_rmapi_hbm_slot_reclaim(void *node, u32 gpu_id);
 extern bool nv_rs_modeset_register_gpu(u32 gpu_id, u32 domain, u8 bus, u8 slot, u8 function,
@@ -516,6 +518,33 @@ static void nv_rs_rusd_work_fn(struct work_struct *work)
     mutex_unlock(&nv_rs_rmapi_lock);
     if (ms)
         nv_rs_rusd_schedule(ms);
+}
+
+/* gtt_evict_mapped: which programs are idle shows only over time, so their channels are sampled once a second while
+ * there are any. The work rests during a system suspend. */
+extern bool nv_rs_sample_channels(void);
+extern void nv_rs_return_mapped(void);
+static void nv_rs_channel_sample_work_fn(struct work_struct *work);
+static DECLARE_DELAYED_WORK(nv_rs_channel_sample_work, nv_rs_channel_sample_work_fn);
+
+void nv_rs_channel_sample_schedule(void);
+void nv_rs_channel_sample_schedule(void)
+{
+    if (nv_rs_rmapi_evict_mapped_enabled())
+        queue_delayed_work(system_freezable_wq, &nv_rs_channel_sample_work, HZ);
+}
+
+static void nv_rs_channel_sample_work_fn(struct work_struct *work)
+{
+    bool any;
+
+    nv_rs_rmapi_lock_acquire();
+    any = nv_rs_rmapi_state && nv_rs_sample_channels();
+    if (any)
+        nv_rs_return_mapped();
+    mutex_unlock(&nv_rs_rmapi_lock);
+    if (any)
+        nv_rs_channel_sample_schedule();
 }
 #endif
 
@@ -1307,6 +1336,12 @@ MODULE_PARM_DESC(system_memory_pool_retain_mb,
 module_param_named(NVreg_SystemMemoryPoolRetainMB, system_memory_pool_retain_mb, int, 0644);
 
 static bool gtt;
+static bool gtt_evict;
+module_param(gtt_evict, bool, 0444);
+MODULE_PARM_DESC(gtt_evict, "Allow experimental eviction of unmapped video memory with gtt=1 (GV100, and GPUs with GSP firmware)");
+static bool gtt_evict_mapped;
+module_param(gtt_evict_mapped, bool, 0444);
+MODULE_PARM_DESC(gtt_evict_mapped, "With gtt=1 gtt_evict=1, also move CUDA memory that other programs have mapped (GPUs with GSP firmware). It returns when its program works again and its old place is free");
 module_param(gtt, bool, 0444);
 MODULE_PARM_DESC(gtt, "Spill eligible exhausted local allocations to DMA-mapped system pages");
 static unsigned int NVreg_GTTsize;
@@ -1460,6 +1495,42 @@ static char *nv_rs_compat_devnode(struct device *dev, umode_t *mode)
     return NULL;
 }
 
+/* Made on first use, by module init only; nv_rs_rmapi_node_exit destroys it. NULL when it cannot be made. */
+struct class *nv_rs_devnode_class(void)
+{
+    struct class *class = nv_rs_compat_class;
+
+    if (class)
+        return class;
+#if defined(NV_RS_CLASS_CREATE_NO_OWNER) || (!defined(NV_RS_KBUILD_PROBED) && LINUX_VERSION_CODE >= KERNEL_VERSION(6, 4, 0))
+    class = class_create("nvidia-rs-compat");
+#else
+    class = class_create(THIS_MODULE, "nvidia-rs-compat");
+#endif
+    if (IS_ERR(class)) {
+        pr_warn("nvidia_rs: compat class_create failed (%ld)\n", PTR_ERR(class));
+        return NULL;
+    }
+    class->devnode = nv_rs_compat_devnode;
+    nv_rs_compat_class = class;
+    return class;
+}
+
+int nv_rs_chrdev_add(struct cdev *cdev, const struct file_operations *fops, dev_t *devno, unsigned int served,
+                     unsigned int minors, const char *name)
+{
+    int rc = alloc_chrdev_region(devno, 0, minors, name);
+
+    if (rc)
+        return rc;
+    cdev_init(cdev, fops);
+    cdev->owner = THIS_MODULE;
+    rc = cdev_add(cdev, *devno, served);
+    if (rc)
+        unregister_chrdev_region(*devno, minors);
+    return rc;
+}
+
 static DEFINE_MUTEX(nv_rs_sysmem_pool_lock);
 
 #ifdef CONFIG_PROC_FS
@@ -1523,18 +1594,10 @@ static int nv_rs_caps_chrdev_init(void)
     BUILD_BUG_ON(NV_RS_CAP_MINOR_FABRIC_IMEX_MGMT >= NV_RS_CAPS_MINOR_COUNT);
     if (nv_rs_caps_registered)
         return 0;
-    rc = alloc_chrdev_region(&nv_rs_caps_devno, 0, NV_RS_CAPS_MINOR_COUNT, "nvidia-caps");
-    if (rc < 0)
-        return rc;
-    cdev_init(&nv_rs_caps_cdev, &nv_rs_caps_fops);
-    nv_rs_caps_cdev.owner = THIS_MODULE;
-    rc = cdev_add(&nv_rs_caps_cdev, nv_rs_caps_devno, NV_RS_CAPS_MINOR_COUNT);
-    if (rc < 0) {
-        unregister_chrdev_region(nv_rs_caps_devno, NV_RS_CAPS_MINOR_COUNT);
-        return rc;
-    }
-    nv_rs_caps_registered = true;
-    return 0;
+    rc = nv_rs_chrdev_add(&nv_rs_caps_cdev, &nv_rs_caps_fops, &nv_rs_caps_devno, NV_RS_CAPS_MINOR_COUNT,
+                          NV_RS_CAPS_MINOR_COUNT, "nvidia-caps");
+    nv_rs_caps_registered = rc == 0;
+    return rc;
 }
 
 static void nv_rs_caps_chrdev_exit(void)
@@ -6516,6 +6579,16 @@ void nv_rs_rmapi_os_free_pages(u64 token)
         return;
     if (destroy)
         nv_rs_rmapi_alloc_destroy(ptr, charge);
+}
+
+bool nv_rs_rmapi_gtt_evict_enabled(void)
+{
+    return gtt && gtt_evict && PAGE_SIZE == 4096;
+}
+
+bool nv_rs_rmapi_evict_mapped_enabled(void)
+{
+    return gtt_evict_mapped && nv_rs_rmapi_gtt_evict_enabled();
 }
 
 /* After resolving all pages, reject bounce buffers and explicit ownership transfers. */
@@ -15188,6 +15261,7 @@ static u32 nv_rs_rmapi_handle_rc_fault_ex(u32 gpu_id, bool deferred, u64 runtime
     bool stale = false;
     bool retry = false;
     char bdf[32];
+    char mmu_fault[160]; /* TEXT_BYTES of pascal_mmu_fault.rs */
 
     if (retry_out)
         *retry_out = false;
@@ -15201,7 +15275,11 @@ static u32 nv_rs_rmapi_handle_rc_fault_ex(u32 gpu_id, bool deferred, u64 runtime
             stale = true;
         } else {
             notified = nv_rs_rmapi_rc_recover_pgraph_fault(gpu_id, runtime_gen, inst_ptr, xid_code,
-                                                           &chid, &tsg_id, diag, &stale, &retry);
+                                                           warp_esr, &chid, &tsg_id, diag, &stale,
+                                                           &retry);
+            if (xid_code == 31u)
+                nv_rs_rmapi_mmu_fault_text(gpu_id, fault_info, warp_esr, mmu_fault,
+                                           sizeof(mmu_fault));
         }
     } else {
         notified = nv_rs_rmapi_rc_recover_fault(gpu_id, inst_ptr, xid_code, false,
@@ -15222,6 +15300,10 @@ static u32 nv_rs_rmapi_handle_rc_fault_ex(u32 gpu_id, bool deferred, u64 runtime
             pr_err("NVRM: Xid (PCI:%s): %u, Channel %08x, TSG %u, PBDMA error pbdma_mask=0x%x intr0=0x%x intr1=0x%x (inst=0x%llx notified=%u gr_st=0x%x ctx=0x%x eng=0x%x)\n",
                    bdf, xid_code, chid, tsg_id, warp_esr,
                    (u32)(fault_info >> 32), (u32)fault_info,
+                   (unsigned long long)inst_ptr, notified, diag[0], diag[1], diag[2]);
+        } else if (xid_code == 31u) {
+            pr_err("NVRM: Xid (PCI:%s): %u, Channel %08x, TSG %u, %s (info=0x%x inst=0x%llx notified=%u gr_st=0x%x ctx=0x%x eng=0x%x)\n",
+                   bdf, xid_code, chid, tsg_id, mmu_fault, warp_esr,
                    (unsigned long long)inst_ptr, notified, diag[0], diag[1], diag[2]);
         } else {
             pr_err("NVRM: Xid (PCI:%s): %u, Channel %08x, TSG %u, ExDetail 0x%llx warp_esr=0x%x (inst=0x%llx notified=%u gr_st=0x%x ctx=0x%x eng=0x%x)\n",
@@ -16110,17 +16192,8 @@ int nv_rs_rmapi_node_init(void)
         if (compat_chardev_major) {
             dev_t ctl_dev = MKDEV(NV_RS_COMPAT_MAJOR, NV_RS_COMPAT_CTL_MINOR);
             dev_t gpu_dev = MKDEV(NV_RS_COMPAT_MAJOR, 0);
-#if defined(NV_RS_CLASS_CREATE_NO_OWNER) || (!defined(NV_RS_KBUILD_PROBED) && LINUX_VERSION_CODE >= KERNEL_VERSION(6, 4, 0))
-            nv_rs_compat_class = class_create("nvidia-rs-compat");
-#else
-            nv_rs_compat_class = class_create(THIS_MODULE, "nvidia-rs-compat");
-#endif
-            if (IS_ERR(nv_rs_compat_class)) {
-                pr_warn("nvidia_rs: compat class_create failed (%ld)\n",
-                        PTR_ERR(nv_rs_compat_class));
-                nv_rs_compat_class = NULL;
-            } else {
-                nv_rs_compat_class->devnode = nv_rs_compat_devnode;
+
+            if (nv_rs_devnode_class()) {
                 if (register_chrdev_region(ctl_dev, 1, "nvidia-ctl") == 0) {
                     cdev_init(&nv_rs_compat_ctl_cdev, &nv_rs_rmapi_operations);
                     nv_rs_compat_ctl_cdev.owner = THIS_MODULE;
@@ -16243,6 +16316,7 @@ void nv_rs_rmapi_node_exit(void)
     cancel_work_sync(&nv_rs_pgraph_rc_work);
     atomic_set(&nv_rs_rusd_stopping, 1);
     cancel_delayed_work_sync(&nv_rs_rusd_work);
+    cancel_delayed_work_sync(&nv_rs_channel_sample_work);
 #endif
     nv_rs_rmapi_stop_backing_reclaim();
 #ifndef NV_RS_PCI_TEST_EDU

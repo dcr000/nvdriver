@@ -390,6 +390,8 @@ void nv_rs_rmapi_engine_events_later(void) {}
 bool nv_rs_rmapi_lock_is_contended(void) { return false; }
 void nv_rs_rusd_schedule(u32 ms) { (void)ms; }
 u64 nv_rs_rmapi_reclaimable_pool_pages(void) { return 0x1230; }
+void nv_rs_channel_sample_schedule(void) {}
+bool nv_rs_pci_is_suspended(void *) { return false; }
 static _Thread_local struct {
     int rc;
     u32 status;
@@ -888,13 +890,28 @@ UNEXPECTED_KERNEL_CALL(void, nv_rs_gsp_radix3_abandon_pci, void *)
 UNEXPECTED_KERNEL_CALL(void, nv_rs_gsp_radix3_free, void *)
 UNEXPECTED_KERNEL_CALL(u64, nv_rs_gsp_radix3_page, const void *, size_t)
 UNEXPECTED_KERNEL_CALL(void, nv_rs_rmapi_pause_user_mappings, u32, bool)
-UNEXPECTED_KERNEL_CALL(int, nv_rs_sleep_buffer_alloc, void *, u64, void **)
-UNEXPECTED_KERNEL_CALL(void, nv_rs_sleep_buffer_free, void *)
+/* A sleep buffer is its size only: chunks of 2 MiB at made-up bus addresses. */
+int nv_rs_sleep_buffer_alloc(void *pci, u64 bytes, void **out)
+{
+    u64 *size = malloc(sizeof(*size));
+
+    (void)pci;
+    if (!size)
+        return -ENOMEM;
+    *size = bytes;
+    *out = size;
+    return 0;
+}
+void nv_rs_sleep_buffer_free(void *handle) { free(handle); }
 UNEXPECTED_KERNEL_CALL(void, nv_rs_sleep_buffer_abandon, void *, u32)
 void nv_rs_sleep_buffer_free_abandoned(u32 gpu_id) { (void)gpu_id; }
 void nv_rs_sleep_buffer_retain_abandoned(u32 gpu_id) { (void)gpu_id; }
-UNEXPECTED_KERNEL_CALL(u64, nv_rs_sleep_buffer_chunk, const void *, size_t, u64 *)
-UNEXPECTED_KERNEL_CALL(void, nv_rs_sleep_buffer_sync, void *, bool)
+u64 nv_rs_sleep_buffer_chunk(const void *handle, size_t index, u64 *dma)
+{
+    *dma = 0x100000000 + ((u64)index << 21);
+    return index < *(const u64 *)handle >> 21 ? 1u << 21 : 0;
+}
+void nv_rs_sleep_buffer_sync(void *handle, bool for_cpu) { (void)handle; (void)for_cpu; }
 UNEXPECTED_KERNEL_CALL(void *, nv_rs_sleep_buffer_at, const void *, u64)
 UNEXPECTED_KERNEL_CALL(void, nv_rs_sleep_buffer_fill, void *, u64)
 UNEXPECTED_KERNEL_CALL(u64, nv_rs_sleep_buffer_mismatches, const void *, u64)
@@ -968,7 +985,6 @@ void fixture_bar1_read_fails(int rc)
 UNEXPECTED_KERNEL_CALL(void, nv_rs_pci_bar1_wc_unmap, void *)
 UNEXPECTED_KERNEL_CALL(int, nv_rs_pci_bar1_wc_write_sysmem_ptes, void *, u64, const u64 *, u64, u32)
 UNEXPECTED_KERNEL_CALL(int, nv_rs_pci_bar1_write32, void *, u64, u32)
-UNEXPECTED_KERNEL_CALL(int, nv_rs_pci_bar1_zero, void *, u64, u64)
 // GSP registers of the 615 status queue fixture (`fixture_gsp_regs(true)`): written values read back, unwritten
 // ones read as zero. Off, no register is read and the 580 GSP queue fixture only rings the command doorbell.
 #define NV_RS_TEST_GSP_REGS 64u
@@ -1131,6 +1147,23 @@ int nv_rs_pci_bar1_wc_fill32(void *pci, u64 rel_off, u32 value, u32 count)
     log_access('F', rel_off, count);
     return 0;
 }
+/* Zeroes by BAR1 offset, not by the offset in the mapped window: logged only ('C', offset, bytes). From the call after
+ * `fixture_bar1_zero_fails_after(n)` on, n calls work and later ones cannot map the window. */
+static u32 bar1_zeroes_left = UINT32_MAX;
+void fixture_bar1_zero_fails_after(u32 calls) { bar1_zeroes_left = calls; }
+int nv_rs_pci_bar1_zero(void *pci, u64 offset, u64 bytes)
+{
+    if (pci || !gsp_regs_on) {
+        fputs("unexpected kernel call: nv_rs_pci_bar1_zero\n", stderr);
+        abort();
+    }
+    if (bar1_zeroes_left == 0)
+        return -ENOMEM;
+    if (bar1_zeroes_left != UINT32_MAX)
+        bar1_zeroes_left--;
+    log_access('C', offset, (u32)bytes);
+    return 0;
+}
 int nv_rs_pci_bar1_wc_write_vram_ptes(void *pci, u64 rel_off, u64 phys_start, u64 step_bytes, u64 flags, u32 count)
 {
     bar1_check("nv_rs_pci_bar1_wc_write_vram_ptes", pci, rel_off, 8ull * count);
@@ -1240,6 +1273,11 @@ UNEXPECTED_KERNEL_CALL(void, nv_rs_rmapi_engine_events_now, void)
 UNEXPECTED_KERNEL_CALL(u32, nv_rs_rmapi_os_add_context, int, u32, u64, u64, u32, u64)
 UNEXPECTED_KERNEL_CALL(u32, nv_rs_rmapi_os_alloc_pages, u64, u64, bool, u32, u64 *)
 UNEXPECTED_KERNEL_CALL(u32, nv_rs_rmapi_os_alloc_gtt, u32, u64, u64 *)
+bool nv_rs_rmapi_gtt_evict_enabled(void) { return false; }
+bool nv_rs_rmapi_evict_mapped_enabled(void) { return false; }
+bool nv_rs_uvm_trylock(void) { return true; }
+void nv_rs_uvm_unlock(void) {}
+UNEXPECTED_KERNEL_CALL(bool, nv_rs_rmapi_gtt_coherent, u32, u64)
 UNEXPECTED_KERNEL_CALL(u32, nv_rs_rmapi_os_alloc_rusd, u32, u64, u64 *, u64 *)
 /* Pages given back through nv_rs_rmapi_os_free_pages, counted for the release tests. */
 static unsigned long freed_page_calls;
@@ -1314,7 +1352,6 @@ UNEXPECTED_KERNEL_CALL(u32, nv_rs_rmapi_os_user_map, u64, u64, u32, u64 *)
 UNEXPECTED_KERNEL_CALL(void, nv_rs_rmapi_retire_pci_dma, void *)
 UNEXPECTED_KERNEL_CALL(int, nv_rs_runtime_request_hshub_update, void *, u32, u32, u32, u32)
 bool nv_rs_runtime_gr_reset_in_flight(void *pci) { (void)pci; return test_gr_reset_in_flight; }
-UNEXPECTED_KERNEL_CALL(void, nv_rs_uvm_free_fault_ring, void *, void *, u64)
 /* managed mmap: identity DMA; chunk allocation with an injectable failure after half of one chunk */
 u64 nv_rs_uvm_cpu_to_dma(u32 gpu_id, void *cpu) { (void)gpu_id; return (uintptr_t)cpu; }
 static _Thread_local u32 test_uvm_cached_dma_prefix_cap;
@@ -1471,7 +1508,9 @@ void nv_rs_hmm_unlock(void) {}
 /* Services of the Maxwell/Pascal start. The fixture has no options set and no firmware file. */
 bool nv_rs_ri_inforom(void) { return false; }
 bool nv_rs_pascal_cold_post_unverified(void) { return false; }
-bool nv_rs_gp100_cold_post(void) { return false; }
+static bool fixture_gp100_cold_post;
+void fixture_gp100_cold_post_set(bool value) { fixture_gp100_cold_post = value; }
+bool nv_rs_gp100_cold_post(void) { return fixture_gp100_cold_post; }
 u32 nv_rs_gp100_cold_fb(void) { return 0; }
 bool nv_rs_uvm_pma_window_enabled(void) { return false; }
 int nv_rs_open_trace_enabled(void) { return 0; }

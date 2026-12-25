@@ -57,8 +57,10 @@ pub const CLASS_3D_VOLTA: u32 = 0xc397;
 pub const CLASS_TWOD: u32 = 0x902d;
 pub const CLASS_NVDEC_GM107: u32 = 0xa0b0;
 pub const CLASS_NVENC_GM107: u32 = 0xc0b7;
+pub const CLASS_NVDEC_GP100: u32 = 0xc1b0;
 pub const CLASS_NVDEC_GP104: u32 = 0xc2b0;
 pub const CLASS_NVDEC: u32 = 0xc3b0;
+pub const CLASS_NVENC_GP100: u32 = 0xc1b7;
 pub const CLASS_NVENC_GP104: u32 = 0xc2b7;
 pub const CLASS_NVENC: u32 = 0xc3b7;
 
@@ -321,6 +323,10 @@ pub struct ContextBuffer {
 ///
 /// Unless a method says otherwise a failure status is returned to the client as it is.
 pub trait Engine {
+    fn eviction_engine(&mut self, _gpu: u32) -> Option<&mut dyn super::gpu::EvictionEngine> {
+        None
+    }
+
     /// Whether the FIFO side of `gpu` exists at all. `false` makes every channel-class
     /// constructor answer NOT_SUPPORTED after its parameter checks, before any state is
     /// made. Precondition for `true`: level 6 (KernelFifo and OBJFIFO loaded: CHID
@@ -940,6 +946,11 @@ pub trait Engine {
     /// and `gpu_b`, clearing `0x139048..0x13905c`, `0x1392fc..0x139300`, and writing
     /// `0x139064 = 0x7ffff` (`_nv018452rm`) when the refcount reaches 0.
     fn p2p_mailbox_teardown(&mut self, _gpu_a: u32, _gpu_b: u32) {}
+
+    /// The peer id that `local` uses for `remote`, `None` while the two have no P2P link (0x12b).
+    fn p2p_peer_id(&self, _local: u32, _remote: u32) -> Option<u8> {
+        None
+    }
 
     /// Returns (lazily allocating) the GV100 MMU v2 root page directory (`PDE3`) for the
     /// GPU's RM-managed default VA space. Defaults to `self.dummy_page(gpu)` for offline mocks.
@@ -1563,6 +1574,24 @@ fn note_blocked_free<A: RmAlloc>(
     }
 }
 
+/// Frees the places of the scrubs that have ended. Without a grant or a free, nothing else does. False: the gpu's video
+/// memory is held.
+pub(super) fn collect_ended_scrubs<A: RmAlloc>(
+    memory: &mut memory::Table<A>,
+    engine: &mut dyn Engine,
+    gpu: u32,
+) -> bool {
+    // Settle before collect. A free during a hold is parked, not named by the
+    // live semaphore. Collecting first would drop a span this free did not submit.
+    if matches!(settle_scrub_fault(memory, engine, gpu), ScrubSettle::Held) {
+        return false;
+    }
+    if let Some(done) = engine.video_scrub_sample(gpu) {
+        memory.collect_scrubbed(gpu, done);
+    }
+    true
+}
+
 /// Scrub-on-free for every physical piece of a freed video backing.
 #[inline(never)]
 pub fn scrub_freed_video<A: RmAlloc>(
@@ -1576,14 +1605,9 @@ pub fn scrub_freed_video<A: RmAlloc>(
     if bytes == 0 {
         return;
     }
-    // Settle before collect. A free during a hold is parked, not named by the
-    // live semaphore. Collecting first would drop a span this free did not submit.
-    if matches!(settle_scrub_fault(memory, engine, gpu), ScrubSettle::Held) {
+    if !collect_ended_scrubs(memory, engine, gpu) {
         note_blocked_free(memory, engine, gpu, offset, bytes, scatter_id);
         return;
-    }
-    if let Some(done) = engine.video_scrub_sample(gpu) {
-        memory.collect_scrubbed(gpu, done);
     }
     let staged = memory.stage_video_extents(offset, bytes, scatter_id);
     let Ok(n) = staged else {
@@ -2110,8 +2134,8 @@ pub struct Channel {
     pub sm_errors_since: u64,
     pub gpfifo: u64,
     pub entries: u32,
-    /// Handle of the physical channel (class 0xc572), which holds the hardware state; 0
-    /// once it was destroyed.
+    /// Handle of the physical channel (class 0xc572, an internal child of the channel), which
+    /// holds the hardware state; 0 once it was destroyed.
     pub physical: u32,
     /// `bIsContextBound` (KernelChannel+0x28e): set by UVM's `bind_channel_resources`.
     pub context_bound: bool,
@@ -3194,12 +3218,13 @@ impl<A: RmAlloc> Table<A> {
         };
         // A group that has channels keeps its subcontext mode.
         let members = self.member_count(request.client, group_handle);
-        // Pascal's six-bit TSG length is checked before allocating a CHID
-        // or modifying any channel/runlist state.
-        let max_members = if request.class == CLASS_CHANNEL_PASCAL {
-            63
-        } else {
-            MAX_GROUP_CHANNELS
+        // The runlist entry's TSG length is checked before allocating a CHID
+        // or modifying any channel/runlist state: Pascal's has six bits, and
+        // GM107's `NV_RAMRL_ENTRY_TSG_LENGTH_MAX` is 0x20.
+        let max_members = match request.class {
+            CLASS_CHANNEL_MAXWELL => 32,
+            CLASS_CHANNEL_PASCAL => 63,
+            _ => MAX_GROUP_CHANNELS,
         };
         if members >= max_members {
             cleanup_rm_group(self, engine);
@@ -3486,9 +3511,10 @@ impl<A: RmAlloc> Table<A> {
         let gpfifo = quad(request.params, 8);
         let entries = word(request.params, 0x10);
         // The physical channel (class 0xc572, `_nv019338rm` -> `_nv019368rm`): an internal
-        // child of the channel's parent (the group or device) with a generated handle,
-        // and a dependant of this channel.
-        let Some(physical) = (request.internal)(request.parent, CLASS_PHYSICAL_CHANNEL) else {
+        // child of this channel with a generated handle (`_nv039910rm` allocates it with
+        // hParent = the channel), so the resource server frees it with the channel, after
+        // the engine objects and before the channel itself.
+        let Some(physical) = (request.internal)(request.handle, CLASS_PHYSICAL_CHANNEL) else {
             engine.instance_free(request.gpu, id, instance);
             cleanup_rm_group(self, engine);
             return status::INSUFFICIENT_RESOURCES;
@@ -3968,7 +3994,7 @@ impl<A: RmAlloc> Table<A> {
             // (gpuGetClassByClassId), which selects CE0.
             c if is_copy_class(c) => (ENGDESC_COPY, ENGINE_COPY0),
             c if is_gr_class(c) => (ENGDESC_GR0, ENGINE_GR0),
-            CLASS_NVDEC_GM107 | CLASS_NVDEC_GP104 | CLASS_NVDEC => {
+            CLASS_NVDEC_GM107 | CLASS_NVDEC_GP100 | CLASS_NVDEC_GP104 | CLASS_NVDEC => {
                 let instance = if request.params.len() >= 12 {
                     word(request.params, 8)
                 } else {
@@ -3979,7 +4005,7 @@ impl<A: RmAlloc> Table<A> {
                 }
                 (ENGDESC_NVDEC | instance, ENGINE_NVDEC0 + instance)
             }
-            CLASS_NVENC_GM107 | CLASS_NVENC_GP104 | CLASS_NVENC => {
+            CLASS_NVENC_GM107 | CLASS_NVENC_GP100 | CLASS_NVENC_GP104 | CLASS_NVENC => {
                 let instance = if request.params.len() >= 12 {
                     word(request.params, 8)
                 } else {
@@ -3995,10 +4021,15 @@ impl<A: RmAlloc> Table<A> {
         if !(request.class_on)(request.class, descriptor) {
             return status::INVALID_CLASS;
         }
-        // GM107 and GP10x advertise these classes, but have no supported video constructor.
+        // GM107 and the Pascal chips advertise these classes, but have no supported video constructor.
         if matches!(
             request.class,
-            CLASS_NVDEC_GM107 | CLASS_NVENC_GM107 | CLASS_NVDEC_GP104 | CLASS_NVENC_GP104
+            CLASS_NVDEC_GM107
+                | CLASS_NVENC_GM107
+                | CLASS_NVDEC_GP100
+                | CLASS_NVENC_GP100
+                | CLASS_NVDEC_GP104
+                | CLASS_NVENC_GP104
         ) {
             return status::NOT_SUPPORTED;
         }
@@ -5472,6 +5503,19 @@ impl<A: RmAlloc> Table<A> {
         !self.has_other_active_group_on_runlist(gpu, 0, None)
     }
 
+    /// Keeps `info`, the `NV_PFIFO_INTR_MMU_FAULT_INFO` of an MMU fault, in the group of the live channel
+    /// with this instance block.
+    pub fn keep_mmu_fault(&mut self, gpu: u32, instance_address: u64, info: u32) {
+        let mut live = self.channels.iter().flatten();
+        if let Some((client, group)) = live
+            .find(|ch| Self::is_live_rc_channel(ch, gpu, instance_address))
+            .map(|ch| (ch.client, ch.group))
+            && let Some(group) = self.group_mut(client, group)
+        {
+            group.mmu_fault = Some(info);
+        }
+    }
+
     /// Moves the errors that the interrupt found on the SMs from the engine into the group of the
     /// live channel with this instance block. The recovery does this again after it has cleared the
     /// engine, because that can find more errors.
@@ -5651,11 +5695,6 @@ impl<A: RmAlloc> Table<A> {
                 group.in_use = false;
             }
             group.schedule_pending = SchedulePending::None;
-            if xid_code == crate::gpu::rc_recovery::xid::FIFO_MMU_FAULT {
-                // `_nv040797rm`: valid(bit 31) | client_type=GPC(bit 20) | access_type=WRITE(2<<16)
-                // | replayable(bit 7) | fault_type=PDE(0).
-                group.mmu_fault = Some(0x8012_0080);
-            }
         }
         self.keep_sm_errors(engine, gpu, instance_address);
         // 3. Write Xid error notifier (index 0) on every channel in the faulting TSG.
@@ -6708,8 +6747,7 @@ impl<A: RmAlloc> Table<A> {
         }
     }
 
-    /// The physical channel of a channel: a dependant of the channel, destroyed before
-    /// it.
+    /// The physical channel of a channel: a child of the channel, destroyed before it.
     pub fn physical_of(&self, client: u32, channel: u32) -> Option<u32> {
         self.channel(client, channel)
             .map(|channel| channel.physical)
@@ -8418,7 +8456,9 @@ mod unit_tests {
             fn reserve_page_tables(&mut self, g: u32, b: u64, s: u64) -> NvStatus {
                 NoOs.reserve_page_tables(g, b, s)
             }
-            fn flush_gpu_cache(&mut self, _: u32) {}
+            fn flush_gpu_cache(&mut self, _: u32) -> Result<(), nv_rs_abi::NvStatus> {
+                Ok(())
+            }
             fn map_video(&mut self, g: u32, o: u64, l: u64, d: i32) -> Result<u64, NvStatus> {
                 NoOs.map_video(g, o, l, d)
             }

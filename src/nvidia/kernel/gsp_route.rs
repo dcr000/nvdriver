@@ -1940,12 +1940,22 @@ pub(crate) fn is_live_subdevice(client: u32, gpu: u32, handle: u32) -> bool {
 
 /// Slot index of a mirrored object (not a client root) via O(1) hash lookup.
 fn find_slot(client: u32, object: u32) -> Option<usize> {
-    let t = table();
+    find_slot_of(table(), client, object, |class| class != CLASS_ROOT)
+}
+
+/// [`find_slot`] for an object of a class `wanted` takes. A retained mirror can have the same handles as a newer one of
+/// another class: this looks past the newer one. `t` is [`table`], from the caller, which may hold a borrow of it.
+fn find_slot_of(
+    t: &[Mirror; MAX_MIRRORS],
+    client: u32,
+    object: u32,
+    wanted: impl Fn(u32) -> bool,
+) -> Option<usize> {
     let mut cur = mirror_buckets()[mirror_bucket_idx(client, object)];
     while cur != 0 {
         let idx = (cur - 1) as usize;
         let m = t[idx];
-        if m.used && m.client == client && m.object == object && m.class != CLASS_ROOT {
+        if m.used && m.client == client && m.object == object && wanted(m.class) {
             return Some(idx);
         }
         cur = m.next;
@@ -3406,6 +3416,37 @@ fn gsp_not_supported_is_final(class: u32, cmd: u32) -> bool {
                 || cmd == nv_rs_core::rmapi::ctrl_ext3::CMD_CE_2A02))
 }
 
+/// The status a request of `cmd` with `len` parameter bytes gets on the 580 firmware before the 580 table's checks, when
+/// it is R620's `NV2080_CTRL_CMD_FB_GET_REMAPPED_BANKS` sent by a caller whose release (`userspace_major`: the issuing
+/// file's negotiated version, else the driver's, as `0x101` reports) is R620 or later: NOT_SUPPORTED, whatever its
+/// privilege. `None` for every other request, and for an R580 caller, whose `0x2080_1361` is another control.
+///
+/// 620.85.02 exports `0x2080_1361` as REMAPPED_BANKS (8,208 B, `ctrl2080fb.h:2992`) with flags 0x58: NON_PRIVILEGED,
+/// ROUTE_TO_PHYSICAL (`g_subdevice_nvoc.c:10622-10635`). CPU-RM sends it to 620 GSP-RM for any caller. The GSP-RM
+/// handler (620 `gsp_ga10x.bin` task image VA `0x126f24c`, the export entry of `0x2080_1361`) returns NOT_SUPPORTED
+/// when a GPU-level state it checks first is set or when the GPU object it asks has no instance, and otherwise
+/// tail-calls that object's method with the block; neither of its own exits reads the block. Stock 620.85.02 answered
+/// NOT_SUPPORTED on a GA102 for an unprivileged caller's all-0xa5 block, with the block untouched.
+///
+/// 580.178.04 exports `0x2080_1361` as FB_GET_CPU_COHERENT_RANGE (16 B, flags 0x514: PRIVILEGED;
+/// `g_subdevice_nvoc.c:6340-6355`), which nvdriver's table lists. The 8,208-byte request was refused as privileged to
+/// a caller without administrator rights before the existing answer (`r620_translate::is_unsupported_r620_control_on_580`);
+/// nothing goes to 580 GSP-RM either way. On chips other than GA10x, 620 GSP-RM's answer was not established
+/// (stock divergence SD-250).
+fn remapped_banks_r620_on_580(
+    userspace_major: impl FnOnce() -> Option<u32>,
+    cmd: u32,
+    len: usize,
+) -> Option<u32> {
+    use nv_rs_core::rmapi::r620_translate as r620;
+    if cmd != r620::CMD_FB_GET_REMAPPED_BANKS || len != r620::SIZE_620_FB_REMAPPED_BANKS {
+        return None;
+    }
+    userspace_major()
+        .is_some_and(|major| major >= 620)
+        .then_some(ST_NOT_SUPPORTED)
+}
+
 /// NVIDIA's kernel-side checks for a control before it goes to GSP-RM. `Err(status)` to answer with.
 #[inline(never)]
 fn validate(
@@ -3766,6 +3807,15 @@ pub(crate) fn pre_for_file(
     if nv_rs_core::rmapi::server::gsp_host_side_control(cmd) {
         return None;
     }
+    // R620's FB_GET_REMAPPED_BANKS, which is NON_PRIVILEGED, shares its command with 580's privileged
+    // FB_GET_CPU_COHERENT_RANGE: the 580 table's flags do not apply to it
+    if !g.gmc()
+        && let Some(st) =
+            remapped_banks_r620_on_580(|| node.negotiated_major(file_owner), cmd, params.len())
+    {
+        wr(top, 28, st);
+        return Some(0);
+    }
     let kernel_caller = owner == KERNEL_MODESET_OWNER;
     let has_nice_cap = unsafe { nv_rs_os_capable_admin() || nv_rs_os_capable_nice() };
     let allow_nice_boost = matches!(cmd, 0xa06c_0107 | 0xa06f_0109)
@@ -4012,6 +4062,19 @@ pub(crate) fn pre_for_file(
             wr(top, 28, 0);
             return Some(0);
         }
+        // NV2080_CTRL_CMD_GPU_GET_GID_INFO (268 B): 620 CPU-RM's MODE check for a caller served R620 or later
+        c if c == nv_rs_core::rmapi::r620_translate::CMD_GPU_GET_GID_INFO
+            && m.class == 0x2080
+            && !g.gmc() =>
+        {
+            let arch = g.boot_id().arch_family();
+            if let Some(st) =
+                gid_info_r620_on_580(|| node.negotiated_major(file_owner), arch, params)
+            {
+                wr(top, 28, st);
+                return Some(0);
+            }
+        }
         // NV2080_CTRL_CMD_GPU_ACQUIRE_COMPUTE_MODE_RESERVATION (0 bytes):
         // `subdeviceCtrlCmdGpuAcquireComputeModeReservation_IMPL` (`subdevice_ctrl_gpu_kernel.c:2190-2257`).
         0x2080_0145 if m.class == 0x2080 => {
@@ -4140,6 +4203,14 @@ pub(crate) fn pre_for_file(
             wr(top, 28, sm_issue_throttle_ctrl(g, params));
             return Some(0);
         }
+        // NV2080_CTRL_CMD_FIFO_GET_USERD_LOCATION (8 B): NOT_SUPPORTED past Turing for a caller served R620 or later
+        nv_rs_core::rmapi::ctrl_ext7::CMD_SUBDEV_110D if m.class == 0x2080 && !g.gmc() => {
+            let arch = g.boot_id().arch_family();
+            if let Some(st) = userd_location_r620_on_580(|| node.negotiated_major(file_owner), arch) {
+                wr(top, 28, st);
+                return Some(0);
+            }
+        }
         // NV2080_CTRL_CMD_GR_GET_CTX_BUFFER_SIZE: the sum of the channel's context buffers
         0x2080_1218 if params.len() >= 16 => {
             let (mut ids, mut pa, mut size) = ([0u32; 12], [0u64; 12], [0u64; 12]);
@@ -4185,6 +4256,13 @@ pub(crate) fn pre_for_file(
             let st = disp_instmem_update(g, client, object, params);
             wr(top, 28, st);
             return Some(0);
+        }
+        // NV2080_CTRL_CMD_BIF_GET_DATA (268 B): 620 CPU-RM's `paramSize` check for a caller served R620 or later
+        c if c == nv_rs_core::rmapi::r620_translate::CMD_BIF_GET_DATA && m.class == 0x2080 && !g.gmc() => {
+            if let Some(st) = bif_get_data_r620_on_580(|| node.negotiated_major(file_owner), params) {
+                wr(top, 28, st);
+                return Some(0);
+            }
         }
         // Host-side OS_UNIX controls (580.178.04 `subdeviceCtrlCmdOsUnix*` / `deviceCtrlCmdOsUnix*`):
         // never handled by GSP-RM; answer directly on the host matching exact 580.178.04 status rules.
@@ -4703,13 +4781,17 @@ pub(crate) fn pre_for_file(
             );
         }
     }
+    // a kept answer gives `numSm`, `numTpc` and the valid entries only; the rest keeps this caller's bytes
     if cmd == 0x2080_121b
         && m.class == 0x2080
         && tail_route_is_default(params, 20)
         && g.gr_sm_order_cached
         && params.len() == g.gr_sm_order_len as usize
+        && nv_rs_core::rmapi::r620_translate::global_sm_order_copy_answer(
+            &g.gr_sm_order_buf[..params.len()],
+            params,
+        )
     {
-        fw::copy(params, &g.gr_sm_order_buf[..params.len()]);
         wr(top, 28, 0);
         return Some(0);
     }
@@ -5092,6 +5174,9 @@ pub(crate) fn pre_for_file(
         }
     }
     if copied_back {
+        if cmd == nv_rs_core::rmapi::ctrl_ext5::CMD_MC_0808 && m.class == 0x2080 && !g.gmc() {
+            bios_sku_info_r620_on_580(|| node.negotiated_major(file_owner), params);
+        }
         answer_cpu_rm_entries(g, cmd, params);
         answer_cpu_rm_device_dma(node, m_slot, cmd, params);
         g.rm_ctrl_cache
@@ -5170,6 +5255,39 @@ fn rewrite_r620_reply_on_580(
     if r620_caller() {
         r620::zbc_table_size_reply_r620(params);
     }
+}
+
+/// `NV2080_CTRL_CMD_BIOS_GET_SKU_INFO` as 580 GSP-RM answered it, rewritten for a caller whose release
+/// (`userspace_major`: the issuing file's negotiated version, else the driver's, as `0x101` reports) is R620 or later:
+/// stock 620 copies its zeroed static info, so the padding is 0 (`r620_translate::bios_sku_info_reply_r620`). Every
+/// other caller keeps 580 GSP-RM's answer: stock 580 copies 580 GSP-RM's own static info, whose padding is not known
+/// here.
+fn bios_sku_info_r620_on_580(userspace_major: impl FnOnce() -> Option<u32>, params: &mut [u8]) {
+    if userspace_major().is_some_and(|major| major >= 620) {
+        nv_rs_core::rmapi::r620_translate::bios_sku_info_reply_r620(params);
+    }
+}
+
+/// The status `NV2080_CTRL_CMD_GPU_GET_GID_INFO` is answered with on the 580 firmware instead of 580 GSP-RM's
+/// answer: stock 620's MODE check (`r620_translate::gid_info_r620_status`) for a caller whose release
+/// (`userspace_major`: the issuing file's negotiated version, else the driver's, as `0x101` reports) is R620 or later.
+/// `None` for every other caller, which keeps 580's answer (580.178.04 does not read MODE), and for a request whose
+/// 620 answer is 580's; the release is asked only for a request whose answers differ. A UGPU request on a Blackwell or
+/// Rubin GPU keeps 580 GSP-RM's answer (stock divergence SD-248).
+fn gid_info_r620_on_580(
+    userspace_major: impl FnOnce() -> Option<u32>,
+    arch: Option<nv_rs_core::gpu::chip_arch::ArchFamily>,
+    params: &[u8],
+) -> Option<u32> {
+    use nv_rs_core::gpu::chip_arch::ArchFamily;
+    let ugid_hal = matches!(
+        arch,
+        Some(ArchFamily::Blackwell1 | ArchFamily::Blackwell2 | ArchFamily::Rubin)
+    );
+    let st = nv_rs_core::rmapi::r620_translate::gid_info_r620_status(params, ugid_hal)?;
+    userspace_major()
+        .is_some_and(|major| major >= 620)
+        .then_some(st)
 }
 
 /// Translates R620-sized RM controls accepted by `validate()` into R580 parameter layouts
@@ -5314,6 +5432,25 @@ fn forward_r620_resized_gsp(
     Some(0)
 }
 
+/// The status `NV2080_CTRL_CMD_FIFO_GET_USERD_LOCATION` (`0x2080_110d`) is answered with on the 580 firmware instead of
+/// 580 GSP-RM's answer, for a caller whose release (`userspace_major`: the issuing file's negotiated version, else the
+/// driver's, as `0x101` reports) is R620 or later. 620.85.02 halifies `subdeviceCtrlCmdFifoGetUserdLocation`
+/// (`g_subdevice_nvoc.c:14725-14734`): `_IMPL` (`kernel_fifo_ctrl.c:402`) on TU102, TU104, TU106, TU116 and TU117, the
+/// NOT_SUPPORTED stub `_395e98` (`g_subdevice_nvoc.h:8583`) on every other chip, so NOT_SUPPORTED past Turing, the block
+/// untouched (flags 0x8: CPU-RM, no COPYOUT_ON_ERROR). 580.178.04 exports `_IMPL` on every chip (`g_subdevice_nvoc.c:4949`,
+/// flags 0x8). `None` on Turing and for every other caller: 580's answer. The release is asked only past Turing.
+fn userd_location_r620_on_580(
+    userspace_major: impl FnOnce() -> Option<u32>,
+    arch: Option<nv_rs_core::gpu::chip_arch::ArchFamily>,
+) -> Option<u32> {
+    if arch == Some(nv_rs_core::gpu::chip_arch::ArchFamily::Turing) {
+        return None;
+    }
+    userspace_major()
+        .is_some_and(|major| major >= 620)
+        .then_some(ST_NOT_SUPPORTED)
+}
+
 /// Translates `NV2080_CTRL_CMD_CE_GET_CAPS_V2` (`0x2080_2a03`, 8 B: `ceEngineType` at `+0`,
 /// `capsTbl[4]` at `+4`) via GSP-RM `0x2080_2a0a` (`CE_GET_ALL_CAPS`, 136 B) + `objs::kernel_view`.
 /// Verified against 580.178.04 `_nv057482rm`/`_nv057483rm`: COPY0..COPY9 (`9..19`) check the
@@ -5454,6 +5591,18 @@ fn fb_get_info_v1_gsp(
         0,
     );
     Some(0)
+}
+
+/// The status `NV2080_CTRL_CMD_BIF_GET_DATA` is answered with on the 580 firmware instead of 580 GSP-RM's answer: 620
+/// CPU-RM's `paramSize` check (`r620_translate::bif_get_data_r620_status`) for a caller whose release
+/// (`userspace_major`: the issuing file's negotiated version, else the driver's, as `0x101` reports) is R620 or later.
+/// `None` for every other caller and for a request that passes the check, which go to 580 GSP-RM (stock divergence
+/// SD-249). The release is asked only for a request that fails the check.
+fn bif_get_data_r620_on_580(userspace_major: impl FnOnce() -> Option<u32>, params: &[u8]) -> Option<u32> {
+    let st = nv_rs_core::rmapi::r620_translate::bif_get_data_r620_status(params)?;
+    userspace_major()
+        .is_some_and(|major| major >= 620)
+        .then_some(st)
 }
 
 /// Translates v1 `NV0080_CTRL_CMD_GPU_GET_CLASSLIST` (`0x0080_0201`, 16 B + nested `u32[]`)
@@ -5728,6 +5877,7 @@ fn ns_pid(pid: u32) -> u32 {
 /// `NV2080_CTRL_CMD_GPU_GET_PIDS`: the processes whose clients hold the asked object on this GPU
 /// (`gpuGetProcWithObject_IMPL`). The mirrors are the objects user clients have on it: a subdevice for
 /// `NV20_SUBDEVICE_0`, else an object of the asked class under one of the GPU's channels (a `ChannelDescendant`).
+/// The processes come in the order of the mirrors, not of the clients (stock divergence SD-253).
 #[inline(never)]
 fn get_pids(node: &Node, gpu: u32, params: &mut [u8]) -> u32 {
     let query = match pi::pid_query(params) {
@@ -5735,8 +5885,8 @@ fn get_pids(node: &Node, gpu: u32, params: &mut [u8]) -> u32 {
         Err(st) => return st.0,
     };
     let mut count = 0;
-    let mirrors = table();
-    for m in mirrors.iter() {
+    let mirrors = &*table();
+    for m in &mirrors[..mirror_hi()] {
         if !m.used || m.gpu != gpu {
             continue;
         }
@@ -5744,12 +5894,7 @@ fn get_pids(node: &Node, gpu: u32, params: &mut [u8]) -> u32 {
             pi::PidQuery::Subdevice => m.class == 0x2080,
             pi::PidQuery::ChannelObject(class) => {
                 m.class == class
-                    && mirrors.iter().any(|p| {
-                        p.used
-                            && p.client == m.client
-                            && p.object == m.parent
-                            && is_gsp_channel_class(p.class)
-                    })
+                    && find_slot_of(mirrors, m.client, m.parent, is_gsp_channel_class).is_some()
             }
             pi::PidQuery::MpsCompute => {
                 m.class == 0x2080
@@ -5776,23 +5921,17 @@ fn get_pids(node: &Node, gpu: u32, params: &mut [u8]) -> u32 {
 /// `NV2080_CTRL_CMD_GPU_GET_PID_INFO`: the video memory the clients of the asked processes hold on this GPU
 /// (`gpuFindClientInfoWithPidIterator_IMPL`, `_gpuCollectMemInfo`), from `Node`'s memory objects.
 #[inline(never)]
-fn get_pid_info(node: &mut Node, gpu: u32, params: &mut [u8]) -> u32 {
+fn get_pid_info(node: &Node, gpu: u32, params: &mut [u8]) -> u32 {
     let count = match pi::pid_info_begin(params) {
         Ok(n) => n,
         Err(st) => return st.0,
     };
-    let server = &node.server;
-    let r = node
-        .classes
-        .memory
-        .video_usage(gpu, |client, bytes, share| {
-            let pid = ns_pid(server.client_pid(client).unwrap_or(0));
-            pi::pid_info_add(params, count, pid, bytes, share);
-        });
-    match r {
-        Ok(()) => 0,
-        Err(st) => st.0,
-    }
+    node.classes.memory.video_usage(
+        gpu,
+        |client| ns_pid(node.server.client_pid(client).unwrap_or(0)),
+        |pid, bytes, share| pi::pid_info_add(params, count, pid, bytes, share),
+    );
+    0
 }
 
 /// Mirrors live GSP-RM thermal, power, clock, utilization, and limit replies into `GpuFacts`
@@ -14035,6 +14174,29 @@ pub(crate) fn zero_video(gpu: u32, phys: u64, bytes: u64) -> Option<bool> {
     ga10x::get(gpu).map(|g| crate::ga10x_scrub::zero_vram(g, phys, bytes).is_ok())
 }
 
+/// [`crate::ga10x_scrub::copy`]. `None`: not a GSP-RM gpu.
+pub(crate) fn scrub_copy(
+    gpu: u32,
+    path: nv_rs_core::gpu::gv100_ce_scrub::CopyPath<'_>,
+) -> Option<nv_rs_core::gpu::gv100_ce_scrub::ScrubCeOutcome> {
+    ga10x::get(gpu).map(|g| crate::ga10x_scrub::copy(g, path))
+}
+
+/// [`crate::ga10x_scrub::copy_retired`]. `None`: not a GSP-RM gpu, or its firmware is stopped.
+pub(crate) fn scrub_copy_retired(gpu: u32) -> Option<bool> {
+    ga10x::get(gpu).map(|g| crate::ga10x_scrub::copy_retired(g))
+}
+
+/// [`crate::ga10x_scrub::set_space_running`]. False when it failed, and on a gpu without GSP-RM.
+pub(crate) fn set_space_running(gpu: u32, space: u64, run: bool, space_of: &dyn Fn(u32, u32, u32) -> u64) -> bool {
+    ga10x::get(gpu).is_some_and(|g| crate::ga10x_scrub::set_space_running(g, space, run, space_of).is_ok())
+}
+
+/// Whether a channel of `client` keeps its USERD or error notifier in the memory object `memory`.
+pub(crate) fn channel_holds_memory(gpu: u32, client: u32, memory: u32) -> bool {
+    ga10x::get(gpu).is_some_and(|g| objs::channel_using_memory(g, client, memory).is_some())
+}
+
 /// CE scrubber is up and may own scrub-on-free. `false` for a non-GA10x gpu.
 pub(crate) fn scrub_active(gpu: u32) -> bool {
     ga10x::get(gpu).is_some_and(|g| crate::ga10x_scrub::is_active(g))
@@ -15752,6 +15914,114 @@ mod tests {
         });
     }
 
+    /// The root client a process allocates.
+    fn client_of(node: &mut Node, pid: u32) -> u32 {
+        use nv_rs_core::rmapi::server::{Alloc, Caller, NoObjects};
+        let caller = Caller {
+            owner: u64::from(pid),
+            pid,
+            admin: false,
+            gpu_access: u32::MAX,
+            pinned: false,
+        };
+        let mut root = Alloc { root: 0, parent: 0, new: 0, class: 0x41, flags: 0 };
+        let st = node.server.alloc(&caller, &mut root, false, &mut [], &mut NoObjects);
+        assert_eq!(st.0, 0);
+        root.new
+    }
+
+    /// `GET_PID_INFO` adds the video memory objects of a client to the entry of its process: a private one, a shared one
+    /// it allocated and a duplicate in fields of their own.
+    #[test]
+    fn get_pid_info_adds_up_the_objects_of_a_process() {
+        use nv_rs_core::rmapi::memory::{Backing, Object};
+        const GPU: u32 = 0x0007_0010;
+        let mut node = std::boxed::Box::new(Node::new());
+        let [a, b] = [4100, 4200].map(|pid| client_of(&mut node, pid));
+        for (handle, client, gpu, offset, size, duped) in [
+            (1, a, GPU, 0, 0x1000, false),
+            (2, a, GPU, 0x1_0000, 0x2000, false),
+            (3, b, GPU, 0x1_0000, 0x2000, true),
+            (4, a, GPU, 0x2_0000, 0x4000, false),
+            (5, a, GPU + 1, 0, 0x8000, false),
+        ] {
+            let backing = Backing::Video { offset, bytes: size, page: 0x1000, pte_kind: 0, scatter_id: 0 };
+            let object = Object { client, handle, gpu, size, backing, p2p: 0, device_read_only: false, duped };
+            node.classes.memory.insert(object).unwrap();
+        }
+        let mut p = std::vec![0u8; pi::GET_PID_INFO_PARAMS];
+        wr(&mut p, 0, 2);
+        wr(&mut p, 8, 4100);
+        wr(&mut p, 80, 4200);
+        assert_eq!(get_pid_info(&node, GPU, &mut p), 0);
+        // memPrivate, memSharedOwned, memSharedDuped
+        let usage = |at: usize| [rd(&p, at), rd(&p, at + 8), rd(&p, at + 16)];
+        assert_eq!(usage(24), [0x5000, 0x2000, 0]);
+        assert_eq!(usage(96), [0, 0, 0x2000]);
+    }
+
+    /// `GET_PIDS` lists the processes in the order of their mirrors in the table (SD-253), and an object counts when
+    /// one of the mirrors with its parent's handles is a channel, whichever of them the hash chain gives first.
+    #[test]
+    fn get_pids_lists_the_holders_in_slot_order() {
+        const GPU: u32 = 0x0007_0010;
+        const OTHER_GPU: u32 = 0x0007_0011;
+        const DEVICE: u32 = 0x80;
+        const SUBDEVICE: u32 = 0x2080;
+        const CHANNEL: u32 = 0xc56f;
+        const COMPUTE: u32 = 0xc7c0;
+        let mut node = std::boxed::Box::new(Node::new());
+        let [a, b, c, d] = [4100, 4200, 4300, 4400].map(|pid| client_of(&mut node, pid));
+        let mirror = |gpu: u32, client: u32, parent: u32, class: u32| {
+            assert!(add(Mirror { gpu, owner: 1, client, parent, object: class, class, ..EMPTY }));
+        };
+        for client in [a, b, c] {
+            mirror(GPU, client, DEVICE, SUBDEVICE);
+            mirror(GPU, client, DEVICE, CHANNEL);
+            mirror(GPU, client, CHANNEL, COMPUTE);
+        }
+        // the second process exits, and a new one gets its slots
+        drop_client(GPU, b);
+        mirror(GPU, d, DEVICE, SUBDEVICE);
+        mirror(GPU, d, DEVICE, CHANNEL);
+        mirror(GPU, d, CHANNEL, COMPUTE);
+        // a newer mirror of another file with the handles of `a`'s channel, which is no channel
+        assert!(add(Mirror {
+            gpu: OTHER_GPU,
+            owner: 2,
+            client: a,
+            parent: DEVICE,
+            object: CHANNEL,
+            class: DEVICE,
+            ..EMPTY
+        }));
+        // not listed: an object under no channel, one on another GPU, one of a client without a process
+        mirror(GPU, c, DEVICE, 0xc797);
+        mirror(OTHER_GPU, b, DEVICE, SUBDEVICE);
+        mirror(GPU, 0x7fff_0001, DEVICE, SUBDEVICE);
+
+        let ask = |id_type: u32, id: u32| {
+            let mut p = std::vec![0xa5u8; pi::GET_PIDS_PARAMS];
+            wr(&mut p, 0, id_type);
+            wr(&mut p, 4, id);
+            assert_eq!(get_pids(&node, GPU, &mut p), 0);
+            let n = rd(&p, 8) as usize;
+            // the entries past the count keep what the caller sent
+            assert!(p[12 + 4 * n..].iter().all(|&b| b == 0xa5));
+            (0..n).map(|i| rd(&p, 12 + 4 * i)).collect::<std::vec::Vec<_>>()
+        };
+        let got = [ask(0, SUBDEVICE), ask(0, COMPUTE), ask(0, 0xc797), ask(1, COMPUTE)];
+        for client in [a, c, d, 0x7fff_0001] {
+            drop_client(GPU, client);
+        }
+        for client in [a, b] {
+            drop_client(OTHER_GPU, client);
+        }
+        assert_eq!(got[0], [4100, 4400, 4300]);
+        assert_eq!(got[1], [4100, 4400, 4300]);
+        assert!(got[2].is_empty() && got[3].is_empty());
+    }
+
     /// Video memory the kernel side takes for itself outside any escape (an HMM root, a modeset scanout buffer)
     /// moves RUSD's `pmaMemoryInfo` when it is taken and when it is given back, as stock's PMA runs
     /// `_memmgrPmaStatsUpdateCb` at the end of every `pmaAllocatePages` and `pmaFreePages`.
@@ -16142,6 +16412,57 @@ mod tests {
                 }
                 drop_client(gpu, client);
             });
+        });
+    }
+
+    /// R620's `FB_GET_REMAPPED_BANKS` (8,208 B) on the 580 firmware: a caller served R620 or later gets NOT_SUPPORTED, as
+    /// stock 620.85.02 on a GA102, without administrator rights and without a GSP-RM control; an R580 caller's request
+    /// of that size is still held to 580's PRIVILEGED `FB_GET_CPU_COHERENT_RANGE` at the same command.
+    #[test]
+    fn remapped_banks_is_not_supported_to_unprivileged_r620_callers_on_580_gsp_rm() {
+        use nv_rs_core::rmapi::r620_translate::{CMD_FB_GET_REMAPPED_BANKS as BANKS, SIZE_620_FB_REMAPPED_BANKS};
+        assert_eq!(remapped_banks_r620_on_580(|| Some(620), BANKS, SIZE_620_FB_REMAPPED_BANKS), Some(0x56));
+        assert_eq!(remapped_banks_r620_on_580(|| Some(630), BANKS, SIZE_620_FB_REMAPPED_BANKS), Some(0x56));
+        for major in [Some(580), None, Some(595), Some(615)] {
+            assert_eq!(remapped_banks_r620_on_580(|| major, BANKS, SIZE_620_FB_REMAPPED_BANKS), None);
+        }
+        // 580's 16-byte control and other commands: the release is not asked
+        assert_eq!(remapped_banks_r620_on_580(|| panic!("release asked"), BANKS, 16), None);
+        assert_eq!(remapped_banks_r620_on_580(|| panic!("release asked"), 0x2080_1362, 8_208), None);
+
+        // through `pre` (kernel-unit callers have no administrator rights); the transport fails the test when a
+        // control is sent
+        let (gpu, client, subdev) = (0x0007_1361u32, 0xc1e0_1361u32, 0x2080_1361u32);
+        let negotiate = |node: &mut Node, owner: u64, version: &[u8]| {
+            let mut request = [0u8; 72];
+            request[8..8 + version.len()].copy_from_slice(version);
+            assert_eq!(node.check_version_str(owner, &mut request), 0);
+        };
+        crate::ga10x_gsp::with_test_running_no_send_transport(|gsp| {
+            ga10x::with_test_control_gpu(gpu, gsp, || {
+                let mut node = Node::new();
+                for (owner, version, expected) in [
+                    (0x7136_0620u64, &b"620.85.02"[..], 0x56),
+                    (0x7136_0580u64, &b"580.178.04"[..], ST_INSUFFICIENT_PERMISSIONS),
+                ] {
+                    assert!(add(Mirror { gpu, owner, client, object: client, ..EMPTY }));
+                    assert!(add(Mirror {
+                        gpu,
+                        owner,
+                        client,
+                        parent: client,
+                        object: subdev,
+                        class: 0x2080,
+                        ..EMPTY
+                    }));
+                    negotiate(&mut node, owner, version);
+                    let mut p = std::vec![0xa5u8; SIZE_620_FB_REMAPPED_BANKS];
+                    let got = control_through_pre(&mut node, (client, owner), subdev, BANKS, &mut p, &mut []);
+                    assert_eq!(got, (Some(0), expected), "{}", core::str::from_utf8(version).unwrap());
+                    assert!(p.iter().all(|&b| b == 0xa5), "the block is not copied back");
+                    drop_client(gpu, client);
+                }
+            })
         });
     }
 
@@ -20819,7 +21140,7 @@ mod tests {
             fn reserve_page_tables(&mut self, _: u32, _: u64, _: u64) -> NvStatus {
                 status::OK
             }
-            fn flush_gpu_cache(&mut self, _: u32) {}
+            fn flush_gpu_cache(&mut self, _: u32) -> Result<(), nv_rs_abi::NvStatus> { Ok(()) }
             fn map_video(&mut self, _: u32, _: u64, _: u64, _: i32) -> Result<u64, NvStatus> {
                 Err(status::NOT_SUPPORTED)
             }
@@ -22941,6 +23262,96 @@ mod tests {
         });
     }
 
+    /// `FIFO_GET_USERD_LOCATION` on the 580 firmware: past Turing a caller served R620 or later gets 620's NOT_SUPPORTED
+    /// (620.85.02 `g_subdevice_nvoc.c:14725-14734`) without a GSP-RM control and with its block untouched; on Turing,
+    /// and for a 580 caller, the request goes to 580 GSP-RM as before.
+    #[test]
+    fn userd_location_is_not_supported_past_turing_for_r620_callers_on_580_gsp_rm() {
+        use nv_rs_core::gpu::chip_arch::ArchFamily;
+        for arch in [ArchFamily::Ampere, ArchFamily::Ada, ArchFamily::Hopper, ArchFamily::Blackwell2] {
+            assert_eq!(userd_location_r620_on_580(|| Some(620), Some(arch)), Some(0x56));
+            assert_eq!(userd_location_r620_on_580(|| Some(630), Some(arch)), Some(0x56));
+            for major in [Some(580), None, Some(595), Some(615)] {
+                assert_eq!(userd_location_r620_on_580(|| major, Some(arch)), None);
+            }
+        }
+        assert_eq!(userd_location_r620_on_580(|| panic!("release asked"), Some(ArchFamily::Turing)), None);
+
+        // through `pre`: a GA102's request of the 620 file is answered without GSP-RM; the 580 file's, and a Turing
+        // GPU's of the 620 file, reach the RPC (which fails with ENODEV here, so `pre` returns `None`)
+        let (gpu, client, subdev) = (0x0007_110du32, 0xc1e0_110du32, 0x2080_110du32);
+        let negotiate = |node: &mut Node, owner: u64, version: &[u8]| {
+            let mut request = [0u8; 72];
+            request[8..8 + version.len()].copy_from_slice(version);
+            assert_eq!(node.check_version_str(owner, &mut request), 0);
+        };
+        let mut node = Node::new();
+        let (r620, r580) = (0x7110_0620u64, 0x7110_0580u64);
+        negotiate(&mut node, r620, b"620.85.02");
+        negotiate(&mut node, r580, b"580.178.04");
+        for (boot42, owner, expected) in [
+            (0x1720_00a1, r620, (Some(0), 0x56)),
+            (0x1720_00a1, r580, (None, 0)),
+            (0x1620_00a1, r620, (None, 0)),
+        ] {
+            crate::ga10x_gsp::with_test_enodev_transport(false, |gsp| {
+                gsp.boot_id = nv_rs_core::gpu::chip_arch::BootId::from_pmc_boot(0, boot42);
+                ga10x::with_test_control_gpu(gpu, gsp, || {
+                    assert!(add(Mirror { gpu, owner, client, object: client, ..EMPTY }));
+                    assert!(add(Mirror {
+                        gpu,
+                        owner,
+                        client,
+                        parent: client,
+                        object: subdev,
+                        class: 0x2080,
+                        ..EMPTY
+                    }));
+                    let mut p = [0xa5u8; 8];
+                    let got = control_through_pre(
+                        &mut node,
+                        (client, owner),
+                        subdev,
+                        nv_rs_core::rmapi::ctrl_ext7::CMD_SUBDEV_110D,
+                        &mut p,
+                        &mut [],
+                    );
+                    assert_eq!(got, expected, "boot42 {boot42:#x}, file {owner:#x}");
+                    assert_eq!(p, [0xa5u8; 8], "the block is not copied back");
+                    drop_client(gpu, client);
+                })
+            });
+        }
+    }
+
+    /// BIOS_GET_SKU_INFO from 580 GSP-RM: an R620+ caller gets stock 620's zero padding (bytes 18..20, 42..44) and its
+    /// fields untouched; an R580 caller, or one with no release, keeps 580 GSP-RM's answer with its own padding.
+    #[test]
+    fn bios_sku_info_padding_follows_the_caller_release() {
+        let reply = {
+            let mut p = [0xa5u8; 48];
+            for (i, b) in p.iter_mut().enumerate() {
+                if !(18..20).contains(&i) && !(42..44).contains(&i) {
+                    *b = i as u8;
+                }
+            }
+            p
+        };
+        for major in [Some(620), Some(630)] {
+            let mut p = reply;
+            bios_sku_info_r620_on_580(|| major, &mut p);
+            let mut expected = reply;
+            expected[18..20].fill(0);
+            expected[42..44].fill(0);
+            assert_eq!(p, expected, "{major:?}");
+        }
+        for major in [Some(580), Some(615), None] {
+            let mut p = reply;
+            bios_sku_info_r620_on_580(|| major, &mut p);
+            assert_eq!(p, reply, "{major:?}");
+        }
+    }
+
     /// 580 GSP-RM's `0x9096_0106` answer is rewritten to 620 GSP-RM's only for an R620 caller on the 580 firmware, only
     /// for a successful reply of the ZBC class, and the caller's version is not looked up for any other control.
     #[test]
@@ -22976,6 +23387,88 @@ mod tests {
         assert_eq!(run(true, false, 0x9096, 0x9096_0107, &ok, 2), (1, 15, 2));
         let mut p = reply(2);
         rewrite_r620_reply_on_580(|| panic!("version looked up"), false, 0x2080, 0x2080_0102, &ok, &mut p);
+    }
+
+    /// `GPU_GET_GID_INFO` on the 580 firmware: a caller served R620 or later gets stock 620's MODE check (620.85.02
+    /// `subdevice_ctrl_gpu_kernel.c:3727-3738`) without a GSP-RM control and with its block untouched; a 580 caller's
+    /// request goes to 580 GSP-RM, which does not read MODE, as before.
+    #[test]
+    fn gid_info_mode_check_follows_the_caller_release_on_580_gsp_rm() {
+        use nv_rs_core::gpu::chip_arch::ArchFamily;
+        let with_flags = |flags: u32| {
+            let mut p = [0u8; 268];
+            wr(&mut p, 4, flags);
+            p
+        };
+        let ga102 = Some(ArchFamily::Ampere);
+        let r620 = || Some(620);
+        // MODE GPU: 620 answers as 580 (GSP-RM's GID); the release is not asked
+        for flags in [0, 2, 4, 0xffff_ffc7] {
+            let p = with_flags(flags);
+            assert_eq!(gid_info_r620_on_580(|| panic!("release asked"), ga102, &p), None);
+        }
+        // MODE UGPU: INVALID_FLAGS for a TYPE other than SHA1, else NOT_SUPPORTED below Blackwell
+        assert_eq!(gid_info_r620_on_580(r620, ga102, &with_flags(0x0c)), Some(0x29));
+        assert_eq!(gid_info_r620_on_580(r620, ga102, &with_flags(0x08)), Some(0x56));
+        assert_eq!(gid_info_r620_on_580(r620, ga102, &with_flags(0x0a)), Some(0x56));
+        assert_eq!(gid_info_r620_on_580(r620, Some(ArchFamily::Turing), &with_flags(0x08)), Some(0x56));
+        assert_eq!(gid_info_r620_on_580(r620, Some(ArchFamily::Blackwell2), &with_flags(0x08)), None);
+        assert_eq!(gid_info_r620_on_580(r620, Some(ArchFamily::Blackwell2), &with_flags(0x0c)), Some(0x29));
+        // any other MODE: INVALID_PARAMETER, the sweep's all-0xa5 block (MODE 4) included
+        for mode in 2..8u32 {
+            assert_eq!(gid_info_r620_on_580(r620, ga102, &with_flags(mode << 3)), Some(0x3b));
+        }
+        assert_eq!(gid_info_r620_on_580(|| Some(630), ga102, &[0xa5; 268]), Some(0x3b));
+        // a 580 caller, an unknown release and one between 580 and 620 keep 580 GSP-RM's answer
+        for major in [Some(580), None, Some(595), Some(615)] {
+            assert_eq!(gid_info_r620_on_580(|| major, ga102, &[0xa5; 268]), None);
+        }
+
+        // through `pre`: the 620 file's request is answered without GSP-RM, the 580 file's reaches the RPC (which
+        // fails with ENODEV here, so `pre` returns `None`)
+        let (gpu, client, subdev) = (0x0007_0f14u32, 0xc1e0_0f14u32, 0x2080_0f14u32);
+        let negotiate = |node: &mut Node, owner: u64, version: &[u8]| {
+            let mut request = [0u8; 72];
+            request[8..8 + version.len()].copy_from_slice(version);
+            assert_eq!(node.check_version_str(owner, &mut request), 0);
+        };
+        crate::ga10x_gsp::with_test_enodev_transport(false, |gsp| {
+            ga10x::with_test_control_gpu(gpu, gsp, || {
+                let mut node = Node::new();
+                for (owner, version, expected) in [
+                    (0x7914_0620u64, &b"620.85.02"[..], (Some(0), 0x3b)),
+                    (0x7914_0580u64, &b"580.178.04"[..], (None, 0)),
+                ] {
+                    let client = client + owner as u32 % 2;
+                    let subdev = subdev + owner as u32 % 2;
+                    assert!(add(Mirror { gpu, owner, client, object: client, ..EMPTY }));
+                    assert!(add(Mirror {
+                        gpu,
+                        owner,
+                        client,
+                        parent: client,
+                        object: subdev,
+                        class: 0x2080,
+                        ..EMPTY
+                    }));
+                    negotiate(&mut node, owner, version);
+                    let mut p = [0xa5u8; 268];
+                    let got = control_through_pre(
+                        &mut node,
+                        (client, owner),
+                        subdev,
+                        nv_rs_core::rmapi::r620_translate::CMD_GPU_GET_GID_INFO,
+                        &mut p,
+                        &mut [],
+                    );
+                    assert_eq!(got, expected, "{}", core::str::from_utf8(version).unwrap());
+                    if got.0.is_some() {
+                        assert!(p.iter().all(|&b| b == 0xa5), "the block is not copied back");
+                    }
+                    drop_client(gpu, client);
+                }
+            })
+        });
     }
 
     /// `0x0080_1806` takes every field from GSP-RM but `vaRangeLo`, which is stock CPU-RM's: 1 MiB for `hVASpace` 0
@@ -23103,6 +23596,68 @@ mod tests {
                 assert_eq!(ask(&mut node, duplicate, 0), 0x400_0000);
                 drop_client(gpu, client);
             });
+        });
+    }
+
+    /// `BIF_GET_DATA` on the 580 firmware: a caller served R620 or later gets 620 CPU-RM's `paramSize` check
+    /// (620.85.02 `kernel_bif.c:1769-1772`) without a GSP-RM control and with its block untouched; a request that passes
+    /// it, and every request of a 580 caller, goes to 580 GSP-RM as before.
+    #[test]
+    fn bif_get_data_param_size_check_follows_the_caller_release_on_580_gsp_rm() {
+        let with_size = |size: u32| {
+            let mut p = [0xa5u8; 268];
+            wr(&mut p, 264, size);
+            p
+        };
+        assert_eq!(bif_get_data_r620_on_580(|| Some(620), &[0xa5; 268]), Some(0x1f));
+        assert_eq!(bif_get_data_r620_on_580(|| Some(630), &with_size(33)), Some(0x1f));
+        for major in [Some(580), None, Some(595), Some(615)] {
+            assert_eq!(bif_get_data_r620_on_580(|| major, &[0xa5; 268]), None);
+        }
+        assert_eq!(bif_get_data_r620_on_580(|| panic!("release asked"), &with_size(32)), None);
+
+        // through `pre`: the 620 file's request is answered without GSP-RM, the 580 file's reaches the RPC (which
+        // fails with ENODEV here, so `pre` returns `None`)
+        let (gpu, client, subdev) = (0x0007_3b01u32, 0xc1e0_3b01u32, 0x2080_3b01u32);
+        let negotiate = |node: &mut Node, owner: u64, version: &[u8]| {
+            let mut request = [0u8; 72];
+            request[8..8 + version.len()].copy_from_slice(version);
+            assert_eq!(node.check_version_str(owner, &mut request), 0);
+        };
+        crate::ga10x_gsp::with_test_enodev_transport(false, |gsp| {
+            ga10x::with_test_control_gpu(gpu, gsp, || {
+                let mut node = Node::new();
+                for (owner, version, expected) in [
+                    (0x73b0_0620u64, &b"620.85.02"[..], (Some(0), 0x1f)),
+                    (0x73b0_0580u64, &b"580.178.04"[..], (None, 0)),
+                ] {
+                    assert!(add(Mirror { gpu, owner, client, object: client, ..EMPTY }));
+                    assert!(add(Mirror {
+                        gpu,
+                        owner,
+                        client,
+                        parent: client,
+                        object: subdev,
+                        class: 0x2080,
+                        ..EMPTY
+                    }));
+                    negotiate(&mut node, owner, version);
+                    let mut p = [0xa5u8; 268];
+                    let got = control_through_pre(
+                        &mut node,
+                        (client, owner),
+                        subdev,
+                        nv_rs_core::rmapi::r620_translate::CMD_BIF_GET_DATA,
+                        &mut p,
+                        &mut [],
+                    );
+                    assert_eq!(got, expected, "{}", core::str::from_utf8(version).unwrap());
+                    if got.0.is_some() {
+                        assert!(p.iter().all(|&b| b == 0xa5), "the block is not copied back");
+                    }
+                    drop_client(gpu, client);
+                }
+            })
         });
     }
 
