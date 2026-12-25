@@ -16,8 +16,8 @@
 use super::gp100_vbios_tables::{table_v10, u16_at, u32_at, Error, Gp100Rom, Result, Table};
 
 pub const DOMAIN_COUNT: usize = 10;
-const DOMAIN_BYTES: usize = 9;
-const PROGRAM_BYTES: usize = 13 + 4 * 3 + 2 * 2;
+pub(super) const DOMAIN_BYTES: usize = 9;
+pub(super) const PROGRAM_BYTES: usize = 13 + 4 * 3 + 2 * 2;
 const MAX_PROGRAMS: usize = 64;
 const MAX_FLLS: usize = 32;
 const MAX_VINS: usize = 32;

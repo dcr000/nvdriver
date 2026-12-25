@@ -88,6 +88,7 @@ pub mod gm107_clock;
 pub mod gm107_p0_boost;
 pub mod gmmu_fault_buffer_size;
 pub mod gp100_acr;
+pub mod gp100_clk_records;
 pub mod gp100_clock_domains;
 pub mod gp100_clock_plan;
 pub mod gp100_clock_tables;
