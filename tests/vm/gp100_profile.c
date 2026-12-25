@@ -183,6 +183,11 @@ int nv_rs_pci_quiesce_dma(struct nv_rs_pci *pci)
     if (!vm_gp100)
         return nv_rs_pci_quiesce_dma_inner(pci);
     error = nv_rs_pci_bus_master(pci, false);
+    if (domain && flush_page && !bus_master_stuck && !quiesce_error) {
+        dma_addr_t at = (u64)flush_page << 8;
+
+        iommu_unmap(domain, at, PAGE_SIZE);
+    }
     return error ? error : quiesce_error;
 }
 
