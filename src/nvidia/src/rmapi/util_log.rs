@@ -22,8 +22,8 @@ const PERFMON_UTIL: u8 = 2;
 const PID_INVALID: u32 = u32::MAX;
 /// Stock's second word of every block, the scale of a vGPU.
 const VGPU_SCALE: u32 = 1;
-/// A full ring holds the last 10 seconds, however often the telemetry runs.
-const MIN_GAP_NS: u64 = 10_000_000_000 / (SAMPLES as u64 - 1);
+/// A full ring holds at least the last 10 seconds, however often the telemetry runs.
+const MIN_GAP_NS: u64 = 10_000_000_000_u64.div_ceil(SAMPLES as u64 - 1);
 
 /// A ring of the last utilisation readings of one GPU. The live telemetry fills it with the values that
 /// `0x2080a097` answers (stock divergence SD-248).

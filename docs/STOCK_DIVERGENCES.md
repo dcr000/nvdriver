@@ -2579,8 +2579,8 @@ a new entry starts at SD-26.
   sample, scale 1 in every block. A busy engine has a process and process 0 in the vGPU, an idle one has -1 for both. A ring that is not full
   was not observed. On GV100 the control gives `NOT_SUPPORTED`.
 - **nvdriver:** the live telemetry (`update_live_telemetry`) adds a sample about every 200 ms, with the PTIMER time and the
-  shares that `0x2080a097` answers, in whole percent. Without a PMU sample the GR share is a running mean of "busy" and
-  "not busy" at each tick, and the FB share is 0. A sample less than 1/71 of 10 seconds after the last one is left out. No
+  shares that `0x2080a097` answers. The unit is 1/100 % as on stock, but the readings are whole percents: 42 % is 4200.
+  Without a PMU sample the GR share is a running mean of "busy" and "not busy" at each tick, and the FB share is 0. A sample less than 1/71 of 10 seconds after the last one is left out. No
   process is named, also for a busy engine (-1 for both), the other engines are 0, and `bufSize` of the request is not
   checked. The ring starts empty at each activation; until it is full, the tracker is at a zeroed sample, as
   `ctrl2080perf.h` says, and `count` is 0 then too. GV100, GV11B and GPUs with GSP-RM keep their answer.
