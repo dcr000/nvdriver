@@ -125,7 +125,11 @@ class RestoreTargetTests(unittest.TestCase):
             def sleep(seconds):
                 self.waited += seconds
                 if self.waited == lock_busy and taken_by:
+                    if target_driver:
+                        (drivers[target_driver] / self.target).unlink()
+                        (devices / self.target / "driver").unlink()
                     (devices / self.target / "driver").symlink_to(drivers[taken_by])
+                    (drivers[taken_by] / self.target).symlink_to(devices / self.target)
                 if self.waited >= lock_busy:
                     fcntl.flock(other_tool, fcntl.LOCK_UN)
 
@@ -334,13 +338,15 @@ class RestoreTargetTests(unittest.TestCase):
                 os.close(gpu_binding.lock_host([self.target]))
 
     def test_restore_leaves_a_gpu_that_got_a_driver_during_the_wait(self):
-        for bdfs in ([self.target], [self.peer, self.target]):
-            with self.subTest(bdfs=bdfs):
-                code, report, unloads, binds = self.run_restore(None, "nvidia_rs", bdfs=bdfs, lock_busy=5,
-                                                                taken_by="nvidia_rs")
-                self.assertEqual((code, unloads, binds, self.unbinds, self.waited), (1, 0, 0, 0, 5))
-                self.assertTrue(report["error"].startswith(f"{self.target} is now bound to nvidia_rs: "), report["error"])
-                self.assertTrue(self.lock_free)
+        for before in (None, "nvidia"):
+            for bdfs in ([self.target], [self.peer, self.target]):
+                with self.subTest(before=before, bdfs=bdfs):
+                    code, report, unloads, binds = self.run_restore(
+                        before, "nvidia_rs" if len(bdfs) > 1 else None, bdfs=bdfs, lock_busy=5, taken_by="nvidia_rs")
+                    self.assertEqual((code, unloads, binds, self.unbinds, self.waited), (1, 0, 0, 0, 5))
+                    self.assertTrue(report["error"].startswith(f"{self.target} is now bound to nvidia_rs: "), report["error"])
+                    self.assertEqual(report["bindings_final"][self.target], "nvidia_rs")
+                    self.assertTrue(self.lock_free)
         code, _, unloads, binds = self.run_restore(None, None, module_loaded=False, lock_busy=5)
         self.assertEqual((code, unloads, binds, self.waited), (0, 0, 1, 5))
 

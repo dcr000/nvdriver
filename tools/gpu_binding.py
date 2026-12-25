@@ -104,7 +104,8 @@ def lock_host(restore=()):
                 fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
                 # Another tool can finish between the first snapshot and our first flock.
                 now = functions() if restore else {}
-                taken = [f"{bdf} is now bound to {now[bdf]}" for bdf in restore if now.get(bdf) and not before.get(bdf)]
+                taken = [f"{bdf} is now bound to {now[bdf]}" for bdf in restore
+                         if now.get(bdf) and now[bdf] != before.get(bdf)]
                 if taken:
                     raise SystemExit(f"{', '.join(taken)}: another tool took it while this restore waited for "
                                      f"{HOST_LOCK}; nothing was changed")

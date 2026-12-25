@@ -675,6 +675,7 @@ esac
         other = note.replace("b3:", "1a:")
         for lines, allowed in ((note, True), (other, False), (f"{other}\n{note}", True), (note + "0", False),
                                (note.replace("0000:b3", "10000:b3"), False), (note.replace("00.0:", "00:0:"), False),
+                               (note.replace("0000:b3", "x0000:b3"), False), (note.replace("00.0:", "00.0.1:"), False),
                                (note.replace("00000000", "00000065"), False)):
             with self.subTest(lines=lines):
                 proc, calls = self.run_script(lines)
