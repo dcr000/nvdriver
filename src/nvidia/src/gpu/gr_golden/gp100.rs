@@ -62,7 +62,7 @@ fn required_attrib_cb_bytes(regions: &GoldenRegions<'_>, pascal: &PascalTopology
 
 /// The PES masks [`PesMasks::sm_order`] numbers the SMs from, or `None` for a PPC 2 (GP100 has
 /// none) or masks that give no order.
-fn pes_masks(regions: &GoldenRegions<'_>, pascal: &PascalTopology) -> Option<PesMasks> {
+pub fn pes_masks(regions: &GoldenRegions<'_>, pascal: &PascalTopology) -> Option<PesMasks> {
     let pes = PesMasks {
         gpcs: regions.gpc_count,
         ppc_nr: PPCS_PER_GPC as u8,

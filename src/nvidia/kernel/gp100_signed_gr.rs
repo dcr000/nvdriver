@@ -29,6 +29,7 @@ use nv_rs_core::gpu::{
         self as secure_boot, ContextSizes, Error, Host, Images, Layout, PmuFirmware, Session,
         REGION_BYTES, TABLE_BYTES,
     },
+    gr_golden::GoldenRegions,
     gr_netlist::{self, Netlist},
     pmu_fbq::Transport,
     registers::RegisterIo,
@@ -181,8 +182,11 @@ fn decode(
     }
 }
 
-/// The netlist region `sw_non_ctx_load`.
+/// Netlist regions: `sw_bundle_init`, `sw_ctx_load`, `sw_non_ctx_load` and `sw_method_init`.
+const REGION_BUNDLE_INIT: u32 = 4;
+const REGION_CTX: u32 = 5;
 const REGION_NONCTX: u32 = 6;
+const REGION_METHOD_INIT: u32 = 7;
 
 impl Host for LockedGpuRegisters {
     fn delay_us(&mut self, microseconds: u32) {
@@ -241,6 +245,23 @@ struct State {
     session: Session,
     topology: Topology,
     sizes: ContextSizes,
+}
+
+impl SignedGr {
+    /// The active GPCs, TPCs, PPCs and ROP units, read from the live registers.
+    pub(super) fn topology(&self) -> &Topology {
+        &self.state.as_ref().topology
+    }
+
+    /// The input of `gr_golden::gp100`: the geometry with `sw_ctx`, `sw_bundle_init` and
+    /// `sw_method_init`.
+    pub(super) fn golden_regions(&self) -> GoldenRegions<'_> {
+        let mut regions = self.topology().regions();
+        regions.sw_ctx_load = self.records.list(REGION_CTX);
+        regions.sw_bundle_init = self.records.list(REGION_BUNDLE_INIT);
+        regions.sw_method_init = self.records.list(REGION_METHOD_INIT);
+        regions
+    }
 }
 
 fn note_failure(pci: *mut c_void, step: u32, error: i32) -> i32 {

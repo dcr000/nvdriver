@@ -3315,6 +3315,7 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                 main_ctx_size,
                 vram_bytes,
                 userd_eligible,
+                signed_gr.as_ref(),
             ) {
                 // The activation error is the one to return; an unload that failed or was skipped is
                 // in the log.
@@ -3389,7 +3390,7 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                 };
                 crate::rmapi_node::update_live_telemetry(pci, 0, None, init_power_mw, None, true);
                 nv_rs_bringup_note(pci, NOTE_LEGACY_STAGE, 3);
-                if let Some(what) = profile.id.no_compute_log() {
+                if let Some(what) = profile.id.no_compute_log().filter(|_| signed_gr.is_none()) {
                     nv_rs_legacy_fw_log(pci, what.as_ptr(), -95);
                 }
                 loop {

@@ -5636,7 +5636,7 @@ mod recovery_tests {
             // The earlier session's stop is not confirmed, so the pool refuses the next one.
             assert!(!deactivate_runtime_gpu(GPU, engines));
             let error = engines
-                .activate_legacy(GPU, core::ptr::null_mut(), profile, 0, 8 << 30, false)
+                .activate_legacy(GPU, core::ptr::null_mut(), profile, 0, 8 << 30, false, None)
                 .unwrap_err();
             assert_eq!(
                 LegacyActivationFailure::from_engines(error, engines, GPU),
@@ -7231,6 +7231,7 @@ pub(crate) unsafe fn activate_legacy_runtime(
     main_ctx_size: u64,
     vram_bytes: u64,
     vram_probed: bool,
+    signed_gr: Option<&crate::gp100_signed_gr::SignedGr>,
 ) -> Result<(), LegacyActivationFailure> {
     if profile.id.is_kepler() {
         // The pre-GSP boot path refuses Kepler; keep this entry fail-closed too.
@@ -7250,6 +7251,14 @@ pub(crate) unsafe fn activate_legacy_runtime(
         if gpu_id == u32::MAX {
             return Err(LegacyActivationFailure::before_start(-19));
         }
+        let regions = signed_gr.map(|gr| gr.golden_regions());
+        let graphics = match (&regions, signed_gr) {
+            (Some(regions), Some(gr)) => Some(crate::rmapi_engine::SignedGraphics {
+                regions,
+                pascal: &gr.topology().pascal,
+            }),
+            _ => None,
+        };
         // The caller measured this size and clamped it to `vram_limit_mb`.
         let total_vram = vram_bytes;
         let engines = &mut *ptr::addr_of_mut!(LIVE_ENGINES);
@@ -7260,6 +7269,7 @@ pub(crate) unsafe fn activate_legacy_runtime(
             main_ctx_size,
             total_vram,
             vram_probed,
+            graphics.as_ref(),
         ) {
             return Err(LegacyActivationFailure::from_engines(error, engines, gpu_id));
         }
@@ -7303,6 +7313,9 @@ pub(crate) unsafe fn activate_legacy_runtime(
                 last: legacy_video_last,
             });
             facts.vram_total_bytes = total_vram;
+            facts.gr_pes = graphics.as_ref().and_then(|graphics| {
+                nv_rs_core::gpu::gr_golden::gp100::pes_masks(graphics.regions, graphics.pascal)
+            });
             facts.uuid = nv_rs_core::rmapi::gpu::try_compute_gpu_uuid_from_fuses(try_rd)
                 .unwrap_or([core::hint::black_box(0u8); 16]);
             // GP100 uses dedicated thermal channel handlers (`thermal_channel_info_gp100` /
@@ -7565,6 +7578,7 @@ pub(crate) unsafe fn deactivate_runtime(pci: *mut core::ffi::c_void) -> Result<(
             if let Some(facts) = &mut facts {
                 facts.gv100_gr_static_info_loaded = false;
                 facts.video = None;
+                facts.gr_pes = None;
                 facts.gp104_topology = None;
                 facts.maxwell_thermal_limits = None;
             }
