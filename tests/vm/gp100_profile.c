@@ -183,6 +183,14 @@ int nv_rs_pci_quiesce_dma(struct nv_rs_pci *pci)
     if (!vm_gp100)
         return nv_rs_pci_quiesce_dma_inner(pci);
     error = nv_rs_pci_bus_master(pci, false);
+    if (domain && flush_page && !bus_master_stuck && !quiesce_error) {
+        dma_addr_t at = (u64)flush_page << 8;
+
+        iommu_unmap(domain, at, PAGE_SIZE);
+        if (iommu_map(domain, at, page_to_phys(alloc_page(GFP_KERNEL)), PAGE_SIZE,
+                      IOMMU_READ | IOMMU_WRITE, GFP_KERNEL))
+            panic("NV_RS_VM_FAIL planted map");
+    }
     return error ? error : quiesce_error;
 }
 
