@@ -317,6 +317,8 @@ struct Client {
     /// RsClient+0xb8: next generated resource index.
     generator: u32,
     share: ShareList,
+    /// See [`Server::context_ready`].
+    own_memory_last: u32,
     /// Sticky set of GPUs (`gpu_id != 0`) this client has touched via devices, allocations,
     /// DMA mappings, or GSP sessions (survives remote FREE and GPU teardown).
     gpus: [u32; MAX_CLIENT_GPUS],
@@ -1018,6 +1020,26 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         let slot = self.client_slot(handle)?;
         self.clients[slot].map(|client| client.pid)
     }
+    /// libcuda has created a context: it ends with `gpu::CMD_PERF_SET_CUDA_LIMIT`. The memory objects of `client` up to
+    /// the handle `last` are libcuda's own. It counts its handles up, and shader local memory that grows keeps its handle.
+    /// shortcut: program memory from before a second context counts as libcuda's own; keep ranges when that matters.
+    pub fn context_ready(&mut self, client: u32, last: u32) {
+        if let Some(entry) = self
+            .client_slot(client)
+            .and_then(|slot| self.clients[slot].as_mut())
+        {
+            entry.own_memory_last = last;
+        }
+    }
+
+    /// Whether the memory `handle` of `client` belongs to the program and not to libcuda. False before the client's
+    /// first [`Self::context_ready`].
+    pub fn is_program_memory(&self, client: u32, handle: u32) -> bool {
+        self.client_slot(client)
+            .and_then(|slot| self.clients[slot])
+            .is_some_and(|entry| entry.own_memory_last != 0 && handle > entry.own_memory_last)
+    }
+
     /// Whether `caller` came through the file that allocated `handle`.
     pub fn client_owned_by(&self, handle: u32, caller: &Caller) -> bool {
         self.client_slot(handle)
@@ -2117,6 +2139,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
             },
             generator: 0,
             share: ShareList::new(),
+            own_memory_last: 0,
             gpus: [0; MAX_CLIENT_GPUS],
             gpus_overflow: false,
         });
@@ -3370,6 +3393,23 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
             client::CMD_GET_PCI_INFO => client::get_pci_info(system, params),
             client::CMD_QUERY_DRAIN_STATE => client::query_drain_state(system, params),
             client::CMD_WAIT_ATTACH_NODES => client::wait_attach_nodes(system, params),
+            client::CMD_SYSTEM_CLASSLIST => client::system_classlist(abi::current(), params),
+            client::CMD_GPUS_POWER_STATUS => client::gpus_power_status(system, params),
+            client::CMD_GPU_INIT_STATUS => client::gpu_init_status(system, params),
+            client::CMD_SYNC_GPU_BOOST_INFO => client::sync_gpu_boost_info(params),
+            // CPU-RM answers that need no state, as the extended batch recorded them: PLATFORM_TYPE is DESKTOP
+            // (0; `cliresCtrlCmdSystemGetPlatformType_IMPL`, 620.85.02 `client_resource.c:1364`, no platform
+            // property is ever set), the GPS sensor queries are stubs that write nothing
+            // (`client_resource.c:6130`, `:6140`; `platform_request_handler_ctrl.c:2891`), NVLINK_BW_MODE is
+            // FULL with no scope (0/0; `gpu_mgr.c:3750-3770`, nothing sets another) and GSYNC_GET_ID_INFO finds no
+            // gsync board (INVALID_ARGUMENT; `gsync.c:562`).
+            client::CMD_PLATFORM_TYPE
+            | client::CMD_GPS_PERF_SENSORS
+            | client::CMD_GPS_EXTENDED_PERF_SENSORS
+            | client::CMD_GPS_FRM_DATA
+            | client::CMD_NVLINK_BW_MODE
+            | client::CMD_GSYNC_ID_INFO => crate::rmapi::ctrl_ext7::dispatch(request.cmd, params)
+                .unwrap_or(status::NOT_SUPPORTED),
             client::CMD_SET_INHERITED_SHARE_POLICY => {
                 let slot = self
                     .client_slot(request.client)
