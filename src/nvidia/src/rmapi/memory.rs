@@ -3765,6 +3765,8 @@ pub struct Table<A: RmAlloc = DefaultAlloc> {
     video_aliases: DynVec<Extent, A>,
     video_aliases_len: usize,
     video_aliases_overflow: bool,
+    /// Counts every change of any GPU's occupied video memory ([`Self::video_epoch`]).
+    video_epoch: u64,
     /// 4-slot LRU cache of sorted, disjoint, maximally-merged occupied virtual extents per
     /// `(client, space)` covering `Backing::Virtual` + `reserves_va` `dma_mappings`.
     virt_caches: [VirtCacheSlot<A>; VIRT_CACHE_SLOTS],
@@ -3949,6 +3951,7 @@ impl<A: RmAlloc> Table<A> {
             video_cache: DynVec::new(),
             video_aliases: DynVec::new(),
             video_aliases_len: 0,
+            video_epoch: 0,
             video_aliases_overflow: false,
             virt_caches: [
                 VirtCacheSlot::new(),
@@ -4353,10 +4356,11 @@ impl<A: RmAlloc> Table<A> {
         );
     }
 
-    fn video_cache_on_add(&mut self, gpu: u32, backing: Backing) {
-        if !self.video_cache_valid || self.video_cache_gpu != gpu {
-            return;
-        }
+    /// `backing`'s `(offset, bytes, scatter_id)` when it occupies video memory, which an object, export pin or CPU
+    /// map pin taking or giving it back changes: counted in [`Self::video_epoch`] whether or not `video_cache` holds
+    /// the GPU. `None` for system, register, user and virtual memory and an empty video range, which leave the
+    /// heap (and RUSD's `pmaMemoryInfo`) as it was.
+    fn video_change(&mut self, backing: Backing) -> Option<(u64, u64, u32)> {
         let Backing::Video {
             offset,
             bytes,
@@ -4364,9 +4368,20 @@ impl<A: RmAlloc> Table<A> {
             ..
         } = backing
         else {
-            return;
+            return None;
         };
         if bytes == 0 {
+            return None;
+        }
+        self.video_epoch = self.video_epoch.wrapping_add(1);
+        Some((offset, bytes, scatter_id))
+    }
+
+    fn video_cache_on_add(&mut self, gpu: u32, backing: Backing) {
+        let Some((offset, bytes, scatter_id)) = self.video_change(backing) else {
+            return;
+        };
+        if !self.video_cache_valid || self.video_cache_gpu != gpu {
             return;
         }
         if scatter_id == 0 {
@@ -4396,19 +4411,10 @@ impl<A: RmAlloc> Table<A> {
     }
 
     fn video_cache_on_remove(&mut self, gpu: u32, backing: Backing) {
-        if !self.video_cache_valid || self.video_cache_gpu != gpu {
-            return;
-        }
-        let Backing::Video {
-            offset,
-            bytes,
-            scatter_id,
-            ..
-        } = backing
-        else {
+        let Some((offset, bytes, scatter_id)) = self.video_change(backing) else {
             return;
         };
-        if bytes == 0 {
+        if !self.video_cache_valid || self.video_cache_gpu != gpu {
             return;
         }
         if scatter_id == 0 {
@@ -4476,6 +4482,7 @@ impl<A: RmAlloc> Table<A> {
         {
             return Err(status::NO_MEMORY);
         }
+        self.video_epoch = self.video_epoch.wrapping_add(1);
         if self.video_cache_gpu == gpu {
             self.video_cache_valid = false;
         }
@@ -8012,6 +8019,12 @@ impl<A: RmAlloc> Table<A> {
             &self.scratch.as_slice()[..merged_len],
         ))
     }
+    /// A number that changes whenever an object, export pin or CPU map pin takes or gives back video memory on
+    /// any GPU, or a GPU's retired pages change: a caller that keeps [`Self::video_heap_stats`] results knows
+    /// they still hold while it reads the same number.
+    pub fn video_epoch(&self) -> u64 {
+        self.video_epoch
+    }
     /// Returns `(allocated_bytes, largest_free_bytes)` within `region` on `gpu` using the
     /// cached sorted merged occupied extents (duped or IPC-aliased handles, scatter segments,
     /// and export pins are counted once).
@@ -8745,6 +8758,85 @@ mod tests {
     use super::*;
     use crate::rmapi::channel::NoEngine;
     extern crate std;
+
+    /// `video_epoch` moves with every change of occupied video memory, on any GPU, and with retired pages; reads,
+    /// system and virtual memory leave it alone (RUSD's `pmaMemoryInfo` is written again only when it moves).
+    #[test]
+    fn the_video_epoch_follows_video_memory_changes() {
+        let mut t: Table = Table::new();
+        let video = |handle, gpu| Object {
+            client: 1,
+            handle,
+            gpu,
+            size: 0x1_0000,
+            backing: Backing::Video {
+                offset: 0x10_0000 * u64::from(handle),
+                bytes: 0x1_0000,
+                page: 0x1000,
+                pte_kind: 0,
+                scatter_id: 0,
+            },
+            p2p: 0,
+            device_read_only: false,
+            duped: false,
+        };
+        let e0 = t.video_epoch();
+        t.insert(video(1, 7)).unwrap();
+        let e1 = t.video_epoch();
+        assert_ne!(e1, e0);
+        let region = Extent {
+            base: 0,
+            last: 0x100_0000 - 1,
+        };
+        assert_eq!(t.video_heap_stats(7, region).map(|s| s.0), Ok(0x1_0000));
+        assert_eq!(t.video_epoch(), e1);
+        // another GPU's memory, which the cache does not hold, moves it too
+        t.insert(video(2, 8)).unwrap();
+        let e2 = t.video_epoch();
+        assert_ne!(e2, e1);
+        t.remove(1, 1).unwrap();
+        let e3 = t.video_epoch();
+        assert_ne!(e3, e2);
+        t.set_retired_pfns(7, &[0x1234]).unwrap();
+        let e4 = t.video_epoch();
+        assert_ne!(e4, e3);
+        // system and virtual memory, objects and pins alike, on the cached GPU or not, leave it alone
+        let other = |handle, backing| Object {
+            client: 1,
+            handle,
+            gpu: 7,
+            size: 0x1_0000,
+            backing,
+            p2p: 0,
+            device_read_only: false,
+            duped: false,
+        };
+        let system = Backing::System {
+            pages: 0x77,
+            contiguous: false,
+            cache: 0,
+            gpu_cacheable: false,
+            kernel_mapped: false,
+            shared: false,
+            pte_kind: 0,
+            spilled: false,
+        };
+        let virt = Backing::Virtual {
+            space: 0,
+            range: None,
+            pte_kind: 0,
+            page_size: 0x1000,
+            sparse: false,
+        };
+        assert_eq!(t.video_heap_stats(7, region).map(|s| s.0), Ok(0));
+        t.insert(other(3, system)).unwrap();
+        t.insert(other(4, virt)).unwrap();
+        assert!(t.pin_export(9, system));
+        t.unpin_export(9, system);
+        t.remove(1, 3).unwrap();
+        t.remove(1, 4).unwrap();
+        assert_eq!(t.video_epoch(), e4);
+    }
 
     /// Extents of `n` 64 KiB ranges in the orders the VA-space indexes yield them, and some others.
     fn extent_orders(n: u64) -> std::vec::Vec<(&'static str, std::vec::Vec<Extent>)> {
@@ -10778,6 +10870,118 @@ mod tests {
         assert_eq!(granted.scatter_id, 0);
         assert_eq!(Params::read(&req).physicality(), 1);
         assert_eq!(table.scatter_segment_count(), 0);
+    }
+
+    /// The request of `dEQP-VK.ssbo.unsized_array_length.float_offset_explicit_size_64b_length64_2` as video memory
+    /// on a 24 GiB GA102 heap with a 256 MiB static BAR1 window: `NVOS32_ALLOC_FLAGS` 0x400d, attr NONCONTIGUOUS and
+    /// write-combined. 12, 18 and 23 GiB are granted on an empty heap, and on one fragmented by a 2 MiB object every
+    /// GiB they are granted as a chain of extents (one per hole, not one per page) that covers the size exactly.
+    #[test]
+    fn a_noncontiguous_video_request_of_most_of_a_24_gib_heap_is_granted_across_extents() {
+        const GIB: u64 = 1 << 30;
+        let region = VideoRegion {
+            base: 0x0090_0000,
+            last: 0x5_f000_0000 - 1,
+        };
+        let request = |size: u64| {
+            let mut block = make_video_block(size, 1, 0x400d, 0);
+            put(&mut block, 24, 0x4800_0000);
+            block
+        };
+        for (fragmented, size) in [
+            (false, 12),
+            (false, 18),
+            (false, 23),
+            (true, 12),
+            (true, 18),
+            (true, 23),
+        ] {
+            let mut table: Table = Table::new();
+            table.set_bar1_mappable_end(5, 0x1000_0000);
+            if fragmented {
+                for i in 1..24u64 {
+                    table
+                        .insert(Object {
+                            client: 1,
+                            handle: i as u32,
+                            gpu: 5,
+                            size: PAGE_2M,
+                            backing: Backing::Video {
+                                offset: i * GIB,
+                                bytes: PAGE_2M,
+                                page: PAGE_2M,
+                                pte_kind: 0x06,
+                                scatter_id: 0,
+                            },
+                            p2p: 0,
+                            device_read_only: false,
+                            duped: false,
+                        })
+                        .unwrap();
+                }
+            }
+            let mut block = request(size * GIB);
+            let granted = table
+                .video_alloc_for_arch(5, &mut block, &region, true)
+                .unwrap_or_else(|st| panic!("{size} GiB (fragmented {fragmented}): {st:?}"));
+            assert_eq!(granted.size, size * GIB);
+            assert_eq!(Params::read(&block).physicality(), 1);
+            let segments = table.scatter_segment_count();
+            if fragmented {
+                assert_ne!(granted.scatter_id, 0, "{size} GiB spans holes");
+                assert!(
+                    (2..=25).contains(&segments),
+                    "{size} GiB: {segments} segments"
+                );
+            } else {
+                assert_eq!(
+                    (granted.scatter_id, segments),
+                    (0, 0),
+                    "{size} GiB in one span"
+                );
+            }
+            let object = Object {
+                client: 1,
+                handle: 0x100,
+                gpu: 5,
+                size: granted.size,
+                backing: Backing::Video {
+                    offset: granted.offset,
+                    bytes: granted.size,
+                    page: granted.page,
+                    pte_kind: 0x06,
+                    scatter_id: granted.scatter_id,
+                },
+                p2p: 0,
+                device_read_only: false,
+                duped: false,
+            };
+            for off in [0, size * GIB / 2, size * GIB - 0x1000] {
+                let (phys, _) = table.video_phys_at(&object, off).expect("backed");
+                assert!(phys >= region.base && phys <= region.last);
+            }
+        }
+    }
+
+    /// What that CTS case really asks for: attr 0x4a000000 is LOCATION PCI (26:25 = 1), NONCONTIGUOUS (28:27 = 1)
+    /// and WRITE_COMBINE (31:29 = 2), so `NV_ESC_RM_VID_HEAP_CONTROL` makes it class 0x3e, and the 18 GiB come
+    /// from the operating system as 4 KiB write-combined pages. They are refused only by the operating-system
+    /// budget (`nv_rs_rmapi_memory_max_pages`, stock divergence SD-162), not here.
+    #[test]
+    fn the_18_gib_host_visible_request_is_4k_write_combined_system_pages() {
+        let mut block = make_video_block(9 << 31, 1, 0x400d, 0);
+        put(&mut block, 24, 0x4a00_0000);
+        let request = system_for_arch(&mut block, true).expect("accepted");
+        assert_eq!(
+            (
+                request.size,
+                request.page,
+                request.contiguous,
+                request.cache
+            ),
+            (18 << 30, PAGE_4K, false, 2)
+        );
+        assert_eq!(Params::read(&block).physicality(), 1);
     }
 
     #[test]

@@ -32,6 +32,7 @@ use nv_rs_core::gpu::gsp_sequencer::Command;
 use nv_rs_core::gpu::{gsp_gmc, gsp_xid, msgq_gmc};
 
 unsafe extern "C" {
+    fn nv_rs_gsp_strict_enabled() -> bool;
     fn nv_rs_pci_read32_irq(pci: *mut c_void, offset: u64, value: *mut u32) -> i32;
     fn nv_rs_pci_write32_irq(pci: *mut c_void, offset: u64, value: u32) -> i32;
     fn nv_rs_pci_write32_unless_suspend_revoked(pci: *mut c_void, offset: u64, value: u32) -> i32;
@@ -184,7 +185,7 @@ const ZERO_FB_GSP_HEAP_BYTES: u64 = 133 * 1024 * 1024;
 
 // ---- GSP-RM 615.71.09 (module parameter `ga10x_gsp_rm=615`, AD10x, boot and unload only) ----
 /// A firmware name of the active driver profile (`nvidia/<release>/...`, stored NUL-terminated) as `request_fw_path`
-/// takes it.
+/// takes it. Empty profile fields (absent GB20x FMC/bootloader names) stay empty.
 fn profile_fw(z: &'static [u8]) -> &'static [u8] {
     match z {
         [name @ .., 0] => name,
@@ -305,13 +306,14 @@ pub(crate) fn error(pci: *mut c_void, what: &'static [u8], a: u64, b: u64, c: u6
     unsafe { nv_rs_ga10x_error(pci, what.as_ptr(), a, b, c, d) };
 }
 
-/// A GMCAPI driver profile boots AD10x and GB20x: any other family is refused with `EOPNOTSUPP` and logged with
-/// `PMC_BOOT_0`. `boot` checks it before the DMA context and bus mastering, `init` again on its own reading.
-fn gmc_family_check(pci: *mut c_void, gmc: bool, family: GspFirmwareChipFamily, boot0: u32) -> Result<(), i32> {
-    if !gmc || matches!(family, GspFirmwareChipFamily::Ad10x | GspFirmwareChipFamily::Gb20x) {
+/// GMCAPI admission: [`DriverProfile::boots`] (Rubin refused). Any other GPU is
+/// refused with `EOPNOTSUPP` and logged with `PMC_BOOT_0`. `boot` checks it before the DMA context and bus
+/// mastering, `init` again on its own reading.
+fn gmc_family_check(pci: *mut c_void, gmc: bool, boot: &BootId, boot0: u32) -> Result<(), i32> {
+    if !gmc || nv_rs_core::profile::current().boots(boot) {
         return Ok(());
     }
-    error(pci, b"gmc: a GMCAPI driver profile is for AD10x/GB20x only (PMC_BOOT_0)\0", u64::from(boot0), 0, 0, 0);
+    error(pci, b"gmc: this driver profile does not boot this GPU (PMC_BOOT_0)\0", u64::from(boot0), 0, 0, 0);
     Err(EOPNOTSUPP)
 }
 
@@ -568,6 +570,7 @@ impl Drop for Bytes {
 }
 
 mod sleep;
+pub(crate) use sleep::HeapRequest;
 
 // ---- radix3 tables ----
 
@@ -1095,6 +1098,9 @@ pub(crate) struct Ga10xGsp {
     posted_spill_head: usize,
     /// GSP-RM 615.71.09 instead of 580.178.04 (`ga10x_gsp_rm=615`).
     pub gmc: bool,
+    /// `gsp_strict=1` (read once when the boot starts) on the GMCAPI path: failures stock RM only logs are fatal
+    /// (an OOMRPT region that cannot be set up).
+    strict: bool,
     /// 615: `ucodes_ga10x.bin` under its radix3 table (`GSP_ARGUMENTS_CACHED.bindataArgs`).
     ucodes_radix3: Radix3,
     ucodes_len: u64,
@@ -1880,6 +1886,17 @@ impl Ga10xGsp {
         Ok((fw.data.as_ptr().cast_const(), fw.size, fw.handle.as_ptr()))
     }
 
+    /// The firmware the active GMCAPI profile names (`name`, NUL-terminated), or `r580`, the 580 file, when the
+    /// profile names none.
+    fn request_profile_fw(
+        &mut self,
+        name: &'static [u8],
+        r580: &str,
+    ) -> Result<(*const u8, usize, *mut c_void), i32> {
+        let name = profile_fw(name);
+        self.request_fw_bytes(if name.is_empty() { r580.as_bytes() } else { name })
+    }
+
     /// Builds an unpatched Booter image into an empty slot.
     #[inline(never)]
     fn booter_build_image(
@@ -1978,8 +1995,12 @@ impl Ga10xGsp {
             self.observe_aux(0, 0, u.image);
             return Ok(());
         }
-        let path = nv_rs_core::gpu::gsp_ucode::bootloader_firmware_name(self.fw_family);
-        let (data, size, handle) = self.request_fw_path(path)?;
+        let r580 = nv_rs_core::gpu::gsp_ucode::bootloader_firmware_name(self.fw_family);
+        let (data, size, handle) = if self.gmc && self.fw_family == GspFirmwareChipFamily::Gb20x {
+            self.request_profile_fw(nv_rs_core::profile::current().firmware.gsp_bootloader_gb20x, r580)?
+        } else {
+            self.request_fw_path(r580)?
+        };
         let bytes = unsafe { core::slice::from_raw_parts(data, size) };
         let res = (|| {
             let (img, code_off, data_off, manifest_off) =
@@ -2348,22 +2369,43 @@ impl Ga10xGsp {
         Ok(())
     }
 
-    /// `_kgspAllocOomReportMemDesc` / `kgspSetupLibosInitArgs`, exact 620.85.02.
-    /// Keep failures fatal here: this release's Turing RM unconditionally queries
-    /// the normal OOMRPT region. A successful boot without the input is not valid.
-    /// Other release profiles retain their current input contract until reviewed.
+    /// `_kgspAllocOomReportMemDesc` / `kgspSetupLibosInitArgs`: gated on `layout.oom_report_bytes`
+    /// (`GSP_OOM_REPORT_BUFFER_SIZE`; 0 in 615). A region that cannot be set up is logged and left out of the LibOS
+    /// arguments, and the boot goes on, as in stock (620.85.02 `kernel_gsp.c:8229`, `kgspAllocBootArgsCommon`: warns
+    /// "OOM diagnostics disabled" and sets `nvStatus = NV_OK`; `:8401`, `kgspSetupLibosInitArgs`: skips the entry).
+    /// A 620 TU104 boot without it stalls after LibOS start, so `gsp_strict=1` fails the boot here, at the cause.
     #[inline(never)]
     fn append_oom_report(&mut self, args: &mut [u8], index: usize) -> Result<(), i32> {
-        if !self.gmc
-            || !core::ptr::eq(
-                nv_rs_core::profile::current(),
-                &nv_rs_core::profile::v620_85_02::PROFILE,
-            )
-        {
+        if !self.gmc {
             return Ok(());
         }
-        self.oom_report
-            .alloc_into(&mut self.dma, fw::GSP_OOM_REPORT_BYTES)?;
+        let bytes = u64::from(nv_rs_core::profile::current().layout.oom_report_bytes);
+        if bytes == 0 {
+            return Ok(());
+        }
+        match self.setup_oom_report(bytes) {
+            Ok(()) => fw::write_libos_arg(args, index, fw::libos_id8(b"OOMRPT"), self.oom_report.addr(), bytes)
+                .map_err(fw_errno),
+            Err(e) => {
+                self.error(
+                    b"gmc: GSP OOM report region not set up, left out of the LibOS arguments (errno, bytes, gsp_strict)\0",
+                    e.unsigned_abs().into(),
+                    bytes,
+                    u64::from(self.strict),
+                    0,
+                );
+                if self.strict {
+                    Err(e)
+                } else {
+                    Ok(())
+                }
+            }
+        }
+    }
+
+    /// The OOMRPT region allocated and zeroed, the backing flushed.
+    fn setup_oom_report(&mut self, bytes: u64) -> Result<(), i32> {
+        self.oom_report.alloc_into(&mut self.dma, bytes)?;
         // Preserve the argument page while initializing every byte. Publish only
         // after the coherent backing's full fence succeeds. Partial allocations
         // remain owned by self.dma and use the existing checked fini path.
@@ -2371,20 +2413,12 @@ impl Ga10xGsp {
             core::slice::from_raw_parts_mut(self.elem.add(GSP_PAGE as usize), GSP_PAGE as usize)
         };
         fw::zero(zeros);
-        for offset in (0..fw::GSP_OOM_REPORT_BYTES).step_by(GSP_PAGE as usize) {
+        for offset in (0..bytes).step_by(GSP_PAGE as usize) {
             self.oom_report.write(&mut self.dma, offset, zeros)?;
         }
         self.dma
             .flush_backing(&self.oom_report.backing)
-            .map_err(|e| e.0)?;
-        fw::write_libos_arg(
-            args,
-            index,
-            fw::libos_id8(b"OOMRPT"),
-            self.oom_report.addr(),
-            fw::GSP_OOM_REPORT_BYTES,
-        )
-        .map_err(fw_errno)
+            .map_err(|e| e.0)
     }
 
     /// 615: `GspMsgQueuesInit` / `_gspMsgQueueInit` (page table, `msgqTxCreate` on the command queue with
@@ -2775,7 +2809,13 @@ impl Ga10xGsp {
             // `_kgspRpcRecvPoll` looks whether GSP-RM can still answer before it looks at the timeout: such a wait ends
             // with ENODEV and counts no timeout, once the queue is read to its end without sleeping
             let refused = self.rpc_refused();
-            let left = end.saturating_sub(now_ns()) / 1000;
+            // rounded up: zero only once the deadline has passed
+            let left = end.saturating_sub(now_ns()).div_ceil(1000);
+            if left == 0 && refused && !self.gpu_gone() {
+                // marked fatal, but still there: it may go on sending, so its queue is not read past the deadline
+                self.mark_stale(function, seq);
+                return Err(ENODEV);
+            }
             if left == 0 && !refused {
                 // which side stalled: GSP-RM not consuming commands, or replies not arriving
                 let q = self.queues;
@@ -4448,6 +4488,8 @@ impl Ga10xGsp {
             nv_rs_core::rmapi::client::copy_configured_driver_version(&mut ver)
         };
         self.release = nv_rs_core::gpu::gsp_image::GspFwRelease::for_driver_version(&ver[..n]);
+        // SAFETY: no arguments; reads a module parameter.
+        self.strict = self.gmc && unsafe { nv_rs_gsp_strict_enabled() };
         // Only downgrade to 580.178.04 when a bundled-booter family lacks 580.196.07 bundled
         // booters; external-booter families like Ada (AD10x, loading `ad102/gsp/*-580.bin`)
         // must keep the requested 580.x release so `580.196.07/gsp_ga10x.bin` is tried first.
@@ -4464,9 +4506,8 @@ impl Ga10xGsp {
             0,
             0,
         );
-        // Accept all FWSEC-FRTS + SEC2 Booter GSP-RM generations:
-        // Turing (TU10x/TU11x), Ampere (GA100/GA10x), and Ada (AD10x).
-        gmc_family_check(self.pci, self.gmc, self.fw_family, boot0)?;
+        // GMCAPI admission: [`DriverProfile::boots`] (a usable FMC layout for GB20x; Rubin refused).
+        gmc_family_check(self.pci, self.gmc, &self.boot_id, boot0)?;
         if self.fw_family.boot_mode().is_none() {
             self.error(
                 b"PMC_BOOT_0: unsupported GSP booter family\0",
@@ -4889,7 +4930,8 @@ impl Ga10xGsp {
             return Ok(());
         }
         let mut io = PciRegIo(self.pci, None);
-        if !ad102_scrubber_needed(&mut io).unwrap_or(false) {
+        // A failed read (GPU gone) is not "scrubbed": the WPR2 heap of an AD10x is placed without the pre-scrubbed cap.
+        if !ad102_scrubber_needed(&mut io).map_err(|_| EIO)? {
             return Ok(());
         }
         let primary = nv_rs_core::gpu::gsp_ucode::scrubber_firmware_name(self.fw_family)
@@ -4960,8 +5002,12 @@ impl Ga10xGsp {
             nv_rs_core::gpu::gsp_boot::wpr_params_for_profile(&profile, false).pmu_reserved_size
         };
         let mut packet = Bytes::zeroed(fsp::COT_PACKET_BYTES)?;
-        let path = nv_rs_core::gpu::gsp_ucode::fmc_firmware_name(self.fw_family).ok_or(EOPNOTSUPP)?;
-        let (data, size, handle) = self.request_fw_path(path)?;
+        let r580 = nv_rs_core::gpu::gsp_ucode::fmc_firmware_name(self.fw_family).ok_or(EOPNOTSUPP)?;
+        let (data, size, handle) = if self.gmc {
+            self.request_profile_fw(nv_rs_core::profile::current().firmware.gsp_fmc_gb20x, r580)?
+        } else {
+            self.request_fw_path(r580)?
+        };
         let file = unsafe { core::slice::from_raw_parts(data, size) };
         let r = self.fsp_message(file, wpr_meta_dma, pmu, packet.get());
         unsafe { nv_rs_firmware_release(handle) };
@@ -5126,8 +5172,14 @@ impl Ga10xGsp {
         }
         let boot_len = self.boot.backing.bytes;
         if !self.is_fmc_boot() || self.layout.fb_size != 0 {
+            let heap = nv_rs_core::gpu::gsp_boot::FwHeapSizeParams::for_fw_family(self.fw_family);
             self.layout
-                .place_wpr2(boot_len, self.image_len, self.tu_falcons())
+                .place_wpr2(
+                    boot_len,
+                    self.image_len,
+                    &heap,
+                    self.fw_family.prescrubbed_heap_window(),
+                )
                 .map_err(fw_errno)?;
             self.note(
                 b"WPR2: start, heap, ELF, FRTS\0",
@@ -5146,8 +5198,8 @@ impl Ga10xGsp {
         );
         if self.is_fmc_boot() {
             use nv_rs_core::gpu::gsp_boot::{
-                calculate_wpr_heap_size, init_wpr_meta_gb10b, init_wpr_meta_gh100,
-                wpr_params_for_profile, wpr_params_for_profile_gmc, Gh100WprInputs,
+                fmc_fw_heap_size, init_wpr_meta_gb10b, init_wpr_meta_gh100, wpr_params_for_profile,
+                wpr_params_for_profile_gmc, Gh100WprInputs,
             };
             let profile = self.boot_id.profile().ok_or(EOPNOTSUPP)?;
             let wp = if self.gmc {
@@ -5158,15 +5210,7 @@ impl Ga10xGsp {
             let heap_size = if fw::is_zero_fb_family(self.fw_family) {
                 ZERO_FB_GSP_HEAP_BYTES
             } else {
-                calculate_wpr_heap_size(
-                    self.layout.fb_size,
-                    0,
-                    wp.heap_min_mb,
-                    wp.heap_max_mb,
-                    wp.heap_max_mb,
-                    wp.heap_extra_bytes,
-                    0,
-                )
+                fmc_fw_heap_size(self.layout.fb_size, &profile)
             };
             let (crash_addr, crash_size) = if self.fw_family == GspFirmwareChipFamily::Gb20y {
                 self.crash_report.alloc_into(&mut self.dma, GSP_PAGE)?;
@@ -6218,8 +6262,8 @@ impl Ga10xGsp {
     /// passed (`Ok(false)`), or the awaited one is in the element scratch (`Ok(true)`). `expected` is an RM RPC
     /// function or a GMCAPI command ID (`u32::MAX`: none). `out` counts the status records taken from the queue and
     /// says whether the drain ended on an empty queue (not on a record still being published, nor on `end`).
-    /// Stock's drain has no deadline (580.178.04 `kernel_gsp.c:1846`). Nor has this one when GSP-RM cannot answer any
-    /// more: the wait ends after it, and the reply may be behind the records read so far.
+    /// Stock's drain has no deadline (580.178.04 `kernel_gsp.c:1846`). Nor has this one once the GPU is gone: nothing
+    /// is added to the queue then, and the reply may be behind the records read so far.
     #[inline(never)]
     fn drain_gmc(
         &mut self,
@@ -6230,7 +6274,7 @@ impl Ga10xGsp {
     ) -> Result<bool, i32> {
         use gsp_gmc::StatusRecord;
         loop {
-            if out.records > 0 && now_ns() > end && !self.rpc_refused() {
+            if out.records > 0 && now_ns() > end && !self.gpu_gone() {
                 return Ok(false);
             }
             // an awaited record can sit behind posts read while the ring is full, as in `wait`
@@ -7650,6 +7694,9 @@ fn a_reply_that_is_there_when_the_gpu_goes_is_taken() {
             assert_eq!(gsp.take_posted_event().map(|ev| ev.event), Some(0x100));
             gsp.pci = ptr::null_mut();
             gsp.fatal = true;
+            // a GSP-RM that is still there may go on sending: not read past the deadline, and no timeout is counted
+            assert_eq!(gsp.wait(function::FREE, 2, &mut [], 0), Err(ENODEV));
+            assert!(gsp.has_pending_msgq() && gsp.take_stale(function::FREE, 2) && gsp.rpc_timeouts == 0);
             assert_eq!(gsp.wait(function::FREE, 2, &mut [], 1000), Ok((0, 16)));
             assert_eq!(gsp.wait(function::FREE, 3, &mut [], 1000), Err(ENODEV));
         });
@@ -7691,6 +7738,12 @@ fn a_reply_that_is_there_when_the_gpu_goes_is_taken() {
     with_test_gmc_pci(&gmc, |gsp| {
         let _lost = TestDmaRevoked::now();
         assert_eq!(wait_until(gsp, 1, 0), Ok(16));
+    });
+    // but not from a GSP-RM marked fatal, which may go on sending
+    with_test_gmc_pci(&gmc, |gsp| {
+        gsp.fatal = true;
+        assert_eq!(wait_until(gsp, 1, 0), Err(ENODEV));
+        assert_eq!(gsp.rpc_timeouts, 0);
     });
     // removed before the head that covers the replies is read, then after it
     with_test_gmc_pci(&gmc, |gsp| {
@@ -7990,6 +8043,19 @@ fn late_error_log_of_a_printed_rc_keeps_its_text_off_the_xid_lines() {
 
 #[cfg(test)]
 #[test]
+fn a_gsp_that_slept_adopts_the_generation_of_its_power_on() {
+    let mut state = alloc_state().unwrap();
+    let gsp = state.get();
+    gsp.suspend_gen = 1; // the test adapter is in generation 0, as after a power-on
+    // SAFETY: the test adapter takes a null handle.
+    let stale = |gsp: &Ga10xGsp| unsafe { boot_dma_invalidated_for(gsp.pci, gsp.suspend_gen) };
+    assert!(stale(gsp));
+    gsp.sleep_adopt_dma_generation();
+    assert!(!stale(gsp));
+}
+
+#[cfg(test)]
+#[test]
 fn stale_prelaunch_cleanup_retains_programmed_flush_dma() {
     let mut state = alloc_state().unwrap();
     let gsp = state.get();
@@ -8048,7 +8114,7 @@ pub(crate) fn boot(
     let (boot0, boot42) = (g.regs.rd(0), g.regs.rd(0xa00));
     let boot_id = nv_rs_core::gpu::chip_arch::BootId::from_pmc_boot(boot0, boot42);
     let family = GspFirmwareChipFamily::from_boot_id(&boot_id);
-    if let Err(error) = gmc_family_check(pci, g.gmc, family, boot0) {
+    if let Err(error) = gmc_family_check(pci, g.gmc, &boot_id, boot0) {
         return Err(BootFailure {
             error,
             dma_leaked: false,

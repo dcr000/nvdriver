@@ -875,6 +875,17 @@ void nv_rs_current_comm(uint8_t *out, size_t len) { if (len) out[0] = 0; }
 UNEXPECTED_KERNEL_CALL(void, nv_rs_gsp_radix3_abandon_pci, void *)
 UNEXPECTED_KERNEL_CALL(void, nv_rs_gsp_radix3_free, void *)
 UNEXPECTED_KERNEL_CALL(u64, nv_rs_gsp_radix3_page, const void *, size_t)
+UNEXPECTED_KERNEL_CALL(void, nv_rs_rmapi_pause_user_mappings, u32, bool)
+UNEXPECTED_KERNEL_CALL(int, nv_rs_sleep_buffer_alloc, void *, u64, void **)
+UNEXPECTED_KERNEL_CALL(void, nv_rs_sleep_buffer_free, void *)
+UNEXPECTED_KERNEL_CALL(void, nv_rs_sleep_buffer_abandon, void *, u32)
+void nv_rs_sleep_buffer_free_abandoned(u32 gpu_id) { (void)gpu_id; }
+void nv_rs_sleep_buffer_retain_abandoned(u32 gpu_id) { (void)gpu_id; }
+UNEXPECTED_KERNEL_CALL(u64, nv_rs_sleep_buffer_chunk, const void *, size_t, u64 *)
+UNEXPECTED_KERNEL_CALL(void, nv_rs_sleep_buffer_sync, void *, bool)
+UNEXPECTED_KERNEL_CALL(void *, nv_rs_sleep_buffer_at, const void *, u64)
+UNEXPECTED_KERNEL_CALL(void, nv_rs_sleep_buffer_fill, void *, u64)
+UNEXPECTED_KERNEL_CALL(u64, nv_rs_sleep_buffer_mismatches, const void *, u64)
 UNEXPECTED_KERNEL_CALL(int, nv_rs_gsp_radix3_alloc, void *, const uint8_t *, size_t, u64 *, void **)
 UNEXPECTED_KERNEL_CALL(int, nv_rs_gsp_queue_alloc, void *, u32, u32, u64 *, uint8_t **, size_t *, u32 *, void **)
 UNEXPECTED_KERNEL_CALL(void, nv_rs_gsp_queue_sync_write, void *)
@@ -935,40 +946,15 @@ UNEXPECTED_KERNEL_CALL(u64, nv_rs_os_cpu_clock, u32)
 UNEXPECTED_KERNEL_CALL(int, nv_rs_pci_bar1_map, void *, u64, u64)
 UNEXPECTED_KERNEL_CALL(int, nv_rs_pci_bar1_read32, void *, u64, u32 *)
 UNEXPECTED_KERNEL_CALL(void, nv_rs_pci_bar1_unmap, void *)
-/* A BAR1 window whose word at window offset `o` reads `0x5 << 60 | o / 8`: a test of the block read sees the offset,
- * the count and the order of the words it gets. */
-int nv_rs_pci_bar1_wc_read_block(void *pci, u64 rel_off, u64 *vals, u32 count)
-{
-    (void)pci;
-    for (u32 i = 0; i < count; i++)
-        vals[i] = 0x5000000000000000ULL | (rel_off / 8 + i);
-    return 0;
-}
-
-UNEXPECTED_KERNEL_CALL(int, nv_rs_pci_bar1_wc_fill32, void *, u64, u32, u32)
-UNEXPECTED_KERNEL_CALL(int, nv_rs_pci_bar1_wc_write_words, void *, u64, const u32 *, u32)
 UNEXPECTED_KERNEL_CALL(void, nv_rs_rmapi_put_tgid, void *)
-/* The BAR1 window read (`drain_bar1_wc`): reads zero, or fails with the code `fixture_bar1_read_fails` set. */
+/* A failing BAR1 window read (`fixture_bar1_read_fails`): `nv_rs_pci_bar1_wc_read64` returns the code while set. */
 static int bar1_read_rc;
 void fixture_bar1_read_fails(int rc)
 {
     bar1_read_rc = rc;
 }
-int nv_rs_pci_bar1_wc_read64(void *pci, u64 offset, u64 *value)
-{
-    (void)pci;
-    (void)offset;
-    if (bar1_read_rc)
-        return bar1_read_rc;
-    *value = 0;
-    return 0;
-}
 UNEXPECTED_KERNEL_CALL(void, nv_rs_pci_bar1_wc_unmap, void *)
-UNEXPECTED_KERNEL_CALL(int, nv_rs_pci_bar1_wc_write64, void *, u64, u64)
-UNEXPECTED_KERNEL_CALL(int, nv_rs_pci_bar1_wc_write64_batch, void *, u64, const u64 *, u32)
-UNEXPECTED_KERNEL_CALL(int, nv_rs_pci_bar1_wc_zero64_batch, void *, u64, u32)
 UNEXPECTED_KERNEL_CALL(int, nv_rs_pci_bar1_wc_write_sysmem_ptes, void *, u64, const u64 *, u64, u32)
-UNEXPECTED_KERNEL_CALL(int, nv_rs_pci_bar1_wc_write_vram_ptes, void *, u64, u64, u64, u64, u32)
 UNEXPECTED_KERNEL_CALL(int, nv_rs_pci_bar1_write32, void *, u64, u32)
 UNEXPECTED_KERNEL_CALL(int, nv_rs_pci_bar1_zero, void *, u64, u64)
 // GSP registers of the 615 status queue fixture (`fixture_gsp_regs(true)`): written values read back, unwritten
@@ -989,12 +975,159 @@ static bool tlb_inv_stuck;
 static unsigned gsp_reg_count;
 static u64 gsp_reg_offsets[NV_RS_TEST_GSP_REGS];
 static u32 gsp_reg_values[NV_RS_TEST_GSP_REGS];
+/* Every BAR0 read ('r') and write ('w') of the register fixture and every word written through the BAR1 window ('W',
+ * at its window offset), in order, since the fixture was last switched on, and the token of each
+ * nv_rs_rmapi_os_free_pages ('f'). Past the end only the count goes on. */
+#define NV_RS_TEST_ACCESS_LOG 64u
+struct fixture_access {
+    u32 kind;
+    u64 offset;
+    u32 value;
+};
+static unsigned access_count;
+static struct fixture_access access_log[NV_RS_TEST_ACCESS_LOG];
+static void log_access(u32 kind, u64 offset, u32 value)
+{
+    if (access_count < NV_RS_TEST_ACCESS_LOG)
+        access_log[access_count] = (struct fixture_access){ kind, offset, value };
+    access_count++;
+}
+unsigned fixture_access_count(void);
+unsigned fixture_access_count(void)
+{
+    return access_count;
+}
+/* The `i`th access of the log; false past its end. */
+bool fixture_access(unsigned i, u32 *kind, u64 *offset, u32 *value);
+bool fixture_access(unsigned i, u32 *kind, u64 *offset, u32 *value)
+{
+    if (i >= access_count || i >= NV_RS_TEST_ACCESS_LOG)
+        return false;
+    *kind = access_log[i].kind;
+    *offset = access_log[i].offset;
+    *value = access_log[i].value;
+    return true;
+}
+/*
+ * The register fixture's BAR1 window holds what is written to it while `fixture_bar1_store(true)` (zeroed when switched
+ * on; off again with the register window). Off, it stores nothing and reads 0. Each call is one entry of the log, as it
+ * is one sequence of bus transactions ending in a fence: 'R' a 64-bit read (offset, low word read), 'B' a block read (offset, word count), 'Q' one 64-bit store (offset, low word), 'Z' zeroed
+ * 64-bit entries (offset, count), 'F' a 32-bit fill (offset, word count), 'P' video memory PTEs (offset, count); a
+ * write of words logs each word ('W', offset, word).
+ */
+#define NV_RS_TEST_BAR1_STORE (1u << 20)
+static bool bar1_store_on;
+static uint8_t bar1_store[NV_RS_TEST_BAR1_STORE];
+void fixture_bar1_store(bool on);
+void fixture_bar1_store(bool on)
+{
+    bar1_store_on = on;
+    if (on)
+        memset(bar1_store, 0, sizeof bar1_store);
+}
+static void bar1_check(const char *name, void *pci, u64 rel_off, u64 bytes)
+{
+    if (pci || !gsp_regs_on || (bar1_store_on && (rel_off > NV_RS_TEST_BAR1_STORE || bytes > NV_RS_TEST_BAR1_STORE - rel_off))) {
+        fprintf(stderr, "unexpected kernel call: %s\n", name);
+        abort();
+    }
+}
+static void bar1_put(u64 rel_off, const void *src, u64 bytes)
+{
+    if (bar1_store_on)
+        memcpy(bar1_store + rel_off, src, bytes);
+}
+static void bar1_get(u64 rel_off, void *dst, u64 bytes)
+{
+    if (bar1_store_on)
+        memcpy(dst, bar1_store + rel_off, bytes);
+    else
+        memset(dst, 0, bytes);
+}
 void fixture_gsp_regs(bool on)
 {
     gsp_regs_on = on;
     tlb_inv_stuck = false;
     gsp_reg_count = 0;
+    access_count = 0;
+    if (!on)
+        bar1_store_on = false;
     gsp_regs_pci = NULL;
+}
+int nv_rs_pci_bar1_wc_read64(void *pci, u64 rel_off, u64 *value)
+{
+    if (bar1_read_rc)
+        return bar1_read_rc;
+    bar1_check("nv_rs_pci_bar1_wc_read64", pci, rel_off, 8);
+    bar1_get(rel_off, value, 8);
+    log_access('R', rel_off, (u32)*value);
+    return 0;
+}
+int nv_rs_pci_bar1_wc_write_words(void *pci, u64 rel_off, const u32 *words, u32 count)
+{
+    bar1_check("nv_rs_pci_bar1_wc_write_words", pci, rel_off, 4ull * count);
+    bar1_put(rel_off, words, 4ull * count);
+    for (u32 i = 0; i < count; i++)
+        log_access('W', rel_off + 4u * i, words[i]);
+    return 0;
+}
+/* Off the store, a window whose word at window offset `o` reads `0x5 << 60 | o / 8`: a test of the block read sees the
+ * offset, the count and the order of the words it gets. */
+int nv_rs_pci_bar1_wc_read_block(void *pci, u64 rel_off, u64 *vals, u32 count)
+{
+    if (!bar1_store_on) {
+        (void)pci;
+        for (u32 i = 0; i < count; i++)
+            vals[i] = 0x5000000000000000ULL | (rel_off / 8 + i);
+        return 0;
+    }
+    bar1_check("nv_rs_pci_bar1_wc_read_block", pci, rel_off, 8ull * count);
+    bar1_get(rel_off, vals, 8ull * count);
+    log_access('B', rel_off, count);
+    return 0;
+}
+int nv_rs_pci_bar1_wc_write64(void *pci, u64 rel_off, u64 value)
+{
+    bar1_check("nv_rs_pci_bar1_wc_write64", pci, rel_off, 8);
+    bar1_put(rel_off, &value, 8);
+    log_access('Q', rel_off, (u32)value);
+    return 0;
+}
+int nv_rs_pci_bar1_wc_write64_batch(void *pci, u64 rel_off, const u64 *vals, u32 count)
+{
+    bar1_check("nv_rs_pci_bar1_wc_write64_batch", pci, rel_off, 8ull * count);
+    for (u32 i = 0; i < count; i++) {
+        bar1_put(rel_off + 8ull * i, &vals[i], 8);
+        log_access('Q', rel_off + 8ull * i, (u32)vals[i]);
+    }
+    return 0;
+}
+int nv_rs_pci_bar1_wc_zero64_batch(void *pci, u64 rel_off, u32 count)
+{
+    static const u64 zero;
+    bar1_check("nv_rs_pci_bar1_wc_zero64_batch", pci, rel_off, 8ull * count);
+    for (u32 i = 0; i < count; i++)
+        bar1_put(rel_off + 8ull * i, &zero, 8);
+    log_access('Z', rel_off, count);
+    return 0;
+}
+int nv_rs_pci_bar1_wc_fill32(void *pci, u64 rel_off, u32 value, u32 count)
+{
+    bar1_check("nv_rs_pci_bar1_wc_fill32", pci, rel_off, 4ull * count);
+    for (u32 i = 0; i < count; i++)
+        bar1_put(rel_off + 4ull * i, &value, 4);
+    log_access('F', rel_off, count);
+    return 0;
+}
+int nv_rs_pci_bar1_wc_write_vram_ptes(void *pci, u64 rel_off, u64 phys_start, u64 step_bytes, u64 flags, u32 count)
+{
+    bar1_check("nv_rs_pci_bar1_wc_write_vram_ptes", pci, rel_off, 8ull * count);
+    for (u32 i = 0; i < count; i++) {
+        u64 pte = ((phys_start + (u64)i * step_bytes) >> 4) | flags;
+        bar1_put(rel_off + 8ull * i, &pte, 8);
+    }
+    log_access('P', rel_off, count);
+    return 0;
 }
 void fixture_gsp_regs_of(void *pci) { gsp_regs_pci = pci; }
 static bool gsp_regs_refuse(void *pci) { return pci && pci != gsp_regs_pci; }
@@ -1057,6 +1190,7 @@ int nv_rs_pci_read32_irq(void *pci, u64 offset, u32 *value)
         return rc;
     }
     *value = *gsp_reg(offset);
+    log_access('r', offset, *value);
     return 0;
 }
 /* The VF invalidate lock (pci_adapter.c): the unit tests run one thread on a fake adapter. */
@@ -1075,7 +1209,9 @@ int nv_rs_pci_write32_irq(void *pci, u64 offset, u32 value)
     if (gsp_regs_removed(pci))
         return -ENODEV;
     if (gsp_regs_on) {
-        if (offset == 0x00070000u)
+        log_access('w', offset, value);
+        /* The fixture's FB flush, L2 dirty flush, L2 system-memory invalidate and TLB invalidate finish at once. */
+        if (offset == 0x00070000u || offset == 0x00070010u || offset == 0x00b80f00u)
             value = 0;
         else if (offset == 0x00b830b0u && !tlb_inv_stuck)
             value &= ~(1u << 31);
@@ -1097,7 +1233,7 @@ UNEXPECTED_KERNEL_CALL(u32, nv_rs_rmapi_os_alloc_rusd, u32, u64, u64 *, u64 *)
 static unsigned long freed_page_calls;
 void nv_rs_rmapi_os_free_pages(u64 pages)
 {
-    (void)pages;
+    log_access('f', pages, 0);
     freed_page_calls++;
 }
 unsigned long fixture_freed_pages(void);

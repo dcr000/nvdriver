@@ -338,14 +338,15 @@ pub fn read_gv100_ecc_units(
     }
 }
 
-/// What `0x20800133` answers: the configured ECC mode (pending in NVML) and the default mode, or the status.
-pub type EccModes = Result<(bool, bool), NvStatus>;
+/// What `0x20800133` answers: the configured ECC mode (pending in NVML) and the default mode, or the status. The
+/// default is `None` when its byte could not be read: `0x20800133` then refuses, and `0x20800157` does not ask for it.
+pub type EccModes = Result<(bool, Option<bool>), NvStatus>;
 
 /// Reads the [`EccModes`] from flash. Stock `_nv057868rm` takes the first word from `EEN` (`_nv037256rm`), the second
 /// from bit 3 of OBJVBIOS+0x534, which `_nv037435rm` fills at `0x26347b` from slot 20 of the BIT `'i'` token: data byte
 /// `0x25` in every format that has it. Without a valid `EEN` the answer is NOT_SUPPORTED, and `_nv037353rm` loads `EEN`
 /// only with the gate set and its bit set. The last token handled has more than `0x43` bytes, so it also filled +0x534
-/// [D]. Also NOT_SUPPORTED: a failed read, all ones or a PRI error at either byte (stock divergence SD-113).
+/// [D]. Also NOT_SUPPORTED: a failed read, all ones or a PRI error at the gate byte (stock divergence SD-113).
 #[inline(never)]
 pub fn read_ecc_modes(
     inforom: Option<&crate::gpu::gp100_inforom::Gp100InfoRom>,
@@ -355,14 +356,13 @@ pub fn read_ecc_modes(
     let een_on = een_on.ok_or(status::NOT_SUPPORTED)?;
     let (mut prom, mut gate_word, mut data) = (PromReadStatus::default(), 0, 0);
     let gate = read_prom_vbios_ecc_gate(prom.reader(&mut rd32), &mut gate_word, &mut data);
-    let at = data + 0x25;
-    let word = prom.reader(&mut rd32)(PROM_BASE + u64::from(at & !3));
-    let default_on = prom_u8(&mut |_| word, at) & 8 != 0;
-    let known = |word| !crate::gpu::bar0_poll::is_pri_fault_word(word);
-    match prom.finish(gate) {
-        Some(true) if known(gate_word) && known(word) => Ok((een_on, default_on)),
-        _ => Err(status::NOT_SUPPORTED),
+    let known = |word: &u32| !crate::gpu::bar0_poll::is_pri_fault_word(*word);
+    if prom.finish(gate) != Some(true) || !known(&gate_word) {
+        return Err(status::NOT_SUPPORTED);
     }
+    let at = data + 0x25;
+    let word = rd32(PROM_BASE + u64::from(at & !3)).filter(known);
+    Ok((een_on, word.map(|word| prom_u8(&mut |_| word, at) & 8 != 0)))
 }
 
 /// The chip SKU in the VBIOS: the first three characters of the 12-byte string at BIT `'i'`
@@ -849,7 +849,7 @@ fn prom_clocks_domain_map(
 /// - Header (6 bytes): `[ver=0x10, hdr_sz>=6, s1_esz>=5, s1_cnt, s2_esz>=5, s2_cnt]`.
 /// - Section 1 (`s1_cnt * s1_esz`): signed kHz deltas `[type: u8, delta_khz: i32]`
 ///   for overclockable `MASTER` clock domains in `BIT 'C'` order (e.g. `[0]` GPC2CLK,
-///   `[1]` MCLK), applied to `CLK_DOMAIN+0x24` and P0 MCLK.
+///   `[1]` MCLK), applied to `CLK_DOMAIN+0x24`, P0 MCLK and, on GP10x, the P0 graphics maximum.
 /// - Section 2 (`s2_cnt * s2_esz`): absolute kHz targets `[type: u8, freq_khz: u32]`
 ///   for factory-overclocked VPSTATE ratings (`[0]` RATED_TDP / Base, `[1]` TURBO_BOOST /
 ///   Boost), stored in GPC2CLK kHz when `gpc_div2` is true and GPCCLK kHz otherwise.
@@ -857,8 +857,38 @@ fn prom_clocks_domain_map(
 pub struct VbiosFactoryOcOverlay {
     pub base_gpc_khz: Option<u32>,
     pub boost_gpc_khz: Option<u32>,
+    /// GPC2CLK delta of a GP10x board (a 2x clock), 0 on the Tesla P40 and on other boards.
+    pub gpc2_delta_khz: i32,
     pub mclk_delta_khz: i32,
     pub preserve_cuda_max: bool,
+}
+
+impl VbiosFactoryOcOverlay {
+    /// Nothing but the graphics delta: no factory Base or Boost target and no memory delta.
+    fn is_graphics_delta_only(&self) -> bool {
+        self.base_gpc_khz.is_none()
+            && self.boost_gpc_khz.is_none()
+            && self.mclk_delta_khz == 0
+            && self.gpc2_delta_khz != 0
+    }
+}
+
+/// The Factory OC overlay of an ACPI `_ROM` page, with the BAR0 PROM as its fallback. A graphics
+/// delta alone does not stand for the memory, Base and Boost values: BAR0 is still asked for them.
+pub fn acpi_factory_oc_or(
+    acpi: Option<VbiosFactoryOcOverlay>,
+    bar0: impl FnOnce() -> Option<VbiosFactoryOcOverlay>,
+) -> Option<VbiosFactoryOcOverlay> {
+    let Some(acpi) = acpi else {
+        return bar0();
+    };
+    if !acpi.is_graphics_delta_only() {
+        return Some(acpi);
+    }
+    Some(bar0().map_or(acpi, |bar0| VbiosFactoryOcOverlay {
+        gpc2_delta_khz: acpi.gpc2_delta_khz,
+        ..bar0
+    }))
 }
 
 /// Checks whether Virtual P-state 2.0 defines a distinct valid `CUDA_MAX` entry (`cuda_idx !=
@@ -926,12 +956,19 @@ fn vpstate_v20_has_distinct_cuda_max(
 /// `_ROM` cache never let an unreadable optional Factory OC pointer/page discard valid
 /// baseline P0 clocks, Maxwell VPSTATE 1.0 ratings, or ECC capability reads.
 #[inline(never)]
-pub fn read_prom_vbios_factory_oc(
-    mut rd32: impl FnMut(u64) -> u32,
-) -> Option<VbiosFactoryOcOverlay> {
+pub fn read_prom_vbios_factory_oc(rd32: impl FnMut(u64) -> u32) -> Option<VbiosFactoryOcOverlay> {
+    prom_factory_oc(rd32).flatten()
+}
+
+/// [`read_prom_vbios_factory_oc`] that tells its two `None` apart. `Some(None)`: the ROM has no
+/// table, or every entry of its table is unused (flag 0 or 1, value 0; the Tesla P4, P40 and
+/// P100 images are like this). `None`: the answer is not known, for example because a table is
+/// there and this decoder cannot use it.
+#[inline(never)]
+fn prom_factory_oc(mut rd32: impl FnMut(u64) -> u32) -> Option<Option<VbiosFactoryOcOverlay>> {
     let tables = prom_perf_tables(&mut rd32, 0x9c)?;
     if tables.perf_token_size < 0x9c {
-        return None;
+        return Some(None);
     }
     // Only P-state 5.0 boards use BIT 'P'+0x98 Factory OC v1.0; reject Maxwell P-state 4.0
     // before touching +0x98 so an ACPI-only Maxwell ROM never fetches an unused page.
@@ -942,9 +979,12 @@ pub fn read_prom_vbios_factory_oc(
     )
     .is_some_and(|pptr| prom_u8(&mut rd32, pptr) == 0x50);
     if !pstate50 {
-        return None;
+        return Some(None);
     }
     let factory_oc_raw = prom_u32(&mut rd32, tables.perf_token_ptr + 0x98);
+    if factory_oc_raw == 0 {
+        return Some(None);
+    }
     let optr = adjust_prom_ptr(factory_oc_raw, tables.image0_end, tables.expansion_delta)?;
     // Validate the version byte before reading the rest of the 6-byte header so an
     // unsupported table straddling a page boundary cannot trigger an unnecessary page fetch.
@@ -971,6 +1011,17 @@ pub fn read_prom_vbios_factory_oc(
     if s2_start.checked_add(s2_bytes)? > PROM_BYTES {
         return None;
     }
+    let unused = [(s1_start, s1_cnt, s1_esz), (s2_start, s2_cnt, s2_esz)]
+        .into_iter()
+        .all(|(start, count, size)| {
+            (0..count).all(|i| {
+                let at = start + i * size;
+                prom_u8(&mut rd32, at) <= 1 && prom_u32(&mut rd32, at + 1) == 0
+            })
+        });
+    if unused {
+        return Some(None);
+    }
 
     let (cptr, gpc_idx, gpc_div2, mclk_idx) = prom_clocks_domain_map(
         &mut rd32,
@@ -980,9 +1031,14 @@ pub fn read_prom_vbios_factory_oc(
     )?;
 
     let mut out = VbiosFactoryOcOverlay::default();
+    // The Tesla P40 (device 1b38 in the PCIR of the image) takes its clocks from its own tables
+    // ([`read_prom_vbios_tesla_clocks`]), which have no rule for a delta: none is read for it.
+    let pcir = u32::from(prom_u16(&mut rd32, 0x18));
+    let takes_gpc_delta = gpc_div2 && prom_u16(&mut rd32, pcir + 6) != 0x1b38;
 
     // Section 1: map overclockable MASTER domains in Clock Domains 3.0/3.5 (`usage == 1`
-    // with non-zero signed 16-bit MHz delta bounds at entry `+3..+7`) to find MCLK's slot.
+    // with non-zero signed 16-bit MHz delta bounds at entry `+3..+7`) to find the slots of
+    // GPC2CLK (GP10x) and MCLK.
     if s1_cnt > 0 {
         let chsz = u32::from(prom_u8(&mut rd32, cptr + 1));
         let cesz = u32::from(prom_u8(&mut rd32, cptr + 2));
@@ -999,7 +1055,7 @@ pub fn read_prom_vbios_factory_oc(
                 let dmin_mhz = prom_u16(&mut rd32, doff + 3) as i16;
                 let dmax_mhz = prom_u16(&mut rd32, doff + 5) as i16;
                 if usage == 1 && (dmin_mhz != 0 || dmax_mhz != 0) {
-                    if dom == mclk_idx {
+                    if dom == mclk_idx || (takes_gpc_delta && dom == gpc_idx) {
                         if oc_slot < s1_cnt && dmin_mhz <= dmax_mhz {
                             let eo = s1_start + oc_slot * s1_esz;
                             if prom_u8(&mut rd32, eo) == 1 {
@@ -1007,11 +1063,17 @@ pub fn read_prom_vbios_factory_oc(
                                 let min_khz = i32::from(dmin_mhz).saturating_mul(1000);
                                 let max_khz = i32::from(dmax_mhz).saturating_mul(1000);
                                 if (min_khz..=max_khz).contains(&delta_khz) {
-                                    out.mclk_delta_khz = delta_khz;
+                                    if dom == mclk_idx {
+                                        out.mclk_delta_khz = delta_khz;
+                                    } else {
+                                        out.gpc2_delta_khz = delta_khz;
+                                    }
                                 }
                             }
                         }
-                        break;
+                        if dom == mclk_idx {
+                            break;
+                        }
                     }
                     oc_slot += 1;
                 }
@@ -1035,7 +1097,11 @@ pub fn read_prom_vbios_factory_oc(
     };
     out.base_gpc_khz = read_sec2_khz(0);
     out.boost_gpc_khz = read_sec2_khz(1);
-    if out.base_gpc_khz.is_none() && out.boost_gpc_khz.is_none() && out.mclk_delta_khz == 0 {
+    if out.base_gpc_khz.is_none()
+        && out.boost_gpc_khz.is_none()
+        && out.mclk_delta_khz == 0
+        && out.gpc2_delta_khz == 0
+    {
         return None;
     }
     if out.boost_gpc_khz.is_some() {
@@ -1048,7 +1114,16 @@ pub fn read_prom_vbios_factory_oc(
             gpc_div2,
         );
     }
-    Some(out)
+    Some(Some(out))
+}
+
+/// The P0 graphics maximum of a GP10x board with its factory delta, as stock makes it
+/// (`_nv012441rm`): the sum in GPC2CLK MHz goes down to a step of 25.3125 MHz.
+fn gp10x_gpc_max_with_delta(max_khz: u32, gpc2_delta_khz: i32) -> u32 {
+    let gpc2_mhz = (i64::from(max_khz) * 2 + i64::from(gpc2_delta_khz)) / 1000;
+    // A step is 405/16 MHz. `+ 1` finds the step whose value, cut to whole MHz, equals the sum.
+    let steps = ((gpc2_mhz + 1) * 16 - 1) / 405;
+    u32::try_from(steps * 405 / 16 * 500).unwrap_or(0)
 }
 
 /// Applies validated `BIT 'P'` `+0x98` Factory OC overrides onto decoded P0/VPSTATE clocks;
@@ -1075,6 +1150,22 @@ pub fn with_factory_oc(
         if u32::try_from(adj).is_ok_and(|v| VBIOS_MCLK_KHZ_RANGE.contains(&v)) {
             merged.p0_mclk_khz = adj as u32;
         }
+    }
+    if oc.gpc2_delta_khz != 0 && merged.p0_gpc_max_khz != 0 {
+        let max = gp10x_gpc_max_with_delta(merged.p0_gpc_max_khz, oc.gpc2_delta_khz);
+        if VBIOS_GPC_KHZ_RANGE.contains(&max) {
+            merged.p0_gpc_max_khz = max;
+            // Stock makes this maximum from the P0 clock and the delta, with no look at the
+            // Boost clock (`_nv050866rm`). The clamps below and the replies take the highest of
+            // these clocks, so none of them stays above it.
+            merged.base_gpc_khz = merged.base_gpc_khz.min(max);
+            merged.boost_gpc_khz = merged.boost_gpc_khz.min(max);
+            merged.cuda_max_gpc_khz = merged.cuda_max_gpc_khz.min(max);
+        }
+    }
+    // A graphics delta alone that changed nothing leaves the record as it was.
+    if oc.is_graphics_delta_only() && merged == orig {
+        return clocks;
     }
     merged.boost_gpc_khz = merged.boost_gpc_khz.max(merged.base_gpc_khz);
     merged.cuda_max_gpc_khz = merged.cuda_max_gpc_khz.max(merged.base_gpc_khz);
@@ -1678,7 +1769,9 @@ pub fn gpu_query_ecc_configuration(modes: EccModes, params: &mut [u8]) -> NvStat
         return status::INVALID_PARAM_STRUCT;
     }
     let (configured, default_on) = match modes {
-        Ok(modes) => modes,
+        Ok((configured, Some(default_on))) => (configured, default_on),
+        // stock divergence SD-113: stock has the VBIOS in memory, so the default is always known there.
+        Ok((_, None)) => return status::NOT_SUPPORTED,
         Err(st) => return st,
     };
     put(params, 0, u32::from(configured));
@@ -3911,6 +4004,46 @@ pub fn pmgr_pwr_policy_info_for_limits(limits: PwrLimits, params: &mut [u8]) -> 
     st
 }
 
+/// The power policy controls on a board whose VBIOS names no limit, see
+/// [`try_read_prom_vbios_no_pwr_limit`]. `0x2080a618` has no policy and 0xff in each index, so
+/// NVML reports the limits as not supported. The limit controls find no policy at any index.
+/// stock divergence SD-163: stock's `0x2080a618` still lists the policies of a table without an index.
+#[inline(never)]
+pub fn pmgr_pwr_policy_without_limit(cmd: u32, params: &mut [u8]) -> NvStatus {
+    use crate::rmapi::gpu as c;
+    let size = match cmd {
+        c::CMD_PMGR_PWR_POLICY_GET_INFO => 8620,
+        c::CMD_PMGR_PWR_POLICY_GET_CONTROL => 4432,
+        c::CMD_PMGR_PWR_POLICY_IDX_LIMIT_ARB_INPUT_GET => 8,
+        _ => 12,
+    };
+    if params.len() < size {
+        return status::INVALID_PARAM_STRUCT;
+    }
+    match cmd {
+        c::CMD_PMGR_PWR_POLICY_GET_INFO => {
+            zero_slice(params);
+            for off in [0x28, 0x54] {
+                put(params, off, 0x00ff_ffff);
+            }
+            for off in [0x44, 0x48, 0x4c, 0x50] {
+                put(params, off, u32::MAX);
+            }
+            for off in [0x215c, 0x2164, 0x216c, 0x2174] {
+                put(params, off, 0xff);
+            }
+            put(params, 0x217c, 0x7fff_ffff);
+            status::OK
+        }
+        c::CMD_PMGR_PWR_POLICY_GET_CONTROL => {
+            zero_slice(params);
+            put(params, 0x0c, 0xff);
+            status::OK
+        }
+        _ => status::NOT_SUPPORTED,
+    }
+}
+
 /// Architecture-aware `0x2080e61e` (`NV2080_CTRL_CMD_PMGR_PWR_POLICY_IDX_LIMIT_ARB_INPUT_SET`).
 #[inline(never)]
 pub fn pmgr_pwr_policy_limit_arb_input_set_for_limits(
@@ -4713,13 +4846,13 @@ pub fn perf_pstates20_boost(params: &mut [u8]) -> NvStatus {
     status::OK
 }
 
-/// `0x20809001` on a Tesla P40 (ALL, PROGRAMMABLE_ONLY), which `0x20809019` and `0x2080a060`
-/// repeat [O].
+/// `0x20809001` on a Tesla P40 (ALL, PROGRAMMABLE_ONLY) [O]. `0x20809019` and `0x2080a060`
+/// repeat them, also on a Tesla P4 [O].
 pub const TESLA_CLK_DOMAINS_ALL: u32 = 0x2d_d030;
 /// See [`TESLA_CLK_DOMAINS_ALL`].
 pub const TESLA_CLK_DOMAINS_PROGRAMMABLE: u32 = 0x29_d010;
 
-/// `0x2080a060` on a Tesla P40: stock's words [O], with the programmable domain mask of
+/// `0x2080a060` on a Tesla P40 and P4: stock's words [O], with the programmable domain mask of
 /// `0x20809019` at 0x10.
 #[inline(never)]
 pub fn perf_pstates20_boost_tesla(params: &mut [u8]) -> NvStatus {
@@ -4760,24 +4893,28 @@ const TESLA_CLK_DOMAINS_WORDS: [(usize, u32); 55] = [
     (0xae4, 0x200),
 ];
 
-/// `0x20809019` on a Tesla P40. The tables also describe a Tesla P4, but two words below have no
-/// rule.
+/// `0x20809019` on a Tesla P40 and P4. The word at 0x38 is the mask of active GPCs
+/// (`_nv020497rm` -> `_nv018499rm`), the row word at +0x18 the mask of voltage rails
+/// (`_nv012596rm`).
 #[inline(never)]
-pub fn clk_domains_info_tesla(clocks: &VbiosTeslaClocks, params: &mut [u8]) -> NvStatus {
+pub fn clk_domains_info_tesla(
+    clocks: &VbiosTeslaClocks,
+    gpc_mask: u32,
+    params: &mut [u8],
+) -> NvStatus {
     if params.len() < 10800 {
         return status::INVALID_PARAM_STRUCT;
     }
     zero_slice(params);
     apply_words(params, &TESLA_CLK_DOMAINS_WORDS);
-    // No rule is known for 0x38 and the row word at +0x18: the P40 capture's values [O].
-    put(params, 0x38, 0x3f);
+    put(params, 0x38, gpc_mask);
     for (row, &programming) in clocks.programming.iter().enumerate() {
         let entry = 0x30 + 0x150 * row;
         // Rows 5 and 6 are the fixed NVDCLK and PWRCLK.
         if row == 5 || row == 6 {
             continue;
         }
-        put(params, entry + 0x18, 1);
+        put(params, entry + 0x18, clocks.rail_mask);
         put(params, entry + 0x1c, u32::from(programming));
     }
     for (row, &mhz) in [5usize, 6].iter().zip(&clocks.fixed_mhz) {
@@ -4834,7 +4971,7 @@ fn put_vpstate<const N: usize>(
     }
 }
 
-/// `0x2080a0a7` on a Tesla P40 (14988 bytes): P8 in slot 0 and P0 in slot 3 (stride
+/// `0x2080a0a7` on a Tesla P40 and P4 (14988 bytes): P8 in slot 0 and P0 in slot 3 (stride
 /// 0x1d4 from 0x0c), per domain from +0x14 (stride 0x1c) flags and min, max, nominal, each
 /// twice.
 #[inline(never)]
@@ -4863,7 +5000,7 @@ pub fn perf_pstates_info_tesla(clocks: &VbiosTeslaClocks, params: &mut [u8]) -> 
     status::OK
 }
 
-/// `0x2080a0a8` on a Tesla P40 (19724 bytes): the same clocks (stride 0x268 from 0x0c,
+/// `0x2080a0a8` on a Tesla P40 and P4 (19724 bytes): the same clocks (stride 0x268 from 0x0c,
 /// rows from +8), the second of each pair 0 for a fixed clock.
 #[inline(never)]
 pub fn perf_pstates_status_tesla(clocks: &VbiosTeslaClocks, params: &mut [u8]) -> NvStatus {
@@ -4894,7 +5031,7 @@ pub fn perf_pstates_status_tesla(clocks: &VbiosTeslaClocks, params: &mut [u8]) -
     status::OK
 }
 
-/// `0x2080a0a4` on a Tesla P40 (67396 bytes): the VBIOS's four virtual P-states from 0x4c
+/// `0x2080a0a4` on a Tesla P40 and P4 (67396 bytes): the VBIOS's four virtual P-states from 0x4c
 /// (stride 0x108), per domain four u16 MHz from byte 6. The words at 0x38 and 0x3c are the
 /// table's header bytes 9, 10 and 8, 6, 7, 11. The P40 capture stops at byte 65536; the rest is
 /// zero, as `perf_vpstates_info` answers.
@@ -4922,7 +5059,7 @@ pub fn perf_vpstates_info_tesla(clocks: &VbiosTeslaClocks, params: &mut [u8]) ->
     status::OK
 }
 
-/// `0x2080a0a6` on a Tesla P40 (34720 bytes): as `perf_vpstates_info_tesla` from 0x28
+/// `0x2080a0a6` on a Tesla P40 and P4 (34720 bytes): as `perf_vpstates_info_tesla` from 0x28
 /// (stride 0x88) with two values per domain; word 0 is 0xff with the input's default flag at
 /// 0x24 set, the flag kept.
 #[inline(never)]
@@ -5370,6 +5507,202 @@ pub fn with_vpstate_v10_from_acpi_or_bar0(
     with_vpstate_v10_khz(clocks, clock, khz)
 }
 
+/// Highest P0 clocks (kHz) of a GM107 board, read from its VBIOS.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MaxClocks {
+    pub gpc_khz: u32,
+    pub video_khz: u32,
+}
+
+/// Architecture and implementation of GM107, the only chip whose [`MaxClocks`] are read.
+const GM107: [u32; 2] = [0x110, 7];
+
+/// Reads [`MaxClocks`] the way stock 580.178.04 finds them for `0x2080a06b` on a GTX 750 Ti [E]:
+/// the P0 row of the BOOST table 1.1 (BIT `'P'` + 0x30) limits the graphics clock, and the last P0
+/// step of the CSTEP table 1.0 (+ 0x34) not above that limit is the maximum. The video maximum is a
+/// percentage of it, cut at the limit in the SYS part of the same BOOST row.
+///
+/// Stock can also raise the SYS limits to the SYS clock of the P-state table; that is not done here
+/// (stock divergence SD-157).
+///
+/// `chip` is `[architecture, implementation]`. `None` for another chip, when a read failed, and
+/// for tables that do not have the form of the GM107 images looked at. The two clocks come together
+/// or not at all.
+#[inline(never)]
+pub fn read_prom_max_clocks(
+    chip: [u32; 2],
+    prom: impl FnMut(u64) -> Option<u32>,
+) -> Option<MaxClocks> {
+    if chip != GM107 {
+        return None;
+    }
+    let mut status = PromReadStatus::default();
+    let mut rd32 = status.reader(prom);
+    let clocks = prom_max_clocks(&mut rd32);
+    drop(rd32);
+    status.finish(clocks)
+}
+
+fn prom_max_clocks(rd32: &mut impl FnMut(u64) -> u32) -> Option<MaxClocks> {
+    // Without a long enough 'P' token every pointer is 0, and the next read refuses that.
+    let tables = prom_perf_tables(rd32, 0x3c)?;
+    let (image0_end, delta) = (tables.image0_end, tables.expansion_delta);
+    // Some images (four of GM108) have a P0 row in BOOST but no P0 in the P-state table.
+    prom_pstate40_p0_mclk_khz(rd32, tables.perf_table_raw, image0_end, delta)?;
+    let mut table = |slot: u32| {
+        let raw = prom_u32(rd32, tables.perf_token_ptr + slot);
+        let ptr = adjust_prom_ptr(raw, image0_end, delta)?;
+        (ptr <= PROM_BYTES - 6).then(|| (ptr, [0, 1, 2, 3, 4, 5].map(|i| prom_u8(rd32, ptr + i))))
+    };
+    // Version, header size and row sizes must be the known ones; the counts are bytes, so no sum
+    // below can overflow.
+    let (boost, [0x11, 6, 6, 6, parts, rows]) = table(0x30)? else {
+        return None;
+    };
+    let (cstep, [0x10, 7, 8, ranges, 5, steps]) = table(0x34)? else {
+        return None;
+    };
+    let (parts, rows) = (u32::from(parts), u32::from(rows));
+    let (ranges, steps) = (u32::from(ranges), u32::from(steps));
+    let first_step = cstep + 7 + 8 * ranges;
+    if boost + 6 + rows * (6 + 6 * parts) > PROM_BYTES || first_step + 5 * steps > PROM_BYTES {
+        return None;
+    }
+
+    let row = prom_p0_gpc_row(rd32, boost + 6, 6 + 6 * parts, rows)?;
+    let (min, limit) = (prom_u16(rd32, row + 2), prom_u16(rd32, row + 4));
+    let range = prom_p0_gpc_row(rd32, cstep + 7, 8, ranges)?;
+    let (first, last) = (prom_u8(rd32, range + 2), prom_u8(rd32, range + 3));
+    if u32::from(last) >= steps {
+        return None;
+    }
+    let (mut max, mut before) = (0, 0);
+    for step in first..=last {
+        let at = first_step + 5 * u32::from(step);
+        let mhz = prom_u16(rd32, at);
+        // All steps must be in order, also those above the limit.
+        if mhz <= before {
+            return None;
+        }
+        if mhz <= limit {
+            max = mhz;
+        } else if before < limit && prom_u8(rd32, at + 2) != 0 {
+            // Stock takes the step before only when this byte is 0, else it calculates a clock.
+            return None;
+        }
+        before = mhz;
+    }
+
+    // The part with selector 4 is SYS2CLK, the clock that NVML shows as the video clock.
+    let mut sys = (0..parts)
+        .map(|i| row + 6 + 6 * i)
+        .filter(|&part| prom_u8(rd32, part) == 4);
+    let (Some(part), None) = (sys.next(), sys.next()) else {
+        return None;
+    };
+    let percent = u32::from(prom_u8(rd32, part + 1));
+    let sys_min = u32::from(prom_u16(rd32, part + 2)) * 1000;
+    let sys_limit = u32::from(prom_u16(rd32, part + 4)) * 1000;
+    let sys_max = (u32::from(max) * 10 * percent).min(sys_limit);
+    // The tables hold twice the clock that NVML shows.
+    let (gpc_khz, video_khz) = (u32::from(max) * 500, sys_max / 2);
+    let valid = max >= min
+        && (1..=100).contains(&percent)
+        && sys_max >= sys_min
+        && [gpc_khz, video_khz]
+            .iter()
+            .all(|khz| VBIOS_GPC_KHZ_RANGE.contains(khz));
+    valid.then_some(MaxClocks { gpc_khz, video_khz })
+}
+
+/// The only one of `count` BOOST or CSTEP rows for the graphics clock (domain 0) in P0 (`0xf`).
+fn prom_p0_gpc_row(
+    rd32: &mut impl FnMut(u64) -> u32,
+    first: u32,
+    stride: u32,
+    count: u32,
+) -> Option<u32> {
+    let mut rows = (0..count)
+        .map(|i| first + i * stride)
+        .filter(|&row| prom_u16(rd32, row) & 0x3ff == 0xf << 5);
+    let row = rows.next()?;
+    rows.next().is_none().then_some(row)
+}
+
+/// Puts the maximum clocks into the P0 block at `gpc_base` of an answered `0x2080a0a7` or
+/// `0x2080a0a8`: the graphics and the video row.
+pub fn with_max_clocks(
+    st: NvStatus,
+    clocks: Option<MaxClocks>,
+    gpc_base: usize,
+    params: &mut [u8],
+) -> NvStatus {
+    if st == status::OK
+        && let Some(clocks) = clocks
+    {
+        for (row, khz) in [(0, clocks.gpc_khz), (0x8c, clocks.video_khz)] {
+            put(params, gpc_base + row + 8, khz);
+            put(params, gpc_base + row + 12, khz);
+        }
+    }
+    st
+}
+
+/// Whether the VBIOS of a GM107 board (`chip` as for [`read_prom_max_clocks`]) names no virtual
+/// P-state for NVML's "Max Customer Boost". In stock 580.178.04 this is byte 23 of the header of the
+/// Virtual P-state Table 1.0 (`_nv000272rm`): it needs a header of `0x18` bytes and must name a row
+/// with a P-state. The known GM107 images have a header of `0x17` bytes. `None` for another chip,
+/// another table or a failed read.
+#[inline(never)]
+pub fn read_prom_no_customer_boost(
+    chip: [u32; 2],
+    prom: impl FnMut(u64) -> Option<u32>,
+) -> Option<bool> {
+    if chip != GM107 {
+        return None;
+    }
+    let mut status = PromReadStatus::default();
+    let mut rd32 = status.reader(prom);
+    let none = prom_no_customer_boost(&mut rd32);
+    drop(rd32);
+    status.finish(none)
+}
+
+fn prom_no_customer_boost(rd32: &mut impl FnMut(u64) -> u32) -> Option<bool> {
+    let tables = prom_perf_tables(rd32, 0x3c)?;
+    let table = adjust_prom_ptr(
+        tables.vpstate_raw,
+        tables.image0_end,
+        tables.expansion_delta,
+    )?;
+    if table > PROM_BYTES - 0x17 {
+        return None;
+    }
+    let header = [0, 1, 2, 3, 4, 5].map(|i| prom_u8(rd32, table + i));
+    let rows = match header {
+        // This header ends before byte 23.
+        [0x10, 0x17, 5, 2, 1, _] => return Some(true),
+        [0x10, 0x18, 5, 2, 1, rows] if table <= PROM_BYTES - 0x18 => rows,
+        _ => return None,
+    };
+    let row = prom_u8(rd32, table + 23);
+    let at = table + 0x18 + 7 * u32::from(row);
+    Some(row >= rows || at >= PROM_BYTES || !(1..=0x0f).contains(&prom_u8(rd32, at)))
+}
+
+/// `0x2080a0a4` without a virtual P-state for "Max Customer Boost": byte 0x3f, its entry number, is
+/// `0xff`. NVML then shows N/A.
+pub fn perf_vpstates_info_no_customer_boost(
+    clocks: Option<VbiosP0Clocks>,
+    params: &mut [u8],
+) -> NvStatus {
+    let st = perf_vpstates_info_with_clocks(clocks, params);
+    if st == status::OK {
+        params[0x3f] = 0xff;
+    }
+    st
+}
+
 /// All VBIOS clock decoders through one reader, for sources that cannot fail (BAR0).
 pub fn read_prom_vbios_clocks(mut rd32: impl FnMut(u64) -> u32) -> Option<VbiosP0Clocks> {
     let clocks = read_prom_vbios_p0_clocks(&mut rd32);
@@ -5399,6 +5732,8 @@ pub struct VbiosTeslaClocks {
     pub vpstates: [[u16; 9]; 4],
     /// Virtual P-state Table 2.0 header bytes 6..=11 (entry indices).
     pub vpstate_selectors: [u8; 6],
+    /// The voltage rails stock builds from the rail table, one bit per rail.
+    pub rail_mask: u32,
 }
 
 impl VbiosTeslaClocks {
@@ -5410,6 +5745,7 @@ impl VbiosTeslaClocks {
         fixed_mhz: [0; 2],
         vpstates: [[0; 9]; 4],
         vpstate_selectors: [0; 6],
+        rail_mask: 0,
     };
 
     /// Clears every field in place. A bulk assignment would become a `memset`, which the
@@ -5437,14 +5773,16 @@ impl VbiosTeslaClocks {
         for value in &mut self.vpstate_selectors {
             *value = core::hint::black_box(0);
         }
+        self.rail_mask = 0;
     }
 }
 
 /// Reads [`VbiosTeslaClocks`] into `out`, in place: the kernel build cannot link the `memcpy`
 /// that returning a record of this size takes. `out.read` stays clear for any table layout other
 /// than the one the two captured boards have, for an unusable value, for a failed read (`None` or
-/// a priv error word), and for a board with a factory OC override (the stock captures have none,
-/// so how it enters these replies is unknown).
+/// a priv error word), and for a board with a factory OC override or a factory OC table that this
+/// driver cannot decode (the stock captures have no override, so how one enters these replies is
+/// unknown).
 #[inline(never)]
 pub fn read_prom_vbios_tesla_clocks(
     mut try_rd32: impl FnMut(u64) -> Option<u32>,
@@ -5462,7 +5800,7 @@ pub fn read_prom_vbios_tesla_clocks(
     };
     // `None` below is a rejected table.
     let mut fill = || -> Option<()> {
-        if read_prom_vbios_factory_oc(&mut rd32).is_some() {
+        if prom_factory_oc(&mut rd32) != Some(None) {
             return None;
         }
         let tables = prom_perf_tables(&mut rd32, 4)?;
@@ -5567,6 +5905,17 @@ pub fn read_prom_vbios_tesla_clocks(
                 return None;
             }
         }
+
+        // Voltage rail table: BIT 'P' v2 dword 26.
+        if tables.perf_token_size < 0x6c {
+            return None;
+        }
+        let token = (
+            tables.perf_token_ptr,
+            tables.image0_end,
+            tables.expansion_delta,
+        );
+        out.rail_mask = PerfGroupTable::at_slot(&mut rd32, token, 0x68)??.rail_mask()?;
         Some(())
     };
     let filled = fill().is_some();
@@ -6051,6 +6400,21 @@ impl PerfGroupTable {
         (end <= PROM_BYTES).then_some(true)
     }
 
+    /// One bit per rail that stock builds: `_nv060958rm` admits entry 0 for HAL 0, and entries 0
+    /// and 1 for HAL 1. `None` also when no rail is built or one of them lies outside the PROM
+    /// window.
+    fn rail_mask(&self) -> Option<u32> {
+        if !self.rails_built()? {
+            return None;
+        }
+        let rails = self.count.min(u32::from(self.byte4) + 1);
+        let end = self
+            .ptr
+            .checked_add(self.header_size)?
+            .checked_add(rails.checked_mul(self.entry_size)?)?;
+        (end <= PROM_BYTES).then_some((1 << rails) - 1)
+    }
+
     /// `_nv000275rm`: version `0x1x` only, header of 4 bytes or more, entry size `0x18` or more
     /// (`0x40` otherwise). Entry types 1 and 2 build a device; other types are skipped.
     fn devices_built(&self, rd32: &mut impl FnMut(u64) -> u32) -> Option<bool> {
@@ -6128,6 +6492,14 @@ pub fn read_prom_vbios_pwr_limits(rd32: impl FnMut(u64) -> u32) -> Option<PwrLim
         .map(|policy| policy.limits)
 }
 
+/// The policy index of the VBIOS Power Policy Table that NVML takes, and its entry.
+struct PromPwrPolicyIndex {
+    family: u8,
+    tgp: bool,
+    /// `None` when the index or its entry lies outside the table or the PROM window.
+    entry: Option<u32>,
+}
+
 /// Reads the board power policy envelope `(min_mw, default_mw, max_mw)` from PROM VBIOS
 /// Power Policy Table 3.x (`BIT 'P'` slot `0x2c`, header `+0x0a` = `tgpPolicyIdx`, entry
 /// `+2/+6/+10` = `limitMin` / `limitRated` / `limitMax` in mW — matching
@@ -6140,62 +6512,8 @@ pub fn read_prom_vbios_pwr_limits(rd32: impl FnMut(u64) -> u32) -> Option<PwrLim
 /// 0xff: TGP (`+0x28`), table entry 8 (`+0x2a`), then table entry 3 (`+0x47`).
 #[inline(never)]
 pub fn read_prom_vbios_pwr_policy(mut rd32: impl FnMut(u64) -> u32) -> Option<VbiosPwrPolicy> {
-    const PWR_POLICY_SLOT: u32 = 0x2c;
-    let (dptr, image0_end, expansion_delta) =
-        prom_bit_perf_v2_token(&mut rd32, PWR_POLICY_SLOT + 4)?;
-    let pwr_policy_raw = prom_u32(&mut rd32, dptr + PWR_POLICY_SLOT);
-
-    let ptr = adjust_prom_ptr(pwr_policy_raw, image0_end, expansion_delta)?;
-    if ptr.checked_add(4)? > PROM_BYTES {
-        return None;
-    }
-    let ver = prom_u8(&mut rd32, ptr);
-    // 3.x is `_nv013040rm`; 2.x is `_nv000255rm`'s 0x20 arm. 0x1x builds no policy and 0x4x
-    // has its own parser (`_nv013041rm`), which is not modelled here.
-    let family = ver & 0xf0;
-    // Header offsets of the policy indices in NVML's order, each with the smallest header
-    // from which stock reads it.
-    let (idx_offs, min_ent_sz): (&[(u32, u32)], u32) = match family {
-        0x30 => (&[(0x0a, 0x0b), (0x26, 0x27), (0x0d, 0x0e)], 14),
-        0x20 => (&[(0x09, 0x0b), (0x0e, 0x1f)], 22),
-        _ => return None,
-    };
-    let hdr_sz = u32::from(prom_u8(&mut rd32, ptr + 1));
-    let ent_sz = u32::from(prom_u8(&mut rd32, ptr + 2));
-    let ent_cnt = u32::from(prom_u8(&mut rd32, ptr + 3));
-    if hdr_sz <= 0x0a
-        || ent_sz < min_ent_sz
-        || ent_cnt == 0
-        || ent_cnt > 32
-        || ptr.checked_add(hdr_sz)? > PROM_BYTES
-    {
-        return None;
-    }
-    // The first index that is not 0xff decides, even when its entry is unusable.
-    let mut found = None;
-    let mut nth = 0usize;
-    for &(off, min_hdr) in idx_offs {
-        if hdr_sz < min_hdr {
-            continue;
-        }
-        let idx = u32::from(prom_u8(&mut rd32, ptr + off));
-        if idx != 0xff {
-            found = Some((nth, idx));
-            break;
-        }
-        nth += 1;
-    }
-    let (nth, idx) = found?;
-    if idx >= ent_cnt {
-        return None;
-    }
-    let entry = ptr
-        .checked_add(hdr_sz)?
-        .checked_add(idx.checked_mul(ent_sz)?)?;
-    if entry.checked_add(14)? > PROM_BYTES {
-        return None;
-    }
-    let tgp = nth == 0;
+    let PromPwrPolicyIndex { family, tgp, entry } = prom_pwr_policy_index(&mut rd32)??;
+    let entry = entry?;
     let first = prom_u8(&mut rd32, entry);
     if !tgp && first & 0x10 != 0 {
         // Bit 4 is the unit (entry `+6` of the `0x2080a618` reply). NVML reports an error, not
@@ -6217,6 +6535,103 @@ pub fn read_prom_vbios_pwr_policy(mut rd32: impl FnMut(u64) -> u32) -> Option<Vb
     };
     // Laptop GP107 and GP108 images hold 5001 W as "no limit", and stock reports it.
     (limits.is_ordered() && limits.max_mw <= 10_000_000).then_some(VbiosPwrPolicy { limits, tgp })
+}
+
+/// Whether the VBIOS names no board power limit, so that stock 580.178.04 has none to report:
+/// no Power Policy Table (`_nv000255rm` returns 0x56), a version 0x1x table (it builds no
+/// policy), or a 2.x or 3.x table with 0xff in each index that NVML reads. `None`: a read
+/// failed, or the table is not understood. That is not "no limit".
+pub fn try_read_prom_vbios_no_pwr_limit(rd32: impl FnMut(u64) -> Option<u32>) -> Option<bool> {
+    let mut status = PromReadStatus::default();
+    let mut rd32 = status.reader(rd32);
+    // This comes first: the index lookup ends with the check that the device is still there.
+    let usable = last_perf_token_is_usable(&mut rd32);
+    let no_limit = match prom_pwr_policy_index(&mut rd32) {
+        Some(None) => usable.then_some(true),
+        index => index.map(|_| false),
+    };
+    drop(rd32);
+    status.finish(no_limit)
+}
+
+/// The lookups skip a `BIT 'P'` token that is refused. When that is the last one, it may have
+/// held the table, so an earlier token does not show that there is none.
+fn last_perf_token_is_usable(rd32: &mut impl FnMut(u64) -> u32) -> bool {
+    prom_bit_scan(rd32, true).is_some_and(|header| {
+        let mut read = |at| prom_byte_opt(rd32, at);
+        header
+            .find_last_token(&mut read, PROM_BYTES as usize, PERF_V2)
+            .is_some()
+    })
+}
+
+/// Finds the policy index that NVML takes. `Some(None)`: the VBIOS names no policy. `None`: the
+/// image or the table is not usable.
+fn prom_pwr_policy_index(rd32: &mut impl FnMut(u64) -> u32) -> Option<Option<PromPwrPolicyIndex>> {
+    const PWR_POLICY_SLOT: u32 = 0x2c;
+    let Some((dptr, image0_end, expansion_delta)) = prom_bit_perf_group(rd32, PWR_POLICY_SLOT + 4)?
+    else {
+        return Some(None);
+    };
+    let pwr_policy_raw = prom_u32(rd32, dptr + PWR_POLICY_SLOT);
+    if pwr_policy_raw == 0 {
+        return Some(None);
+    }
+
+    let ptr = adjust_prom_ptr(pwr_policy_raw, image0_end, expansion_delta)?;
+    if ptr.checked_add(4)? > PROM_BYTES {
+        return None;
+    }
+    let ver = prom_u8(rd32, ptr);
+    // 3.x is `_nv013040rm`; 2.x is `_nv000255rm`'s 0x20 arm. 0x1x builds no policy and 0x4x
+    // has its own parser (`_nv013041rm`), which is not modelled here.
+    let family = ver & 0xf0;
+    // Header offsets of the policy indices in NVML's order, each with the smallest header
+    // from which stock reads it.
+    let (idx_offs, min_ent_sz): (&[(u32, u32)], u32) = match family {
+        0x30 => (&[(0x0a, 0x0b), (0x26, 0x27), (0x0d, 0x0e)], 14),
+        0x20 => (&[(0x09, 0x0b), (0x0e, 0x1f)], 22),
+        0x10 => return Some(None),
+        _ => return None,
+    };
+    let hdr_sz = u32::from(prom_u8(rd32, ptr + 1));
+    let ent_sz = u32::from(prom_u8(rd32, ptr + 2));
+    let ent_cnt = u32::from(prom_u8(rd32, ptr + 3));
+    if hdr_sz <= 0x0a
+        || ent_sz < min_ent_sz
+        || ent_cnt == 0
+        || ent_cnt > 32
+        || ptr.checked_add(hdr_sz)? > PROM_BYTES
+    {
+        return None;
+    }
+    // The first index that is not 0xff decides, even when its entry is unusable.
+    let mut found = None;
+    let mut nth = 0usize;
+    for &(off, min_hdr) in idx_offs {
+        if hdr_sz < min_hdr {
+            continue;
+        }
+        let idx = u32::from(prom_u8(rd32, ptr + off));
+        if idx != 0xff {
+            found = Some((nth, idx));
+            break;
+        }
+        nth += 1;
+    }
+    let Some((nth, idx)) = found else {
+        // `_nv013040rm` refuses a header below 0x1e bytes. A table that leaves the PROM window
+        // is damaged. A device that is gone also reads 0xff, so the version must still be there.
+        let refused =
+            (family == 0x30 && hdr_sz < 0x1e) || ptr + hdr_sz + ent_cnt * ent_sz > PROM_BYTES;
+        return (!refused && prom_u8(rd32, ptr) == ver).then_some(None);
+    };
+    let entry = ptr + hdr_sz + idx * ent_sz;
+    Some(Some(PromPwrPolicyIndex {
+        family,
+        tgp: nth == 0,
+        entry: (idx < ent_cnt && entry + 14 <= PROM_BYTES).then_some(entry),
+    }))
 }
 
 /// VBIOS-discovered TI INA3221 board power monitor coordinates (`BIT 'P'` slot `0x28`
@@ -6784,9 +7199,9 @@ mod tests {
         let closed = (b'i', 2, 0x60, 0x500); // the gate is open at 0x400 and closed at 0x500
         let (least, short) = ((b'i', 2, 0x44, 0x400), |v, size| (b'i', v, size, 0x500));
         for (tokens, want) in [
-            (&[short(2, 0x43), least][..], Ok((true, true))),
-            (&[closed, OPEN], Ok((true, true))),
-            (&[OPEN, short(3, 0x60)], Ok((true, true))),
+            (&[short(2, 0x43), least][..], Ok((true, Some(true)))),
+            (&[closed, OPEN], Ok((true, Some(true)))),
+            (&[OPEN, short(3, 0x60)], Ok((true, Some(true)))),
             (&[OPEN, closed], NONE),
             (&[OPEN, short(2, 0x25)], NONE),
             (&[(b'i', 2, 0x43, 0x400)], NONE),
@@ -6798,15 +7213,16 @@ mod tests {
         // A failed read, all ones or a PRI error word where one of the two bytes is, here 0x427 and 0x445.
         let mut good = prom(&[(b'i', 2, 0x60, 0x402)], 0);
         (good[0x427], good[0x445]) = (8, 1);
-        assert_eq!(modes(Some(&on), &good), Ok((true, true)));
-        for at in [0x424, 0x444] {
+        assert_eq!(modes(Some(&on), &good), Ok((true, Some(true))));
+        // Without the first, `EEN` and the gate are still known, but not the default.
+        for (at, want) in [(0x424, Ok((true, None))), (0x444, NONE)] {
             for word in [u32::MAX, 0xbadf_1100] {
                 let mut bad = good;
                 bad[at..at + 4].copy_from_slice(&word.to_le_bytes());
-                assert_eq!(modes(Some(&on), &bad), NONE, "{at:#x} {word:#x}");
+                assert_eq!(modes(Some(&on), &bad), want, "{at:#x} {word:#x}");
             }
             let failing = |a| (a != PROM_BASE + at as u64).then(|| prom_reader(&good)(a));
-            assert_eq!(read_ecc_modes(Some(&on), failing), NONE);
+            assert_eq!(read_ecc_modes(Some(&on), failing), want);
         }
     }
 
@@ -7039,6 +7455,89 @@ mod tests {
         assert_eq!(read(third, gp107, &[(0x26, 3)]), Some(gp107));
         assert_eq!(read(GTX_1050_TI_MAX_Q, gp107, &[(0x26, 3)]), None);
         assert_eq!(read(GTX_1050_TI_MAX_Q, gp107, &[(1, 0x26)]), Some(gp107));
+    }
+
+    /// Three VBIOS images that give no limit under stock 580.178.04: `0x2080a618`
+    /// answers OK with 0xff in each index [E]. A failed or unclear read is not "no limit".
+    #[test]
+    fn a_vbios_without_a_power_limit_is_not_a_failed_read() {
+        // GTX 1080 86.04.17.00.F8 (no index), Fermi 70.26.23.00.01 (version 0x10).
+        const NO_INDEX: &[u8] = &[
+            0x30, 0x25, 0x2e, 0x14, 0x14, 0x00, 0x14, 0x00, 0x0a, 0x0f, 0xff, 0xff, 0xff, 0xff,
+        ];
+        const VERSION_10: &[u8] = &[0x10, 0x1d, 0x06];
+        let image = |size: u8, ptr: u32, head: &[u8]| {
+            let mut prom = [0u8; 0x600];
+            bit_header_at(&mut prom, 0x100, 12, 6, 1, true);
+            prom[0x10c..0x112].copy_from_slice(&[b'P', 2, size, 0x00, 0x00, 0x02]);
+            prom[0x22c..0x230].copy_from_slice(&ptr.to_le_bytes());
+            prom[0x300..0x300 + head.len()].copy_from_slice(head);
+            prom
+        };
+        let read = |prom: &[u8]| try_read_prom_vbios_no_pwr_limit(try_prom_reader(prom));
+        let no_index = image(0x9c, 0x300, NO_INDEX);
+        assert_eq!(read(&no_index), Some(true));
+        assert_eq!(read(&image(0x9c, 0x300, VERSION_10)), Some(true));
+        // No table: Fermi 70.26.43.00.00 has a zero pointer; a short token has none.
+        assert_eq!(read(&image(0x9c, 0, NO_INDEX)), Some(true));
+        assert_eq!(read(&image(0x2c, 0x300, NO_INDEX)), Some(true));
+        // A later full-size token that is refused (null pointer) may have held the table.
+        for mut refused in [
+            image(0x2c, 0x300, NO_INDEX),
+            image(0x9c, 0, NO_INDEX),
+            image(0x9c, 0x300, VERSION_10),
+            no_index,
+        ] {
+            bit_header_at(&mut refused, 0x100, 12, 6, 2, true);
+            refused[0x112..0x118].copy_from_slice(&[b'P', 2, 0x9c, 0x00, 0x00, 0x00]);
+            assert_eq!(read(&refused), None);
+        }
+        // A table whose last entry ends at the end of the PROM window, and one that leaves it.
+        let table = 0x25 + 0x14 * 0x2e;
+        for (start, answer) in [(PROM_BYTES - table, Some(true)), (PROM_BYTES - 0x26, None)] {
+            let mut prom = image(0x9c, start, &[]).to_vec();
+            prom.resize(PROM_BYTES as usize, 0);
+            let start = start as usize;
+            prom[start..start + NO_INDEX.len()].copy_from_slice(NO_INDEX);
+            assert_eq!(read(&prom), answer);
+        }
+
+        // An index, also one whose entry is not usable, is not "no limit".
+        for off in [0x30a, 0x30d] {
+            let mut prom = no_index;
+            prom[off] = 2;
+            assert_eq!(read(&prom), Some(false));
+            assert_eq!(read_prom_vbios_pwr_policy(prom_reader(&prom)), None);
+        }
+        // Not known: no BIT header, a pointer outside the PROM, a version 0x40 table, a header
+        // that stock refuses.
+        assert_eq!(read(&[0; 0x600]), None);
+        assert_eq!(read(&image(0x9c, u32::MAX, NO_INDEX)), None);
+        for (off, value) in [(0x300, 0x40), (0x301, 0x1d)] {
+            let mut prom = no_index;
+            prom[off] = value;
+            assert_eq!(read(&prom), None);
+        }
+        // Each read that fails makes the answer unknown, and so does a device that goes away
+        // (all ones) after any read.
+        for gone in [None, Some(u32::MAX)] {
+            for from in 0.. {
+                let (mut count, mut good) = (0, prom_reader(&no_index));
+                let answer = try_read_prom_vbios_no_pwr_limit(|addr| {
+                    count += 1;
+                    if count > from {
+                        gone
+                    } else {
+                        Some(good(addr))
+                    }
+                });
+                if count <= from {
+                    assert_eq!(answer, Some(true));
+                    break;
+                }
+                assert_eq!(answer, None, "{gone:?} from read {from}");
+            }
+        }
     }
 
     #[test]
@@ -7597,19 +8096,16 @@ mod tests {
         // BIT 'P'+0x98 carries +254 MHz GPC2CLK delta, +100 MHz MCLK delta, and factory
         // Base 3265 MHz (1632.5 MHz SM) / Boost 3670 MHz (1835 MHz SM) VPSTATE targets.
         let mut zotac1070 = build_rom(2, 1139, 3822, 4004, None, None);
-        put_vpstate(
-            &mut zotac1070,
-            &[
-                0x20, 0x10, 0x01, 0x0f, 0x04, 0x0a, 0x00, 0x02, 0x01, 0x03, 0x08, 0xff, 0xff, 0xff,
-                0xff, 0xff,
-            ],
-            15,
-            &[
-                (0x0f, 3012, 2, 4004),
-                (0x0f, 3012, 0, 0),
-                (0x0f, 3366, 0, 0),
-            ],
-        );
+        let zotac_vpstate = [
+            0x20, 0x10, 0x01, 0x0f, 0x04, 0x0a, 0x00, 0x02, 0x01, 0x03, 0x08, 0xff, 0xff, 0xff,
+            0xff, 0xff,
+        ];
+        let zotac_vpstates = [
+            (0x0f, 3012, 2, 4004),
+            (0x0f, 3012, 0, 0),
+            (0x0f, 3366, 0, 0),
+        ];
+        put_vpstate(&mut zotac1070, &zotac_vpstate, 15, &zotac_vpstates);
         let zotac_domains = [
             (1u8, -400i16, 2400i16), // dom[0]: GPC2CLK MASTER (OC slot 0)
             (2, 0, 0),               // dom[1]: XBAR2CLK SLAVE
@@ -7667,10 +8163,162 @@ mod tests {
                 base_gpc_khz: 1_632_500,
                 boost_gpc_khz: 1_835_000,
                 cuda_max_gpc_khz: 1_835_000,
-                p0_gpc_max_khz: 1_911_000,
+                p0_gpc_max_khz: 2_037_500,
                 p0_mclk_khz: 4_104_000,
             })
         );
+
+        // The graphics maximum with the factory delta of real boards. The expected values are the
+        // results of stock 580.178.04, run offline for these P0 maxima and deltas (GPC2CLK MHz);
+        // 152 is also a GTX 1060 3GB (nvidia-smi: 1987 MHz) and 127 a GTX 1060 6GB (1974 MHz).
+        for (max, delta_mhz, stock) in [
+            (3822u16, 26i32, 3847u32),
+            (3822, 127, 3948),
+            (3822, 152, 3974),
+            (3823, 152, 3974),
+            (3822, 203, 4024),
+            (3822, 355, 4176),
+            (3315, 152, 3467),
+            (3822, -26, 3796),
+        ] {
+            let mut rom = build_rom(2, 1139, max, 4004, None, None);
+            put_vpstate(&mut rom, &zotac_vpstate, 15, &zotac_vpstates);
+            let mut oc = zotac_oc;
+            oc[7..11].copy_from_slice(&(delta_mhz * 1000).to_le_bytes());
+            (oc[16], oc[21]) = (0, 0); // No factory Base and Boost targets.
+            put_factory_oc(&mut rom, &zotac_domains, &oc);
+            let clocks = read_full_rom(&rom).unwrap();
+            assert_eq!(clocks.p0_gpc_max_khz, stock * 500, "{max} {delta_mhz}");
+            // The word that nvidia-smi shows as Max Clocks / Graphics.
+            let mut status_params = std::vec![0u8; 19724];
+            assert_eq!(
+                perf_pstates_status_with_clocks(Some(clocks), &mut status_params),
+                status::OK
+            );
+            assert_eq!(get(&status_params, 0x758), stock * 500);
+        }
+        // A disabled entry (type 0), a zero delta and a delta outside the limits of the clock
+        // domain (-400 to 2400 MHz) leave the P0 maximum as it is.
+        for (kind, delta_khz) in [(0u8, 152_000i32), (1, 0), (1, 2_401_000), (1, -401_000)] {
+            let mut rom = zotac1070;
+            rom[0x2806] = kind;
+            rom[0x2807..0x280b].copy_from_slice(&delta_khz.to_le_bytes());
+            let clocks = read_full_rom(&rom).unwrap();
+            assert_eq!(clocks.p0_gpc_max_khz, 1_911_000, "{kind} {delta_khz}");
+            assert_eq!(clocks.p0_mclk_khz, 4_104_000);
+        }
+
+        // A negative delta lowers the maximum also with no Virtual P-state Boost row, where
+        // Boost is the P0 maximum, and with a Boost row at that maximum. 3796 is stock's result
+        // above.
+        for boost_row in [None, Some(3822)] {
+            let mut rom = build_rom(2, 1139, 3822, 4004, None, None);
+            if let Some(boost) = boost_row {
+                let mut vpstates = zotac_vpstates;
+                vpstates[2].1 = boost;
+                put_vpstate(&mut rom, &zotac_vpstate, 15, &vpstates);
+            }
+            let mut oc = zotac_oc;
+            oc[7..11].copy_from_slice(&(-26_000i32).to_le_bytes());
+            (oc[16], oc[21]) = (0, 0);
+            put_factory_oc(&mut rom, &zotac_domains, &oc);
+            let clocks = read_full_rom(&rom).unwrap();
+            assert_eq!(clocks.p0_gpc_max_khz, 1_898_000, "{boost_row:?}");
+            let mut status_params = std::vec![0u8; 19724];
+            assert_eq!(
+                perf_pstates_status_with_clocks(Some(clocks), &mut status_params),
+                status::OK
+            );
+            assert_eq!(get(&status_params, 0x758), 1_898_000, "{boost_row:?}");
+        }
+        // A refused graphics delta alone leaves the record as it was, also where the Boost clock
+        // is above the P0 maximum. With a memory delta beside it, that one still applies.
+        let above = VbiosP0Clocks {
+            base_gpc_khz: 1_500_000,
+            boost_gpc_khz: 3_100_000,
+            cuda_max_gpc_khz: 3_100_000,
+            p0_gpc_max_khz: 3_000_000,
+            p0_mclk_khz: 4_004_000,
+        };
+        let refused = VbiosFactoryOcOverlay {
+            gpc2_delta_khz: 2_400_000,
+            ..VbiosFactoryOcOverlay::default()
+        };
+        assert_eq!(with_factory_oc(Some(above), Some(refused)), Some(above));
+        let with_mclk = VbiosFactoryOcOverlay {
+            mclk_delta_khz: 100_000,
+            ..refused
+        };
+        assert_eq!(
+            with_factory_oc(Some(above), Some(with_mclk)).map(|c| c.p0_mclk_khz),
+            Some(4_104_000)
+        );
+        // The same rule for a small positive delta where Boost is above the P0 maximum (a
+        // GTX 1080 Ti record): stock's maximum is P0 plus the delta, on its step.
+        let boost_above = VbiosP0Clocks {
+            base_gpc_khz: 1_480_500,
+            boost_gpc_khz: 1_607_000,
+            cuda_max_gpc_khz: 1_607_000,
+            p0_gpc_max_khz: 1_582_000,
+            p0_mclk_khz: 5_505_000,
+        };
+        let small = VbiosFactoryOcOverlay {
+            gpc2_delta_khz: 26_000,
+            ..VbiosFactoryOcOverlay::default()
+        };
+        let merged = with_factory_oc(Some(boost_above), Some(small));
+        let mut status_params = std::vec![0u8; 19724];
+        assert_eq!(
+            perf_pstates_status_with_clocks(merged, &mut status_params),
+            status::OK
+        );
+        assert_eq!(get(&status_params, 0x758), 1_594_500);
+        // A delta below one step keeps this maximum, and Boost comes down to it.
+        let step = VbiosFactoryOcOverlay {
+            gpc2_delta_khz: 1_000,
+            ..small
+        };
+        let merged = with_factory_oc(Some(boost_above), Some(step));
+        assert_eq!(
+            merged.map(|c| (c.p0_gpc_max_khz, c.boost_gpc_khz, c.cuda_max_gpc_khz)),
+            Some((1_582_000, 1_582_000, 1_582_000))
+        );
+        // A Tesla P40 takes no graphics delta: its own clock tables have no rule for one.
+        for (device, delta) in [(0x1b06u16, Some(254_000)), (0x1b38, None)] {
+            let mut rom = zotac1070;
+            rom[0x46..0x48].copy_from_slice(&device.to_le_bytes());
+            (rom[0x2800 + 11], rom[0x2800 + 16], rom[0x2800 + 21]) = (0, 0, 0);
+            let overlay = read_prom_vbios_factory_oc(|addr| {
+                let off = (addr - PROM_BASE) as usize;
+                rom.get(off..off + 4)
+                    .map_or(u32::MAX, |b| u32::from_le_bytes(b.try_into().unwrap()))
+            });
+            assert_eq!(overlay.map(|oc| oc.gpc2_delta_khz), delta, "{device:#x}");
+        }
+        // A graphics delta alone in the ACPI page does not hide the other values of BAR0.
+        let acpi = VbiosFactoryOcOverlay {
+            gpc2_delta_khz: 152_000,
+            ..VbiosFactoryOcOverlay::default()
+        };
+        let bar0 = VbiosFactoryOcOverlay {
+            boost_gpc_khz: Some(1_835_000),
+            gpc2_delta_khz: 254_000,
+            mclk_delta_khz: 100_000,
+            ..VbiosFactoryOcOverlay::default()
+        };
+        assert_eq!(
+            acpi_factory_oc_or(Some(acpi), || Some(bar0)),
+            Some(VbiosFactoryOcOverlay {
+                gpc2_delta_khz: 152_000,
+                ..bar0
+            })
+        );
+        assert_eq!(acpi_factory_oc_or(Some(acpi), || None), Some(acpi));
+        assert_eq!(
+            acpi_factory_oc_or(Some(with_mclk), || Some(bar0)),
+            Some(with_mclk)
+        );
+        assert_eq!(acpi_factory_oc_or(None, || Some(bar0)), Some(bar0));
 
         // 11. Factory-overclocked GTX 1080 Ti (#631: raw VPSTATE TURBO_BOOST 3164 MHz GPC2,
         // BIT 'P'+0x98 sec2[1] = 3214000 kHz -> 1607000 kHz SM, MCLK untouched when disabled).
@@ -7711,7 +8359,7 @@ mod tests {
                 base_gpc_khz: 1_632_500,
                 boost_gpc_khz: 1_835_000,
                 cuda_max_gpc_khz: 1_835_000,
-                p0_gpc_max_khz: 1_911_000,
+                p0_gpc_max_khz: 2_037_500,
                 p0_mclk_khz: 4_004_000,
             })
         );
@@ -8094,6 +8742,157 @@ mod tests {
             status::OK
         );
         assert_eq!((mhz(&control, 0x2e), mhz(&control, 0xb6)), (1200, 1084));
+    }
+
+    /// The answer of `read_prom_max_clocks` in 2x kHz, as stock's `0x2080a06b`. BOOST at 0x600 has the
+    /// P8 and the P0 row of a GTX 750 Ti (VBIOS 82.07.32.00.50). CSTEP at 0x700 has a step that is not
+    /// for P0, then `steps`: three for P0 and one after them. `change` replaces words.
+    fn max_clocks_2x(steps: [u16; 4], change: &[(usize, u16)]) -> Option<(u32, u32)> {
+        let mut prom = [0u8; 0x800];
+        prom[..0x600].copy_from_slice(&prom_with_pstate40(0x40, 9, &[(7, 405), (15, 2700)]));
+        (prom[0x331], prom[0x335]) = (0x06, 0x07);
+        prom[0x600..0x606].copy_from_slice(&[0x11, 6, 6, 6, 2, 2]);
+        prom[0x700..0x70b].copy_from_slice(&[0x10, 7, 8, 1, 5, 5, 0, 0xe0, 1, 1, 3]);
+        let mut words = std::vec![(0x70f, 540)];
+        words.extend((0..4).map(|i| (0x714 + 5 * i, steps[i])));
+        // Domain and P-state, minimum, maximum; then the parts SYS (4) and XBAR (1): percentage,
+        // minimum, maximum.
+        for (at, pstate, max) in [(0x606, 7, 810), (0x618, 15, 2613)] {
+            let (sys, xbar) = (90 << 8 | 4, 92 << 8 | 1);
+            let row = [pstate << 5, 270, max, sys, 1080, 2613, xbar, 1080, 2613];
+            words.extend((0..9).map(|i| (at + 2 * i, row[i])));
+        }
+        for (at, word) in words.iter().chain(change) {
+            prom[*at..at + 2].copy_from_slice(&word.to_le_bytes());
+        }
+        let mut rd = prom_reader(&prom);
+        let clocks = read_prom_max_clocks(GM107, |at| Some(rd(at)));
+        clocks.map(|c| (c.gpc_khz * 2, c.video_khz * 2))
+    }
+
+    const GTX_750_TI_STEPS: [u16; 4] = [2535, 2561, 2587, 2700];
+    const LIMIT: usize = 0x61c;
+    const SYS_PART: usize = 0x61e;
+
+    /// Expected values: what stock 580.178.04 gives [E]. Both clocks are from its `0x2080a06b`, for
+    /// the VBIOS of the GTX 750 Ti and with one value changed. The others are from `_nv050946rm`.
+    #[test]
+    fn gm107_max_clocks_are_those_of_stock() {
+        let ti = GTX_750_TI_STEPS;
+        for (steps, change, expected) in [
+            (ti, (LIMIT, 2613), (2_587_000, 2_328_300)),
+            (
+                [2457, 2483, 2509, 2535],
+                (LIMIT, 2500),
+                (2_483_000, 2_234_700),
+            ),
+            (ti, (SYS_PART, 80 << 8 | 4), (2_587_000, 2_069_600)),
+            (ti, (SYS_PART + 4, 2000), (2_587_000, 2_000_000)),
+        ] {
+            assert_eq!(max_clocks_2x(steps, &[change]), Some(expected));
+        }
+        // Then a last step of 2600, and a Gigabyte GTX 750 Ti, a GTX 850M and a Quadro M2000M.
+        for (steps, limit, expected) in [
+            (ti, 2586, 2_561_000),
+            ([2535, 2561, 2600, 2700], 2613, 2_600_000),
+            ([2561, 2587, 2613, 2700], 2640, 2_613_000),
+            ([2117, 2143, 2169, 2195], 2169, 2_169_000),
+            ([2221, 2248, 2274, 2300], 2613, 2_274_000),
+        ] {
+            let clocks = max_clocks_2x(steps, &[(LIMIT, limit)]);
+            assert_eq!(clocks.map(|(gpc, _)| gpc), Some(expected));
+        }
+    }
+
+    /// Tables that are not in the known form give neither clock.
+    #[test]
+    fn gm107_max_clocks_refuse_other_tables() {
+        for (what, at, word) in [
+            ("no BOOST table", 0x330, 0),
+            ("no CSTEP table", 0x334, 0),
+            ("BOOST outside the VBIOS", 0x332, 0x10),
+            ("BOOST version", 0x600, 0x0610),
+            ("CSTEP version", 0x700, 0x0711),
+            ("no P0 row in BOOST", 0x618, 10 << 5),
+            ("two P0 rows in BOOST", 0x606, 15 << 5),
+            ("P0 row of another domain", 0x618, 15 << 5 | 1),
+            ("no P0 range in CSTEP", 0x707, 7 << 5),
+            ("no P0 in the P-state table", 0x406 + 37, 10),
+            ("range past the last step", 0x709, 5 << 8 | 1),
+            ("empty range", 0x709, 1 << 8 | 3),
+            ("steps not in order", 0x714 + 5 * 2, 2561),
+            // 2535, 2700, 2587: the second step is already above the limit.
+            ("steps above the limit not in order", 0x714 + 5, 2700),
+            ("limit below the first step", LIMIT, 2500),
+            ("minimum above the maximum", 0x61a, 2600),
+            ("no SYS part", SYS_PART, 90 << 8 | 16),
+            ("two SYS parts", SYS_PART + 6, 92 << 8 | 4),
+            ("SYS percentage 0", SYS_PART, 4),
+            ("SYS percentage 101", SYS_PART, 101 << 8 | 4),
+            ("SYS minimum above the result", SYS_PART + 2, 2400),
+        ] {
+            assert_eq!(
+                max_clocks_2x(GTX_750_TI_STEPS, &[(at, word)]),
+                None,
+                "{what}"
+            );
+        }
+        // A step that does not mean "take the one before" counts only when the limit is inside it.
+        let step = (0x714 + 5 * 2 + 2, 1 << 8 | 26);
+        assert_eq!(
+            max_clocks_2x(GTX_750_TI_STEPS, &[step]),
+            Some((2_587_000, 2_328_300))
+        );
+        assert_eq!(
+            max_clocks_2x(GTX_750_TI_STEPS, &[step, (LIMIT, 2586)]),
+            None
+        );
+        assert_eq!(read_prom_max_clocks([0x120, 0], |_| panic!()), None);
+        assert_eq!(read_prom_max_clocks(GM107, |_| None), None);
+    }
+
+    /// Header byte 23 of the Virtual P-state Table 1.0 names the row of "Max Customer Boost". Whether
+    /// there is one is that of stock's `0x2080a0a4` (byte 0x3f is not `0xff`), executed offline [E] for
+    /// the image of a GTX 750 Ti (`0x17` header) and copies with a `0x18` header.
+    #[test]
+    fn gm107_customer_boost_follows_the_vpstate_header() {
+        let read = |header: &[u8], chip| {
+            let mut row = [0x0f, 0, 0, 0, 0, 0xf7, 0x07];
+            let used = [row, row, row];
+            row[0] = 0xff;
+            let prom = prom_with_vpstate_v10(header, &[used[0], used[1], used[2], row]);
+            let mut rd = prom_reader(&prom);
+            read_prom_no_customer_boost(chip, |at| Some(rd(at)))
+        };
+        assert_eq!(read(&VPSTATE_V10_HEADER, GM107), Some(true));
+        for (row, none) in [
+            (0xff, true),
+            (1, false),
+            (2, false),
+            (3, true),
+            (0x20, true),
+        ] {
+            let mut header = vpstate_v10_header_0x18(16);
+            header[23] = row;
+            assert_eq!(read(&header, GM107), Some(none), "{row:#x}");
+        }
+        // Byte 23 is read only when the header has it: here its word, 0x514, cannot be read.
+        for (header, none) in [
+            (&VPSTATE_V10_HEADER[..], Some(true)),
+            (&vpstate_v10_header_0x18(16)[..], None),
+        ] {
+            let prom = prom_with_vpstate_v10(header, &[]);
+            let mut rd = prom_reader(&prom);
+            let answer =
+                read_prom_no_customer_boost(GM107, |at| (at != PROM_BASE + 0x514).then(|| rd(at)));
+            assert_eq!(answer, none, "{:#x}", header[1]);
+        }
+        // Another header, another chip and a failed read keep the old answer.
+        let mut header = VPSTATE_V10_HEADER;
+        header[1] = 0x16;
+        assert_eq!(read(&header, GM107), None);
+        assert_eq!(read(&VPSTATE_V10_HEADER, [0x110, 8]), None);
+        assert_eq!(read_prom_no_customer_boost(GM107, |_| None), None);
     }
 
     /// Maxwell's Virtual P-state Table 1.0 supplies the 0x200 and 0x400 clocks on its own; the

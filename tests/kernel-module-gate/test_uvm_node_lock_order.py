@@ -2307,7 +2307,7 @@ static int nv_rs_hmm_vma_check(struct mm_struct *mm, u64 addr, u64 *start, u64 *
     (void)mm; (void)addr; (void)start; (void)end; (void)writable; (void)io_pfnmap; return -EFAULT;
 }
 static int nv_rs_rmapi_node_trylock(void) { if (g_rmapi_lock) return 0; g_rmapi_lock = 1; return 1; }
-bool nv_rs_uvm_hmm_clear_pte(const struct nv_rs_hmm_pte_slot *slot) { (void)slot; return false; }
+bool nv_rs_uvm_hmm_clear_pte(const struct nv_rs_hmm_pte_slot *slot, u32 gpu_id) { (void)slot; (void)gpu_id; return false; }
 bool nv_rs_uvm_hmm_tlb_invalidate(u32 gpu_id) { (void)gpu_id; return false; }
 bool nv_rs_uvm_hmm_gpu_ending(u32 gpu_id) { (void)gpu_id; return false; }
 void nv_rs_uvm_hmm_prepare(u32 gpu_id, u64 va_space, u64 address) {
@@ -2348,6 +2348,7 @@ static bool nv_rs_hmm_devmem_has_roots(struct nv_rs_hmm_devmem *devmem) { (void)
 static struct nv_rs_hmm_root *nv_rs_hmm_root_alloc(void) { return NULL; }
 static void nv_rs_hmm_root_free(struct nv_rs_hmm_root *root) { (void)root; }
 static void nv_rs_hmm_kept_release(u32 gpu_id) { (void)gpu_id; }
+static void nv_rs_uvm_lost_trees_stopped(u32 gpu_id) { (void)gpu_id; assert(nv_rs_uvm_lock.locked); }
 static int nv_rs_hmm_devmem_get(u32 gpu_id, u64 size, struct nv_rs_hmm_devmem **out) {
     (void)gpu_id; (void)size; (void)out; return -EFAULT;
 }

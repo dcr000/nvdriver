@@ -58,16 +58,25 @@ pub const NVLINK_LINK_STATUS_REGS: [u32; 6] = [
     0xa1_0000, 0xa1_8000, 0xa2_0000, 0xa2_8000, 0xa3_0000, 0xa3_8000,
 ];
 
-/// Decodes the active NVLink link bitmask from link-status register words (`0xa1_0000..0xa3_8000`):
-/// link `i` is active when its word is not a `0xbad*` PRI fault and its low byte equals `3`.
-pub fn active_nvlink_mask_from_words(words: &[u32]) -> u32 {
+fn active_nvlink_mask_from_words_with_prior(words: &[u32], prior: u32) -> u32 {
     let mut mask = 0u32;
     for (link, &val) in words.iter().enumerate() {
-        if link < 32 && (val >> 20) != 0xbad && (val & 0xff) == 3 {
+        if link >= 32 {
+            break;
+        }
+        if crate::gpu::bar0_poll::is_pri_fault_word(val) {
+            mask |= prior & (1u32 << link);
+        } else if (val & 0xff) == 3 {
             mask |= 1u32 << link;
         }
     }
     mask
+}
+
+/// Decodes the active NVLink link bitmask from link-status register words (`0xa1_0000..0xa3_8000`):
+/// link `i` is active when its word is not a PRI fault word and its low byte equals `3`.
+pub fn active_nvlink_mask_from_words(words: &[u32]) -> u32 {
+    active_nvlink_mask_from_words_with_prior(words, 0)
 }
 
 /// BAR0 registers the kernel adapter reads, read-only, at the first open of a GV100's
@@ -78,10 +87,10 @@ pub fn active_nvlink_mask_from_words(words: &[u32]) -> u32 {
 /// (`0x9a050c`), the six GV100 NVLink DLPL `NV_PNVL_LINK_STATE` registers
 /// (`0xa10000 + 0x8000 * i`, `i = 0..6`), and the thermal sensor `NV_THERM_I2CS_SENSOR_00`
 /// (`0x20400`), the 11 pre-GSP FB/L2/bus-width geometry registers
-/// (`FbGeometry::REGISTERS`), and the optional Maxwell/Pascal VGX branding fuse (BAR0 0x21510).
+/// (`FbGeometry::REGISTERS`), and the four optional branding registers (`brand_caps::from_attach`).
 /// The adapter reads them through [`ControlNode::gpu_attach_register`], which puts the
 /// chip's temperature sensor in place of `0x20400` ([`ATTACH_TEMPERATURE`]).
-pub const ATTACH_REGISTERS: [u32; 42] = [
+pub const ATTACH_REGISTERS: [u32; 45] = [
     class_db::REGISTERS[0],
     class_db::REGISTERS[1],
     kernel_ce::REGISTERS[0],
@@ -123,20 +132,24 @@ pub const ATTACH_REGISTERS: [u32; 42] = [
     super::gpu::FbGeometry::REGISTERS[8],
     super::gpu::FbGeometry::REGISTERS[9],
     super::gpu::FbGeometry::REGISTERS[10],
-    0x2_1510, // fuse id 0xff000021 (`bIsVgx`) on Maxwell/Pascal
+    0x2_1510, // fuse id 0xff000021 (`bIsVgx`)
+    0x2_14f8, // fuse id 0xff00001e (NVS)
+    0x2_2400, // bit 16: Quadro (`_nv031116rm`)
+    0x2_1ed4, // Titan fuse of GV100 (`_nv031107rm`)
 ];
 
 /// The temperature sensor's index in [`ATTACH_REGISTERS`]. Each chip reads one register
 /// there, the sensor stock reads for it (`thermal_power::temperature_register`).
 pub const ATTACH_TEMPERATURE: usize = 29;
-/// Optional VGX branding fuse read; ignored on non-Maxwell/Pascal GPUs.
+/// Optional VGX branding fuse, the first of the four branding registers. Only Maxwell, Pascal and GV100 read them, and
+/// only GV100 the last one.
 pub const ATTACH_VGX_FUSE: usize = 41;
 
 /// Whether a failed read of attach register `index` leaves the snapshot publishable with the
-/// word passed on as all ones. This applies to temperature and the VGX fuse; other failed reads
-/// publish nothing.
+/// word passed on as all ones. This applies to temperature and the branding registers; other
+/// failed reads publish nothing.
 pub const fn attach_register_optional(index: usize) -> bool {
-    index == ATTACH_TEMPERATURE || index == ATTACH_VGX_FUSE
+    index == ATTACH_TEMPERATURE || index >= ATTACH_VGX_FUSE
 }
 
 /// One ioctl: who issued it, the escape number and the kind of node it arrived on.
@@ -363,9 +376,10 @@ fn word(bytes: &[u8], offset: usize) -> u32 {
 /// The handle an `NVOS32_PARAMETERS` block (`NV_ESC_RM_VID_HEAP_CONTROL`) frees: FREE (3) with
 /// FREE_HANDLE_PROVIDED names `hMemory` (+0x2c), HW_FREE (20) names `hResourceHandle` (+0x28).
 /// Stock (`rmapi_deprecated_vidheapctrl.c` `_nvos32FunctionFree`, `_nvos32FunctionHwFree`)
-/// frees it with RmFree, like NV_ESC_RM_FREE; the GA10x route runs its free hooks on it.
+/// frees it with RmFree, like NV_ESC_RM_FREE; the GA10x route runs its free hooks on it. None for the
+/// heap of a guest, which [`Node::vid_heap_control`] refuses.
 pub fn vid_heap_free_handle(top: &[u8]) -> Option<u32> {
-    if top.len() < 0xb8 {
+    if top.len() < 0xb8 || names_guest_heap(top) {
         return None;
     }
     match word(top, 0x08) {
@@ -374,6 +388,12 @@ pub fn vid_heap_free_handle(top: &[u8]) -> Option<u32> {
         _ => None,
     }
 }
+
+/// Whether `ivcHeapNumber` of an `NVOS32_PARAMETERS` block names the heap of a guest (embedded platforms only).
+fn names_guest_heap(top: &[u8]) -> bool {
+    crate::le::idx::u16(top, 0x10) as i16 > 0
+}
+
 fn quad(bytes: &[u8], offset: usize) -> u64 {
     u64::from_le_bytes(bytes[offset..offset + 8].try_into().unwrap())
 }
@@ -3817,11 +3837,10 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         let h_parent = word(top, 0x04);
         let func = word(top, 0x08);
         let h_vaspace = word(top, 0x0c);
-        let ivc_heap = i16::from_le_bytes([top[0x10], top[0x11]]);
         if self.server.client_owner(h_root) != Some(caller.owner) {
             return status::INVALID_CLIENT;
         }
-        if ivc_heap > 0 {
+        if names_guest_heap(top) {
             return status::NOT_SUPPORTED;
         }
         const FLAG_HANDLE_PROVIDED: u32 = 0x0000_4000;
@@ -7036,16 +7055,16 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
 
     /// Whether the GPU's attach-time registers (`class_db::REGISTERS`) are still to be
     /// read: any pre-GSP GPU (Maxwell, Pascal, Volta) whose display fuse has not been read yet
-    /// or cached a PCIe bus-loss / PRI fault word.
+    /// or cached a PCIe bus-loss / PRI fault word, or whose floorsweeping or copy-engine words failed.
     pub fn gpu_needs_attach_registers(&mut self, minor: u32) -> bool {
         self.gpus
             .gpu_id_of_minor(minor)
             .and_then(|gpu_id| self.gpus.facts_mut(gpu_id))
             .is_some_and(|facts| {
                 facts.is_pre_gsp()
-                    && facts
-                        .display_fuse
-                        .is_none_or(|fuse| crate::gpu::bar0_poll::is_pri_fault_word(fuse.fuse))
+                    && (!facts.display_fuse_read()
+                        || facts.gr_fs.is_none()
+                        || facts.ce == CeState::Unknown)
             })
     }
 
@@ -7060,24 +7079,43 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             .gpu_id_of_minor(minor)
             .and_then(|gpu_id| self.gpus.facts_mut(gpu_id))
             .ok_or(system::ENOENT)?;
-        facts.display_fuse = Some(DisplayFuse {
-            jtag: values[0],
-            fuse: values[1],
-        });
+        // A failed read gives no value: what an earlier read gave stays, and the next open reads again.
+        let failed = crate::gpu::bar0_poll::is_pri_fault_word;
+        if !failed(values[1]) || !facts.display_fuse_read() {
+            facts.display_fuse = Some(DisplayFuse {
+                jtag: values[0],
+                fuse: values[1],
+            });
+        }
         let vgx_fuse = values[ATTACH_VGX_FUSE];
-        facts.is_vgx = facts.maxwell_pascal_chip().is_some()
-            && !matches!(facts.pci_device_id, 0x15f0_10de | 0x15c1_10de)
-            && !crate::gpu::bar0_poll::is_pri_fault_word(vgx_fuse)
-            && vgx_fuse & 1 != 0;
+        if !failed(vgx_fuse) {
+            facts.is_vgx = facts.maxwell_pascal_chip().is_some()
+                && !matches!(facts.pci_device_id, 0x15f0_10de | 0x15c1_10de)
+                && vgx_fuse & 1 != 0;
+        }
+        // A failed word only takes brand bits away, so what an earlier read gave stays.
+        facts.brand_caps |= if facts.maxwell_pascal_chip().is_some() || facts.is_gv100() {
+            super::brand_caps::from_attach(
+                facts.is_gv100(),
+                facts.pci_device_id,
+                facts.pci_subsystem_id,
+                [vgx_fuse, values[42], values[43], values[44]],
+            )
+        } else {
+            0
+        };
         let mut words = [0u32; kernel_ce::REGISTERS.len()];
         words.copy_from_slice(&values[2..2 + kernel_ce::REGISTERS.len()]);
         let mut fs_words = [0u32; 9];
         fs_words.copy_from_slice(&values[13..22]);
-        facts.gr_fs = Some(crate::rmapi::gpu::GrFloorsweeping::from_registers(
-            &fs_words,
-        ));
-        facts.ecc_enabled = (values[22] >> 20) != 0xbad && (values[22] & 1) != 0;
-        let active_nvlink_mask = active_nvlink_mask_from_words(&values[23..29]);
+        facts.gr_fs = crate::rmapi::gpu::GrFloorsweeping::from_read(&fs_words).or(facts.gr_fs);
+        let gpc_mask = crate::rmapi::gpu::GrFloorsweeping::read_gpc_mask(fs_words[0], fs_words[2]);
+        facts.gpc_mask = gpc_mask.or(facts.gpc_mask);
+        if !failed(values[22]) {
+            facts.ecc_enabled = values[22] & 1 != 0;
+        }
+        let active_nvlink_mask =
+            active_nvlink_mask_from_words_with_prior(&values[23..29], facts.active_nvlink_mask);
         facts.active_nvlink_mask = active_nvlink_mask;
         let arch = facts.arch();
         let mapping = if facts.pci_device_id == 0x15f8_10de
@@ -7092,8 +7130,11 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             CeMapping::from_registers_for_arch(arch, &words)
         };
         facts.ce = match mapping {
+            // `refresh_invalidated_ce` reads the map again when the topology change is complete.
+            _ if facts.ce == CeState::Invalidated => facts.ce,
             Some(mapping) => CeState::Loaded(mapping),
-            None => CeState::Unknown,
+            None if facts.ce == CeState::NotLoaded => CeState::Unknown, // `gpu_open` did this before
+            None => facts.ce,
         };
         // ATTACH_REGISTERS[29] is NV_THERM_I2CS_SENSOR_00 (0x20400): integer °C in bits [8:0].
         // `gpu_attach_register` reads the chip's die sensor there instead when it is modelled
@@ -7123,7 +7164,12 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             .gpu_id_of_minor(minor)
             .and_then(|gpu_id| self.gpus.facts(gpu_id))?;
         let register = *ATTACH_REGISTERS.get(index)?;
-        if index == ATTACH_VGX_FUSE && facts.maxwell_pascal_chip().is_none() {
+        let last = ATTACH_REGISTERS.len() - 1;
+        if index == last && !facts.is_gv100()
+            || index >= ATTACH_VGX_FUSE
+                && facts.maxwell_pascal_chip().is_none()
+                && !facts.is_gv100()
+        {
             return None;
         }
         Some(if index == ATTACH_TEMPERATURE {
