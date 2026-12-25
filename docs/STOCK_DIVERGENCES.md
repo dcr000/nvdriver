@@ -262,7 +262,8 @@ a new entry starts at SD-26.
   (seen on Tesla P100: the three requests below are enough). What else stock asks of it was not examined; that clocks,
   voltage, power and temperature are among it is an assumption. How stock releases the region is not known.
 - **nvdriver:** `gp100_secure_boot` sends the same firmware three requests: the region, FECS, GPCCS. Then the firmware
-  runs on without another one until `stop` resets the PMU. No register of the board's two voltage regulators is written.
+  runs on without another one until `stop` resets the PMU; only a reset of the graphics engine (SD-253) repeats the last
+  two. No register of the board's two voltage regulators is written.
   Both are read before the ACR runs and compared after every step and during every wait for the firmware; the caller does it with
   `check_in_use` every 200 ms while the card is in use. On a change the PMU is reset, the voltage is left as it is, and
   the session is marked `distrusted`, as after any other failure once the firmware ran. A register that does not read twice in a
@@ -1483,13 +1484,19 @@ a new entry starts at SD-26.
   is written over it. A request to reset the graphics engine is refused on a GP100. When the runtime ends and the
   channels do not drain, do not unbind or leave the engine busy, `NV_PMC_ENABLE` pulses PFIFO, PGRAPH and the copy
   engines, and the teardown goes on.
-- **Why:** a reset of PGRAPH stops FECS and GPCCS. Starting them again while programs run is not written yet.
+  With `gp100_gr_recovery=1` as well (default 0, not tested on a card) a program error or a killed program that PGRAPH
+  does not get over resets it while the others run: runlist 0 is paused, PGRAPH goes through its reset and is set up as
+  at the start, and the PMU firmware loads FECS and GPCCS again. If a step fails, there is no second try: the PMU and
+  PGRAPH are reset, runlist 0 stays paused, its other programs end with Xid 45, new ones get `GPU_IS_LOST`, and later
+  opens of that card fail with `-EIO`.
+- **Why:** a reset of PGRAPH stops FECS and GPCCS, and no card has started them again with this code yet.
 - **Stock's likely reason:** the other programs on the GPU go on after one of them has failed.
 - **Suspect it when:** new CUDA programs hang or time out after one was killed or had an error, until the last program
   has closed the card; memory of a killed program stays allocated until then; bring-up note `4c470361` at the end of the
-  runtime (bit 0: not drained, bit 1: not unbound, bit 2: engine busy, bit 8: the enable bits came back).
+  runtime (bit 0: not drained, bit 1: not unbound, bit 2: engine busy, bit 8: the enable bits came back). With the
+  parameter: the log has a line `gp100_gr_recovery: step` for every step, and step `x` is a reset that failed.
 - **Code:** `src/nvidia/kernel/rmapi_engine.rs` (`reset_gp100_channel_hardware`, comment `stock divergence SD-253`,
-  `wait_earlier_preempt`).
+  `wait_earlier_preempt`, `reset_gp100_graphics`), `src/nvidia/src/gpu/gp100_secure_boot/recovery.rs` (`recover`).
 - **Status:** open.
 
 ### SD-255: graphics preemption (GfxP) is refused where the driver writes the preemption mode itself
