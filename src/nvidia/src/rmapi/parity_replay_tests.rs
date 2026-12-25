@@ -504,6 +504,20 @@ fn known_facts(facts: &mut GpuFacts) {
     facts.vram_total_bytes = VRAM_BYTES;
 }
 
+/// The aggregate ECC counts of the InfoROM, as `populate_live_inforom` of the kernel crate reads them from a flash
+/// file system.
+fn read_ecc_table(try_rd: impl Fn(u64) -> Option<u32>) -> Option<[[u32; 8]; 16]> {
+    let mut object = std::vec![0u8; 4096];
+    let mut table = [[0u32; 8]; 16];
+    let len = crate::gpu::gp100_inforom::read_object_into(try_rd, b"ECC", &mut object)?;
+    crate::gpu::vbios_devinit::parse_inforom_ecc_v41_into_with_checksum(
+        &object[..len],
+        false,
+        &mut table,
+    )
+    .then_some(table)
+}
+
 /// The reads of `activate_legacy_runtime`, `read_vbios_facts` and `update_live_telemetry` of the kernel crate for a
 /// GP100. They are repeated here because those functions need a PCI handle, which this crate does not have.
 fn read_facts(facts: &mut GpuFacts, board: &Board) {
@@ -542,6 +556,10 @@ fn read_facts(facts: &mut GpuFacts, board: &Board) {
             facts.gp100_inforom = Some(inforom);
             facts.ecc_modes = Some(nvml_ctrl::read_ecc_modes(facts.flash_inforom(), try_rd));
         }
+        facts.props.inforom_ecc_v41 = read_ecc_table(try_rd).map(|table| {
+            let table: &'static [[u32; 8]; 16] = Box::leak(Box::new(table));
+            nvml_ctrl::VbiosTableRef::Static(table)
+        });
     }
     if let Some(uuid) = gpu::try_compute_gpu_uuid_from_fuses(try_rd) {
         facts.uuid = uuid;
@@ -1675,6 +1693,11 @@ fn parity_replay_stock_recordings() {
             outcome
                 .notes
                 .push(format!("boost flags in the PROM: {caps:x?}"));
+            let table = read_ecc_table(|offset| board.read(offset));
+            let errors = table.map(|table| table.iter().flatten().any(|count| *count != 0));
+            outcome.notes.push(format!(
+                "ECC counts in the PROM's InfoROM, any above 0: {errors:?}"
+            ));
         }
         for path in paths.split(':').filter(|path| !path.is_empty()) {
             let text = std::fs::read(path).unwrap();
