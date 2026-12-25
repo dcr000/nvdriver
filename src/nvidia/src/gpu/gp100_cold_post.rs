@@ -65,7 +65,7 @@ pub mod reason {
     /// PCI identity or PMU not in the measured power-on state (detail: register).
     pub const NOT_POWER_ON: u32 = 0x05;
     /// Latch: 1 an earlier attempt failed or is running, 2 an earlier attempt succeeded but
-    /// the card reads cold again without a system sleep in between, 3 the claim was lost.
+    /// the card reads cold again and no system sleep took its power, 3 the claim was lost.
     pub const SPENT: u32 = 0x06;
     /// A register access returned an error or was outside the allowlist (detail: register).
     pub const ACCESS: u32 = 0x07;
@@ -288,6 +288,28 @@ impl DeviceLatch {
             let _ = STATES[slot].compare_exchange(
                 SUCCEEDED,
                 SLEPT,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            );
+        }
+    }
+
+    /// Takes back what [`DeviceLatch::system_resume`] allowed when the card reads as started:
+    /// the sleep left it its power, so a later loss (D3cold at a runtime suspend) is not the
+    /// sleep's. A card that does not read as started keeps it for its next open. Without an
+    /// unused permission `read` is not called.
+    pub fn retire_if_started<E>(&self, mut read: impl FnMut(u32) -> Result<u32, E>) {
+        let Some(slot) = self.slot() else { return };
+        if STATES[slot].load(Ordering::Acquire) != SLEPT {
+            return;
+        }
+        let mut word = |register| read(register).ok().filter(|&value| !sentinel(value));
+        if word(POST).is_some_and(|post| post & POST_DONE != 0)
+            && word(CSTATUS).is_some_and(|cstatus| cstatus != 0)
+        {
+            let _ = STATES[slot].compare_exchange(
+                SLEPT,
+                SUCCEEDED,
                 Ordering::AcqRel,
                 Ordering::Acquire,
             );

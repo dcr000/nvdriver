@@ -648,6 +648,32 @@ fn a_card_that_kept_its_power_uses_up_what_the_sleep_allowed() {
     assert_eq!(r.reason, why(reason::SPENT, 2));
 }
 
+/// The driver reads a card that slept only while an unused permission is there.
+#[test]
+fn an_unused_permission_ends_when_the_card_reads_as_started() {
+    let mut latch = DeviceLatch::new(0x107);
+    let reads = |latch: &DeviceLatch, m: &mut Model| {
+        let mut count = 0;
+        latch.retire_if_started(|register| {
+            count += 1;
+            m.read32(register)
+        });
+        count
+    };
+    let mut warm = Model::warm();
+    assert_eq!(reads(&latch, &mut warm), 0);
+    run(&mut Model::cold(), &mut latch).unwrap();
+    assert_eq!(reads(&latch, &mut warm), 0);
+
+    latch.system_resume();
+    latch.retire_if_started(|_| Err(-19));
+    assert_eq!(reads(&latch, &mut Model::cold()), 1);
+    assert_eq!(latch.attempted(), None);
+    assert_eq!(reads(&latch, &mut warm), 2);
+    let r = run(&mut Model::cold(), &mut latch).unwrap_err();
+    assert_eq!(r.reason, why(reason::SPENT, 2));
+}
+
 #[test]
 fn a_sleep_does_not_waive_the_power_on_check() {
     let mut latch = DeviceLatch::new(0x103);
