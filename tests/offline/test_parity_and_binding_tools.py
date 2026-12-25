@@ -113,6 +113,141 @@ class DualGpuParityTests(unittest.TestCase):
             self.assertEqual(result["rust_result"], rust)
             self.assertEqual(result["diffs"], [])
 
+    def run_pair(self, argv, unload_lines="", device_ids=None, sentinels=None):
+        """Run main() with every command recorded. Returns exit status, commands, files written and output."""
+        stock = {"passed": True, "uuid": "a" * 32, "kernel_digests": ["0x1234"]}
+        commands: list[str] = []
+        logs = iter(["[   1.0] nvidia_rs: previous run", unload_lines])
+        device_ids = device_ids or {}
+        real_read = Path.read_text
+
+        def fake_run(cmd, **_kwargs):
+            commands.append(cmd)
+            out = ""
+            if cmd == "sudo dmesg":
+                out = next(logs)
+            elif "rmapi_namespace_launcher" in cmd:
+                out = json.dumps({**stock, "uuid": "b" * 32})
+            elif cmd.startswith("timeout 45 "):
+                out = json.dumps(stock)
+            return subprocess.CompletedProcess(cmd, 0, out, "")
+
+        def fake_read(path, *args, **kwargs):
+            if path == Path("/proc/sys/kernel/random/boot_id"):
+                return "this-boot\n"
+            if path.name == "device" and path.is_relative_to("/sys/bus/pci/devices"):
+                if path.parent.name not in device_ids:
+                    raise FileNotFoundError(path)
+                return device_ids[path.parent.name] + "\n"
+            return real_read(path, *args, **kwargs)
+
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            suite = base / "suite"
+            suite.touch()
+            for name, text in (sentinels or {}).items():
+                (base / name).write_text(text)
+            output = io.StringIO()
+            with (mock.patch.object(sys, "argv", ["dual_gpu_parity", *argv]),
+                  mock.patch.object(Path, "read_text", fake_read),
+                  mock.patch.multiple(dual_gpu_parity, SUITE_BIN=suite, SUITE_SRC=suite,
+                                      REPORT_OUT=base / "tracked.json", OUT_DIR=base),
+                  mock.patch.object(dual_gpu_parity, "check_health", return_value=(0, True)),
+                  mock.patch.object(dual_gpu_parity, "sh", side_effect=fake_run),
+                  mock.patch.object(dual_gpu_parity, "teardown_nvidia_rs", return_value=[]) as teardown,
+                  contextlib.redirect_stdout(output), contextlib.redirect_stderr(output)):
+                try:
+                    status = dual_gpu_parity.main()
+                except SystemExit as exc:
+                    status = exc.code
+            files = {f.name: f.read_text() for f in base.iterdir() if f != suite}
+        commands = [c.replace(str(suite), "SUITE").replace(td, "OUT").replace(str(ROOT), "ROOT") for c in commands]
+        commands += [f"teardown {call.args[0]}" for call in teardown.call_args_list]
+        return status, commands, files, output.getvalue()
+
+    V100_NOTE = "[   2.0] nvidia_rs 0000:b3:00.0: bringup note 4752001a 00000000"
+    P100_PAIR = ["--gpu", "p100", "--stock-bdf", "0000:41:00.0", "--rust-bdf", "0000:42:00.0"]
+    P100_IDS = {"0000:41:00.0": "0x15f8", "0000:42:00.0": "0x15f8"}
+
+    def test_default_pair_runs_the_same_commands_as_ever(self) -> None:
+        status, commands, files, _ = self.run_pair([], self.V100_NOTE)
+        self.assertEqual(status, 0)
+        cubin = "ROOT/target/hardware-hello/native_hello.sm70.cubin"
+        self.assertEqual(commands, [
+            f"timeout 45 SUITE {cubin} 0000:1a:00.0",
+            "sudo dmesg",
+            "sudo insmod ROOT/kernel-open/nvidia_rs.ko pci_target=0000:b3:00.0 runtime_engines=1",
+            "echo nvidia_rs | sudo tee /sys/bus/pci/devices/0000:b3:00.0/driver_override >/dev/null",
+            "echo 0000:b3:00.0 | sudo tee /sys/bus/pci/drivers/nvidia_rs/bind >/dev/null",
+            "sudo timeout -k 5 45 python3 ROOT/tools/rmapi_namespace_launcher.py --gpu-node 0=/dev/nvidia-rs-rmapi-gpu0 "
+            f"--bdf 0=0000:b3:00.0 --strace-out OUT/dual-gpu-parity.strace -- SUITE {cubin} 0000:b3:00.0",
+            "sudo dmesg",
+            "sudo python3 ROOT/tools/gpu_binding.py restore 0000:b3:00.0",
+            f"timeout 20 ROOT/target/hardware-hello/native-hello {cubin} 0000:b3:00.0 317866785",
+            "teardown 0000:b3:00.0",
+        ])
+        self.assertIs(json.loads(files["tracked.json"])["clean_unload"], True)
+        self.assertNotIn("b3_dirty_boot_id", files)
+
+    def test_default_pair_still_needs_the_unload_note(self) -> None:
+        for argv, status in ((["--no-rebind"], 1), ([], 2)):
+            with self.subTest(argv=argv):
+                got, commands, files, _ = self.run_pair(argv, "[   2.0] nvidia_rs: 4752001a 00000065")
+                self.assertEqual(got, status)
+                self.assertEqual(files["b3_dirty_boot_id"], "this-boot\n")
+                self.assertFalse([c for c in commands if "restore" in c])
+
+    def test_unclean_unload_blocks_a_rebind_of_that_gpu_only(self) -> None:
+        ids = {"0000:1a:00.0": "0x1db5", "0000:1b:00.0": "0x1db5"}
+        argv = ["--rust-bdf", "0000:1b:00.0"]
+        note = self.V100_NOTE.replace("b3", "1b")
+        status, commands, _, output = self.run_pair(argv, note, ids, {"1b_dirty_boot_id": "this-boot\n"})
+        self.assertEqual((status, commands), (2, []))
+        self.assertIn("0000:1b:00.0 had an unclean GR unload", output)
+        for sentinels in ({"1b_dirty_boot_id": "older-boot\n"}, {"b3_dirty_boot_id": "this-boot\n"}):
+            with self.subTest(sentinels=sentinels):
+                self.assertEqual(self.run_pair(argv, note, ids, sentinels)[0], 0)
+
+    def test_p100_pair_uses_its_own_gpus_cubin_and_report(self) -> None:
+        status, commands, files, _ = self.run_pair([*self.P100_PAIR, "--no-rebind"], device_ids=self.P100_IDS)
+        self.assertEqual(status, 0)
+        text = "\n".join(commands)
+        self.assertIn("SUITE ROOT/target/hardware-hello/native_hello.sm60.cubin 0000:41:00.0", text)
+        self.assertIn("SUITE ROOT/target/hardware-hello/native_hello.sm60.cubin 0000:42:00.0", text)
+        self.assertIn("pci_target=0000:42:00.0 ", text)
+        self.assertEqual(commands[-1], "teardown 0000:42:00.0")
+        for other in ("0000:1a:00.0", "0000:b3:00.0", "sm70", "restore"):
+            self.assertNotIn(other, text)
+        self.assertNotIn("tracked.json", files)
+        report = json.loads(files["dual-gpu-parity-p100.json"])
+        self.assertEqual((report["stock_bdf"], report["rust_bdf"]), ("0000:41:00.0", "0000:42:00.0"))
+        # No line in the kernel log confirms the unload of a P100, so the report must not claim it.
+        self.assertIsNone(report["clean_unload"])
+        self.assertEqual(files["42_dirty_boot_id"], "this-boot\n")
+
+    def test_p100_never_goes_back_to_the_stock_driver(self) -> None:
+        status, commands, _, output = self.run_pair(self.P100_PAIR, self.V100_NOTE, self.P100_IDS)
+        self.assertEqual((status, commands), (2, []))
+        self.assertIn("--no-rebind is required", output)
+
+    def test_bad_addresses_stop_before_any_command(self) -> None:
+        p100 = ["--gpu", "p100", "--no-rebind"]
+        ids = {**self.P100_IDS, "0000:43:00.0": "0x1b80", "0000:1a:00.0": "0x1db5"}
+        for argv, status in (
+            (p100, 2),
+            ([*p100, "--stock-bdf", "0000:41:00.0"], 2),
+            ([*p100, "--stock-bdf", "0000:41:00.0", "--rust-bdf", "0000:41:00.0"], 2),
+            ([*p100, "--stock-bdf", "0000:41:00.0", "--rust-bdf", "42:00.0"], 2),
+            (["--rust-bdf", ""], 2),
+            ([*p100, "--stock-bdf", "0000:41:00.0", "--rust-bdf", "0000:43:00.0"], 1),
+            ([*p100, "--stock-bdf", "0000:41:00.0", "--rust-bdf", "0000:44:00.0"], 1),
+            ([*p100, "--stock-bdf", "0000:44:00.0", "--rust-bdf", "0000:45:00.0"], 1),
+            (["--rust-bdf", "0000:42:00.0"], 1),
+        ):
+            with self.subTest(argv=argv):
+                got, commands, files, _ = self.run_pair(argv, self.V100_NOTE, ids)
+                self.assertEqual((got, commands, files), (status, [], {}))
+
     def test_has_new_oops_taint(self) -> None:
         self.assertFalse(dual_gpu_parity.has_new_oops_taint(12288, 12288))
         self.assertTrue(dual_gpu_parity.has_new_oops_taint(12288, 12288 | (1 << 7)))
