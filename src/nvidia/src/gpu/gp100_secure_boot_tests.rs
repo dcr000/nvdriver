@@ -491,6 +491,49 @@ fn a_pmu_that_was_off_is_off_after_a_failed_start() {
     });
 }
 
+#[test]
+fn a_reset_of_graphics_that_does_not_work_ends_the_start() {
+    let off = PMC & !0x1100;
+    let stays_on = |card: &mut Card| card.graphics_stays_on = true;
+    // A fault word in which both bits are off.
+    let unread = |card: &mut Card| {
+        card.bad_after = Some(((PMC_ENABLE, off), (PMC_ENABLE, 0xbad0_0200, 1)));
+    };
+    // On a card that has GR and PFIFO off before the start, they are switched on only once.
+    let stays_off = |card: &mut Card| {
+        card.set(PMC_ENABLE, off);
+        card.bad_after = Some(((PMC_ENABLE, PMC), (PMC_ENABLE, off, 1)));
+    };
+    let cases: [(&dyn Fn(&mut Card), u32); 3] = [(&stays_on, 1), (&unread, 0), (&stays_off, 0)];
+    for (change, failures) in cases {
+        let mut card = Card::new();
+        change(&mut card);
+        let enabled = card.get(PMC_ENABLE);
+        let init = |_: &mut Card| unreachable!();
+        with_start_after(&mut card, init, |card, session, unload, result| {
+            assert_eq!(result, Err(Error::Fault));
+            let stage = Stage::Reset as u32;
+            assert_eq!(card.note_values(note::FAILED_STAGE), [stage]);
+            assert_eq!(card.get(PMC_ENABLE), enabled);
+
+            // Only GR that stays on is in the way of the rollback too.
+            assert_eq!(card.note_values(note::STOP_FAILURES), [failures]);
+            assert_eq!(session.needs_stop(), failures != 0);
+            card.graphics_stays_on = false;
+            assert_eq!(stop(card, session, Some(unload)), Ok(()));
+            assert!(!session.needs_stop() && !card.pmu_live);
+            assert_eq!(card.get(PMC_ENABLE), enabled);
+
+            // The ACR did not run, and the MMU's buffers were never changed.
+            assert_eq!(card.note_values(note::ACR_MAILBOX), []);
+            for register in [FB_MMU_CTRL, FB_MMU_BUFFER_SIZE, FB_MMU_WRITE, FB_MMU_READ] {
+                let buffers = [register, register + MMU_COPY];
+                assert!(!card.writes.iter().any(|write| buffers.contains(&write.0)));
+            }
+        });
+    }
+}
+
 /// Resets of the PMU, the reset of GR, the unload image and a register fail, alone and together, in
 /// one or two calls of [`stop`]: after a good start, and after one that failed at the ACR or at the
 /// PMU's firmware. `run` stands for [`start`], which would call `stop` itself.
