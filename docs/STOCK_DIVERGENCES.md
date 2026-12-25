@@ -2929,6 +2929,20 @@ a new entry starts at SD-26.
 - **Code:** `src/nvidia/kernel/ga10x_scrub.rs` (`publish_gp_put`, `alloc_userd`, comments `stock divergence SD-160`).
 - **Status:** open.
 
+### SD-254: a GP100 that runs channels takes interrupts by MSI only, and works without them by polls
+
+- **Stock:** takes MSI-X, MSI or the shared interrupt line, and refuses a GPU without any of them
+  (open-gpu-kernel-modules 580.178.04, `kernel-open/nvidia/nv.c:1395-1450`).
+- **nvdriver:** with `gp100_signed_gr=1` a registration in another mode than MSI is given back, and an error of the
+  registration is not an error of the start. The runtime then serves the interrupts only when a client polls.
+- **Why:** on a line that is shared with another device nothing answers for a source that is enabled before the engine
+  binds.
+- **Stock's likely reason:** Guess: mainboards and virtual machines without MSI.
+- **Suspect it when:** the log says `gp100_signed_gr: no MSI, CUDA waits poll once a second`, bring-up note `4c470308` is
+  not 2, or `cuCtxCreate` takes several seconds.
+- **Code:** `src/nvidia/kernel/adapter_start.rs` (`publish_gp100_irq`, comment `stock divergence SD-254`).
+- **Status:** open.
+
 ## VBIOS BIT token admission
 
 ### SD-87 — BIT directory entries with `data_ptr == 0` are skipped
