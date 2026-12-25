@@ -32,6 +32,7 @@ pub mod firmware;
 pub mod graphics;
 pub mod memory;
 pub mod pmu;
+pub mod point_voltage;
 pub mod start_list;
 pub mod voltage;
 pub mod voltage_move;
