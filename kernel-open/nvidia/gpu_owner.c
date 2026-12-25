@@ -2156,6 +2156,22 @@ bool nv_rs_gpu_owner_runtime_stop_bounded(struct nv_rs_gpu_owner *owner, unsigne
     return nv_rs_gpu_owner_runtime_stop_impl(owner, timeout_ms, false, NULL);
 }
 
+/* The machine goes down. Every GPU gets 3 s. A P100 whose signed firmware holds a region of its video memory gets 10 s
+ * in all, because NVIDIA's driver cannot start a card with such a region. A preempt of a program that hangs may take 4 s,
+ * and each try of the unload image 2 s. There are four tries when it never answers; the last two may come too late.
+ * Stock divergence SD-262. */
+void nv_rs_gpu_owner_runtime_stop_at_shutdown(struct nv_rs_gpu_owner *owner)
+{
+    struct device *dev = nv_rs_pci_device(owner->pci);
+
+    if (!nv_rs_gpu_owner_runtime_stop_bounded(owner, 3000) && nv_rs_gp100_region_held(owner->pci)) {
+        dev_warn(dev, "gp100_signed_gr: up to 7 s more for the release of a protected video memory region\n");
+        (void)nv_rs_gpu_owner_runtime_stop_bounded(owner, 7000);
+    }
+    if (nv_rs_gp100_region_held(owner->pci))
+        dev_crit(dev, "gp100_signed_gr: the machine goes down and a video memory region is STILL PROTECTED; a restart may not be enough, cut the machine's power before NVIDIA's driver is loaded\n");
+}
+
 void nv_rs_gpu_owner_set_aer_recovering(struct nv_rs_gpu_owner *owner, bool recovering)
 {
     if (!owner)

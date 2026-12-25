@@ -733,7 +733,11 @@ fn end_a_failed_start<T>(
 
     let pci = ptr::null_mut();
     log_lines();
+    REGIONS.set(super::card(pci), true);
     let result = end(pci, &mut card, &mut session, Some(images.unload));
+    // SAFETY: the stub of the PCI address takes any token.
+    assert_eq!(unsafe { nv_rs_gp100_region_held(pci) }, session.still_protected());
+    REGIONS.set(super::card(pci), false);
     assert_eq!(session.needs_stop(), reason != 0);
     assert_eq!(card.words[&(0, PMC_ENABLE)] == PMC, card.refused == 0);
     assert_eq!(take_stop(pci), reason);
@@ -785,4 +789,28 @@ fn a_release_that_works_at_the_second_try_is_no_error() {
             assert_eq!(log.contains(again), line == again);
         }
     });
+}
+
+#[test]
+fn a_region_is_held_until_its_own_card_releases_it() {
+    // Card 0 is a valid place in the machine.
+    const CARDS: [u32; 3] = [0, 0x0300, 0x1_0300];
+    let regions = Regions::new();
+    let held = || CARDS.map(|card| regions.held(card));
+    assert_eq!(held(), [false; 3]);
+    regions.set(CARDS[0], true);
+    regions.set(CARDS[1], true);
+    regions.set(CARDS[1], true);
+    assert_eq!(held(), [true, true, false]);
+    regions.set(CARDS[2], false);
+    regions.set(CARDS[1], false);
+    assert_eq!(held(), [true, false, false]);
+    // Its slot is free again.
+    for card in 1..MAX_GPUS as u32 {
+        regions.set(card, true);
+    }
+    assert!((0..MAX_GPUS as u32).all(|card| regions.held(card)));
+    // One card too many is not taken for another.
+    regions.set(0x5000, true);
+    assert!(!regions.held(0x5000) && regions.held(CARDS[0]));
 }
