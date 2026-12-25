@@ -36885,6 +36885,26 @@ fn tu102_nvlink_caps_and_status_match_stock_without_a_bridge() {
     assert_eq!(status[0x20 + 5 * 0xd0 + 0x0f], 2, "link 5 nvlinkVersion");
 }
 
+/// 0x240 `NV0000_CTRL_CMD_GPU_GET_SVM_SIZE` on the client object (`cliresCtrlCmdGpuGetSvmSize_IMPL`, 580.178.04
+/// `client_resource.c`): 0 for an attached GPU, INVALID_ARGUMENT for another id.
+#[test]
+fn the_svm_size_of_an_attached_gpu_is_0() {
+    use crate::rmapi::client::CMD_GPU_GET_SVM_SIZE;
+    let mut gpu = Gp100Subdevice::new();
+    gpu.subdevice = gpu.client;
+    for (gpu_id, expected) in [
+        (gpu.gpu_id, (0, 0)),
+        (0, (status::INVALID_ARGUMENT.0, 0xa5a5_a5a5)),
+        (gpu.gpu_id + 1, (status::INVALID_ARGUMENT.0, 0xa5a5_a5a5)),
+    ] {
+        let mut params = std::vec![0xa5u8; 8];
+        params[..4].copy_from_slice(&gpu_id.to_le_bytes());
+        let rc = gpu.control(CMD_GPU_GET_SVM_SIZE, &mut params);
+        assert_eq!((rc, word(&params, 4)), expected, "{gpu_id:#x}");
+        assert_eq!(word(&params, 0), gpu_id);
+    }
+}
+
 /// 0x219 `NV0000_CTRL_CMD_GPU_GET_VIDEO_LINKS` on the client object (`gpumgrGetSliLinks`, 620.85.02
 /// `gpu_mgr_sli.c:497-586`): with one attached GPU every word of the 1152 bytes is INVALID_ID and the status OK; with
 /// two it stays NOT_SUPPORTED and the buffer is left (SD-204).

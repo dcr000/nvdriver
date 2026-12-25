@@ -1266,6 +1266,22 @@ pub fn video_links<S: SystemView>(system: &S, params: &mut [u8]) -> NvStatus {
     status::OK
 }
 
+/// `NV0000_CTRL_CMD_GPU_GET_SVM_SIZE` (8 bytes: `gpuId`, `svmSize`).
+pub const CMD_GPU_GET_SVM_SIZE: u32 = 0x240;
+
+/// 0x240 `NV0000_CTRL_CMD_GPU_GET_SVM_SIZE`. `cliresCtrlCmdGpuGetSvmSize_IMPL` (580.178.04 `client_resource.c`) gives 0
+/// for every GPU that `gpumgrGetGpuFromId` finds. Another id is an invalid argument and leaves the block untouched.
+pub fn svm_size<S: SystemView>(system: &S, params: &mut [u8]) -> NvStatus {
+    if params.len() < 8 {
+        return status::INVALID_PARAM_STRUCT;
+    }
+    if find_attached(system, get(params, 0)).is_none() {
+        return status::INVALID_ARGUMENT;
+    }
+    put(params, 4, 0);
+    status::OK
+}
+
 fn find_attached<S: SystemView>(system: &S, gpu_id: u32) -> Option<AttachedGpu> {
     (0..MAX_GPUS)
         .map_while(|index| system.attached(index))
