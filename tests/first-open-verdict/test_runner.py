@@ -14,6 +14,7 @@ from unittest.mock import patch
 ROOT = Path(__file__).resolve().parents[2]
 SCRIPT = ROOT / 'tools/run_hardware_first_open.py'
 sys.path.insert(0, str(ROOT / 'tools'))
+import gpu_binding
 
 
 class FirstOpenVerdict(unittest.TestCase):
@@ -71,6 +72,7 @@ class FirstOpenVerdict(unittest.TestCase):
                 state['loaded'] = False
             elif command[:2] == [expected_python, str(ROOT / 'tools/gpu_binding.py')]:
                 self.assertIn(command[2], ('release', 'restore'))
+                self.assertGreater(kwargs['timeout'], gpu_binding.LOCK_WAIT + 120)  # a restore can wait, then rmmod
                 rc = int(restore_error and command[2] == 'restore')
                 output = '{}'
                 if command[2] == 'release' and failed_release is not None:

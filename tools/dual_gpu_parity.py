@@ -135,13 +135,6 @@ def filter_dmesg_since(dmesg_text: str, since_ts: float, bdf: str) -> str:
     return ("\n".join(kept) + "\n") if kept else ""
 
 
-def new_log_lines(before: str, after: str) -> list[str] | None:
-    """The lines of `after` that are newer than `before`. None: unknown, because the log dropped older lines."""
-    last = before.rstrip("\n").rpartition("\n")[2]
-    _, found, new = after.partition(last) if last else ("", "", "")
-    return new.splitlines() if found else None
-
-
 def unload_confirmed(dmesg_text: str, bdf: str, note: str) -> bool:
     """True when a line of this GPU has the note. The line of another GPU proves nothing about this one."""
     return re.search(rf"(?<![0-9a-f]){re.escape(bdf)}\b.*\b{re.escape(note)}\b", dmesg_text) is not None
@@ -321,8 +314,7 @@ def run_parity(args: argparse.Namespace, profile: Profile, stock_bdf: str, rust_
 
     # 2. Bind the other GPU to nvidia_rs and run the EXACT same binary in private mount namespace
     print(f"=== Running parity suite on RUST nvidia_rs ({rust_bdf}); Ctrl-C waits for the teardown ===", flush=True)
-    dmesg_before = sh("sudo dmesg").stdout
-    dmesg_ts = last_dmesg_timestamp(dmesg_before)
+    dmesg_ts = last_dmesg_timestamp(sh("sudo dmesg").stdout)
     # The GPU counts as dirty from here until the kernel log confirms a clean unload. So a run that raises or
     # is killed on the way leaves the mark, also when insmod fails: that can happen after the probe.
     try:
@@ -339,21 +331,11 @@ def run_parity(args: argparse.Namespace, profile: Profile, stock_bdf: str, rust_
     # Known before insmod, because that can load the module and still fail or be interrupted. The teardown
     # must not remove a module that was there before.
     module_is_ours = not Path("/sys/module/nvidia_rs").exists()
-    never_probed = False
     rust_proc = None
     rust_ms = 0.0
     cleanup_errors: list[str] = []
     try:
-        try:
-            sh_to_end(f"sudo insmod {MODULE} pci_target={rust_bdf} runtime_engines=1")
-        except subprocess.CalledProcessError as exc:
-            print(f"ERROR: insmod failed: {(exc.stderr or '').strip()}")
-            # Not loaded at all, as with a module for another kernel? A probe leaves a line that names the GPU.
-            new_lines = new_log_lines(dmesg_before, sh("sudo dmesg").stdout)
-            never_probed = (exc.returncode == 1 and module_is_ours and not Path("/sys/module/nvidia_rs").exists()
-                            and new_lines is not None
-                            and not any("nvidia_rs" in line and rust_bdf in line for line in new_lines))
-            raise
+        sh_to_end(f"sudo insmod {MODULE} pci_target={rust_bdf} runtime_engines=1")
         if not Path(f"/sys/bus/pci/devices/{rust_bdf}/driver").exists():
             sh_to_end(f"echo nvidia_rs | sudo tee /sys/bus/pci/devices/{rust_bdf}/driver_override >/dev/null")
             sh_to_end(f"echo {rust_bdf} | sudo tee /sys/bus/pci/drivers/nvidia_rs/bind >/dev/null")
@@ -373,8 +355,6 @@ def run_parity(args: argparse.Namespace, profile: Profile, stock_bdf: str, rust_
             cleanup_errors = teardown_nvidia_rs(rust_bdf, module_is_ours)
             if cleanup_errors:
                 print(f"ERROR: nvidia_rs teardown failed: {'; '.join(cleanup_errors)}")
-            elif never_probed and not already_dirty and sh_to_end(f"sudo rm {sentinel}", check=False).returncode == 0:
-                print(f"nvidia_rs never had {rust_bdf}: no mark is left, gpu_binding.py can restore it.")
 
     cleanup_ok = len(cleanup_errors) == 0
     dmesg_text = filter_dmesg_since(sh("sudo dmesg").stdout, dmesg_ts, rust_bdf)

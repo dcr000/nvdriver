@@ -134,7 +134,8 @@ def run(*command, json_report=False, timeout=300):
 
 
 def binding(action):
-    return run(sys.executable, str(BINDING), action, bdf, json_report=True)
+    # A restore can wait 10 minutes for the lock of the host.
+    return run(sys.executable, str(BINDING), action, bdf, json_report=True, timeout=900)
 
 
 def driver():

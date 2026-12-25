@@ -11,9 +11,10 @@
 /dev/nvidia<minor> a process holds open (a monitor, nvidia-persistenced), and
 refuses when nvidia_rs is already loaded. `restore` checks that unloading
 would not remove another GPU, then verifies the target through nvidia-smi. `restore`
-and `cycle` refuse a GPU that dual_gpu_parity.py marked as dirty in this boot. All
-three refuse while dual_gpu_parity.py or dev_reload.sh runs on this host. Nothing here
-loads the replacement driver. Run with sudo.
+and `cycle` refuse a GPU that dual_gpu_parity.py marked as dirty in this boot. While
+dual_gpu_parity.py or dev_reload.sh runs on this host, `release` and `cycle` refuse and
+`restore` waits for up to 10 minutes. Nothing here loads the replacement driver. Run
+with sudo.
 """
 import argparse
 import contextlib
@@ -22,6 +23,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shlex
 import signal
 import subprocess
 import sys
@@ -37,6 +39,7 @@ RUN_DIR = Path("/run")
 OLD_MARK_DIR = Path(__file__).resolve().parents[1] / "target/stage8b"
 # The lock of dev_reload.sh, one for the whole host, because nvidia_rs loads only once.
 HOST_LOCK = Path("/run/nv-rs-dev-reload.lock")
+LOCK_WAIT = 600  # seconds
 STOP_SIGNALS = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
 
 
@@ -86,17 +89,33 @@ def refuse_dirty(bdf):
                          "reboot before rebinding stock nvidia")
 
 
-def lock_host():
-    """Take HOST_LOCK until this process and the rmmod that inherits it are over, or refuse."""
+def lock_host(restore=()):
+    """Take HOST_LOCK until this process and the rmmod that inherits it are over, or refuse.
+
+    `restore`, the GPUs to restore, waits for the lock: they can be without a driver, and the tool that
+    released them does not try again."""
     lock = os.open(HOST_LOCK, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+    busy = f"dual_gpu_parity.py, dev_reload.sh or this tool is already running ({HOST_LOCK})"
+    give_up = None
     try:
-        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except BlockingIOError:
+        while True:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                os.set_inheritable(lock, True)
+                return lock
+            except BlockingIOError:
+                if not restore:
+                    raise SystemExit(f"{busy}; nothing was changed") from None
+            if give_up is None:
+                give_up = time.monotonic() + LOCK_WAIT
+                print(f"{busy}; waiting for up to {LOCK_WAIT} s", file=sys.stderr, flush=True)
+            elif time.monotonic() >= give_up:
+                again = shlex.join(["sudo", "python3", str(Path(__file__).resolve()), "restore", *restore])
+                raise SystemExit(f"{busy}; gave up after {LOCK_WAIT} s, nothing was changed. Repeat: {again}")
+            time.sleep(1)
+    except BaseException:
         os.close(lock)
-        raise SystemExit(f"dual_gpu_parity.py, dev_reload.sh or this tool is already running ({HOST_LOCK}); "
-                         "nothing was changed") from None
-    os.set_inheritable(lock, True)
-    return lock
+        raise
 
 
 @contextlib.contextmanager
@@ -373,7 +392,7 @@ def main(argv=None):
         lock = None
         try:
             if not arguments.lock_held:
-                lock = lock_host()
+                lock = lock_host(arguments.bdf if arguments.action == "restore" else ())
             for name in arguments.bdf if arguments.action != "release" else ():
                 refuse_dirty(name)
             if arguments.action in ("release", "cycle"):
@@ -384,11 +403,15 @@ def main(argv=None):
                 restore(bdf, report)
         except (SystemExit, OSError, subprocess.TimeoutExpired) as error:
             failure = str(error) or type(error).__name__
+            print(failure, file=sys.stderr)  # run_stage8b.sh does not show the report
+        finally:
+            try:
+                report["bindings_final"] = functions()
+            finally:
+                if lock is not None:
+                    os.close(lock)
         report["error"] = failure
         report["passed"] = failure is None
-        report["bindings_final"] = functions()
-        if lock is not None:
-            os.close(lock)
     text = json.dumps(report, indent=2) + "\n"
     if arguments.report:
         Path(arguments.report).write_text(text)

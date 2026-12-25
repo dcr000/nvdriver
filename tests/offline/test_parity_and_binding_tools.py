@@ -154,9 +154,10 @@ class DualGpuParityTests(unittest.TestCase):
                 fail[1]()
             out = ""
             if cmd.startswith("sudo touch "):
-                Path(cmd.split()[2]).touch()
+                Path(cmd.removeprefix("sudo touch ")).touch()
             elif cmd.startswith("sudo rm "):
-                Path(cmd.split()[-1]).unlink(missing_ok="-f" in cmd)
+                path = cmd.removeprefix("sudo rm ")
+                Path(path.removeprefix("-f ")).unlink(missing_ok=path.startswith("-f "))
             elif cmd == "sudo dmesg":
                 out = next(logs)
             elif "rmapi_namespace_launcher" in cmd:
@@ -193,7 +194,7 @@ class DualGpuParityTests(unittest.TestCase):
                 return module_file
             return real_exists(path, *args, **kwargs)
 
-        with tempfile.TemporaryDirectory() as td:
+        with tempfile.TemporaryDirectory(prefix="with space ") as td:
             base = Path(td)
             suite = base / "suite"
             suite.touch()
@@ -293,10 +294,13 @@ class DualGpuParityTests(unittest.TestCase):
         # insmod can load the module and still not return, so a failed insmod does not mean "not loaded".
         for exc in (KeyboardInterrupt(), subprocess.CalledProcessError(1, "insmod")):
             # Somebody else can load it after the first look, while this run takes the GPU from its driver.
-            for loaded, teardown in (("insmod", "teardown 0000:b3:00.0"), ("release", "teardown 0000:b3:00.0, module stays")):
+            # The mark stays also when nothing is loaded (None) and the log, without a new line, does not name the GPU:
+            # that does not show that no probe ran.
+            for loaded, teardown in ((None, "teardown 0000:b3:00.0"), ("insmod", "teardown 0000:b3:00.0"),
+                                     ("release", "teardown 0000:b3:00.0, module stays")):
                 with self.subTest(exc=type(exc).__name__, loaded=loaded):
-                    status, commands, files, _ = self.run_pair([], self.NEW_LINE, fail=("insmod", exc), loaded=loaded,
-                                                               bound=("0000:b3:00.0",))
+                    status, commands, files, _ = self.run_pair([], "[   1.0] nvidia_rs: previous run", fail=("insmod", exc),
+                                                               loaded=loaded, bound=("0000:b3:00.0",))
                     self.assertIs(status, exc)
                     self.assertEqual(commands[-1], teardown)
                     self.assertIn(self.MARK, files)
@@ -307,35 +311,6 @@ class DualGpuParityTests(unittest.TestCase):
                 status, commands, files, output = self.run_pair([], self.V100_NOTE, bound=("0000:b3:00.0",), **options)
                 self.assertEqual((status, commands, files), (1, [], {}))
                 self.assertIn(said, output)
-
-    # The kernel log after a failed insmod: the last line from before the run is still there.
-    NEW_LINE = "[   1.0] nvidia_rs: previous run\n[   2.0] nvidia_rs: version magic '6.1' should be '6.2'"
-
-    def test_insmod_that_loads_nothing_leaves_no_new_mark(self) -> None:
-        refused = subprocess.CalledProcessError(1, "insmod", stderr="Invalid module format")
-        probed = self.NEW_LINE + "\n[   2.1] nvidia_rs 0000:b3:00.0: Rust PCI/DMA preparation complete"
-        for name, log, options, marked in (
-            ("nothing loaded", self.NEW_LINE, {}, False),
-            ("stock driver released first", self.NEW_LINE, {"bound": ("0000:b3:00.0",)}, False),
-            ("another GPU was probed", probed.replace("b3", "1b"), {}, False),
-            ("mark of an earlier run", self.NEW_LINE, {"marks": [self.MARK]}, True),
-            ("the GPU was probed", probed, {}, True),
-            ("the log lost older lines", self.NEW_LINE.splitlines()[1], {}, True),
-            ("no log", "", {}, True),
-            ("a module is loaded", self.NEW_LINE, {"loaded": "insmod"}, True),
-            ("insmod was killed", self.NEW_LINE, {"fail": ("insmod", subprocess.CalledProcessError(137, "insmod"))}, True),
-            ("Ctrl-C", self.NEW_LINE, {"fail": ("insmod", KeyboardInterrupt())}, True),
-            ("teardown failed", self.NEW_LINE, {"teardown_errors": ["clearing driver_override failed (rc=1)"]}, True),
-        ):
-            with self.subTest(name=name):
-                options = {"fail": ("insmod", refused), **options}
-                status, commands, files, output = self.run_pair(["--no-rebind"], log, **options)
-                self.assertIs(status, options["fail"][1])
-                self.assertEqual(self.MARK in files, marked)
-                self.assertEqual("no mark is left" in output, not marked)
-                self.assertIn("teardown 0000:b3:00.0", commands)
-                if status is refused:
-                    self.assertIn("insmod failed: Invalid module format", output)
 
     def start_tool(self, code: str, *args: str, **kwargs) -> subprocess.Popen:
         """Run code with dual_gpu_parity in a session of its own, so that a signal to it does not reach this test."""
