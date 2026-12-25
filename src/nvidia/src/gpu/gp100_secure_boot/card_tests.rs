@@ -148,6 +148,12 @@ pub struct Card {
     /// A video memory word that does not keep writes.
     pub stuck: Option<u64>,
     pub wrong: Wrong,
+    /// How many ns the bus flush and FECS take to answer.
+    pub answers_after: u64,
+    answers_at: u64,
+    /// The voltage changes with this register write and is back after so many ns.
+    pub blip: Option<((u32, u32), u64)>,
+    back_at: Option<u64>,
     /// Unit, function and the first parameter of every request to the PMU's firmware, and its reset
     /// flag.
     pub requests: Vec<(u8, u8, u32, u8)>,
@@ -205,6 +211,10 @@ impl Card {
             main_image: 0x15_c600,
             stuck: None,
             wrong: Wrong::Nothing,
+            answers_after: 0,
+            answers_at: 0,
+            blip: None,
+            back_at: None,
             requests: Vec::new(),
             messages: 0,
             firmware_started_at: 0,
@@ -323,6 +333,13 @@ impl Card {
 
     pub fn change_voltage(&mut self) {
         self.set(REGISTERS[3].0, VOLTAGE_AT_REST[3] + 1);
+    }
+
+    fn pass(&mut self, ns: u64) {
+        self.clock += ns;
+        if self.back_at.take_if(|at| *at <= self.clock).is_some() {
+            self.set(REGISTERS[3].0, VOLTAGE_AT_REST[3]);
+        }
     }
 
     fn post(&mut self, message: &[u8]) {
@@ -460,8 +477,8 @@ impl RegisterIo for Card {
                 bound.copied().unwrap_or(0) & 0xffff_ff00 | index
             }
             0x70_0000..0x80_0000 => self.word(self.window(register)),
-            // The PMU sees a flush through at once.
-            0x7_0000 => 0,
+            0x7_0000 => u32::from(self.clock < self.answers_at),
+            FECS_MAILBOX0 if self.clock < self.answers_at => 0,
             0x10_a1c4 => {
                 self.data_port += 1;
                 self.data[self.data_port - 1]
@@ -496,6 +513,13 @@ impl RegisterIo for Card {
         let due = |after: &mut (_, _)| after.0 == (register, value);
         if let Some((_, bad)) = self.bad_after.take_if(due) {
             self.bad_reads = Some(bad);
+        }
+        if let Some((_, ns)) = self.blip.take_if(|blip| blip.0 == (register, value)) {
+            self.change_voltage();
+            self.back_at = Some(self.clock + ns);
+        }
+        if [0x7_0000, FECS + 0x130, FECS_METHOD_PUSH].contains(&register) {
+            self.answers_at = self.clock + self.answers_after;
         }
         match register {
             PMC_ENABLE if value & !PMC_BITS != 0 => self.set(PMC_ENABLE, value & PMC_BITS),
@@ -548,13 +572,13 @@ impl RegisterIo for Card {
 
 impl Host for Card {
     fn delay_us(&mut self, microseconds: u32) {
-        self.clock += u64::from(microseconds) * 1000;
+        self.pass(u64::from(microseconds) * 1000);
     }
     fn monotonic_ns(&mut self) -> u64 {
         self.clock
     }
     fn tick(&mut self) {
-        self.clock += 4_000_000;
+        self.pass(4_000_000);
     }
     fn note(&mut self, code: u32, value: u32) {
         self.notes.push((code, value));

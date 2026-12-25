@@ -1,7 +1,13 @@
 // SPDX-License-Identifier: MIT
 //! GR and PFIFO around the ACR's run: their reset, the MMU's debug buffers, and at the end the
 //! start of GPCCS and FECS.
-use super::{answer, mask, memory::Layout, note, read, wait, Error, Host};
+use super::{
+    answer, mask,
+    memory::Layout,
+    note, read,
+    voltage::{self, Voltage},
+    Error, Host,
+};
 use crate::gpu::{
     gr_golden::FECS_MAILBOX0,
     gv11b_gr::{
@@ -146,23 +152,27 @@ pub struct ContextSizes {
 ///
 /// GM107's start in `legacy_hal` ends the same way but keeps the CPU while it waits, and takes a
 /// fault word for a dead card. FECS may answer with one while it starts, so the waits are own ones.
+/// The PMU's firmware runs meanwhile, so they compare the voltage with the settings `before`.
 #[inline(never)]
-pub fn start_falcons<H: Host>(host: &mut H) -> Result<ContextSizes, Error> {
+pub fn start_falcons<H: Host>(host: &mut H, before: &Voltage) -> Result<ContextSizes, Error> {
     host.note(note::FALCONS_STARTED, 1);
     start_loaded_gpccs_fecs(host)?;
-    let ready = wait(host, |host| {
+    let ready = voltage::wait(host, before, |host| {
         Ok(answer(host, FECS_MAILBOX0)?.filter(|value| value & 1 != 0))
     });
     match ready {
         Ok(value) => host.note(note::FECS_READY, value),
         Err(error) => {
-            for (code, register) in (note::FECS_TIMEOUT..).zip([
-                FECS_MAILBOX0,
-                FECS_FALCON_BASE + FALCON_CPUCTL,
-                GPCCS_FALCON_BASE + FALCON_CPUCTL,
-            ]) {
-                let value = host.read32(register).unwrap_or(u32::MAX);
-                host.note(code, value);
+            // A voltage that changed says nothing about the falcons.
+            if error == Error::Timeout {
+                for (code, register) in (note::FECS_TIMEOUT..).zip([
+                    FECS_MAILBOX0,
+                    FECS_FALCON_BASE + FALCON_CPUCTL,
+                    GPCCS_FALCON_BASE + FALCON_CPUCTL,
+                ]) {
+                    let value = host.read32(register).unwrap_or(u32::MAX);
+                    host.note(code, value);
+                }
             }
             return Err(error);
         }
@@ -175,7 +185,7 @@ pub fn start_falcons<H: Host>(host: &mut H) -> Result<ContextSizes, Error> {
         FECS_METHOD_DISCOVER_PM_IMAGE_SIZE,
     ]) {
         push_fecs_method(host, method, 0)?;
-        *size = wait(host, |host| {
+        *size = voltage::wait(host, before, |host| {
             Ok(answer(host, FECS_MAILBOX0)?.filter(|value| *value != 0))
         })?;
         host.note(code, *size);

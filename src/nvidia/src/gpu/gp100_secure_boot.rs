@@ -54,7 +54,7 @@ pub mod note {
     pub const ACR_MAILBOX: u32 = 0x4c47_0033;
     /// FECS mailbox 0 once both falcons are ready.
     pub const FECS_READY: u32 = 0x4c47_0046;
-    /// FECS mailbox 0, FECS and GPCCS CPUCTL when they do not get ready.
+    /// FECS mailbox 0, FECS and GPCCS CPUCTL when they do not get ready in time.
     pub const FECS_TIMEOUT: u32 = 0x4c47_0047;
     /// Context sizes: main image, zcull, PM.
     pub const CONTEXT_SIZES: u32 = 0x4c47_004a;
@@ -87,10 +87,11 @@ pub mod note {
     /// Regions 1 and 2 >> 16: start and limit before the load, then after the unload.
     pub const WPR_BEFORE_AFTER: u32 = 0x4c47_0344;
     /// Steps of [`stop`](super::stop) that failed, 0 for none: bit 0 GR and PFIFO reset, 1 MMU
-    /// buffers, 2 PMU reset or ACR unload, 3 a region is still protected, 4 `NV_PMC_ENABLE`,
-    /// 5 the reset that stops the PMU's firmware, on a card that answers, 6 a voltage register
-    /// changed, 7 one did not read, twice in a row, or the card answers nothing at all. The first
-    /// code had it at 0x350, where `gp100_cold_post` has its notes now.
+    /// buffers, also when they were left alone because the PMU still runs, 2 PMU reset or ACR
+    /// unload, 3 a region is still protected, 4 `NV_PMC_ENABLE`, 5 the reset that stops the PMU's
+    /// firmware, on a card that answers, 6 a voltage register changed, 7 one did not read, twice in
+    /// a row, or the card answers nothing at all. The first code had it at 0x350, where
+    /// `gp100_cold_post` has its notes now.
     pub const STOP_FAILURES: u32 = 0x4c47_0360;
 
     // The start of the PMU's firmware.
@@ -327,8 +328,9 @@ impl Session {
     /// Whether the voltage could not be compared, because a register did not read twice in a row,
     /// or because the card answers nothing at all. Then nobody knows whether the voltage is still
     /// the normal one, so the caller does not start this card again. It says nothing about another
-    /// card. As with [`distrusted`](Self::distrusted), no call takes it back and [`start`] refuses
-    /// the session.
+    /// card. When the PMU cannot be reset after such a register and the card still answers, that is
+    /// [`distrusted`](Self::distrusted). As with that mark, no call takes this one back and
+    /// [`start`] refuses the session.
     pub fn unreadable(&self) -> bool {
         self.unreadable
     }
@@ -504,7 +506,7 @@ fn run<H: Host>(
         firmware::request_graphics(host, layout.surface(), &before, pmu_firmware.transport)
     })?;
     step(host, Stage::Falcons, |host| {
-        let sizes = graphics::start_falcons(host)?;
+        let sizes = graphics::start_falcons(host, &before)?;
         voltage::check(host, &before)?;
         Ok(sizes)
     })
@@ -590,6 +592,8 @@ pub fn check_in_use<H: Host>(host: &mut H, session: &mut Session) -> Result<(), 
     if session.distrusted || session.unreadable {
         let stopped = pmu::stop_firmware(host);
         session.pmu_runs = stopped.is_err();
+        // The card may have gone since the first mark.
+        session.unreadable |= stopped == Err(Error::Unreadable);
         return stopped;
     }
     let Err((error, stopped)) = voltage::compare(host, before) else {
@@ -628,7 +632,8 @@ fn check_released<H: Host>(host: &mut H, before: [Bounds; 2]) -> Result<(), Erro
 ///
 /// Once a try has read the regions as free, the image has nothing to release. So the next try, also
 /// in a later [`stop`], only resets the PMU and reads them again. But while no reset has worked,
-/// the ACR may still run and protect the region after all. The try after that runs the image.
+/// the ACR may still run and protect the region after all. The try after that runs the image; when
+/// the second try of a `stop` finds this, that is the first try of the next `stop`.
 #[inline(never)]
 fn release<H: Host>(
     host: &mut H,
@@ -666,6 +671,17 @@ fn release<H: Host>(
     }
 }
 
+/// Puts the MMU's debug buffers back. Under a PMU that still runs they stay as they are, and the
+/// error leaves them to the next [`stop`].
+#[inline(never)]
+fn restore_buffers<H: Host>(host: &mut H, session: &Session) -> Result<(), Error> {
+    match session.mmu_buffers {
+        Some(_) if session.pmu_runs => Err(Error::PmuFirmware),
+        Some(buffers) => buffers.write(host),
+        None => Ok(()),
+    }
+}
+
 fn restore_enables<H: Host>(host: &mut H, value: u32) -> Result<(), Error> {
     host.write32(PMC_ENABLE, value)?;
     if host.read32(PMC_ENABLE)? != value {
@@ -675,8 +691,9 @@ fn restore_enables<H: Host>(host: &mut H, value: u32) -> Result<(), Error> {
 }
 
 /// Stops the falcons, releases the region and restores the registers. The caller has stopped every
-/// channel. Every step runs even when an earlier one failed; the first error is returned. Without
-/// `unload` everything else is put back, but the region stays protected. While the session
+/// channel. Every step runs even when an earlier one failed; only the MMU's buffers stay as they
+/// are under a PMU that could not be stopped. The first error is returned. Without `unload`
+/// everything else is put back, but the region stays protected. While the session
 /// [needs a stop](Session::needs_stop), another call tries all of it again. When the last one read
 /// the region as free, the unload image runs only if it reads as protected after all.
 #[inline(never)]
@@ -716,15 +733,22 @@ pub fn stop<H: Host>(
         session.pmu_runs = stopped.is_err();
         keep(5, stopped);
     }
+    let not_stopped = session.pmu_runs;
+    // Also when that failed: `release` resets the PMU once more and then runs the unload image, and
+    // FECS has to be off by then.
     if session.reset_mask != 0 {
         keep(0, graphics::reset(host, session.reset_mask));
     }
-    if let Some(buffers) = session.mmu_buffers {
-        keep(1, buffers.write(host));
+    // The MMU's buffers wait for that second reset.
+    if !not_stopped {
+        keep(1, restore_buffers(host, session));
     }
     let (unloaded, released) = release(host, session, layout, unload);
     keep(2, unloaded);
     keep(3, released);
+    if not_stopped {
+        keep(1, restore_buffers(host, session));
+    }
     if let Some(before) = &session.voltage {
         keep(5, voltage::check(host, before));
     }

@@ -3,8 +3,8 @@ extern crate std;
 use super::{
     super::{
         card::{
-            with_start, with_start_in, Card, Wrong, BOOT_VECTOR, FECS, GPCCS, PMC, PMU,
-            VOLTAGE_AT_REST, VRAM,
+            with_start, with_start_in, Card, Wrong, BOOT_VECTOR, FB_MMU_BUFFER_SIZE, FB_MMU_CTRL,
+            FB_MMU_READ, FECS, GPCCS, MMU_COPY, PMC, PMC_BITS, PMU, VOLTAGE_AT_REST, VRAM,
         },
         check_in_use,
         graphics::MAX_IMAGE_BYTES,
@@ -16,6 +16,7 @@ use super::{
 use crate::{
     gpu::{
         gp100_acr,
+        gr_golden::FECS_METHOD_PUSH,
         legacy_hal::pre_gsp_boot::NV_PMC_ENABLE_PMU_BIT,
         pmu_level::{CLOCK_DIVIDER, CLOCK_MUX, CLOCK_PLL_COEFFICIENT, CLOCK_PLL_CONFIG},
     },
@@ -238,15 +239,12 @@ fn a_card_that_is_gone_is_not_distrusted() {
         });
     }
     // During the start.
-    for (write, error) in [
-        ((PMU + 0x130, 2), Error::Unreadable),
-        ((FECS + 0x130, 2), Error::Timeout),
-    ] {
+    for write in [(PMU + 0x130, 2), (FECS + 0x130, 2)] {
         let mut card = Card::new();
         card.goes_with = Some(write);
         with_start(&mut card, |card, session, _, result| {
             assert!(card.gone);
-            assert_eq!(result, Err(error));
+            assert_eq!(result, Err(Error::Unreadable));
             assert!(session.unreadable() && !session.distrusted());
         });
     }
@@ -415,6 +413,7 @@ fn a_card_is_distrusted_once_the_firmware_ran_and_something_failed() {
     with_start(&mut card, |card, session, _, result| {
         assert_eq!(result, Err(Error::Timeout));
         assert!(session.distrusted() && !session.voltage_changed());
+        assert_eq!(card.note_values(note::FECS_TIMEOUT), [0]);
         card.assert_restored();
     });
     // Before the firmware ran, a failure is no reason.
@@ -429,9 +428,17 @@ fn a_card_is_distrusted_once_the_firmware_ran_and_something_failed() {
     with_start(&mut card, |card, session, unload, result| {
         assert!(result.is_ok() && !session.distrusted());
         card.pmu_stays_on = true;
+        card.writes.clear();
         assert_eq!(stop(card, session, Some(unload)), Err(Error::Fault));
-        let bits = 1 << 5 | 1 << 2 | 1 << 3;
+        let bits = 1 << 5 | 1 << 1 | 1 << 2 | 1 << 3;
         assert_eq!(card.note_values(note::STOP_FAILURES), [bits]);
+        // GR is off, but nothing of the MMU changes under the PMU.
+        card.position((PMC_ENABLE, PMC_BITS & !0x1100));
+        for set in [0, MMU_COPY] {
+            let registers = FB_MMU_CTRL + set..FB_MMU_READ + set + 4;
+            assert_eq!(card.writes_to(registers), 0);
+            assert_eq!(card.get(FB_MMU_READ + set), 0x03fe_2400);
+        }
         assert!(session.distrusted() && session.still_protected());
         assert!(session.pmu_runs() && session.needs_stop());
         card.pmu_stays_on = false;
@@ -549,7 +556,7 @@ fn a_voltage_change_stops_the_pmu() {
     }
 }
 
-/// FECS names no context size, and only the teardown compares the voltage again.
+/// FECS names a context size that cannot be, and only the teardown compares the voltage again.
 #[test]
 fn a_voltage_change_behind_another_error_is_known() {
     let mut stays = Card::with(Wrong::VoltageWithFecs);
@@ -557,15 +564,64 @@ fn a_voltage_change_behind_another_error_is_known() {
     let mut ends = Card::new();
     ends.bad_after = Some(((FECS + 0x130, 2), (0x2_034c, 0x3c, 1)));
     for (card, comparisons) in [(&mut stays, 2), (&mut ends, 1)] {
-        card.main_image = 0;
+        card.main_image = 0xf00;
         with_start(card, |card, session, _, result| {
-            assert_eq!(result, Err(Error::Timeout));
+            assert_eq!(result, Err(Error::Fault));
             assert_eq!(card.note_values(note::STOP_FAILURES), [1 << 6]);
             assert!(session.distrusted() && session.voltage_changed());
             let notes = card.note_values(note::VOLTAGE_CHANGED);
             assert_eq!(notes.len(), comparisons * 12);
         });
     }
+}
+
+/// The voltage changes while something is waited for, and is back when the answer comes.
+#[test]
+fn a_voltage_change_that_ends_before_the_answer_is_seen() {
+    let waits = [
+        ((BUS_FLUSH, 1), Stage::Requests, 0),
+        ((FECS + 0x130, 2), Stage::Falcons, 3),
+        ((FECS_METHOD_PUSH, 0x10), Stage::Falcons, 3),
+        ((FECS_METHOD_PUSH, 0x16), Stage::Falcons, 3),
+        ((FECS_METHOD_PUSH, 0x25), Stage::Falcons, 3),
+    ];
+    for (waited, stage, requests) in waits {
+        let mut card = Card::new();
+        card.answers_after = 20_000_000;
+        card.blip = Some((waited, 10_000_000));
+        with_start(&mut card, |card, session, _, result| {
+            assert_eq!(result, Err(Error::Voltage), "{waited:x?}");
+            assert_eq!(card.requests.len(), requests, "{waited:x?}");
+            let failed = card.note_values(note::FAILED_STAGE);
+            assert_eq!(failed, [stage as u32], "{waited:x?}");
+            assert!(session.distrusted() && session.voltage_changed());
+            assert!(!session.pmu_runs() && !session.still_protected());
+            assert!(!card.pmu_live && !card.protected());
+            assert_eq!(card.note_values(note::FECS_TIMEOUT), []);
+        });
+    }
+    // Slow answers alone are no error.
+    let mut card = Card::new();
+    card.answers_after = 20_000_000;
+    with_start(&mut card, |card, session, unload, result| {
+        assert!(result.is_ok());
+        assert_eq!(stop(card, session, Some(unload)), Ok(()));
+        card.assert_restored();
+    });
+}
+
+/// The first message is taken by then, and no request follows. `with_start` looks at the transport.
+#[test]
+fn a_voltage_change_after_the_first_message_shuts_the_transport_down() {
+    let mut card = Card::new();
+    card.bad_after = Some(((MSGQ_TAIL, 1), (0x2_034c, 0x3c, 1)));
+    with_start(&mut card, |card, session, _, result| {
+        assert_eq!(result, Err(Error::Voltage));
+        assert!(card.requests.is_empty() && session.voltage_changed());
+        assert_eq!(card.note_values(note::PMU_FIRST_MESSAGE), [0]);
+        assert_eq!(card.note_values(note::FAILED_STAGE), [12]);
+        card.assert_restored();
+    });
 }
 
 /// The reset of the PMU fails after a comparison did, so the firmware runs on.
@@ -596,6 +652,24 @@ fn a_pmu_that_was_not_stopped_is_reset_by_the_next_call() {
     }
 }
 
+/// The card goes between two tries to reset the PMU.
+#[test]
+fn a_card_that_goes_after_a_change_is_unreadable_as_well() {
+    let mut card = Card::new();
+    with_start(&mut card, |card, session, _, result| {
+        assert!(result.is_ok());
+        card.pmu_stays_on = true;
+        card.change_voltage();
+        assert_eq!(check_in_use(card, session), Err(Error::Voltage));
+        assert_eq!(check_in_use(card, session), Err(Error::Fault));
+        assert!(session.pmu_runs() && !session.unreadable());
+        card.gone = true;
+        assert_eq!(check_in_use(card, session), Err(Error::Unreadable));
+        assert!(session.pmu_runs() && session.unreadable());
+        assert!(session.distrusted() && session.voltage_changed());
+    });
+}
+
 /// The board refuses the unload image. That image ran after a reset that worked, so the firmware is
 /// stopped although the reset before it had failed.
 #[test]
@@ -605,9 +679,19 @@ fn an_unload_image_that_answers_shows_that_the_firmware_was_stopped() {
         assert!(result.is_ok() && session.pmu_runs());
         card.bad_reads = Some((PMC_ENABLE, 0xbadf_1100, 1));
         card.unload_mailboxes = vec![0x10];
+        card.writes.clear();
         assert_eq!(stop(card, session, Some(unload)), Err(Error::Fault));
         let bits = 1 << 2 | 1 << 3 | 1 << 5;
         assert_eq!(card.note_values(note::STOP_FAILURES), [bits]);
+        // GR went off before that, and the MMU's buffers went back after it.
+        let order = [
+            (PMC_ENABLE, PMC_BITS & !0x1100),
+            (PMU + 0x100, 2),
+            (FB_MMU_BUFFER_SIZE, 0x0002_0011),
+        ]
+        .map(|write| card.position(write));
+        assert!(order.is_sorted(), "{order:?}");
+        card.assert_registers_restored();
         assert_eq!(card.note_values(note::ACR_MAILBOX), [0, 0x10]);
         assert!(!session.pmu_runs() && !card.pmu_live);
         assert!(session.distrusted() && session.still_protected());

@@ -263,11 +263,12 @@ a new entry starts at SD-26.
   voltage, power and temperature are among it is an assumption. How stock releases the region is not known.
 - **nvdriver:** `gp100_secure_boot` sends the same firmware three requests: the region, FECS, GPCCS. Then the firmware
   runs on without another one until `stop` resets the PMU. No register of the board's two voltage regulators is written.
-  Both are read before the ACR runs and compared after every step and during every wait for the firmware; the caller does it with
-  `check_in_use` while the card is in use. On a change the PMU is reset, the voltage is left as it is, and the session
-  is marked `distrusted`, as after any other failure once the firmware ran. A register that does not read twice in a
-  row stops the PMU too, but marks only `unreadable`, for this card alone. The region is released with
-  `acr/ucode_unload.bin` and `acr/bl.bin` of linux-firmware's `nvidia/gp100`.
+  Both are read before the ACR runs and compared after every step and during every wait for the firmware or FECS; the
+  caller does it with `check_in_use` while the card is in use. On a change the PMU is reset, the voltage is left as it
+  is, and the session is marked `distrusted`, as after any other failure once the firmware ran. A register that does
+  not read twice in a row stops the PMU too, but marks only `unreadable`, for this card alone; when the PMU cannot be
+  reset then and the card still answers, `distrusted`. The region is released with `acr/ucode_unload.bin` and
+  `acr/bl.bin` of linux-firmware's `nvidia/gp100`.
 - **Why:** nothing here can check yet what this firmware does with a clock or voltage request, and a wrong voltage can
   damage the card. No unload image for GP100 is known in 580.178.04.
 - **Stock's likely reason:** Guess: the firmware is there for power management, and loading the falcons is one more task.

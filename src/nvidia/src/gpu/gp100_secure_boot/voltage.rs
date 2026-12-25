@@ -103,3 +103,20 @@ pub fn compare<H: Host>(host: &mut H, before: &Voltage) -> Result<(), (Error, Re
 pub fn check<H: Host>(host: &mut H, before: &Voltage) -> Result<(), Error> {
     compare(host, before).map_err(|(error, _)| error)
 }
+
+/// The library's [`wait`](super::wait) with a [`check`] in each pass that has no answer yet. So a
+/// change that is over before the answer comes is seen, and an answer that is there at once costs
+/// no further read.
+pub fn wait<H: Host>(
+    host: &mut H,
+    before: &Voltage,
+    mut answer: impl FnMut(&mut H) -> Result<Option<u32>, Error>,
+) -> Result<u32, Error> {
+    super::wait(host, |host| {
+        let value = answer(host)?;
+        if value.is_none() {
+            check(host, before)?;
+        }
+        Ok(value)
+    })
+}

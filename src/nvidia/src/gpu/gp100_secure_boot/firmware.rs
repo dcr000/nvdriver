@@ -14,7 +14,7 @@ use super::{
     pmu::{bind, instance_word, write_transfers, HALTED, INSTANCE_VALID, TRANSFERS},
     read,
     voltage::{self, Voltage},
-    wait, Error, Host, Session, ANSWER_NS,
+    Error, Host, Session, ANSWER_NS,
 };
 use crate::{
     gpu::{
@@ -245,7 +245,8 @@ fn watch<H: Host>(host: &mut H, surface: u64, before: &Voltage) -> Result<(), Er
     Ok(())
 }
 
-/// Starts the firmware the ACR left in the PMU and takes its first message.
+/// Starts the firmware the ACR left in the PMU and takes its first message. The transport is ready
+/// only after `Ok`.
 #[inline(never)]
 pub fn start<H: Host>(
     host: &mut H,
@@ -276,7 +277,11 @@ pub fn start<H: Host>(
     taken?;
     let value = firmware.transport.falcon_value();
     host.note(note::PMU_FALCON_VALUE, u32::from(value) << 16);
-    voltage::check(host, before)?;
+    let checked = voltage::check(host, before);
+    if checked.is_err() {
+        firmware.transport.shut_down();
+    }
+    checked?;
     host.note(note::LOAD_STAGE, 10);
     Ok(())
 }
@@ -442,7 +447,7 @@ impl<H: Host> pmu_fbq::Io for Queues<'_, H> {
         let mut word = [0; 4];
         self.surface_read(0, &mut word)?;
         self.host.write32(BUS_FLUSH, 1)?;
-        let result = wait(self.host, |host| {
+        let result = voltage::wait(self.host, self.voltage, |host| {
             Ok(answer(host, BUS_FLUSH)?.filter(|value| value & 3 == 0))
         });
         self.keep(result).map(|_| ())
