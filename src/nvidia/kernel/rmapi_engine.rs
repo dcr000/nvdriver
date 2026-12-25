@@ -8278,9 +8278,6 @@ impl LiveEngine {
                 }
                 self.poll_mmu_ctrl_checked(mmu_v2_pascal::invalidate_done)?;
                 self.flush_bus_checked()?;
-                if self.arch_mode.is_pascal_with_hshub() {
-                    self.flush_bus_checked()?;
-                }
                 return Ok(());
             }
             EngineArchMode::VoltaGv100 | EngineArchMode::GspRm(_) => {}
@@ -8584,9 +8581,6 @@ impl LiveEngine {
         }
         self.wait_pascal_mmu(mmu_v2_pascal::MMU_CTRL_PRI_FIFO_EMPTY)?;
         self.flush_pascal_bar1()?;
-        if self.arch_mode.is_pascal_with_hshub() {
-            self.flush_pascal_bar1()?;
-        }
         Ok(())
     }
 
