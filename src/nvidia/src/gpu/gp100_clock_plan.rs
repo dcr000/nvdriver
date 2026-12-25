@@ -32,7 +32,7 @@ const LTC: usize = 2;
 const SYS: usize = 3;
 
 /// The VBIOS level of P0 (`Pstate::level`).
-const P0_LEVEL: u8 = 15;
+pub(super) const P0_LEVEL: u8 = 15;
 
 /// Why the tables give no plan. The clocks then stay as they are.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
