@@ -95,6 +95,8 @@ mod memory_tests;
 #[cfg(test)]
 mod oracle_tests;
 #[cfg(test)]
+mod query_probe_tests;
+#[cfg(test)]
 mod replay_tests;
 #[cfg(test)]
 mod scrub_glue_tests;
