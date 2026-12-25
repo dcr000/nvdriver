@@ -48,6 +48,8 @@ bool nv_rs_gp100_signed_gr(void);
  * on this GP100: 1 a voltage register changed (holds for every GP100), 2 the firmware did not work as
  * expected, 3 a voltage register did not read. Nothing but loading the module again clears it. */
 u32 nv_rs_gp100_stop_reason(struct nv_rs_pci *);
+/* The same file: whether the signed firmware may hold a region of this card's video memory. No register access. */
+bool nv_rs_gp100_region_held(struct nv_rs_pci *);
 /* 0, or -EIO with a log line for a GP100 that has such a reason. */
 int nv_rs_gp100_check_stopped(struct nv_rs_pci *);
 /* Policy only; callers still require the exact target/profile/hash admission. */
@@ -144,6 +146,8 @@ void nv_rs_nvlink_hshub_log(u32 gpu_id, u32 peer_id, u32 link_mask, u32 cfg0, u3
 int nv_rs_gpu_owner_runtime_start(struct nv_rs_gpu_owner *owner);
 int nv_rs_gpu_owner_runtime_stop(struct nv_rs_gpu_owner *owner);
 bool nv_rs_gpu_owner_runtime_stop_bounded(struct nv_rs_gpu_owner *owner, unsigned int timeout_ms);
+/* For nv_rs_shutdown(): 3 s at most, 10 s for a P100 with a protected region. */
+void nv_rs_gpu_owner_runtime_stop_at_shutdown(struct nv_rs_gpu_owner *owner);
 bool nv_rs_gpu_owner_runtime_active(struct nv_rs_gpu_owner *owner);
 /* Set while the runtime worker is parked: it holds its GpuLease, but no runtime-PM reference. The
  * worker clears it before it drops the lease, so read it after the reference count. */

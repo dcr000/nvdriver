@@ -388,3 +388,27 @@ fn a_full_list_of_stopped_cards_stops_every_card() {
     stops.add(0x4000, Stop::Firmware);
     assert_eq!((stops.reason(1), stops.reason(0x5000)), (2, 2));
 }
+
+#[test]
+fn a_region_is_held_until_its_own_card_releases_it() {
+    // Card 0 is a valid place in the machine.
+    const CARDS: [u32; 3] = [0, 0x0300, 0x1_0300];
+    let regions = Regions::new();
+    let held = || CARDS.map(|card| regions.held(card));
+    assert_eq!(held(), [false; 3]);
+    regions.set(CARDS[0], true);
+    regions.set(CARDS[1], true);
+    regions.set(CARDS[1], true);
+    assert_eq!(held(), [true, true, false]);
+    regions.set(CARDS[2], false);
+    regions.set(CARDS[1], false);
+    assert_eq!(held(), [true, false, false]);
+    // Its slot is free again.
+    for card in 1..MAX_GPUS as u32 {
+        regions.set(card, true);
+    }
+    assert!((0..MAX_GPUS as u32).all(|card| regions.held(card)));
+    // One card too many is not taken for another.
+    regions.set(0x5000, true);
+    assert!(!regions.held(0x5000) && regions.held(CARDS[0]));
+}
