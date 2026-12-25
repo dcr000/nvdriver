@@ -229,7 +229,7 @@ MODULE_PARM_DESC(gp100_cold_fb, "Tesla P100 (10de:15f8) only, and only right aft
 unsigned int nv_rs_gp100_cold_fb(void) { return gp100_cold_fb; }
 static bool gp100_signed_gr;
 module_param(gp100_signed_gr, bool, 0400);
-MODULE_PARM_DESC(gp100_signed_gr, "Opt in to starting FECS and GPCCS on a Tesla P100 PCIe 16 GB (10de:15f8) with the signed firmware of driver 580.178.04. CUDA does not run with it yet (default: 0)");
+MODULE_PARM_DESC(gp100_signed_gr, "Opt in to starting FECS and GPCCS on a Tesla P100 PCIe 16 GB (10de:15f8) with the signed firmware of driver 580.178.04. CUDA needs it on this card (default: 0)");
 bool nv_rs_gp100_signed_gr(void) { return gp100_signed_gr; }
 int nv_rs_gp100_check_stopped(struct nv_rs_pci *pci)
 {
@@ -2149,8 +2149,8 @@ void nv_rs_gp100_signed_gr_log(struct nv_rs_pci *pci, u32 main_bytes, u32 zcull_
 {
     if (!pci)
         return;
-    dev_warn(nv_rs_pci_device(pci),
-             "gp100_signed_gr: FECS and GPCCS run, context bytes: main 0x%x, zcull 0x%x, pm 0x%x. CUDA does not run on GP100 yet: nvidia-smi works, but this driver refuses every channel, so creating a CUDA context fails\n",
+    dev_info(nv_rs_pci_device(pci),
+             "gp100_signed_gr: FECS and GPCCS run, CUDA contexts can be created, context bytes: main 0x%x, zcull 0x%x, pm 0x%x\n",
              main_bytes, zcull_bytes, pm_bytes);
 }
 void nv_rs_open_trace(const char *where)
