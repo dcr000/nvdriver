@@ -1,5 +1,5 @@
 use super::*;
-use core::ptr;
+use core::{cell::Cell, ptr};
 use nv_rs_core::gpu::{
     firmware_pack::{MAGIC, VERSION},
     legacy_hal::chip::ChipId,
@@ -9,6 +9,60 @@ unsafe extern "C" {
     fn fixture_firmware_file_set(slot: u32, name: *const u8, data: *const u8, size: usize);
     safe fn fixture_firmware_held() -> u32;
     safe fn fixture_gp100_signed_gr_set(on: bool);
+    safe fn fixture_legacy_fw_log_take() -> *const core::ffi::c_char;
+}
+
+std::thread_local! {
+    /// [`start`] gives [`running`] instead of a real start.
+    static START_WORKS: Cell<bool> = const { Cell::new(false) };
+    /// The calls of [`retire`].
+    static RETIRED: Cell<u32> = const { Cell::new(0) };
+}
+
+pub(super) fn start_works() -> bool {
+    START_WORKS.get()
+}
+
+pub(super) fn retired() {
+    RETIRED.set(RETIRED.get() + 1);
+}
+
+/// `test` with a start that works, and how often the region was released.
+pub(crate) fn with_working_start<T>(test: impl FnOnce() -> T) -> (T, u32) {
+    RETIRED.set(0);
+    START_WORKS.set(true);
+    let result = test();
+    START_WORKS.set(false);
+    (result, RETIRED.get())
+}
+
+/// What [`start`] returns, without anything behind it on the card.
+pub(super) fn running(firmware: Firmware) -> SignedGr {
+    let sizes = ContextSizes { main: 0xb_0f00, zcull: 0, pm: 0 };
+    SignedGr {
+        ctx_size: sizes.main,
+        sizes,
+        firmware,
+        unload_image: HeapBuf::alloc(4).unwrap(),
+        session: on_heap().unwrap(),
+    }
+}
+
+/// `run` while the card of `pci` is stopped.
+pub(crate) fn with_test_stop<T>(pci: *mut c_void, run: impl FnOnce() -> T) -> T {
+    STOPS.add(card(pci), Stop::Firmware);
+    let result = run();
+    for slot in &STOPS.0 {
+        slot.store(0, Ordering::Release);
+    }
+    result
+}
+
+/// The log lines of this module since the last call.
+pub(crate) fn log_lines() -> String {
+    // SAFETY: a string that stays as it is until the next call.
+    let lines = unsafe { CStr::from_ptr(fixture_legacy_fw_log_take()) };
+    lines.to_str().unwrap().into()
 }
 
 /// The firmware files of one test, under the names the driver asks for. The contents are made up;
@@ -121,16 +175,24 @@ impl Files {
         result
     }
 
+    /// What [`collect`] makes of the installed files.
+    fn collected() -> Result<Firmware, Failed> {
+        let pci = ptr::null_mut();
+        // SAFETY: the stubs of the loader, the notes and the log take any token.
+        unsafe {
+            let pack = LoadedPack::request_legacy(pci, ChipId::Gp100);
+            collect(pci, pack.as_ref().ok())
+        }
+    }
+
+    /// [`running`] with these files while `test` runs, which has to release them.
+    pub(crate) fn with_running<T>(&self, test: impl FnOnce(SignedGr) -> T) -> T {
+        self.installed(|| test(running(Self::collected().ok().unwrap())))
+    }
+
     /// What [`collect`] says about them.
     fn failure(&self) -> Option<(Prepare, i32)> {
-        self.installed(|| {
-            let pci = ptr::null_mut();
-            // SAFETY: the stubs of the loader, the notes and the log take any token.
-            unsafe {
-                let pack = LoadedPack::request_legacy(pci, ChipId::Gp100);
-                collect(pci, pack.as_ref().ok()).err()
-            }
-        })
+        self.installed(|| Self::collected().err())
     }
 
     fn with_records(change: impl FnOnce(&mut Vec<(u32, Vec<u8>)>)) -> Self {
@@ -219,4 +281,85 @@ fn a_file_of_another_version_or_a_damaged_one_is_refused() {
 fn only_the_board_that_ran_it_starts_with_it() {
     let boards = [0x15f7, 0x15f8, 0x15f9].map(|device| board_tested(ptr::null_mut(), device));
     assert_eq!(boards, [false, true, false]);
+}
+
+/// A card's PROM whose InfoROM has one retired page: `with_ecc` and `without`, as addresses.
+fn prom(with_ecc: u64, without: u64) -> Vec<u8> {
+    const BLOCK: usize = 0x80;
+    // `INFOROM_PBL_OBJECT_V2_01`: the header, the page size, the count, the limit, two lists of 20.
+    let mut list = b"PBL\x02\x01\x50\x01\x00\x04\x01\x14".to_vec();
+    list.resize(0x150, 0);
+    list[11..19].copy_from_slice(&(with_ecc >> 12).to_le_bytes());
+    list[171..179].copy_from_slice(&(without >> 12).to_le_bytes());
+    let mut prom = b"JFFS\x02\0\0\0\x00\x02\0\0".to_vec();
+    prom.resize(BLOCK, 0);
+    for (index, payload) in list.chunks(112).enumerate() {
+        let mut block = vec![6, b'P', b'B', b'L', (index * 112) as u8, 0, payload.len() as u8, 0];
+        block.resize(16, 0);
+        block.extend(payload);
+        block[8] = block.iter().fold(0u8, |sum, byte| sum.wrapping_sub(*byte));
+        prom.extend(block);
+    }
+    prom
+}
+
+#[test]
+fn a_retired_page_in_the_region_or_an_unreadable_list_refuses_the_start() {
+    const GIB: u64 = 1 << 30;
+    let place = |vram_bytes, prom: Vec<u8>| {
+        let read = |address: u64| {
+            let at = address.checked_sub(gp100_inforom::PROM_BASE)? as usize;
+            let word = prom.get(at..at + 4)?;
+            Some(u32::from_le_bytes(word.try_into().unwrap()))
+        };
+        super::place(vram_bytes, read).map(Layout::wpr)
+    };
+    let wpr = Layout::new(16 * GIB, &[]).unwrap().wpr();
+    let elsewhere = 5 << 12;
+    let refused = |error| Err((Prepare::RetiredPages, error));
+    for (with_ecc, without, expected) in [
+        (elsewhere, elsewhere, Ok(wpr)),
+        (wpr, elsewhere, refused(-28)),
+        (elsewhere, wpr + 0x1000, refused(-28)),
+    ] {
+        assert_eq!(place(16 * GIB, prom(with_ecc, without)), expected);
+    }
+    // A checksum that does not fit, a read that fails, and no file system at all.
+    let mut damaged = prom(elsewhere, elsewhere);
+    damaged[0x80 + 100] ^= 1;
+    let mut cut = prom(elsewhere, elsewhere);
+    cut.truncate(0x180);
+    for prom in [damaged, cut, vec![0; 0x10_0000]] {
+        assert_eq!(place(16 * GIB, prom), refused(-5));
+    }
+    // What `vram_limit_mb=512` leaves has no place for it, whatever the list says.
+    let small = place(GIB / 2, prom(elsewhere, elsewhere));
+    assert_eq!(small, Err((Prepare::VideoMemory, -28)));
+}
+
+#[test]
+fn only_a_changed_voltage_stops_the_other_cards() {
+    const CARDS: [u32; 3] = [0x0200, 0x0300, 0x1_0200];
+    let stops = Stops::new();
+    let reasons = || CARDS.map(|card| stops.reason(card));
+    assert_eq!(reasons(), [0; 3]);
+    stops.add(CARDS[0], Stop::Unreadable);
+    // The first reason of a card stays.
+    stops.add(CARDS[0], Stop::Firmware);
+    assert_eq!(reasons(), [3, 0, 0]);
+    stops.add(CARDS[1], Stop::Firmware);
+    assert_eq!(reasons(), [3, 2, 0]);
+    stops.add(CARDS[1], Stop::Voltage);
+    assert_eq!(reasons()[2], 1);
+}
+
+#[test]
+fn a_full_list_of_stopped_cards_stops_every_card() {
+    let stops = Stops::new();
+    for card in 1..=MAX_GPUS as u32 {
+        stops.add(card, Stop::Unreadable);
+    }
+    assert_eq!((stops.reason(1), stops.reason(0x5000)), (3, 0));
+    stops.add(0x4000, Stop::Firmware);
+    assert_eq!((stops.reason(1), stops.reason(0x5000)), (2, 2));
 }
