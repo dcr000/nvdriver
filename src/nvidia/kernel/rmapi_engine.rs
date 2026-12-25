@@ -7851,13 +7851,51 @@ impl LiveEngine {
             return false;
         };
         let is_faulting = |inst| is_faulting_context.map_or(sole, |is_faulting| is_faulting(inst));
+        let held = self.hold_irq_thread();
         let vetoed = self.has_unacknowledged_pgraph_intr();
         let reset = self.reset_gp100_graphics(sole, true, vetoed, &is_faulting);
+        if held {
+            self.release_irq_thread();
+        }
         if reset == GraphicsReset::InFlight {
             self.defer_sched_restore_after_gr_reset();
             return false;
         }
         self.restore_runlist_after_rc(0, was_paused) && reset == GraphicsReset::Done
+    }
+
+    /// Holds the interrupt thread back, which would take what PGRAPH's registers read in reset for
+    /// interrupts. The recovery from an Xid has done so already; a channel that closes has not.
+    /// True: [`Self::release_irq_thread`] is due.
+    fn hold_irq_thread(&self) -> bool {
+        #[cfg(not(nv_rs_edu_guest))]
+        {
+            // SAFETY: `irq_handle` is live until `disarm_pgraph_irq`, and its callbacks use only the
+            // interrupt context, never the engine.
+            self.live_irq_ctx().is_some_and(|irq| irq.armed.load(Ordering::Acquire))
+                && !self.irq_handle.is_null()
+                && unsafe { quiesce_irq_handle(self.irq_handle) } == 0
+        }
+        #[cfg(nv_rs_edu_guest)]
+        {
+            false
+        }
+    }
+
+    /// Lets the interrupt thread run again. After a reset that goes on the poll at its end does that,
+    /// and after a quarantine too: it brings a new servicer.
+    fn release_irq_thread(&self) {
+        #[cfg(not(nv_rs_edu_guest))]
+        {
+            // SAFETY: as in `hold_irq_thread`.
+            let rearm = || unsafe { rearm_irq_handle(self.irq_handle) };
+            if is_gr_reset_in_flight(self.pci) || rearm() != 0 {
+                mark_irq_rearm_after_gr_reset(self.gpu_id, self.pci);
+                if !is_gr_reset_in_flight(self.pci) {
+                    notify_gr_reset_complete(self.pci);
+                }
+            }
+        }
     }
 
     /// [`Self::rc_clear_engine_faults`] for runlist 0 of a GP100: resets the graphics engine if it does
@@ -29612,6 +29650,57 @@ mod tests {
         assert_eq!(mock.with(|m| m.sched_disabled), 0);
         assert!(!eng.graphics_lost(0x100));
         eng.clear_and_free();
+    }
+
+    /// The channel of a killed program closes with the interrupt armed.
+    #[test]
+    fn the_interrupt_thread_waits_while_a_gp100_is_reset() {
+        const INSTANCE: u64 = 0x1_7c4a_8000;
+        const OWN: u32 = GR_BUSY | (INSTANCE >> 12) as u32;
+        unsafe extern "C" {
+            safe fn nv_rs_test_irq_arm(armed: bool);
+            safe fn nv_rs_test_irq_quiesced() -> bool;
+        }
+        thread_local! {
+            static HELD: Cell<bool> = const { Cell::new(false) };
+        }
+        extern "C" fn reset() {
+            HELD.set(nv_rs_test_irq_quiesced());
+            mock_graphics_reset();
+        }
+        extern "C" fn goes_on() {
+            // SAFETY: as in `arm_graphics_reset`.
+            unsafe { nv_rs_test_gr_reset_set_in_flight(true) };
+        }
+        let _host_time = HostTimeStopped::new();
+        nv_rs_test_irq_arm(true);
+        let owns = |inst| inst == INSTANCE;
+        // The interrupt is armed or already held by the caller, the reset ends or goes on, and what
+        // is then left to the next poll.
+        for (armed, ends, left) in [(true, true, false), (false, true, false), (true, false, true)] {
+            let mock = MockPraminGuard::install();
+            let mut eng = signed_gp100_engine(&mock);
+            eng.gr_recovery = true;
+            eng.irq_handle = core::ptr::dangling_mut();
+            // As in `signed_gp100_counts_the_saves_it_clears_and_restarts_the_count`.
+            eng.irq_ctx_slot = (MAX_LIVE_GPUS - 1) as u8;
+            eng.live_irq_ctx().unwrap().armed.store(armed, Ordering::Release);
+            load_graphics(GR_BUSY, OWN, 1);
+            HELD.set(false);
+            arm_graphics_reset(if ends { 0 } else { -115 }, if ends { reset } else { goes_on });
+            let done = eng.rc_recover_preempt_timeout_for_context(0x100, 0, true, &owns);
+            assert_eq!((done, graphics_resets()), (ends, 1));
+            assert_eq!(HELD.get(), armed && ends);
+            assert_eq!(nv_rs_test_irq_quiesced(), left);
+            assert_eq!(take_irq_rearm_after_gr_reset(0x100), left);
+            // SAFETY: as in `arm_graphics_reset`.
+            unsafe { nv_rs_test_gr_reset_set_in_flight(false) };
+            eng.live_irq_ctx().unwrap().armed.store(false, Ordering::Release);
+            eng.irq_handle = core::ptr::null_mut();
+            eng.active = false;
+            eng.clear_and_free();
+        }
+        nv_rs_test_irq_arm(false);
     }
 
     #[test]

@@ -966,10 +966,12 @@ static int test_irq_call(const char *name)
     }
     return 0;
 }
-int nv_rs_irq_arm(void *irq) { (void)irq; return test_irq_call("nv_rs_irq_arm"); }
+static bool test_irq_quiesced = false;
+bool nv_rs_test_irq_quiesced(void) { return test_irq_quiesced; }
+int nv_rs_irq_arm(void *irq) { (void)irq; test_irq_quiesced = false; return test_irq_call("nv_rs_irq_arm"); }
 int nv_rs_irq_bind(void *irq, const struct nv_rs_irq_ops *ops, void *context)
 { (void)irq; (void)ops; (void)context; return test_irq_call("nv_rs_irq_bind"); }
-int nv_rs_irq_quiesce(void *irq) { (void)irq; return test_irq_call("nv_rs_irq_quiesce"); }
+int nv_rs_irq_quiesce(void *irq) { (void)irq; test_irq_quiesced = true; return test_irq_call("nv_rs_irq_quiesce"); }
 UNEXPECTED_KERNEL_CALL(int, nv_rs_irq_close, void *)
 UNEXPECTED_KERNEL_CALL(int, nv_rs_irq_close_lost, void *)
 /* The interrupt registration of a GP100 that runs channels; no test starts one. */
