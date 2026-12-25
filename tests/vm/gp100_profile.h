@@ -8,4 +8,7 @@ extern bool vm_gp100;
 void vm_gp100_profile(struct pci_dev *pdev);
 /* edu_adapter_test.c: opens and closes a device node, returns 0 or the open's error. */
 int open_fixture_node(const char *name);
+/* edu_adapter_test.c: the runtime PM references on the device. */
+struct nv_rs_pci;
+int vm_pci_power_usage(struct nv_rs_pci *pci);
 #endif
