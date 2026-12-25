@@ -5,6 +5,7 @@
 //! [`start`] runs `nv_rs_core::gpu::gp100_secure_boot`: the high-secure ACR on the PMU protects a
 //! region of video memory that holds the firmware of FECS, GPCCS and the PMU, and the PMU's loads the
 //! other two out of it.
+//! [`recover`] does the last part again after a program has left graphics hung.
 //! [`retire`] releases that region again, without which no other driver can start the card.
 //!
 //! The firmware is that of driver 580.178.04 in `gp100.fw` ([`Records`]). Two files come from
@@ -33,6 +34,7 @@ use nv_rs_core::gpu::{
         graphics::ContextSizes,
         memory::{AcrImage, Images, Layout, REGION_BYTES, TABLE_BYTES},
         pmu::debug_mode,
+        recovery::{self, RecoveryStep},
         Error, Host, Session,
     },
     gr_golden::GoldenRegions,
@@ -44,6 +46,7 @@ use nv_rs_core::gpu::{
 
 unsafe extern "C" {
     fn nv_rs_gp100_signed_gr() -> bool;
+    fn nv_rs_gp100_gr_recovery() -> bool;
     fn nv_rs_gp100_check_stopped(pci: *mut c_void) -> i32;
     fn nv_rs_pci_bdf(
         pci: *mut c_void,
@@ -216,12 +219,21 @@ impl Host for LockedGpuRegisters {
         // SAFETY: the token of the PCI function whose registers this guard holds locked.
         unsafe { nv_rs_bringup_note(self.pci_token(), code, value) };
     }
+    fn recovery_step(&mut self, step: RecoveryStep, errno: i32, microseconds: u64) {
+        crate::rmapi_engine::log_recovery_step(self.pci_token(), step as u8, errno, microseconds);
+    }
 }
 
 /// Whether the module parameter `gp100_signed_gr` is on.
 pub(super) fn enabled() -> bool {
     // SAFETY: gpu_owner.c returns a read-only (0400) module parameter; no argument, no state.
     unsafe { nv_rs_gp100_signed_gr() }
+}
+
+/// Whether the module parameter `gp100_gr_recovery` is on too: [`recover`] after a program error.
+pub(super) fn recovery_enabled() -> bool {
+    // SAFETY: as in `enabled`.
+    unsafe { nv_rs_gp100_gr_recovery() }
 }
 
 /// Whether the start may run on the board with PCI device id `device`: only the Tesla P100 PCIe 16 GB
@@ -250,6 +262,8 @@ pub(super) struct SignedGr {
     unload_image: HeapBuf,
     state: Heap<State>,
     records: Records,
+    /// Written by [`new_transport`].
+    transport: Heap<MaybeUninit<Transport>>,
 }
 
 /// All-zero is "no file, nothing touched".
@@ -659,7 +673,47 @@ pub(super) fn start(
         unload_image: buffers.unload,
         state,
         records,
+        transport: storage,
     })
+}
+
+/// Resets the graphics engine alone and has the PMU's firmware start FECS and GPCCS again. On an
+/// error nothing runs in it, and every later open of this card is refused.
+/// # Safety
+/// Sleepable process context, the caller holds no register guard, and runlist 0 is paused.
+#[inline(never)]
+pub(super) unsafe fn recover(lease: &GpuLease, gr: &mut SignedGr) -> Result<(), i32> {
+    // SAFETY: the caller's contract.
+    let mut guard = unsafe { lease.lock_register_io() }?;
+    let sw_nonctx = gr.records.list(REGION_NONCTX);
+    let state = gr.state.get();
+    let (session, topology) = (&mut state.session, &state.topology);
+    // SAFETY: `start` took it from `new_transport`, which has written it.
+    let transport = unsafe { gr.transport.get().assume_init_mut() };
+    let init = |guard: &mut LockedGpuRegisters| {
+        // The contexts in memory are for the units of the first start.
+        match gp100_gr_init::init(&mut RegsGoldenIo(guard), sw_nonctx)? {
+            found if found.is_same(topology) => Ok(()),
+            _ => Err(Error::Fault),
+        }
+    };
+    let result = recovery::recover(&mut guard, session, transport, state.sizes, init);
+    let what = match result {
+        Ok(()) => c"gp100_signed_gr: the graphics engine was reset and runs again",
+        Err(Error::Voltage) => {
+            c"gp100_signed_gr: a voltage register CHANGED while the graphics engine was reset, the PMU was stopped; end every program and shut the machine down"
+        }
+        Err(Error::Unreadable) => {
+            c"gp100_signed_gr: the card did not answer while the graphics engine was reset; end every program on it"
+        }
+        Err(_) => {
+            c"gp100_signed_gr: the graphics engine was reset and does NOT run again, end every program on this card; see bringup notes 4c47033x and 4c47038x"
+        }
+    };
+    let error = result.map_or_else(Error::errno, |()| 0);
+    log(guard.pci_token(), what, error);
+    stop_if_distrusted(guard.pci_token(), session);
+    result.map_err(Error::errno)
 }
 
 /// Compares the voltage while the card is in use, with the registers locked for a dozen reads. A

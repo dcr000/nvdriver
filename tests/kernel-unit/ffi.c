@@ -1496,6 +1496,7 @@ bool nv_rs_pascal_cold_post_unverified(void) { return false; }
 bool nv_rs_gp100_cold_post(void) { return false; }
 u32 nv_rs_gp100_cold_fb(void) { return 0; }
 bool nv_rs_gp100_signed_gr(void) { return false; }
+bool nv_rs_gp100_gr_recovery(void) { return false; }
 u32 nv_rs_gp100_stop_reason(void *);
 int nv_rs_gp100_check_stopped(void *pci) { return nv_rs_gp100_stop_reason(pci) ? -5 : 0; }
 bool nv_rs_uvm_pma_window_enabled(void) { return false; }

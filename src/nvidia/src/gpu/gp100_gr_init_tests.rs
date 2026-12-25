@@ -89,6 +89,30 @@ fn topology_is_read_from_the_active_units() {
 }
 
 #[test]
+fn every_unit_counts_in_a_comparison() {
+    let topology = read_topology(&mut Gr::new(&P100_A)).unwrap();
+    assert!(topology.is_same(&topology));
+    let changes: [fn(&mut Topology); 11] = [
+        |other| other.tpcs[5] ^= 1,
+        |other| other.gpc_count ^= 1,
+        |other| other.tpc_count ^= 1,
+        |other| other.rop_count ^= 1,
+        |other| other.pascal.ppc_tpc_counts[5][2] ^= 1,
+        |other| other.pascal.ppc_tpc_masks[5][2] ^= 1,
+        |other| other.pascal.ppc_masks[5] ^= 1,
+        |other| other.pascal.max_tpc_per_ppc ^= 1,
+        |other| other.pascal.min_tpc_per_ppc ^= 1,
+        |other| other.pascal.gpc_max ^= 1,
+        |other| other.pascal.tpc_max ^= 1,
+    ];
+    for (nr, change) in changes.into_iter().enumerate() {
+        let mut other = topology;
+        change(&mut other);
+        assert!(!topology.is_same(&other), "change {nr}");
+    }
+}
+
+#[test]
 fn implausible_units_are_refused() {
     for (register, value) in [
         (GR_CONFIG, 0),
