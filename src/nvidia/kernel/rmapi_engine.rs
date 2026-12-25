@@ -1036,6 +1036,7 @@ const NOTE_BAR1_DYNAMIC: u32 = 0x4231_0021;
 /// The hardware did not confirm that the replayable fault ring is off, so the memory of the ring stays.
 /// Logged once; `value` is 1 after a failed start and 0 at a teardown.
 const NOTE_FAULT_RING_KEPT: u32 = 0x4c47_0071;
+const NOTE_GP100_CHANNEL_RESET: u32 = 0x4c47_0361;
 
 const USERMODE_DOORBELL_REG: u64 = 0x81_0090;
 /// GV100 internal CE scrubber channel: CE3 (`runlist 7`) has PCE 1 in 1:1 default mode
@@ -8024,6 +8025,52 @@ impl LiveEngine {
         status::OK
     }
 
+    /// Teardown of a GP100 that runs channels: pulses PFIFO, PGRAPH and the copy engines through
+    /// `NV_PMC_ENABLE`, so that a channel which a killed client left hung cannot keep the runtime
+    /// from being retired. The region is released next, with GR and PFIFO held in reset anyway.
+    /// `reason`: 1 the drain timed out, 2 the unbind failed, 4 GR is not idle. The note gets
+    /// `reason`, with bit 8 set when every enable bit read back set again.
+    ///
+    /// Before the teardown nothing resets a hung engine: stock divergence SD-264.
+    #[inline(never)]
+    fn reset_gp100_channel_hardware(&self, reason: u32) -> bool {
+        use nv_rs_core::gpu::{gr_golden::PMC_ENABLE_GR, nvlink_gv100};
+        const PMC_ENABLE_PFIFO: u32 = 1 << 8;
+        const ENGINES: u32 = PMC_ENABLE_PFIFO | PMC_ENABLE_GR | nvlink_gv100::PMC_ENABLE_ALL_CE;
+        let register = nvlink_gv100::PMC_ENABLE;
+        let pulse = || -> Option<bool> {
+            let pmc = self.read_pri_register(register)?;
+            for value in [pmc & !ENGINES, pmc | ENGINES] {
+                self.write_pascal_register(u64::from(register), value).ok()?;
+                self.read_pri_register(register)?;
+                // SAFETY: a bounded busy wait with no other effect.
+                unsafe { nv_rs_os_busy_us(20) };
+            }
+            let expected = pmc | PMC_ENABLE_PFIFO;
+            Some(self.read_pri_register(register)? & expected == expected)
+        };
+        let restored = pulse() == Some(true);
+        if restored {
+            self.clear_pfifo_pbdma_intrs_dropping_mmu_faults();
+        }
+        let result = reason | u32::from(restored) << 8;
+        // SAFETY: `pci` is the live device of this engine; a note only stores the two words.
+        unsafe { nv_rs_bringup_note(self.pci, NOTE_GP100_CHANNEL_RESET, result) };
+        restored
+    }
+
+    /// Preempts every group the runtime scheduled, for its teardown. One that stays pending keeps the
+    /// register, so every later one would only wait for it in vain: then it returns false, and the
+    /// reset of the channel hardware stops them all.
+    fn preempt_tracked_groups(&mut self) -> bool {
+        use nv_rs_core::rmapi::channel::Engine;
+        let (gpu, limit) = (self.gpu_id, Some(MAXWELL_PREEMPT_RETRY_US));
+        (0..self.tracked_tsgs.len()).all(|i| {
+            let group = self.tracked_tsgs.as_slice()[i].tsg_id;
+            self.preempt_group(gpu, group, true, limit) == status::OK
+        })
+    }
+
     /// Unbinds every tracked channel. On GP100 each one must also read back unbound: a write that
     /// went out does not show that the hardware let go of the channel. While this is false the
     /// runtime stays unconfirmed, and `deactivate` keeps its channels and their memory for a retry.
@@ -8095,17 +8142,27 @@ impl LiveEngine {
         let mut runlist_preempt_issued = false;
         let mut recovery_ran = false;
         let mut gr_idle_clean = true;
+        // A GP100 that runs channels: every step that stops them was taken.
+        let signed = self.signed_gr;
+        let mut drained = true;
         if self.active && !self.pci.is_null() {
             // Exact `_nv028267rm` teardown order (0x20 -> 0x10 -> 0x08/0x04 -> 0x01):
             // 1. Disable all channels ever bound/enabled (`0x800004 + 8*ch |= 0x800`).
             for &ch in self.tracked_channels.as_slice() {
+                if signed {
+                    drained &= self.ccsr_set_checked(ch, false) == status::OK;
+                    continue;
+                }
                 let reg = CCSR_BASE + 4 + 8 * u64::from(ch);
                 let cur = self.rd32(reg);
                 self.wr32(reg, cur | 0x800);
             }
             // 2. Preempt all TSGs ever scheduled (`_nv040364rm` + `_nv028338rm`:
             //    write `0x2634 = 0x0100_0000 | tsg`, poll `0x2634 & (1 << 20) == 0`).
-            for &entry in self.tracked_tsgs.as_slice() {
+            if signed {
+                drained &= self.preempt_tracked_groups();
+            }
+            for &entry in self.tracked_tsgs.as_slice().iter().filter(|_| !signed) {
                 if !self.arch_mode.is_pascal() && matches!(entry.runlist, 1..=5) {
                     continue;
                 }
@@ -8152,6 +8209,15 @@ impl LiveEngine {
                                 {
                                     submit_ok = false;
                                 }
+                                // A GP100 has taken this update before the next one is written.
+                                if signed {
+                                    drained &= runlist_wait_loop(
+                                        || self.pci_read32_checked(0x2284 + 8 * rl as u64),
+                                        // SAFETY: a bounded busy wait with no other effect.
+                                        || unsafe { nv_rs_os_busy_us(1) },
+                                    )
+                                    .is_ok();
+                                }
                                 self.runlist_flip[rl] ^= 1;
                             }
                         }
@@ -8191,9 +8257,19 @@ impl LiveEngine {
                     }
                 }
             }
+            // A channel that hangs keeps its preempt and its runlist update pending for good.
+            if signed && !(runlist_clean && scheduler_clean && drained) {
+                let reset = self.reset_gp100_channel_hardware(1);
+                runlist_clean = reset;
+                scheduler_clean |= reset;
+                recovery_ran |= reset;
+            }
             // 4. Unbind all channels ever bound (`_nv027719rm`: `0x800000 + 8*ch = 0`).
             if runlist_clean && scheduler_clean {
                 channels_clean = self.unbind_tracked_channels();
+                if signed && !channels_clean && self.reset_gp100_channel_hardware(2) {
+                    channels_clean = self.unbind_tracked_channels();
+                }
             }
             // If a replayable MMU fault (NV_PMC_INTR_0 bit 9 = 0x200) is pending, cancel
             // all stalled replayable faults globally (`REPLAY_CANCEL_GLOBAL` = 4 << 3) so
@@ -8280,6 +8356,9 @@ impl LiveEngine {
             let _ = self.rd32(0x2100);
             self.flush_bus();
             gr_idle_clean = nv_rs_core::gpu::gr_golden::wait_gr_idle(self) == NvStatus::OK;
+            if signed && !gr_idle_clean && self.reset_gp100_channel_hardware(4) {
+                gr_idle_clean = nv_rs_core::gpu::gr_golden::wait_gr_idle(self) == NvStatus::OK;
+            }
         }
         runlist_clean &= scheduler_clean && channels_clean;
         let quiesced = runlist_clean && gr_idle_clean;
@@ -28611,6 +28690,74 @@ mod tests {
         assert_eq!(mock_writes_to(TSG_PREEMPT_REG).len(), 4);
         eng.active = false;
         eng.clear_and_free();
+    }
+
+    /// Retires a GP100 with channel 5 of TSG 3 on runlist 0 after `hang` has set up the mock.
+    /// Returns the result and the reset writes, and checks that the channel was unbound.
+    fn retire_hung_gp100(signed: bool, hang: impl FnOnce(&mut MockPramin)) -> (bool, Vec<u32>) {
+        let mock = MockPraminGuard::install();
+        mock.with(|m| {
+            m.mmu_ctrl_val = 0x0001_8000;
+            m.plain_regs.insert(0x200, 0x0000_1100);
+            hang(m);
+        });
+        let mut eng = signed_gp100_engine(&mock);
+        eng.signed_gr = signed;
+        assert!(eng.tracked_channels.push(5).is_some());
+        assert!(eng.tracked_tsgs.push(TsgTrack { tsg_id: 3, runlist: 0 }).is_some());
+        eng.used_runlists = 1;
+        let retired = eng.deactivate();
+        eng.clear_and_free();
+        assert_eq!(mock.with(|m| m.ccsr_unbinds.is_empty()), !retired);
+        (retired, mock_writes_to(0x200))
+    }
+
+    #[test]
+    fn a_hung_gp100_channel_is_reset_when_the_runtime_is_retired() {
+        const ENGINES: u32 = 0x01e0_1fc0;
+        let pulse = [0x1100 & !ENGINES, 0x1100 | ENGINES];
+        assert_eq!(retire_hung_gp100(true, |_| {}), (true, vec![]));
+        // The runlist preempt or the runlist update stays pending.
+        let preempt = |m: &mut MockPramin| m.runlist_preempt_val = 1;
+        assert_eq!(retire_hung_gp100(true, preempt), (true, pulse.to_vec()));
+        let update = |m: &mut MockPramin| m.runlist_status = 1 << 20;
+        assert_eq!(retire_hung_gp100(true, update), (true, pulse.to_vec()));
+        // The channel reads back bound once.
+        let bound = |m: &mut MockPramin| {
+            m.read_seq.insert(CCSR_BASE + 8 * 5, [0x8000_0100].into_iter().collect());
+        };
+        assert_eq!(retire_hung_gp100(true, bound), (true, pulse.to_vec()));
+        // The engines do not come back: the runtime is not retired.
+        let dead = |m: &mut MockPramin| {
+            m.runlist_preempt_val = 1;
+            m.plain_regs.insert(0x200, 0x1000);
+        };
+        assert!(!retire_hung_gp100(true, dead).0);
+        // Without the signed firmware nothing changes: no reset, not retired.
+        assert_eq!(retire_hung_gp100(false, preempt), (false, vec![]));
+    }
+
+    #[test]
+    fn a_hung_gp100_preempt_is_waited_for_once() {
+        let mock = MockPraminGuard::install();
+        mock.with(|m| {
+            m.mmu_ctrl_val = 0x0001_8000;
+            m.plain_regs.insert(0x200, 0x0000_1100);
+            m.read_seq.insert(TSG_PREEMPT_REG, [0].into());
+        });
+        let _host_time = HostTimeStopped::new();
+        let mut eng = signed_gp100_engine(&mock);
+        for tsg_id in [3, 4, 5] {
+            assert!(eng.tracked_tsgs.push(TsgTrack { tsg_id, runlist: 0 }).is_some());
+        }
+        eng.used_runlists = 1;
+        // Free, then pending for as long as one wait lasts. The reset, which waits 40 us, frees it.
+        let end = crate::clock::LinuxClock.monotonic_ns() + 50_010_000;
+        mock.with(|m| m.busy_until.insert(TSG_PREEMPT_REG, (end, TSG_PREEMPT_PENDING)));
+        assert!(eng.deactivate());
+        eng.clear_and_free();
+        assert_eq!(mock_writes_to(TSG_PREEMPT_REG), [0x0100_0003]);
+        assert_eq!(mock_writes_to(0x200).len(), 2);
     }
 
     #[test]
