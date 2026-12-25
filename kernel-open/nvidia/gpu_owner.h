@@ -51,7 +51,8 @@ bool nv_rs_gp100_signed_gr(void);
 u32 nv_rs_gp100_stop_reason(struct nv_rs_pci *);
 /* The same file: whether the signed firmware may hold a region of this card's video memory. No register access. */
 bool nv_rs_gp100_region_held(struct nv_rs_pci *);
-/* 0, or -EIO with a log line for a GP100 that has such a reason. */
+/* 0, or an error with a log line for a GP100: -EIO when it has such a reason, -ESHUTDOWN with gp100_signed_gr=1 when
+ * the machine goes down. */
 int nv_rs_gp100_check_stopped(struct nv_rs_pci *);
 /* Policy only; callers still require the exact target/profile/hash admission. */
 bool nv_rs_preserve_tu106_bar1(void);
