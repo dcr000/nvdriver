@@ -7842,7 +7842,8 @@ impl LiveEngine {
                     unsafe { nv_rs_os_busy_us(1) };
                 }
                 // The bit is one for all groups: once a preempt hangs, each further group would
-                // wait 50 ms for it. The runlist preempt below asks for all of them.
+                // wait 50 ms for it. The runlist preempt below asks for all of them (stock
+                // divergence SD-110).
                 if pending && self.arch_mode.is_legacy_8b_runlist() {
                     break;
                 }
