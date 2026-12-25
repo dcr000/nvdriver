@@ -271,6 +271,8 @@ a new entry starts at SD-26.
   no channel runs: no engine has a runlist, and the UVM copy channels are refused. The CPU does not read the board's
   power sensor then. The start is refused when a retired page is where the region goes, when the list of retired pages
   does not read, and when `p100_hbm_ndiv` or its map asks for another memory clock.
+  When the machine goes down (reboot, power off, kexec), a card that holds a region gets up to 10 s instead of 3 s to
+  release it.
 - **Why:** nothing here can check yet what this firmware does with a clock or voltage request, and a wrong voltage can
   damage the card. No unload image for GP100 is known in 580.178.04. No channel was tried behind this start, nor another
   memory clock. The firmware may use the sensor's I2C bus. The region has one place here, at the end of the video
@@ -281,10 +283,11 @@ a new entry starts at SD-26.
   line in the kernel log or no board power is shown; a P100 is slower than with the stock driver or stays at one clock;
   `NV_PMC_ENABLE` bit 13 is off while graphics still runs; the bring-up notes have `4c47037c` (a voltage word changed),
   `4c47037d` (one did not read) or a nonzero `4c470360` (a step of the teardown failed; bit 3 means that the region is
-  still protected and the stock driver cannot start the card).
+  still protected and the stock driver cannot start the card); the log says `STILL PROTECTED`; a reboot takes up to
+  10 s longer per P100.
 - **Code:** `src/nvidia/src/gpu/gp100_secure_boot/firmware.rs` (`REQUESTS`), `src/nvidia/src/gpu/gp100_secure_boot/voltage.rs`
   (`check`), `src/nvidia/src/gpu/gp100_secure_boot.rs` (`stop`, `Session::distrusted`, `Session::voltage_changed`,
-  `Session::unreadable`).
+  `Session::unreadable`), `kernel-open/nvidia/gpu_owner.c` (`nv_rs_gpu_owner_runtime_stop_at_shutdown`).
 - **Status:** open. `gp100_signed_gr=1` starts it (`src/nvidia/kernel/gp100_signed_gr.rs`; default 0). After a mark of
   the session no GP100 (a voltage word changed) or this one (any other mark, or a register or the region that could not
   be put back) opens until the module is loaded again (`nv_rs_gp100_check_stopped`). That FECS saves no golden context
