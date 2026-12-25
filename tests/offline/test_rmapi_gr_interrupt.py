@@ -55,8 +55,15 @@ unsafe fn nv_rs_pci_write32(pci: *mut Pci, reg: u64, value: u32) -> i32 {
     0
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ChipId { Gp100 }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum EngineArchMode { Pascal(ChipId), VoltaGv100 }
+
 struct LiveEngine {
     active: bool,
+    arch_mode: EngineArchMode,
     pci: *mut Pci,
     gpu_id: u32,
     runtime_gen: u64,
@@ -101,37 +108,57 @@ impl LiveEngine {
         panic!("fixture has no PFIFO interrupt");
     }
 
+    fn log_gp100_fifo_faults(&self, _: u32) {
+        panic!("fixture has no PFIFO interrupt");
+    }
+
+    // A GP100 without `gp100_cilp`: every bit is kept.
+    fn clear_gp100_cilp_intr1(&mut self, gr_intr: u32) -> u32 { gr_intr }
+
+    // Log lines only; the reads for them are not part of this test.
+    fn log_gp100_gr_fault(&self, _: u32) {}
+
     /* ENGINE_METHODS */
 }
 
-fn service(status: Option<u32>) -> Vec<(char, u64, u32)> {
+const MODES: [EngineArchMode; 2] = [
+    EngineArchMode::VoltaGv100,
+    EngineArchMode::Pascal(ChipId::Gp100),
+];
+
+fn service(arch_mode: EngineArchMode, status: Option<u32>) -> Vec<(char, u64, u32)> {
     let mut pci = Pci { status: [status, Some(0)].into(), accesses: Vec::new() };
-    LiveEngine { active: true, pci: &mut pci, gpu_id: 0, runtime_gen: 1 }.service_interrupts();
+    LiveEngine { active: true, arch_mode, pci: &mut pci, gpu_id: 0, runtime_gen: 1 }
+        .service_interrupts();
     pci.accesses
 }
 
 #[test]
 fn invalid_status_stops_before_any_trap_read_or_write() {
-    for status in [Some(0xbad0_0200), Some(0xbad0_0010), Some(u32::MAX), Some(0), None] {
-        assert_eq!(service(status), [
-            ('r', 0x2100, 0),
-            ('r', 0x40_0100, status.unwrap_or(0)),
-        ], "status {status:x?}");
+    for mode in MODES {
+        for status in [Some(0xbad0_0200), Some(0xbad0_0010), Some(u32::MAX), Some(0), None] {
+            assert_eq!(service(mode, status), [
+                ('r', 0x2100, 0),
+                ('r', 0x40_0100, status.unwrap_or(0)),
+            ], "{mode:?}, status {status:x?}");
+        }
     }
 }
 
 #[test]
 fn valid_interrupts_keep_the_ack_and_fifo_enable() {
-    for status in [0x200, 0x10] {
-        let accesses = service(Some(status));
-        let writes: Vec<_> = accesses.iter().copied()
-            .filter(|&(op, _, _)| op == 'w').collect();
-        let mut expected = vec![('w', 0x40_0100, status), ('w', 0x40_0500, 1)];
-        if status == 0x10 {
-            assert!(accesses.contains(&('r', 0x40_0704, 0)));
-            expected.insert(0, ('w', 0x40_0500, 0x1_0000));
+    for mode in MODES {
+        for status in [0x200, 0x10] {
+            let accesses = service(mode, Some(status));
+            let writes: Vec<_> = accesses.iter().copied()
+                .filter(|&(op, _, _)| op == 'w').collect();
+            let mut expected = vec![('w', 0x40_0100, status), ('w', 0x40_0500, 1)];
+            if status == 0x10 {
+                assert!(accesses.contains(&('r', 0x40_0704, 0)));
+                expected.insert(0, ('w', 0x40_0500, 0x1_0000));
+            }
+            assert_eq!(writes, expected, "{mode:?}, status {status:x}");
         }
-        assert_eq!(writes, expected);
     }
 }
 """
