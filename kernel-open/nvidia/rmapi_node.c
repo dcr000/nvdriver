@@ -15287,8 +15287,16 @@ void nv_rs_gv100_irq_diag_log(u32 gpu_id, u32 kind, u32 a, u32 b, u32 c, u32 d)
         break;
     case 5u:
         pr_err_ratelimited(
-            "nvidia_rs: GV100 replayable fault service error (PCI:%04x:%02x:%02x.0): status=0x%x get=0x%x put=0x%x max_entries=%u\n",
+            "nvidia_rs: replayable fault service error (PCI:%04x:%02x:%02x.0): status=0x%x get=0x%x put=0x%x max_entries=%u\n",
             dom, bus, dev, a, b, c, d);
+        break;
+    case 6u:
+        pr_info("nvidia_rs: GP100 replayable fault ring on (PCI:%04x:%02x:%02x.0): get=0x%x put=0x%x entries=0x%x\n",
+                dom, bus, dev, a, b, c);
+        break;
+    case 7u:
+        pr_debug("nvidia_rs: GP100 replayable faults serviced (PCI:%04x:%02x:%02x.0): get=0x%x put=0x%x raw=%u cancelled=%u\n",
+                 dom, bus, dev, a, b, c, d);
         break;
     default:
         break;
