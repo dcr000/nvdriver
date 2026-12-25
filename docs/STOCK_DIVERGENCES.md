@@ -268,18 +268,17 @@ a new entry starts at SD-26.
   the session is marked `distrusted`, as after any other failure once the firmware ran. A register that does not read twice in a
   row stops the PMU too, but marks only `unreadable`, for this card alone. The region is released with
   `acr/ucode_unload.bin` and `acr/bl.bin` of linux-firmware's `nvidia/gp100`. While `gp100_signed_gr=1` holds a card,
-  no channel runs: no engine has a runlist, and the UVM copy channels are refused. The CPU does not read the board's
-  power sensor then. The start is refused when a retired page is where the region goes, when the list of retired pages
+  the CPU does not read the board's power sensor. The start is refused when a retired page is where the region goes, when the list of retired pages
   does not read, and when `p100_hbm_ndiv` or its map asks for another memory clock.
   When the machine goes down (reboot, power off, kexec), a card that holds a region gets up to 10 s instead of 3 s to
   release it, and no GP100 is opened any more.
 - **Why:** nothing here can check yet what this firmware does with a clock or voltage request, and a wrong voltage can
-  damage the card. No unload image for GP100 is known in 580.178.04. No channel was tried behind this start, nor another
-  memory clock. The firmware may use the sensor's I2C bus. The region has one place here, at the end of the video
+  damage the card. No unload image for GP100 is known in 580.178.04. Another memory clock was not tried
+  behind this start. The firmware may use the sensor's I2C bus. The region has one place here, at the end of the video
   memory, and whether that is good would only show after it is protected. What stock does about a retired page there is
   not known.
 - **Stock's likely reason:** Guess: the firmware is there for power management, and loading the falcons is one more task.
-- **Suspect it when:** with `gp100_signed_gr=1` a CUDA context is not created, an open fails with a `gp100_signed_gr:`
+- **Suspect it when:** with `gp100_signed_gr=1` an open fails with a `gp100_signed_gr:`
   line in the kernel log or no board power is shown; a P100 is slower than with the stock driver or stays at one clock;
   `NV_PMC_ENABLE` bit 13 is off while graphics still runs; the bring-up notes have `4c47037c` (a voltage word changed),
   `4c47037d` (one did not read) or a nonzero `4c470360` (a step of the teardown failed; bit 3 means that the region is
@@ -292,7 +291,7 @@ a new entry starts at SD-26.
 - **Status:** open. `gp100_signed_gr=1` starts it (`src/nvidia/kernel/gp100_signed_gr.rs`; default 0). After a mark of
   the session no GP100 (a voltage word changed) or this one (any other mark, or a register or the region that could not
   be put back) opens until the module is loaded again (`nv_rs_gp100_check_stopped`). That FECS saves no golden context
-  after the start is such a mark too. `LiveEngine::channels_closed` keeps the channels off.
+  after the start is such a mark too.
 
 ## GSP-RM events and RC
 
