@@ -130,5 +130,8 @@ fn curve(
 }
 
 #[cfg(test)]
+#[path = "point_voltage_replay_tests.rs"]
+mod replay_tests;
+#[cfg(test)]
 #[path = "point_voltage_tests.rs"]
 mod tests;
