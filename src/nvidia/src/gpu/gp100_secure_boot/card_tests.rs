@@ -35,6 +35,8 @@ const DEVICE_TABLE: u32 = 0x2_2700;
 pub const PMC: u32 = 0x4c00_312d;
 /// The bits of `NV_PMC_ENABLE` that keep a one. All ones would read as a dead card.
 pub const PMC_BITS: u32 = 0x7fff_ffff;
+/// The bit of GR in the device table.
+const GRAPHICS: u32 = 1 << 12;
 const WINDOW: u32 = 0x0003_fff0;
 const RELEASED: [u32; 4] = [0x0fff_ff00, 0, 0, 0];
 pub const FB_MMU_CTRL: u32 = 0x10_0c80;
@@ -99,6 +101,7 @@ pub enum Wrong {
 
 /// Video memory behind the PRAMIN window, the indexed region register, a PMU that runs whatever its
 /// bound page tables map at `CODE_VA` and then its own firmware, FECS.
+#[derive(Clone)]
 pub struct Card {
     pub regs: BTreeMap<u32, u32>,
     /// Every register write outside of video memory.
@@ -130,16 +133,22 @@ pub struct Card {
     pub pmu_hides: bool,
     /// The PMU's bit of `NV_PMC_ENABLE` cannot be cleared.
     pub pmu_stays_on: bool,
+    /// The same for single resets, the next one in bit 0.
+    pub bad_resets: u32,
+    /// GR's bit of `NV_PMC_ENABLE` cannot be cleared.
+    pub graphics_stays_on: bool,
     /// The unload answers 0 and releases nothing.
     pub unload_does_nothing: bool,
+    /// The unload releases nothing and never halts.
+    pub unload_hangs: bool,
     /// The load protects the region and then never halts.
     pub load_hangs: bool,
     /// PMU registers the load leaves at 0.
     pub forgotten: &'static [u32],
     /// The PMU was started and not reset since.
     pub pmu_live: bool,
-    /// A write to the ACR's code page came while `pmu_live`.
-    code_pulled_away: bool,
+    /// What must not happen, whatever fails.
+    broken: Vec<&'static str>,
     /// Added to the limit the load sets.
     pub limit_error: u32,
     pub fecs_answers: bool,
@@ -201,11 +210,14 @@ impl Card {
             unload_mailboxes: Vec::new(),
             pmu_hides: false,
             pmu_stays_on: false,
+            bad_resets: 0,
+            graphics_stays_on: false,
             unload_does_nothing: false,
+            unload_hangs: false,
             load_hangs: false,
             forgotten: &[],
             pmu_live: false,
-            code_pulled_away: false,
+            broken: Vec::new(),
             limit_error: 0,
             fecs_answers: true,
             main_image: 0x15_c600,
@@ -283,8 +295,11 @@ impl Card {
         assert_eq!(self.get(PMU + 0x104), 0xfd00);
         assert_eq!((self.data[8], self.data[9]), (1, CODE_VA as u32));
         let descriptor = self.translate(u64::from(self.data[16]));
-        self.pmu_live = true;
         let load = self.word(descriptor + 0x21c) == 2;
+        self.rule(!self.pmu_live, "an image starts without a reset before it");
+        let fecs_off = self.get(PMC_ENABLE) & GRAPHICS == 0;
+        self.rule(load || fecs_off, "the unload image starts with FECS on");
+        self.pmu_live = true;
         let mailbox = if load {
             self.protect(descriptor)
         } else {
@@ -293,13 +308,13 @@ impl Card {
                 true => 0,
                 false => self.unload_mailboxes.remove(0),
             };
-            if mailbox == 0 && !self.unload_does_nothing {
+            if mailbox == 0 && !self.unload_does_nothing && !self.unload_hangs {
                 self.regions = RELEASED;
             }
             mailbox
         };
         self.set(PMU + 0x040, mailbox);
-        let halted = !(load && self.load_hangs);
+        let halted = !(load && self.load_hangs || !load && self.unload_hangs);
         self.set(PMU + 0x100, if halted { 0x50 } else { 0 });
     }
 
@@ -424,6 +439,16 @@ impl Card {
         writes.filter(|write| registers.contains(&write.0)).count()
     }
 
+    fn rule(&mut self, kept: bool, broken: &'static str) {
+        if !kept {
+            self.broken.push(broken);
+        }
+    }
+
+    pub fn assert_rules_kept(&self) {
+        assert!(self.broken.is_empty(), "{:?}", self.broken);
+    }
+
     /// Only the index of the region register was written, and that is back.
     pub fn assert_left_alone(&self) {
         assert!(self.writes.iter().all(|write| write.0 == WPR_INFO));
@@ -432,7 +457,7 @@ impl Card {
 
     /// The registers are as before the start.
     pub fn assert_registers_restored(&self) {
-        assert!(!self.code_pulled_away);
+        self.assert_rules_kept();
         assert_eq!(self.get(PMC_ENABLE), PMC);
         assert_eq!(self.get(PRAMIN_WINDOW), WINDOW);
         for (register, value) in MMU {
@@ -500,7 +525,7 @@ impl RegisterIo for Card {
             let address = self.window(register);
             let code = Layout::new(VRAM, &[]).unwrap().code();
             if (code..code + CODE_BYTES as u64).contains(&address) {
-                self.code_pulled_away |= self.pmu_live;
+                self.rule(!self.pmu_live, "the code page changes under the PMU");
             }
             self.stores.push(address);
             if self.stuck != Some(address) {
@@ -509,6 +534,13 @@ impl RegisterIo for Card {
             return Ok(());
         }
         self.writes.push((register, value));
+        if MMU.iter().any(|(buffers, _)| *buffers == register) {
+            self.rule(!self.pmu_live, "the MMU's buffers change under the PMU");
+        }
+        let value = match register {
+            PMC_ENABLE if self.graphics_stays_on => value | self.get(PMC_ENABLE) & GRAPHICS,
+            _ => value,
+        };
         self.set(register, value);
         let due = |after: &mut (_, _)| after.0 == (register, value);
         if let Some((_, bad)) = self.bad_after.take_if(due) {
@@ -524,7 +556,9 @@ impl RegisterIo for Card {
         match register {
             PMC_ENABLE if value & !PMC_BITS != 0 => self.set(PMC_ENABLE, value & PMC_BITS),
             PMC_ENABLE if value & NV_PMC_ENABLE_PMU_BIT == 0 => {
-                if self.pmu_stays_on {
+                let bad = self.pmu_stays_on || self.bad_resets & 1 != 0;
+                self.bad_resets >>= 1;
+                if bad {
                     self.set(PMC_ENABLE, value | NV_PMC_ENABLE_PMU_BIT);
                     return Ok(());
                 }

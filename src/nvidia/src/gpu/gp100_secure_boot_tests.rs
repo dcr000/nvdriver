@@ -2,12 +2,16 @@
 extern crate std;
 use super::{
     card::{
-        with_start, with_start_after, with_start_in, Card, FB_MMU_BUFFER_SIZE, FB_MMU_CTRL,
-        FB_MMU_READ, FB_MMU_WRITE, FECS, GPCCS, MMU_COPY, PMC, PMC_BITS, PMU, VRAM,
+        with_images, with_start, with_start_after, with_start_in, Card, Wrong, BOOT_VECTOR,
+        FB_MMU_BUFFER_SIZE, FB_MMU_CTRL, FB_MMU_READ, FB_MMU_WRITE, FECS, GPCCS, MMU_COPY, PMC,
+        PMC_BITS, PMU, VRAM,
     },
     *,
 };
-use crate::gpu::{gr_golden::FECS_METHOD_PUSH, legacy_hal::pre_gsp_boot::NV_PMC_ENABLE_PMU_BIT};
+use crate::gpu::{
+    gr_golden::FECS_METHOD_PUSH, legacy_hal::pre_gsp_boot::NV_PMC_ENABLE_PMU_BIT,
+    pmu_fbq::Transport,
+};
 use std::{vec, vec::Vec};
 
 const DEVICE_TABLE: u32 = 0x2_2700;
@@ -374,13 +378,25 @@ fn a_register_that_does_not_answer_is_named_by_the_stop() {
     let engines = (PMC_ENABLE, PMC_BITS & !0x1100);
     // The other MMU registers go back all the same.
     let buffers = (FB_MMU_BUFFER_SIZE, 0x0002_0011);
-    for (after, register, failures) in [(engines, PMC_ENABLE, 1), (buffers, FB_MMU_READ, 2)] {
+    for (after, register, failures) in [
+        (engines, PMC_ENABLE, 1 | 1 << 3),
+        (buffers, FB_MMU_READ, 1 << 1),
+    ] {
         let mut card = Card::new();
         with_start(&mut card, |card, session, unload, started| {
             assert!(started.is_ok());
             card.bad_after = Some((after, (register, 0xbad0_0200, 1)));
             assert_eq!(stop(card, session, Some(unload)), Err(Error::Fault));
             assert_eq!(card.note_values(note::STOP_FAILURES), [failures]);
+            card.assert_registers_restored();
+            // FECS may still run after the first one, so the region waits for the next call.
+            let waits = register == PMC_ENABLE;
+            assert_eq!(card.protected(), waits);
+            assert_eq!(session.still_protected(), waits);
+            assert_eq!(card.note_values(note::UNLOAD_RESULT).is_empty(), waits);
+            assert!(session.needs_stop() && !session.distrusted());
+            assert_eq!(stop(card, session, Some(unload)), Ok(()));
+            assert_eq!(card.note_values(note::UNLOAD_RESULT), [0]);
             card.assert_restored();
         });
     }
@@ -466,6 +482,91 @@ fn a_pmu_that_was_off_is_off_after_a_failed_start() {
         assert_eq!(card.get(PMC_ENABLE), off);
         assert!(!session.needs_stop());
     });
+}
+
+/// Resets of the PMU, the reset of GR, the unload image and a register fail, alone and together, in
+/// one or two calls of [`stop`]: after a good start, and after one that failed at the ACR or at the
+/// PMU's firmware. `run` stands for [`start`], which would call `stop` itself.
+#[test]
+fn a_teardown_keeps_its_rules_whatever_fails() {
+    const BAD: u32 = 0xbadf_1100;
+    const FOREVER: usize = usize::MAX;
+    let images: [fn(&mut Card); 5] = [
+        |_| {},
+        |card| card.unload_hangs = true,
+        |card| card.unload_does_nothing = true,
+        |card| card.unload_mailboxes = vec![0x10; 4],
+        |card| card.unload_mailboxes = vec![7; 4],
+    ];
+    let reads = [
+        None,
+        Some((PMC_ENABLE, BAD, 2)),
+        Some((PMC_ENABLE, BAD, FOREVER)),
+        Some((WPR_INFO, BAD, FOREVER)),
+        Some((FB_MMU_READ, BAD, FOREVER)),
+        Some((voltage::REGISTERS[3].0, BAD, FOREVER)),
+    ];
+    let faults = (0..16u32)
+        .flat_map(|resets| [false, true].map(|graphics| (resets, graphics)))
+        .flat_map(|(resets, graphics)| images.map(|image| (resets, graphics, image)))
+        .flat_map(|(resets, graphics, image)| reads.map(|read| (resets, graphics, image, read)))
+        .flat_map(|fault| [1, 2].map(|stops| (fault, stops)));
+    for (load_hangs, wrong) in [
+        (false, Wrong::Nothing),
+        (true, Wrong::Nothing),
+        (false, Wrong::Silent),
+    ] {
+        let mut started = Card::with(wrong);
+        started.load_hangs = load_hangs;
+        let mut state = Session {
+            regions: regions(&mut started).unwrap(),
+            pmc_enable: PMC,
+            ..Session::default()
+        };
+        let check = |card: &Card, session: &Session| {
+            // No image starts while FECS or another one may run, and the MMU's buffers change only
+            // while nothing runs on the PMU.
+            card.assert_rules_kept();
+            if !session.needs_stop() {
+                card.assert_restored();
+            }
+            // The firmware never ran when the ACR did not halt.
+            assert!(!load_hangs || !session.distrusted());
+        };
+        with_images(|layout, files| {
+            let firmware = PmuFirmware {
+                boot_vector: BOOT_VECTOR,
+                transport: &mut Transport::default(),
+            };
+            let init = |_: &mut Card| Ok(());
+            let result = run(&mut started, &mut state, layout, files, firmware, init);
+            assert_eq!(result.is_ok(), !load_hangs && wrong == Wrong::Nothing);
+            started.stores.clear();
+            for ((resets, graphics, image, read), stops) in faults.clone() {
+                let (mut card, mut session) = (started.clone(), Session { ..state });
+                // Bit 3 stands for every reset after the third.
+                card.bad_resets = if resets > 7 { resets | !7 } else { resets };
+                card.graphics_stays_on = graphics;
+                card.bad_reads = read;
+                image(&mut card);
+                for _ in 0..stops {
+                    let _ = stop(&mut card, &mut session, Some(files.unload));
+                    check(&card, &session);
+                }
+
+                // Without the faults one more call is enough.
+                card.bad_resets = 0;
+                card.graphics_stays_on = false;
+                card.unload_hangs = false;
+                card.unload_does_nothing = false;
+                card.unload_mailboxes.clear();
+                card.bad_reads = None;
+                assert_eq!(stop(&mut card, &mut session, Some(files.unload)), Ok(()));
+                assert!(!session.needs_stop());
+                check(&card, &session);
+            }
+        });
+    }
 }
 
 #[test]
