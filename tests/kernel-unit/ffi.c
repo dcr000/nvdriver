@@ -969,6 +969,7 @@ UNEXPECTED_KERNEL_CALL(void, nv_rs_pci_bar1_wc_unmap, void *)
 UNEXPECTED_KERNEL_CALL(int, nv_rs_pci_bar1_wc_write_sysmem_ptes, void *, u64, const u64 *, u64, u32)
 UNEXPECTED_KERNEL_CALL(int, nv_rs_pci_bar1_write32, void *, u64, u32)
 UNEXPECTED_KERNEL_CALL(int, nv_rs_pci_bar1_zero, void *, u64, u64)
+UNEXPECTED_KERNEL_CALL(int, nv_rs_pci_quiesce_dma, void *)
 // GSP registers of the 615 status queue fixture (`fixture_gsp_regs(true)`): written values read back, unwritten
 // ones read as zero. Off, no register is read and the 580 GSP queue fixture only rings the command doorbell.
 #define NV_RS_TEST_GSP_REGS 64u
@@ -1473,6 +1474,9 @@ bool nv_rs_ri_inforom(void) { return false; }
 bool nv_rs_pascal_cold_post_unverified(void) { return false; }
 bool nv_rs_gp100_cold_post(void) { return false; }
 u32 nv_rs_gp100_cold_fb(void) { return 0; }
+bool nv_rs_gp100_signed_gr(void) { return false; }
+u32 nv_rs_gp100_stop_reason(void *);
+int nv_rs_gp100_check_stopped(void *pci) { return nv_rs_gp100_stop_reason(pci) ? -5 : 0; }
 bool nv_rs_uvm_pma_window_enabled(void) { return false; }
 int nv_rs_open_trace_enabled(void) { return 0; }
 u32 nv_rs_vram_limit_mb(void) { return 0; }

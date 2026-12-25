@@ -157,6 +157,7 @@ static void nv_rs_pci_power_put(struct nv_rs_pci *pci)
     power_put_calls++;
 }
 
+static int nv_rs_gp100_check_stopped(struct nv_rs_pci *pci) { (void)pci; return 0; }
 static bool nv_rs_pci_is_suspended(struct nv_rs_pci *pci) { (void)pci; return false; }
 static bool nv_rs_pci_is_pm_resume_caller(struct nv_rs_pci *pci) { (void)pci; return false; }
 static bool nv_rs_pci_is_pm_resuming_current(struct nv_rs_pci *pci) { (void)pci; return false; }
