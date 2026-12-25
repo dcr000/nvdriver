@@ -15818,6 +15818,77 @@ fn gr_info_matches_stock_tesla_p100() {
     assert_eq!(got[1..], STOCK[1..]);
 }
 
+/// GR_GET_INFO has four forms: 0x20801201 and 0x00801104 with a pointer to the list, 0x20801228 and 0x00801110 with the
+/// list in the parameters. NVIDIA's open source answers all of them in `_kgraphicsCtrlCmdGrGetInfoV2`.
+#[test]
+fn gr_info_is_the_same_in_its_four_forms() {
+    use super::{channel::NoEngine, ctrl_ext3, ctrl_ext6, ctrl_ext7};
+    const INDEXES: usize = 0x3a;
+    for (boot0, pci_id, gr_loaded) in [
+        (0x1170_00a2, 0x1391_10de, true),
+        (0x1300_00a1, 0x15f8_10de, true),
+        (0x1400_00a1, 0x1db5_10de, true),
+        (0x1400_00a1, 0x1db5_10de, false),
+    ] {
+        let (mut node, call, owner, device, subdevice) = pre_gsp_caps_node(boot0, pci_id);
+        let gpu = node.gpus.gpu_id_of_minor(0).unwrap();
+        let facts = node.gpus.facts_mut(gpu).unwrap();
+        facts.gv100_gr_static_info_loaded = gr_loaded;
+        let forms = [
+            (subdevice, CMD_GR_INFO, 32),
+            (device, ctrl_ext7::CMD_DEV_1104, 16),
+            (subdevice, ctrl_ext6::CMD_GR_1228, 488),
+            (device, ctrl_ext3::CMD_DEV_GR_1110, 488),
+        ];
+        let mut ask = |(object, cmd, size): (u32, u32, usize), list: &mut [u8], count: u32| {
+            let inline = size == 488;
+            let mut block = std::vec![0u8; size];
+            block[..4].copy_from_slice(&count.to_le_bytes());
+            if inline {
+                block[4..4 + list.len()].copy_from_slice(list);
+            } else {
+                block[8..16].copy_from_slice(&0x2000u64.to_le_bytes());
+            }
+            let nested: &mut [u8] = if inline { &mut [] } else { &mut *list };
+            let handles = [owner, object];
+            let engine = &mut NoEngine;
+            let rc = capability_control(&mut node, engine, &call, handles, cmd, &mut block, nested);
+            if inline {
+                list.copy_from_slice(&block[4..4 + list.len()]);
+            }
+            rc
+        };
+        let mut request = [0u8; 8 * INDEXES];
+        for index in 0..INDEXES {
+            request[8 * index] = index as u8;
+        }
+        if !gr_loaded {
+            for form in forms {
+                let mut list = request;
+                assert_eq!(
+                    ask(form, &mut list, INDEXES as u32),
+                    status::INVALID_STATE.0
+                );
+            }
+            continue;
+        }
+        let answers = forms.map(|form| {
+            let mut list = request;
+            assert_eq!(ask(form, &mut list, INDEXES as u32), 0, "{boot0:#x}");
+            list
+        });
+        // Index 9 is the number of TPCs.
+        assert_eq!(word(&answers[0], 8 * 9 + 4), 9, "{boot0:#x}");
+        assert!(answers[1..].iter().all(|list| *list == answers[0]));
+        for form in forms {
+            let refused = status::INVALID_ARGUMENT.0;
+            let mut entry = [INDEXES as u8, 0, 0, 0, 0, 0, 0, 0];
+            assert_eq!(ask(form, &mut entry, 1), refused);
+            assert_eq!(ask(form, &mut entry, 0), refused);
+        }
+    }
+}
+
 /// The GPU core count (index 0x1d, what `nvmlDeviceGetNumGpuCores` reads) and the tensor core count (0x23).
 /// GP102: 580.178.04 run offline with the registers of a Tesla P40. GM107: the GTX 850M above. The other rows follow
 /// from the TPC count, which stock multiplies by 128 on every one of these chips. Stock counts one SM in a TPC from
