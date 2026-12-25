@@ -10388,21 +10388,41 @@ fn physical_channel_count_follows_the_channel_table() {
     assert_eq!(world.free(TSG), 0);
     assert_eq!(count(&mut world), (0x1000, 0));
 
-    // The id of a freed group stays in use while a channel of it can still be on the GPU.
+    // The id of a freed group stays in use while a channel of it can still be on the GPU,
+    // and multiple retired channels sharing one group_id plus reserved overlaps count once.
     let mut world = World::new();
     world.compute_group(TSG, SHARE);
-    let params = ChannelParams::workload(0, NOTIFIER, SHARE);
-    assert_eq!(world.channel(TSG, CH0, &params).0, 0);
+    world.compute_group(COPY_TSG, 0x5c00_0031);
+    for (n, handle) in [CH0, CH1].into_iter().enumerate() {
+        let params = ChannelParams::workload(n as u64, NOTIFIER, SHARE);
+        assert_eq!(world.channel(TSG, handle, &params).0, 0);
+    }
     let client = world.client;
     let channels = &mut world.node.classes.channels;
     assert!(channels.set_context_bound(client, CH0, true));
+    assert!(channels.set_context_bound(client, CH1, true));
     assert_eq!(world.control(TSG, channel::CMD_SCHEDULE, &[1, 0, 0]).0, 0);
     world.engine.fail = Some(("runlist-begin", NvStatus(0x65)));
     assert_eq!(world.free(CH0), 0);
+    assert_eq!(world.free(CH1), 0);
     let channels = &world.node.classes.channels.channels;
-    assert!(channels.iter().flatten().any(|ch| ch.retire_pending));
-    assert_eq!(count(&mut world).1, 1);
+    assert_eq!(
+        channels
+            .iter()
+            .flatten()
+            .filter(|ch| ch.retire_pending)
+            .count(),
+        2
+    );
+    assert_eq!(count(&mut world).1, 2);
     assert_eq!(world.free(TSG), 0);
+    assert_eq!(count(&mut world).1, 2);
+    // Reserved range overlapping both retired group_id 0 and live COPY_TSG id 1 counts each once.
+    world.engine.reserved_group_range = Some((0, 4));
+    assert_eq!(count(&mut world), (0x1000, 4));
+    world.engine.reserved_group_range = None;
+    world.engine.fail = None;
+    assert_eq!(world.free(COPY_TSG), 0);
     assert_eq!(count(&mut world).1, 1);
 
     // Without a running engine there are no ids. Stock without its id lists gives 0xffffffff and 0
