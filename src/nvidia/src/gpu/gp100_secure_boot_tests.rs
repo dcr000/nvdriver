@@ -243,6 +243,79 @@ fn a_failed_unload_is_tried_once_more() {
 }
 
 #[test]
+fn a_failed_reset_after_the_unload_does_not_run_the_image_again() {
+    const FAILED: u32 = -5i32 as u32;
+    let cases = [
+        (0x10, Err(Error::Refused), 1 << 2 | 1 << 3),
+        // The region is free, so only the reset is left to repeat.
+        (0, Ok(()), 0),
+    ];
+    for (mailbox, result, failures) in cases {
+        let mut card = Card::new();
+        with_start(&mut card, |card, session, unload, started| {
+            assert!(started.is_ok());
+            card.unload_mailboxes = [mailbox].to_vec();
+            // The image has halted and its interrupt is cleared: the next reset fails once.
+            card.bad_after = Some(((PMU + 0x004, 0x10), (PMC_ENABLE, 0xbadf_1100, 1)));
+            assert_eq!(stop(card, session, Some(unload)), result);
+            assert_eq!(card.note_values(note::ACR_MAILBOX), [0, mailbox]);
+            assert_eq!(card.note_values(note::UNLOAD_RESULT), [FAILED]);
+            assert_eq!(card.note_values(note::UNLOAD_RESET), [FAILED]);
+            assert_eq!(card.note_values(note::STOP_FAILURES), [failures]);
+            assert_eq!(session.needs_stop(), result.is_err());
+
+            assert_eq!(stop(card, session, Some(unload)), Ok(()));
+            card.assert_restored();
+        });
+    }
+}
+
+#[test]
+fn an_error_on_the_way_back_does_not_hide_the_first_one() {
+    let fault = 0xbadf_1100;
+    // A bound does not read, and the index cannot be put back.
+    let mut card = Card::new();
+    card.bad_after = Some(((WPR_INFO, 2), (WPR_INFO, fault, 1)));
+    card.refused = Some((WPR_INFO, 0));
+    assert_eq!(regions(&mut card), Err(Error::Fault));
+
+    let check = |change: &dyn Fn(&mut Card), error: Error| {
+        let mut card = Card::new();
+        change(&mut card);
+        with_start(&mut card, |_, _, _, result| {
+            assert_eq!(result.err(), Some(error));
+        });
+    };
+    // There is no room for the bootloader, and the reset after that fails.
+    check(
+        &|card| {
+            card.set(PMU + 0x108, 0);
+            card.bad_after = Some(((PMU + 0x058, 2), (PMC_ENABLE, fault, 1)));
+        },
+        Error::Firmware,
+    );
+    // The board refuses the image, and the interrupt of its halt cannot be cleared.
+    check(
+        &|card| {
+            card.load_mailbox = 0x10;
+            card.refused = Some((PMU + 0x004, 0x10));
+        },
+        Error::Refused,
+    );
+
+    // An MMU register does not read, and one of the copies cannot be written.
+    let mut card = Card::new();
+    with_start(&mut card, |card, session, unload, started| {
+        assert!(started.is_ok());
+        let size = (FB_MMU_BUFFER_SIZE, 0x0002_0011);
+        card.bad_after = Some((size, (FB_MMU_READ, fault, 1)));
+        card.refused = Some((FB_MMU_READ + MMU_COPY, 0x0123_a500));
+        assert_eq!(stop(card, session, Some(unload)), Err(Error::Fault));
+        assert_eq!(card.note_values(note::STOP_FAILURES), [1 << 1]);
+    });
+}
+
+#[test]
 fn a_register_that_does_not_answer_is_named_by_the_stop() {
     let engines = (PMC_ENABLE, PMC_BITS & !0x1100);
     // The other MMU registers go back all the same.

@@ -61,6 +61,9 @@ pub mod note {
     pub const WPR_READ: u32 = 0x4c47_0315;
     /// Result of each try of the unload: 0 or an errno. There is a second one only after a failure.
     pub const UNLOAD_RESULT: u32 = 0x4c47_0317;
+    /// The errno of the PMU's reset after a try, only when it failed. An earlier error of the try
+    /// hides it in `UNLOAD_RESULT`.
+    pub const UNLOAD_RESET: u32 = 0x4c47_0319;
     /// 0x320..=0x32d, see [`readouts`](super::readouts).
     pub const READOUTS: u32 = 0x4c47_0320;
     /// The [`Stage`](super::Stage) about to run; on a failure the stage, then the errno.
@@ -342,6 +345,10 @@ fn run<H: Host>(
 /// Sets the graphics engine up and protects the region. `init_graphics` is PGRAPH's setup
 /// ([`gp100_gr_init::init`](super::gp100_gr_init::init)). No channel may exist.
 ///
+/// A card with a protected region, or with PFIFO in use, is refused before anything is changed. To
+/// read the bounds of the regions, the selector in `WPR_INFO` is written, and it is put back before
+/// the refusal.
+///
 /// On an error [`stop`] has run already, and its own error is only in the notes. So the caller asks
 /// [`Session::needs_stop`] and [`Session::still_protected`] after every error.
 #[inline(never)]
@@ -397,8 +404,8 @@ fn check_released<H: Host>(host: &mut H, before: [Bounds; 2]) -> Result<(), Erro
 }
 
 /// Takes the PMU back, and with it the region if the ACR ran. Returns how that went and whether the
-/// regions are free. A failed try is repeated once, except when the board refuses the image: that
-/// answer does not change.
+/// regions are free. A failed try is repeated once, without the image when the regions are free by
+/// then. It is not repeated when the board refuses the image: that answer does not change.
 #[inline(never)]
 fn release<H: Host>(
     host: &mut H,
@@ -406,8 +413,8 @@ fn release<H: Host>(
     layout: Layout,
     unload: Option<AcrImage<'_>>,
 ) -> (Result<(), Error>, Result<(), Error>) {
-    let mut attempt = || {
-        let unloaded = if session.acr_ran {
+    let mut attempt = |run_image: bool| {
+        let unloaded = if run_image {
             let unloaded = match &unload {
                 Some(unload) => pmu::unload_acr(host, layout, unload),
                 None => pmu::reset(host).and(Err(Error::Firmware)),
@@ -420,9 +427,9 @@ fn release<H: Host>(
         };
         (unloaded, check_released(host, session.regions))
     };
-    match attempt() {
+    match attempt(session.acr_ran) {
         done @ ((Ok(()), Ok(())) | (Err(Error::Refused), _)) => done,
-        _ => attempt(),
+        (_, released) => attempt(session.acr_ran && released.is_err()),
     }
 }
 

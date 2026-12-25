@@ -144,9 +144,9 @@ fn run_acr<H: Host>(host: &mut H, boot_address: u32) -> Result<(), Error> {
         })
     })?;
     host.note(note::ACR_MAILBOX, mailbox);
-    host.write32(IRQSCLR, HALTED)?;
+    let cleared = host.write32(IRQSCLR, HALTED);
     match mailbox {
-        0 => Ok(()),
+        0 => Ok(cleared?),
         SIGNATURE_REFUSED => Err(Error::Refused),
         other => Err(Error::Acr(other)),
     }
@@ -158,7 +158,8 @@ pub fn prove<H: Host>(host: &mut H, layout: Layout, unload: &AcrImage<'_>) -> Re
     let staged = reset(host)
         .and_then(|()| bind(host, layout.instance()))
         .and_then(|()| load_bootloader(host, unload.firmware));
-    reset(host).and(staged)?;
+    // The reset runs in any case, and the first error is returned.
+    staged.and(reset(host))?;
     host.note(note::PMU_PROOF, 1);
     Ok(())
 }
@@ -195,19 +196,24 @@ pub fn load_acr<H: Host>(
 }
 
 /// Runs the ACR's unload image, which releases the region. The first reset stops an ACR that did
-/// not halt, before the image takes its code page.
+/// not halt, before the image takes its code page. The last one runs in any case; its error is
+/// returned only when there is no earlier one, so a refusal by the board stays one.
 pub fn unload_acr<H: Host>(
     host: &mut H,
     layout: Layout,
     unload: &AcrImage<'_>,
 ) -> Result<(), Error> {
-    let result = reset(host)
+    let unloaded = reset(host)
         .and_then(|()| write_code(host, layout, unload))
         .and_then(|()| reset(host))
         .and_then(|()| bind(host, layout.instance()))
         .and_then(|()| load_bootloader(host, unload.firmware))
         .and_then(|()| run_acr(host, unload.firmware.boot_address));
-    reset(host).and(result)
+    let stopped = reset(host);
+    if let Err(error) = stopped {
+        host.note(note::UNLOAD_RESET, error.errno() as u32);
+    }
+    unloaded.and(stopped)
 }
 
 /// Whether the PMU wants debug signatures. It must be out of reset.

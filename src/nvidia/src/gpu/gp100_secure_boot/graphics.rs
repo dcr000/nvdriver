@@ -77,17 +77,21 @@ impl MmuBuffers {
         }
     }
 
-    /// Copies that were saved go back also when the first four registers fail.
+    /// Copies that were saved go back also when the first four registers fail. The first error is
+    /// returned.
     pub fn write<H: Host>(self, host: &mut H) -> Result<(), Error> {
         let set = write_hub(host, self.hub);
         let copies = match self.copies {
             Some(saved) => saved,
             None => set?,
         };
-        for (register, word) in HUB.into_iter().zip(copies) {
-            host.write32(register + COPY, word)?;
-        }
-        set.and(kept(host, COPY, copies, COPY_BITS)).map(|_| ())
+        let copied = HUB
+            .into_iter()
+            .zip(copies)
+            .try_for_each(|(register, word)| host.write32(register + COPY, word))
+            .map_err(Error::from)
+            .and_then(|()| kept(host, COPY, copies, COPY_BITS));
+        set.and(copied).map(|_| ())
     }
 }
 
