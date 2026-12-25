@@ -4,8 +4,7 @@
 //! * `nvkm/subdev/devinit/gm200.c` for DEVINIT/PRE_OS upload and execution
 //!   (`pmu_code`, `pmu_data`, `pmu_args`, `pmu_exec`);
 //! * `nvkm/falcon/gm200.c` + `nvkm/subdev/pmu/gm200.c` for the PMU reset, which the
-//!   caller supplies through [`Io::reset_pmu`] (the kernel uses the GP100 runtime's own
-//!   `gm200_reset_pmu`, already hardware-tested for the ACR load).
+//!   caller supplies through [`Io::reset_pmu`] (`gp100_pmu_reset::reset_pmu` in the kernel).
 //!
 //! Imported from upstream PR 453 (Selten23) and adapted:
 //! * the reset moved to the caller (see above);
@@ -16,6 +15,7 @@
 //! The read-back checks on IMEMC, IMEMT, DMEMC (upload streams), MAILBOX0, BOOTVEC and
 //! DMACTL are PR 453's; per its README they ran on a physical P100. They only read.
 
+use super::bar0_poll::is_pri_fault_word;
 use super::gp100_cold_devinit::{Phase, Transport};
 use super::gp100_cold_post::note;
 
@@ -140,7 +140,9 @@ impl<'a, I: Io> Backend<'a, I> {
             .io
             .read32(register)
             .map_err(|errno| Error::Io { register, errno })?;
-        if value == u32::MAX || value >> 16 == 0xbadf {
+        // The whole `0xbad0_0000..=0xbadf_ffff` family: `0xbad0_2000` has the DEVINIT done bit
+        // (`0x2000`) set, and taking it for "done" would reset the PMU during memory training.
+        if is_pri_fault_word(value) {
             return Err(Error::Sentinel { register, value });
         }
         Ok(value)

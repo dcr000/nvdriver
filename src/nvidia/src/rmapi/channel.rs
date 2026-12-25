@@ -321,6 +321,10 @@ pub struct ContextBuffer {
 ///
 /// Unless a method says otherwise a failure status is returned to the client as it is.
 pub trait Engine {
+    fn eviction_engine(&mut self, _gpu: u32) -> Option<&mut dyn super::gpu::EvictionEngine> {
+        None
+    }
+
     /// Whether the FIFO side of `gpu` exists at all. `false` makes every channel-class
     /// constructor answer NOT_SUPPORTED after its parameter checks, before any state is
     /// made. Precondition for `true`: level 6 (KernelFifo and OBJFIFO loaded: CHID
@@ -940,6 +944,11 @@ pub trait Engine {
     /// and `gpu_b`, clearing `0x139048..0x13905c`, `0x1392fc..0x139300`, and writing
     /// `0x139064 = 0x7ffff` (`_nv018452rm`) when the refcount reaches 0.
     fn p2p_mailbox_teardown(&mut self, _gpu_a: u32, _gpu_b: u32) {}
+
+    /// The peer id that `local` uses for `remote`, `None` while the two have no P2P link (0x12b).
+    fn p2p_peer_id(&self, _local: u32, _remote: u32) -> Option<u8> {
+        None
+    }
 
     /// Returns (lazily allocating) the GV100 MMU v2 root page directory (`PDE3`) for the
     /// GPU's RM-managed default VA space. Defaults to `self.dummy_page(gpu)` for offline mocks.
@@ -2110,8 +2119,8 @@ pub struct Channel {
     pub sm_errors_since: u64,
     pub gpfifo: u64,
     pub entries: u32,
-    /// Handle of the physical channel (class 0xc572), which holds the hardware state; 0
-    /// once it was destroyed.
+    /// Handle of the physical channel (class 0xc572, an internal child of the channel), which
+    /// holds the hardware state; 0 once it was destroyed.
     pub physical: u32,
     /// `bIsContextBound` (KernelChannel+0x28e): set by UVM's `bind_channel_resources`.
     pub context_bound: bool,
@@ -3486,9 +3495,10 @@ impl<A: RmAlloc> Table<A> {
         let gpfifo = quad(request.params, 8);
         let entries = word(request.params, 0x10);
         // The physical channel (class 0xc572, `_nv019338rm` -> `_nv019368rm`): an internal
-        // child of the channel's parent (the group or device) with a generated handle,
-        // and a dependant of this channel.
-        let Some(physical) = (request.internal)(request.parent, CLASS_PHYSICAL_CHANNEL) else {
+        // child of this channel with a generated handle (`_nv039910rm` allocates it with
+        // hParent = the channel), so the resource server frees it with the channel, after
+        // the engine objects and before the channel itself.
+        let Some(physical) = (request.internal)(request.handle, CLASS_PHYSICAL_CHANNEL) else {
             engine.instance_free(request.gpu, id, instance);
             cleanup_rm_group(self, engine);
             return status::INSUFFICIENT_RESOURCES;
@@ -5472,6 +5482,19 @@ impl<A: RmAlloc> Table<A> {
         !self.has_other_active_group_on_runlist(gpu, 0, None)
     }
 
+    /// Keeps `info`, the `NV_PFIFO_INTR_MMU_FAULT_INFO` of an MMU fault, in the group of the live channel
+    /// with this instance block.
+    pub fn keep_mmu_fault(&mut self, gpu: u32, instance_address: u64, info: u32) {
+        let mut live = self.channels.iter().flatten();
+        if let Some((client, group)) = live
+            .find(|ch| Self::is_live_rc_channel(ch, gpu, instance_address))
+            .map(|ch| (ch.client, ch.group))
+            && let Some(group) = self.group_mut(client, group)
+        {
+            group.mmu_fault = Some(info);
+        }
+    }
+
     /// Moves the errors that the interrupt found on the SMs from the engine into the group of the
     /// live channel with this instance block. The recovery does this again after it has cleared the
     /// engine, because that can find more errors.
@@ -5651,11 +5674,6 @@ impl<A: RmAlloc> Table<A> {
                 group.in_use = false;
             }
             group.schedule_pending = SchedulePending::None;
-            if xid_code == crate::gpu::rc_recovery::xid::FIFO_MMU_FAULT {
-                // `_nv040797rm`: valid(bit 31) | client_type=GPC(bit 20) | access_type=WRITE(2<<16)
-                // | replayable(bit 7) | fault_type=PDE(0).
-                group.mmu_fault = Some(0x8012_0080);
-            }
         }
         self.keep_sm_errors(engine, gpu, instance_address);
         // 3. Write Xid error notifier (index 0) on every channel in the faulting TSG.
@@ -6708,8 +6726,7 @@ impl<A: RmAlloc> Table<A> {
         }
     }
 
-    /// The physical channel of a channel: a dependant of the channel, destroyed before
-    /// it.
+    /// The physical channel of a channel: a child of the channel, destroyed before it.
     pub fn physical_of(&self, client: u32, channel: u32) -> Option<u32> {
         self.channel(client, channel)
             .map(|channel| channel.physical)
@@ -8418,7 +8435,9 @@ mod unit_tests {
             fn reserve_page_tables(&mut self, g: u32, b: u64, s: u64) -> NvStatus {
                 NoOs.reserve_page_tables(g, b, s)
             }
-            fn flush_gpu_cache(&mut self, _: u32) {}
+            fn flush_gpu_cache(&mut self, _: u32) -> Result<(), nv_rs_abi::NvStatus> {
+                Ok(())
+            }
             fn map_video(&mut self, g: u32, o: u64, l: u64, d: i32) -> Result<u64, NvStatus> {
                 NoOs.map_video(g, o, l, d)
             }
