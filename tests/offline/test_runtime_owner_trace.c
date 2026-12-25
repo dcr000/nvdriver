@@ -232,6 +232,11 @@ static void put_task_struct(struct task_struct *task)
     check_task_ref(task);
     ++task->puts;
 }
+static int nv_rs_gp100_check_stopped(struct nv_rs_pci *pci)
+{
+    (void)pci;
+    return 0;
+}
 static void schedule_wait(struct nv_rs_gpu_owner *, const int *, bool, unsigned);
 extern int mock_hold(struct nv_rs_pci *, int, int, u32, int, bool, bool, bool);
 
