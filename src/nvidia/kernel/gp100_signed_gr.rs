@@ -478,7 +478,7 @@ pub(super) struct SignedGr {
 }
 
 impl SignedGr {
-    /// The one line of a start that worked. It says that CUDA does not run all the same.
+    /// The one line of a start that worked.
     pub(super) fn log_running(&self, pci: *mut c_void) {
         let ContextSizes { main, zcull, pm } = self.sizes;
         // SAFETY: the caller passes the token of the adapter it holds; the rest are numbers.
