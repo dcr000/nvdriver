@@ -15,15 +15,22 @@ from test_aer_runtime_start_gate import extract_function
 FIXTURE = r"""
 #include <assert.h>
 #include <errno.h>
+#include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
 
 typedef uint32_t u32;
+enum system_states {
+    SYSTEM_BOOTING, SYSTEM_SCHEDULING, SYSTEM_FREEING_INITMEM, SYSTEM_RUNNING,
+    SYSTEM_HALT, SYSTEM_POWER_OFF, SYSTEM_RESTART, SYSTEM_SUSPEND,
+};
 struct device { int unused; };
 struct pci_dev { struct device dev; unsigned short device; };
 struct nv_rs_pci { struct pci_dev *pdev; };
 
+static enum system_states system_state = SYSTEM_RUNNING;
+static bool gp100_signed_gr;
 static u32 reason, asked;
 static char line[256];
 static struct device *nv_rs_pci_device(struct nv_rs_pci *pci) { return &pci->pdev->dev; }
@@ -48,8 +55,21 @@ int main(void)
         assert(nv_rs_gp100_check_stopped(&pci) == -EIO);
         assert(strstr(line, "open REFUSED") && strstr(line, why[reason]));
     }
+    /* With the signed firmware none opens once the machine goes down. A sleep is not that. */
+    for (reason = 0, system_state = SYSTEM_RUNNING; system_state <= SYSTEM_SUSPEND; system_state++) {
+        gp100_signed_gr = false;
+        assert(!nv_rs_gp100_check_stopped(&pci));
+        gp100_signed_gr = true;
+        if (system_state == SYSTEM_RUNNING || system_state == SYSTEM_SUSPEND) {
+            assert(!nv_rs_gp100_check_stopped(&pci));
+            continue;
+        }
+        assert(nv_rs_gp100_check_stopped(&pci) == -ESHUTDOWN);
+        assert(strstr(line, "open REFUSED") && strstr(line, "the machine goes down"));
+    }
     /* Every other GPU opens, and nobody asks. */
     asked = 0;
+    system_state = SYSTEM_RESTART;
     pdev.device = 0x1db1;
     assert(!nv_rs_gp100_check_stopped(&pci) && !asked);
     return 0;
@@ -61,6 +81,7 @@ class Gp100StoppedTests(unittest.TestCase):
     def test_only_a_stopped_gp100_is_refused_with_its_reason(self) -> None:
         src_text = "\n".join((
             FIXTURE,
+            extract_function("kernel-open/nvidia/gpu_owner.c", "static bool", "nv_rs_going_down"),
             extract_function("kernel-open/nvidia/gpu_owner.c", "int", "nv_rs_gp100_check_stopped"),
             CHECKS,
         ))

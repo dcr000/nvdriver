@@ -268,7 +268,8 @@ a new entry starts at SD-26.
   the session is marked `distrusted`, as after any other failure once the firmware ran. A register that does not read twice in a
   row stops the PMU too, but marks only `unreadable`, for this card alone. The region is released with
   `acr/ucode_unload.bin` and `acr/bl.bin` of linux-firmware's `nvidia/gp100`. When the machine goes down (reboot, power
-  off, kexec), a card that holds a region gets up to 10 s instead of 3 s to release it.
+  off, kexec), a card that holds a region gets up to 10 s instead of 3 s to release it, and no
+  GP100 is opened any more.
 - **Why:** nothing here can check yet what this firmware does with a clock or voltage request, and a wrong voltage can
   damage the card. No unload image for GP100 is known in 580.178.04.
 - **Stock's likely reason:** Guess: the firmware is there for power management, and loading the falcons is one more task.
