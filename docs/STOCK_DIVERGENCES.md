@@ -1492,6 +1492,23 @@ Existing entries keep their original numbers.
   `src/nvidia/src/uvm/ioctl.rs` (`TOOLS_NODE_COMMANDS`).
 - **Status:** open.
 
+### SD-260: the replayable fault ring of a GP100 is polled, and its interrupt stays off
+
+- **Stock:** UVM serves the ring from the interrupt and masks it while it does (`uvm_gpu_isr.c` and
+  `uvm_pascal_fault_buffer.c`, open-gpu-kernel-modules 580.178.04, MIT). It is PMC bit 9 (Nouveau
+  `nvkm/subdev/mc/gp100.c`, Linux v6.8, MIT).
+- **nvdriver:** with `gp100_bar2=1` the bit is masked before the ring starts. The worker that polls the ring of
+  a GV100 looks at this ring too, one jiffy after its last pass. Stock's `nvidia-uvm.ko` does not get the ring:
+  the bridge names the registers of a GV100 to it.
+- **Why:** the worker is there and takes the locks that a fault needs. An interrupt would need a second way into
+  the same code.
+- **Stock's likely reason:** a polled fault waits up to one tick, and a poll costs register reads while there is
+  no fault.
+- **Suspect it when:** a program that takes many GPU page faults on a P100 is much slower than under stock.
+- **Code:** `src/nvidia/kernel/rmapi_engine.rs` (`start_gp100_fault_ring`), `kernel-open/nvidia/uvm_node.c`
+  (`nv_rs_uvm_fault_work_fn`).
+- **Status:** open.
+
 ## GSP
 
 ### SD-243: mapped CUDA memory moves to system memory when another program needs room

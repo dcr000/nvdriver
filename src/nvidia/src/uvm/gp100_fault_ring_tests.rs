@@ -303,17 +303,38 @@ fn the_ring_follows_the_steps_seen_on_a_tesla_p100() {
     assert_eq!((gpu.lo, gpu.get, gpu.put), (0x200_0000, 0x6d3, 0x6d3));
 }
 
+/// The ring holds no entry of a lost fault, and its access waits until a replay.
 #[test]
-fn a_lost_fault_is_counted_once_and_its_flag_cleared_by_writing_it_back() {
+fn a_lost_fault_is_counted_once_and_replayed_for_all() {
     for flag in [INFO_OVERFLOW, INFO_WRITE_NACK, INFO_FAULT_WHILE_DISABLED] {
         let mut gpu = Pascal::new();
-        let (mut ring, entries) = running(&mut gpu);
+        let (mut ring, mut entries) = running(&mut gpu);
         // Bits that the header does not define are not written back.
         gpu.info = flag | 1 << 8;
-        assert_eq!(ring.has_pending_faults(&mut gpu, &entries), Ok(false));
-        assert_eq!(ring.has_pending_faults(&mut gpu, &entries), Ok(false));
+        assert_eq!(ring.has_pending_faults(&mut gpu, &entries), Ok(true));
         assert_eq!(gpu.writes, vec![(INFO, flag)]);
-        assert_eq!(ring.overflow_count, 1);
+        let mut mapper = Mapper(Vec::new(), FaultMapResult::Cancel);
+        let mut scratch = [CoalescedFault::empty(); 8];
+        let done = ring
+            .service_batch(&mut gpu, &mut entries, &mut scratch, &mut mapper)
+            .unwrap();
+        assert_eq!(
+            (done.raw_fetched, done.replay_issued),
+            (0, ReplayType::Start)
+        );
+        assert_eq!(
+            gpu.writes[1..],
+            [
+                (0x10_0cb8, 0),
+                (0x10_0cec, 0),
+                (0x10_0cbc, 0x8000_00cb),
+                (0x7_0000, 1),
+            ]
+        );
+        // Once, and nothing more to do.
+        assert_eq!(ring.has_pending_faults(&mut gpu, &entries), Ok(false));
+        assert_eq!((ring.overflow_count, ring.total_replays), (1, 1));
+        assert_eq!((ring.take_lost_flags(), ring.take_lost_flags()), (flag, 0));
     }
 }
 

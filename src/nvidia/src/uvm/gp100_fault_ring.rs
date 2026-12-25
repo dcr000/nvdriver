@@ -135,6 +135,7 @@ pub fn read_put(io: &mut impl RegisterIo, entries: u32) -> Result<PutStatus, NvS
         index,
         getptr_corrupted: false,
         overflow: lost != 0,
+        lost_flags: lost,
     })
 }
 

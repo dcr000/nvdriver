@@ -195,6 +195,8 @@ pub struct PutStatus {
     pub index: u32,
     pub getptr_corrupted: bool,
     pub overflow: bool,
+    /// On Pascal the flags in `INFO` that say that the ring lost a fault, else 0.
+    pub lost_flags: u32,
 }
 
 /// Fatal fault type (`PDE_SIZE`) that `invalidate_unread_ring_inst` stamps on a scrubbed packet.
@@ -303,6 +305,7 @@ pub fn read_put(io: &mut impl RegisterIo) -> Result<PutStatus, NvStatus> {
         index: raw & PTR_MASK,
         getptr_corrupted: (raw & PUT_GETPTR_CORRUPTED) != 0,
         overflow: (raw & PUT_OVERFLOW) != 0,
+        lost_flags: 0,
     })
 }
 
@@ -647,6 +650,8 @@ pub struct ReplayableFaultRing {
     /// and then do not fault again, so [`Self::skip_waiting_entries`] must not drop them: the cancelled channels are
     /// known only from there. `None`: a cancel was issued, and `PUT` was not read since ([`Self::update_put`]).
     kept_for_cancel: Option<u32>,
+    /// The flags of the faults that a Pascal ring lost since [`Self::take_lost_flags`].
+    lost_flags: u32,
     /// Per-engine ring queue of distinct cancelled fault identities retained until RC
     /// recovery consumes them: indices `0..cancelled_ready_len` have completed hardware
     /// `REPLAY_CANCEL_GLOBAL`; `cancelled_ready_len..cancelled_len` await cancel flush.
@@ -688,6 +693,7 @@ impl ReplayableFaultRing {
             needs_resync: false,
             hw_get: 0,
             kept_for_cancel: Some(0),
+            lost_flags: 0,
             cancelled_queue: [CancelledFault::empty(); MAX_QUEUED_CANCELLED_FAULTS],
             cancelled_head: 0,
             cancelled_len: 0,
@@ -1102,6 +1108,7 @@ impl ReplayableFaultRing {
         self.pending_get_sync = false;
         self.needs_resync = false;
         self.kept_for_cancel = Some(0);
+        self.lost_flags = 0;
         self.clear_pending_replay_start();
         self.clear_pending_cancel();
     }
@@ -1113,11 +1120,22 @@ impl ReplayableFaultRing {
         }
     }
 
-    /// Reads `PUT` into `cached_put`, counts an overflow, and settles [`Self::kept_for_cancel`].
+    /// The flags of the faults that the ring lost since the last call, for a log line. 0: none.
+    pub fn take_lost_flags(&mut self) -> u32 {
+        core::mem::take(&mut self.lost_flags)
+    }
+
+    /// Reads `PUT` into `cached_put`, counts an overflow, and settles [`Self::kept_for_cancel`]. After a fault that a
+    /// Pascal ring lost, a replay for all is owed: no entry leads to that access, and it waits until a replay.
     fn update_put(&mut self, io: &mut impl RegisterIo) -> Result<PutStatus, NvStatus> {
         let put = self.read_put(io)?;
         if put.overflow {
             self.overflow_count = self.overflow_count.saturating_add(1);
+        }
+        if put.lost_flags != 0 {
+            self.lost_flags |= put.lost_flags;
+            self.record_pending_replay_pdb(None, true);
+            self.pending_replay_start = true;
         }
         self.cached_put = put.index % self.max_entries;
         if self.kept_for_cancel.is_none() {
@@ -1282,7 +1300,8 @@ impl ReplayableFaultRing {
     /// 0. Retained unreplayed/uncancelled work or deferred GET sync from a prior BAR0 error
     /// 1. Fast path 1: `cached_get != cached_put`
     /// 2. Fast path 2: `VALID` bit set on `ring[cached_get]`
-    /// 3. Slow path: read hardware `PUT(1)` over BAR0 and update `cached_put`.
+    /// 3. Slow path: read hardware `PUT(1)` over BAR0 and update `cached_put`. A fault that a Pascal
+    ///    ring lost counts as pending: it needs a replay.
     pub fn has_pending_faults(
         &mut self,
         io: &mut impl RegisterIo,
@@ -1306,7 +1325,7 @@ impl ReplayableFaultRing {
             return Ok(true);
         }
         self.update_put(io)?;
-        Ok(self.cached_get != self.cached_put)
+        Ok(self.cached_get != self.cached_put || self.pending_replay_start)
     }
 
     /// Fetches up to `out_batch.len()` coalesced faults (or at most `max_raw` raw entries)
