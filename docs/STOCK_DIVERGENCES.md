@@ -1122,6 +1122,21 @@ a new entry starts at SD-26.
   `kernel-open/nvidia/uvm_node.c` (`nv_rs_uvm_fault_work_fn`, `nv_rs_uvm_r620_fault_mutex`).
 - **Status:** open.
 
+### SD-260: the replayable fault ring of a GP100 is polled, and its interrupt stays off
+
+- **Stock:** UVM serves the ring from the interrupt, PMC bit 9 (`uvm_pascal_fault_buffer.c`, open
+  `nvidia-uvm`), and masks that bit while it does.
+- **nvdriver:** with `gp100_bar2=1` the bit is masked before the ring starts. The worker that polls the ring of
+  a GV100 looks at this ring too, one jiffy after its last pass.
+- **Why:** the worker is there and takes the locks that a fault needs. An interrupt would need a second way into
+  the same code.
+- **Stock's likely reason:** a polled fault waits up to one tick, and a poll costs register reads while there is
+  no fault.
+- **Suspect it when:** a program that takes many GPU page faults on a P100 is much slower than under stock.
+- **Code:** `src/nvidia/kernel/rmapi_engine.rs` (`start_gp100_fault_ring`), `kernel-open/nvidia/uvm_node.c`
+  (`nv_rs_uvm_fault_work_fn`).
+- **Status:** open.
+
 ## GSP
 
 ### SD-55: DMA buffers never start at an address that looks like a failed register read
