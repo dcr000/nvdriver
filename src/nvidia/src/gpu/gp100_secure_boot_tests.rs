@@ -2,23 +2,28 @@
 extern crate std;
 use super::{
     card::{
-        with_images, with_start, with_start_after, Card, FB_MMU_BUFFER_SIZE, FB_MMU_CTRL,
-        FB_MMU_READ, FB_MMU_WRITE, MMU_COPY, PMC, PMC_BITS, PMU, VRAM,
+        with_start, with_start_after, with_start_in, Card, FB_MMU_BUFFER_SIZE, FB_MMU_CTRL,
+        FB_MMU_READ, FB_MMU_WRITE, FECS, GPCCS, MMU_COPY, PMC, PMC_BITS, PMU, VRAM,
     },
     *,
 };
-use crate::gpu::legacy_hal::pre_gsp_boot::NV_PMC_ENABLE_PMU_BIT;
-use std::vec::Vec;
+use crate::gpu::{gr_golden::FECS_METHOD_PUSH, legacy_hal::pre_gsp_boot::NV_PMC_ENABLE_PMU_BIT};
+use std::{vec, vec::Vec};
 
 const DEVICE_TABLE: u32 = 0x2_2700;
 const LOST: Error = Error::Register(crate::gpu::stage::GPU_IS_LOST);
 
 #[test]
-fn start_protects_the_region_and_stop_releases_it() {
+fn start_boots_both_falcons_and_stop_takes_it_back() {
     let mut card = Card::new();
     let init = |card: &mut Card| Ok(card.write32(0x40_0500, 0x1_0001)?);
     with_start_after(&mut card, init, |card, session, unload, result| {
-        assert_eq!(result, Ok(()));
+        let sizes = ContextSizes {
+            main: 0x15_c600,
+            zcull: 0xf_0c00,
+            pm: 0x5400,
+        };
+        assert_eq!(result, Ok(sizes));
         assert!(card.protected());
         assert_eq!(card.regions[..2], [0x3fe_1000, 0x3fe_1e00]);
         assert_eq!(card.get(PMC_ENABLE), PMC_BITS);
@@ -29,7 +34,7 @@ fn start_protects_the_region_and_stop_releases_it() {
             assert_eq!(card.get(FB_MMU_READ + set), 0x03fe_2400);
         }
 
-        // GR leaves reset before its setup, and the ACR follows the setup.
+        // GR leaves reset before its setup, the ACR follows the setup, and GPCCS starts first.
         let order = [
             (PMC_ENABLE, PMC & !0x1100),
             (PMC_ENABLE, u32::MAX),
@@ -38,24 +43,32 @@ fn start_protects_the_region_and_stop_releases_it() {
             (FB_MMU_READ + MMU_COPY, 0x03fe_2400),
             (0x40_0500, 0x1_0001),
             (PMU + 0x100, 2),
+            (GPCCS + 0x130, 2),
+            (FECS + 0x130, 2),
+            (FECS_METHOD_PUSH, 0x21),
+            (FECS_METHOD_PUSH, 0x10),
         ]
         .map(|write| card.position(write));
         assert!(order.is_sorted(), "{order:?}");
-        let stages = [11, 0, 1, 2, 3, 5, 8, 9];
+        let stages = [11, 0, 1, 2, 3, 5, 8, 9, 12, 13, 10];
         assert_eq!(card.note_values(note::STAGE), stages);
-        let steps: Vec<u32> = (1..=5).collect();
+        let steps: Vec<u32> = (1..=13).collect();
         assert_eq!(card.note_values(note::LOAD_STAGE), steps);
+        assert_eq!(card.note_values(note::CONTEXT_SIZES), [0x15_c600]);
         assert_eq!(card.note_values(note::FAILED_STAGE), []);
 
         card.writes.clear();
         assert_eq!(stop(card, session, Some(unload)), Ok(()));
         card.assert_restored();
-        // GR and PFIFO go off first, and they stay off until the unload image is done.
+        // The PMU's firmware stops first, then GR and PFIFO go off, and they stay off until the
+        // unload image is done.
         let enables = card.writes.iter().filter(|write| write.0 == PMC_ENABLE);
         let enables: Vec<u32> = enables.map(|write| write.1).collect();
-        let (last, others) = enables.split_last().unwrap();
-        assert_eq!(*last, PMC);
-        assert!(others.len() > 4 && others.iter().all(|value| value & 0x1100 == 0));
+        let without_pmu = PMC_BITS & !NV_PMC_ENABLE_PMU_BIT;
+        assert_eq!(enables[..3], [without_pmu, PMC_BITS, PMC_BITS & !0x1100]);
+        assert!(enables[3..enables.len() - 1]
+            .iter()
+            .all(|value| value & 0x1100 == 0));
         assert_eq!(card.writes.last(), Some(&(PMC_ENABLE, PMC)));
         assert_eq!(card.note_values(note::UNLOAD_RESULT), [0]);
         assert_eq!(card.note_values(note::STOP_FAILURES), [0]);
@@ -139,6 +152,12 @@ fn a_failed_step_is_named_and_rolled_back() {
         let kept = answer(size, (register, 0xbadf_1800, 1));
         check(&kept, Error::Fault, Stage::MmuBuffers);
     }
+    check(&refuse(GPCCS + 0x130, 2), LOST, Stage::Falcons);
+    check(
+        &|card| card.fecs_answers = false,
+        Error::Timeout,
+        Stage::Falcons,
+    );
     // The table names no graphics engine: found before anything is written.
     let mut card = Card::new();
     card.set(DEVICE_TABLE + 20, 7);
@@ -155,7 +174,7 @@ fn a_failed_step_is_named_and_rolled_back() {
         assert_eq!(card.note_values(note::FAILED_STAGE), [8]);
         // The ACR never ran, so nothing is unloaded.
         assert_eq!(card.note_values(note::ACR_MAILBOX), []);
-        assert!(!session.still_protected());
+        assert!(!session.distrusted());
     });
 }
 
@@ -375,33 +394,42 @@ fn a_restore_that_failed_is_left_for_the_next_stop() {
     let cases: [(&dyn Fn(&mut Card), Error, u32); 2] =
         [(&unread, Error::Fault, 1 << 1), (&refused, LOST, 1 << 4)];
     for (change, error, failures) in cases {
+        let (mut card, mut session) = (Card::new(), Session::default());
+        let init = |_: &mut Card| Ok(());
+        with_start_in(
+            &mut card,
+            &mut session,
+            init,
+            |card, session, unload, started| {
+                assert!(started.is_ok() && session.needs_stop());
+                change(card);
+                assert_eq!(stop(card, session, Some(unload)), Err(error));
+                assert_eq!(card.note_values(note::STOP_FAILURES), [failures]);
+                assert!(!card.protected() && !session.still_protected());
+                assert!(session.needs_stop() && !session.distrusted());
+                card.writes.clear();
+            },
+        );
+        // A start now would save the wrong values.
+        with_start_in(
+            &mut card,
+            &mut session,
+            init,
+            |card, session, unload, result| {
+                assert_eq!(result, Err(Error::Busy));
+                assert_eq!(card.writes, []);
+
+                card.refused = None;
+                assert_eq!(stop(card, session, Some(unload)), Ok(()));
+                card.assert_restored();
+                assert!(!session.needs_stop());
+                // The region was free, so the unload image did not run again.
+                assert_eq!(card.note_values(note::UNLOAD_RESULT), [0]);
+            },
+        );
         let mut card = Card::new();
-        let card = &mut card;
-        with_images(|layout, images| {
-            let mut session = Session::default();
-            let session = &mut session;
-            let init = |_: &mut Card| Ok(());
-            assert_eq!(start(card, session, layout, images, init), Ok(()));
-            assert!(session.needs_stop());
-            change(card);
-            assert_eq!(stop(card, session, Some(images.unload)), Err(error));
-            assert_eq!(card.note_values(note::STOP_FAILURES), [failures]);
-            assert!(!card.protected() && !session.still_protected());
-
-            // A start now would save the wrong values.
-            assert!(session.needs_stop());
-            card.writes.clear();
-            let result = start(card, session, layout, images, init);
-            assert_eq!(result, Err(Error::Busy));
-            assert_eq!(card.writes, []);
-
-            card.refused = None;
-            assert_eq!(stop(card, session, Some(images.unload)), Ok(()));
-            card.assert_restored();
-            assert!(!session.needs_stop());
-            // The region was free, so the unload image did not run again.
-            assert_eq!(card.note_values(note::UNLOAD_RESULT), [0]);
-            assert_eq!(start(card, session, layout, images, init), Ok(()));
+        with_start_in(&mut card, &mut session, init, |_, _, _, result| {
+            assert!(result.is_ok());
         });
     }
 }
@@ -441,7 +469,7 @@ fn a_pmu_that_was_off_is_off_after_a_failed_start() {
 }
 
 #[test]
-fn without_an_unload_image_the_rest_is_put_back() {
+fn without_an_unload_image_the_falcons_still_stop() {
     let mut card = Card::new();
     with_start(&mut card, |card, session, unload, started| {
         assert!(started.is_ok());
@@ -490,13 +518,12 @@ fn a_pmu_that_stays_on_was_not_reset() {
 
 #[test]
 fn a_failed_start_says_when_the_region_stays_protected() {
-    for (mailboxes, protected) in [(&[9][..], false), (&[9, 9], true)] {
+    for (mailboxes, protected) in [(vec![9], false), (vec![9, 9], true)] {
         let mut card = Card::new();
-        // The load protects a region that is not the one asked for.
-        card.limit_error = 0x100;
-        card.unload_mailboxes = mailboxes.to_vec();
+        card.fecs_answers = false;
+        card.unload_mailboxes = mailboxes;
         with_start(&mut card, |card, session, unload, result| {
-            assert_eq!(result, Err(Error::Fault));
+            assert_eq!(result, Err(Error::Timeout));
             assert_eq!(card.protected(), protected);
             assert_eq!(session.still_protected(), protected);
             assert_eq!(stop(card, session, Some(unload)), Ok(()));
