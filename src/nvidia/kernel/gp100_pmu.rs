@@ -39,7 +39,7 @@ use nv_rs_core::gpu::{
     firmware_unpack::Workspace,
     gp100_app_clock,
     gp100_idle::{self, Change, IdleWatch},
-    gp100_guard::{self, Breach, Window},
+    gp100_guard::{self, Breach, Setting, Window},
     gp100_halt,
     gp100_held_low as held_low,
     gp100_ladder::{
@@ -55,6 +55,7 @@ use nv_rs_core::gpu::{
     gp100_thermal,
     gp100_util,
     gp100_rtos::{self, Framing, Pwm, PWM},
+    gp100_way_back::{self, WayBack},
     gp107_acr::AcrFirmware,
     gp107_pmu_init::{SURFACE_BYTES, SURFACE_VA},
     pmu_fbq, pmu_irq_service, pmu_level, pmu_reply, pmu_volt,
@@ -200,7 +201,9 @@ pub(crate) mod note {
     /// Teardown: PMU CPUCTL before the stop, then 1 once the PMU is reset.
     pub const STOP: u32 = 0x4c47_037e;
     /// End: 1 both regulators equal the snapshot after the ACR unload (PWM words, VID line
-    /// registers and pins), 0 not (a restore follows).
+    /// registers and pins), 0 not (a restore follows), 2 left where they are (a walk down that
+    /// did not reach rung 0), 3 at the kept setting (`gp100_way_back`: after a trip or a failed
+    /// start a clock above the first point's may still run).
     pub const END_PWM: u32 = 0x4c47_037f;
     /// The `gp100_pmu_rtos` mode at preparation: 1 no command (GPCCS/FECS not lazy), 2 GPCCS/FECS
     /// lazy and bootstrapped by the RTOS.
@@ -312,8 +315,9 @@ pub(crate) mod note {
     /// (order as `TRIP`).
     pub const GUARD_TRIP: u32 = 0x4c47_039a;
     /// Then: 1 if NV_PMC_ENABLE read back with the PMU bit clear after the stop, then the
-    /// restore as `RESTORE_DETAIL` (four words), then ns from detection to the PMU stopped, ns
-    /// from detection to both regulators written back and verified.
+    /// restore as `RESTORE_DETAIL` (its first four words), then ns from detection to the PMU
+    /// stopped, ns from detection to both regulators written back and verified, then the
+    /// setting put back (`RESTORE_DETAIL`'s fifth word).
     pub const GUARD_RESTORE: u32 = 0x4c47_039b;
     /// Then, after the PMU was found halted (CPUCTL bit 4) outside a planned reset: CPUCTL, the
     /// pass number, milliseconds from the guard start.
@@ -341,6 +345,10 @@ pub(crate) mod note {
     /// The hand-shake failed and the request was not sent: 1 timeout, 2 the guard latched, 3
     /// the timer refused the re-arm (closing); then microseconds waited, then passes seen.
     pub const GUARD_PACE_FAILED: u32 = 0x4c47_0483;
+    /// The regulators were not at a move's voltages `gp100_way_back::RAILS_MS` after the
+    /// voltage request answered 0, so its clock request was not sent: the targets, then the
+    /// regulators as the host reads them (rail 0, rail 1; µV).
+    pub const RAILS_LATE: u32 = 0x4c47_0487;
     /// At arm, with the PWM snapshot: the seven VID line registers (0xd610, 0xd614, 0xd618,
     /// 0xd628, 0xd62c, 0xd638, 0xd67c), then the GPIO-VID code (0xffffffff: a line not driven).
     pub const VID_SNAPSHOT: u32 = 0x4c47_03a0;
@@ -355,7 +363,8 @@ pub(crate) mod note {
     /// down), the mask of failed writes (bit n = write n of the plan), the verify mask (bit n =
     /// watched register n not back, order as `TRIP`; 0xffffffff unreadable), then pins:
     /// mismatch mask before any trigger (bit n = VIDn) | 0x100 if the PGPIO update trigger
-    /// (0xd604) was written | mismatch mask after it << 16.
+    /// (0xd604) was written | mismatch mask after it << 16, then the setting put back (PWM duty
+    /// << 16 | GPIO-VID code).
     pub const RESTORE_DETAIL: u32 = 0x4c47_03a3;
     /// Mode 4: the `gp100_pmu_step` value, then the number of requests it sends (0xffffffff: a
     /// value that sends none).
@@ -535,7 +544,7 @@ pub(crate) mod note {
     pub const CTRL_OFF: u32 = 0x4c47_03d0;
     /// Controllers on, a regulator below its held target on two reads in a row (the hold tick,
     /// at least once a second): the regulator, the second read (µV), the target (µV), ms into
-    /// the hold. A trip follows (the PMU stopped, both regulators back to the boot voltages).
+    /// the hold. A trip follows (the PMU stopped, both regulators back to the held targets).
     pub const CTRL_LOW: u32 = 0x4c47_03d1;
     /// Hold sampling, all four clock domains (information only; nothing is decided from
     /// them), at the end of the hold right after `HOLD_SAMPLES`, 21 values: per domain in
@@ -1213,6 +1222,9 @@ pub(crate) struct Rtos {
     vid_floor_parameter: u32,
     /// Both regulators' window (`gp100_guard::Window`), filled at arm with the snapshot.
     window: Window,
+    /// The setting both regulators go back to: the boot voltages at arm, then the ones of the
+    /// highest clock that may run (`keep`).
+    way_back: WayBack,
     /// The guard latch bits once a check has seen them (they stay after the guard is retired).
     latched: u32,
     /// Mode 4: `gp100_pmu_step`, and the heap copy of the private image (null when absent;
@@ -1447,6 +1459,7 @@ impl RtosStorage {
             (&raw mut (*rtos).guard_test_rail).write(nv_rs_gp100_pmu_guard_test_rail());
             (&raw mut (*rtos).vid_floor_parameter).write(nv_rs_gp100_pmu_vid_floor());
             // `window` stays all zero (empty) until `arm`.
+            (&raw mut (*rtos).way_back).write(WayBack::default());
             (&raw mut (*rtos).latched).write(0);
             (&raw mut (*rtos).step).write(settings.step);
             (&raw mut (*rtos).replay).write(copy);
@@ -1640,6 +1653,7 @@ impl Rtos {
             }
         }
         self.snapshot = Some(snapshot);
+        self.way_back = WayBack::new(self.window.boot());
         let mask = self.noop(aperture.guard).map_err(|e| self.fail(2, e))?;
         note(pci, note::NOOP_BEFORE, mask);
         self.check(aperture.guard, 2)?;
@@ -1669,7 +1683,7 @@ impl Rtos {
 
     /// One watchdog check. A latched guard fails it (the guard already stopped the PMU and
     /// restored the PWM, or found the PMU halted). On an in-line trip: stop the PMU, put the
-    /// snapshot back, note, fail.
+    /// kept setting back, note, fail.
     pub(crate) fn check(&mut self, guard: &mut LockedGpuRegisters, phase: u32) -> Result<(), i32> {
         let latched = self.latched | self.latch().latched();
         if latched != 0 {
@@ -1762,12 +1776,17 @@ impl Rtos {
         Ok(())
     }
 
-    /// Both regulators back to the snapshot (`gp100_guard::restore`), the PMU already stopped.
+    /// A trip's restore, the PMU already stopped: both regulators to the kept setting.
     fn restore_rails(&self, guard: &mut LockedGpuRegisters) {
+        self.restore_rails_to(guard, self.way_back.setting());
+    }
+
+    /// Both regulators to `to` (`gp100_guard::restore`), the PMU already stopped.
+    fn restore_rails_to(&self, guard: &mut LockedGpuRegisters, to: Setting) {
         if self.snapshot.is_none() {
             return;
         }
-        let restored = gp100_guard::restore(guard, &self.window, self.window.boot());
+        let restored = gp100_guard::restore(guard, &self.window, to);
         let pci = self.pci;
         note(pci, note::RESTORE, if restored.back() { 1 } else { 2 });
         note(pci, note::RESTORE_DETAIL, u32::from(restored.vid_first));
@@ -1778,6 +1797,49 @@ impl Rtos {
             note::RESTORE_DETAIL,
             restored.pins | (u32::from(restored.triggered) << 8) | (restored.pins_after << 16),
         );
+        note(pci, note::RESTORE_DETAIL, to.word());
+    }
+
+    /// `next` becomes what a trip and the teardown put back. The guard's callback learns it
+    /// first; a trip before that is seen by `check` and goes back to the old one.
+    fn keep(&mut self, guard: &mut LockedGpuRegisters, next: WayBack) -> Result<(), i32> {
+        if let Some(watch) = &self.guard {
+            watch.keep(next.setting());
+        }
+        self.check(guard, 15)?;
+        self.way_back = next;
+        Ok(())
+    }
+
+    /// Between the voltage request of a move to `target` and its clock request: waits until
+    /// both regulators read back at its voltages (`RAILS_MS` at most, the guard checked on every
+    /// pass) and keeps them as the way back. False: they are not there (`RAILS_LATE`), the
+    /// clock request must not be sent.
+    #[inline(never)]
+    fn rails_before_clocks(
+        &mut self,
+        aperture: &mut Aperture<'_>,
+        target: &point::Point,
+    ) -> Result<bool, i32> {
+        let started = LinuxClock.monotonic_ns();
+        loop {
+            let now = read_rails(aperture.guard, &self.window).map_err(|e| self.fail(15, e))?;
+            let now = &now[..self.window.watched().len()];
+            if let Some(next) = self.way_back.clocks_next(&self.window, now, target) {
+                self.keep(aperture.guard, next)?;
+                return Ok(true);
+            }
+            if elapsed_ms(started) >= gp100_way_back::RAILS_MS {
+                break;
+            }
+            self.dwell(aperture, 1)?;
+        }
+        let host = host_rails(aperture.guard).map_err(|e| self.fail(15, e))?;
+        let want = target.rails.map(|rail| rail.target_uv);
+        for value in [want[0], want[1], host[0], host[1]] {
+            note(self.pci, note::RAILS_LATE, value);
+        }
+        Ok(false)
     }
 
     /// Phases 4 to 10, right after the HS ACR halted with MAILBOX0 0 and WPR1 matched (phase 3):
@@ -3277,7 +3339,9 @@ impl Rtos {
     }
 
     /// The requests `parts` of the point's triplet (`gp100_operating_point::triplet`), in
-    /// order. Returns the index of the first that did not answer 0 (None: all did).
+    /// order. Returns the index of the first that did not answer 0 (None: all did). With the
+    /// voltage first the clock request waits for both regulators (`rails_before_clocks`); when
+    /// they do not arrive it is not sent and its index returned.
     #[allow(clippy::too_many_arguments)]
     #[inline(never)]
     fn point_requests(
@@ -3293,6 +3357,10 @@ impl Rtos {
         for (index, (unit, function, stock)) in point::triplet(order).into_iter().enumerate() {
             if !parts.contains(&index) {
                 continue;
+            }
+            let clocks_last = unit == point::CLK_UNIT && order == point::Order::VoltageFirst;
+            if clocks_last && !self.rails_before_clocks(aperture, target)? {
+                return Ok(Some(index));
             }
             let bytes = if unit == point::VOLT_UNIT {
                 point::volt_request(target, function, buffer)
@@ -3796,11 +3864,16 @@ impl Rtos {
             .is_none();
         let want = [target.rails[0].target_uv, target.rails[1].target_uv];
         let rails = sent && self.point_rails(aperture, transport, buffer, want, summary)?;
-        Ok(if rails {
-            Moved::Arrived(target)
-        } else {
-            Moved::Sent(target, Outcome::Rails)
-        })
+        if !rails {
+            return Ok(Moved::Sent(target, Outcome::Rails));
+        }
+        // The clock counted and both regulators at the targets: the way back is theirs now.
+        let now = read_rails(aperture.guard, &self.window).map_err(|e| self.fail(15, e))?;
+        let now = &now[..self.window.watched().len()];
+        if let Some(next) = WayBack::arrived(&self.window, now, &target) {
+            self.keep(aperture.guard, next)?;
+        }
+        Ok(Moved::Arrived(target))
     }
 
     /// A move whose clock did not arrive (`move_end`): `MOVE_MISSED` with the GPU temperature,
@@ -4045,7 +4118,7 @@ impl Rtos {
 
     /// Runtime tick while holding (process context, the node lock held, about once a second,
     /// and from every poll while a limit move is watched): a latched guard ends the hold (the
-    /// guard already stopped the PMU and put both regulators back to the boot voltages, so
+    /// guard already stopped the PMU and put both regulators back to the kept setting, so
     /// nothing is sent); a limit move in its watch takes its next sample and nothing else is
     /// done until it ends (`gp100_move_watch::tick_work`); `gp100_pmu_hold_s` passed walks
     /// down; otherwise the application clock limit is followed (`follow_limit`) before the
@@ -4119,7 +4192,7 @@ impl Rtos {
 
     /// Controllers on: both regulators as the host reads them, each against the held target
     /// (`gp100_ladder::below_held`). A regulator below its target on two reads in a row is
-    /// outside the mode's window: `CTRL_LOW`, then the trip (PMU stopped, boot voltages back).
+    /// outside the mode's window: `CTRL_LOW`, then the trip (PMU stopped, held targets back).
     /// The two reads may find different regulators low; both reports name the one of the second
     /// read (`gp100_ladder::still_below`). True when it tripped.
     #[inline(never)]
@@ -4994,11 +5067,12 @@ impl Rtos {
         }
     }
 
-    /// The guard latched during the hold: the PMU is stopped and the regulators are at the
-    /// boot voltages, so nothing is sent (no way down).
+    /// The guard latched during the hold: the PMU is stopped, so nothing is sent (no way down)
+    /// and the clock stays where it is until the next load. The regulators are at the kept
+    /// setting, the voltage of that clock.
     fn end_tripped(&mut self, guard: &mut LockedGpuRegisters) {
         self.holding = false;
-        // The regulators are at the hand-over voltages (about stock's first point, where stock
+        // The regulators are at the kept setting (at least stock's first point, where stock
         // itself runs the divider at `HUB_P0`); putting it back is a plain host write.
         self.hub_restore(guard, hub_at::TRIP);
         // The PMU is stopped, so the controllers are too.
@@ -5178,7 +5252,7 @@ impl Rtos {
     }
 
     /// A guard trip stopped the PMU: the guard's callback (latched) or a process-context check
-    /// (`trip`, which resets the PMU). Both put the regulators back to the boot voltages.
+    /// (`trip`, which resets the PMU). Both put the regulators back to the kept setting.
     fn tripped(&self) -> bool {
         self.latched != 0 || !self.running
     }
@@ -5253,8 +5327,8 @@ impl Rtos {
         match walked {
             Ok((after, down)) => self.end_hold(reason, held, since, after, down),
             Err(_) => {
-                // The guard latched or tripped during the walk (it restored the boot voltages
-                // and stopped the PMU), or a register access failed.
+                // The guard latched or tripped during the walk (it stopped the PMU and put the
+                // kept setting back), or a register access failed.
                 let tripped = self.tripped();
                 let reason = if tripped { HoldEnd::Trip } else { reason };
                 note(self.pci, note::HOLD_END, reason as u32);
@@ -5383,7 +5457,9 @@ impl Rtos {
     }
 
     /// After the ACR unload: both regulators must equal the snapshot (PWM words, VID line
-    /// registers and pins); otherwise they are put back.
+    /// registers and pins), or the kept setting while a clock above the first point's may still
+    /// run (after a trip or a failed start: the PMU that could lower it is stopped); otherwise
+    /// they are put back.
     #[inline(never)]
     pub(crate) fn finish(&mut self, guard: &mut LockedGpuRegisters) {
         self.hub_restore(guard, hub_at::TEARDOWN);
@@ -5391,9 +5467,10 @@ impl Rtos {
             return;
         }
         let boot = self.window.boot();
+        let to = self.way_back.at_end(boot);
         let equal = read_rails(guard, &self.window).is_ok_and(|now| {
             let now = &now[..self.window.watched().len()];
-            self.window.verify(now, boot) == 0 && self.window.pins(now, boot) == 0
+            self.window.verify(now, to) == 0 && self.window.pins(now, to) == 0
         });
         // A step 15 walk down that ended above rung 0 (transport dead or a move refused), or at
         // a rung 0 whose clock was never seen to arrive: the GPC clock may still be above the
@@ -5401,11 +5478,17 @@ impl Rtos {
         // own, within the guard window) instead of going back to the boot voltages under it. A
         // tripped guard already restored them.
         let leave = self.stuck && self.latched == 0;
-        note(self.pci, note::END_PWM, if leave && !equal { 2 } else { u32::from(equal) });
-        if equal {
-            self.reached(13);
-        } else if !leave {
-            self.restore_rails(guard);
+        let end = match (equal, to == boot) {
+            (true, true) => 1,
+            _ if leave => 2,
+            (true, false) => 3,
+            (false, _) => 0,
+        };
+        note(self.pci, note::END_PWM, end);
+        match end {
+            1 => self.reached(13),
+            0 => self.restore_rails_to(guard, to),
+            _ => {}
         }
         self.snapshot = None;
     }

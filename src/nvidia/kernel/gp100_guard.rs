@@ -9,8 +9,9 @@
 //!
 //! On a breach, still in the timer callback and without any lock: stop the PMU (the first half of
 //! `reset_pmu`: Nouveau gm200_flcn_disable, then the PMU bit of NV_PMC_ENABLE cleared), put both
-//! regulators back to the snapshot (`gp100_guard::restore`: the one whose voltage must come down
-//! first), read back and verify, then latch `TRIPPED`. The
+//! regulators back to the kept setting (`gp100_guard::restore`: the one whose voltage must come
+//! down first; `gp100_way_back`: the voltage of the highest clock that may run), read back and
+//! verify, then latch `TRIPPED`. The
 //! process-context path sees the latch at its next check, sends nothing more and fails; teardown
 //! then retires the guard (cancel joins the callback) and completes the PMU reset as before.
 //!
@@ -33,7 +34,9 @@ use core::{
 
 use nv_rs_abi::NvStatus;
 use nv_rs_core::gpu::{
-    gp100_guard::{self, pace, state, Breach, Restored, Window, CPUCTL_HALTED, MAX_WATCHED},
+    gp100_guard::{
+        self, pace, state, Breach, Restored, Setting, Window, CPUCTL_HALTED, MAX_WATCHED,
+    },
     gp100_halt,
     registers::RegisterIo,
 };
@@ -88,6 +91,7 @@ struct Record {
     cpuctl: u32,
     pmc_after: u32,
     restored: Restored,
+    restored_to: Setting,
     detect_ns: u64,
     stopped_ns: u64,
     restored_ns: u64,
@@ -111,6 +115,8 @@ struct Data {
     state: AtomicU32,
     closing: AtomicBool,
     window: Window,
+    /// What a trip puts back (`Setting::word`), from process context (`Guard::keep`).
+    kept: AtomicU32,
     /// The trip test's window (`gp100_pmu_guard_test`, `gp100_pmu_guard_test_rail`), used from
     /// `test_at_ns` (0: off).
     test_window: Window,
@@ -256,7 +262,7 @@ fn lost(data: &Data, record: &mut Record, error: i32) {
     data.state.fetch_or(state::LOST, Ordering::Release);
 }
 
-/// The trip action, in the timer callback: stop the PMU, write the snapshot back, verify, latch.
+/// The trip action, in the timer callback: stop the PMU, put the kept setting back, verify, latch.
 /// No lock, no sleep; the timer is not re-armed.
 fn trip(
     data: &Data,
@@ -282,8 +288,10 @@ fn trip(
     let _ = masked(pci, PMC_ENABLE, PMC_ENABLE_PMU, 0);
     record.pmc_after = read(pci, PMC_ENABLE).unwrap_or(u32::MAX);
     record.stopped_ns = now_ns();
-    // Both regulators back to the snapshot, the one whose voltage must come down first.
-    record.restored = gp100_guard::restore(&mut IrqIo(pci), &data.window, data.window.boot());
+    // Both regulators back to the kept setting, the one whose voltage must come down first.
+    let kept = Setting::from_word(data.kept.load(Ordering::Acquire));
+    record.restored = gp100_guard::restore(&mut IrqIo(pci), &data.window, kept);
+    record.restored_to = kept;
     record.restored_ns = now_ns();
     data.state.fetch_or(state::TRIPPED, Ordering::Release);
 }
@@ -325,7 +333,8 @@ impl Guard {
     /// `PERIOD_NS` from now. With `test_ms` non-zero, `test_ms` milliseconds from now the guard
     /// switches to a test window in which the unchanged reading is out of window: the PWM duty
     /// cap one below the snapshot's duty (`test_rail` 0) or the GPIO-VID floor one above the
-    /// snapshot's code (`test_rail` 1). The restore values stay the snapshot. Process context.
+    /// snapshot's code (`test_rail` 1). A trip goes back to the boot setting until `keep`.
+    /// Process context.
     #[inline(never)]
     pub(crate) fn start(
         lease: GpuLease,
@@ -362,6 +371,7 @@ impl Guard {
             if armed {
                 (&raw mut (*d).test_at_ns).write(started + u64::from(test_ms) * 1_000_000);
             }
+            (&raw mut (*d).kept).write(AtomicU32::new(window.boot().word()));
             (&raw mut (*d).restore_on_halt).write(restore_on_halt);
             (&raw mut (*d).started_ns).write(started);
             (&raw mut (*d).idle_ms).write(idle_ms);
@@ -395,6 +405,13 @@ impl Guard {
 
     pub(crate) fn latch(&self) -> Latch {
         Latch(Some(self.data))
+    }
+
+    /// What a trip puts back from now on. Process context.
+    pub(crate) fn keep(&self, setting: Setting) {
+        // SAFETY: the data is freed only by `retire`, which takes the guard.
+        let data = unsafe { self.data.as_ref() };
+        data.kept.store(setting.word(), Ordering::Release);
     }
 
     /// The card arrived at the plan's idle point through a verified idle move: the pace may go
@@ -572,6 +589,7 @@ fn note_end(data: &Data) {
             note::GUARD_RESTORE,
             record.restored_ns.wrapping_sub(record.detect_ns) as u32,
         );
+        emit(note::GUARD_RESTORE, record.restored_to.word());
     }
     if bits & state::HALTED != 0 {
         emit(note::GUARD_HALT, record.halt_cpuctl);
