@@ -291,7 +291,19 @@ fn an_unexpected_pmu_firmware_is_stopped_and_rolled_back() {
         (Wrong::Refuses(0), Error::PmuFirmware, REQUEST_STAGE, 1),
         (Wrong::NoReply(1), Error::Timeout, REQUEST_STAGE, 2),
         (Wrong::Refuses(2), Error::PmuFirmware, REQUEST_STAGE, 3),
-        (Wrong::Event(1), Error::PmuFirmware, REQUEST_STAGE, 2),
+        (
+            Wrong::Event(1, (0x0a, 3)),
+            Error::PmuFirmware,
+            REQUEST_STAGE,
+            2,
+        ),
+        // Only a recovery drops this one.
+        (
+            Wrong::Event(1, (0x13, 1)),
+            Error::PmuFirmware,
+            REQUEST_STAGE,
+            2,
+        ),
         (Wrong::Halts(1), Error::PmuFirmware, REQUEST_STAGE, 2),
     ] {
         let mut card = Card::with(wrong);

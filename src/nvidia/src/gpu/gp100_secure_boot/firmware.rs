@@ -6,6 +6,7 @@
 //! asked to. This module starts it, takes its first message, and sends it exactly the requests of
 //! [`REQUESTS`], and the last two once more for every [`recovery`](super::recovery). It never sends
 //! another one, and it writes no clock, voltage, power or fan register (stock divergence SD-262).
+//! Of the messages that it did not ask for it drops one kind, [`KNOWN_EVENT`], in a recovery only.
 //! The firmware could change the voltage by itself, so every step compares it first.
 use super::{
     answer,
@@ -270,7 +271,7 @@ pub fn start<H: Host>(
         host.write32(IRQSCLR, BIT_MESSAGE)?;
     }
     firmware.transport.set_pascal_command_heads();
-    let mut queues = Queues::new(host, layout.surface(), before);
+    let mut queues = Queues::new(host, layout.surface(), before, None);
     let received = firmware.transport.receive_init(&mut queues);
     let taken = queues.finish(note::PMU_FIRST_MESSAGE, received);
     if taken.is_err() {
@@ -299,14 +300,19 @@ pub fn request_graphics<H: Host>(
     again: bool,
 ) -> Result<(), Error> {
     let mut result = Ok(());
+    let mut dropped = again.then_some(0u32);
     for (stage, request) in (11..).zip(REQUESTS).skip(usize::from(again)) {
-        result = send(host, surface, before, transport, request);
+        let dropped = dropped.as_mut();
+        result = send(host, surface, before, transport, request, dropped);
         if result.is_err() {
             break;
         }
         host.note(note::LOAD_STAGE, stage);
     }
     note_queue(host, transport);
+    if let Some(dropped) = dropped {
+        host.note(note::PMU_EVENTS_DROPPED, dropped);
+    }
     if result.is_err() {
         transport.shut_down();
     }
@@ -334,12 +340,13 @@ fn send<H: Host>(
     before: &Voltage,
     transport: &mut Transport,
     request: Request,
+    dropped: Option<&mut u32>,
 ) -> Result<(), Error> {
     let (code, mut bytes) = match request {
         Request::Region => (note::REGION_REQUEST, region_request(1, 0)),
         Request::Bootstrap(falcon) => (note::BOOTSTRAP_REQUEST, bootstrap_request(falcon, true)),
     };
-    let mut queues = Queues::new(host, surface, before);
+    let mut queues = Queues::new(host, surface, before, dropped);
     let outcome = transport.execute_outcome(&mut queues, &mut bytes);
     let answered = queues.finish(code, outcome.status);
     // A short reply has no status and counts as success here. Whether the firmware of a real card
@@ -354,21 +361,35 @@ fn send<H: Host>(
     voltage::check(host, before)
 }
 
-/// The queues of the surface. An event message is refused: none is expected.
+/// Bytes 5 and 6 of the one event that a recovery drops. It came while programs ran on P100s whose
+/// PMU had been asked for more than [`REQUESTS`]. What it means is not known here, nor whether the
+/// PMU sends it after these requests too. Nothing takes it out of the queue before a recovery.
+const KNOWN_EVENT: (u8, u8) = (0x13, 1);
+
+/// The queues of the surface.
 struct Queues<'a, H> {
     host: &'a mut H,
     surface: u64,
     voltage: &'a Voltage,
+    /// How many of [`KNOWN_EVENT`] a recovery has dropped. `None` during the start, which refuses
+    /// it like any other event.
+    dropped: Option<&'a mut u32>,
     /// The first error of `host`, which an `NvStatus` cannot name.
     error: Option<Error>,
 }
 
 impl<'a, H: Host> Queues<'a, H> {
-    fn new(host: &'a mut H, surface: u64, voltage: &'a Voltage) -> Self {
+    fn new(
+        host: &'a mut H,
+        surface: u64,
+        voltage: &'a Voltage,
+        dropped: Option<&'a mut u32>,
+    ) -> Self {
         Self {
             host,
             surface,
             voltage,
+            dropped,
             error: None,
         }
     }
@@ -505,8 +526,13 @@ impl<H: Host> pmu_fbq::Io for Queues<'_, H> {
         _handler: Option<&'static Handler>,
         message: &[u8; MESSAGE_ELEMENT as usize],
     ) -> Result<NvStatus, NvStatus> {
-        let kind = u32::from(message[5]) << 8 | u32::from(message[6]);
-        self.host.note(note::PMU_EVENT, kind);
+        let (unit, kind) = (message[5], message[6]);
+        if let (Some(dropped), KNOWN_EVENT) = (&mut self.dropped, (unit, kind)) {
+            **dropped = dropped.saturating_add(1);
+            return Ok(NvStatus::OK);
+        }
+        let code = u32::from(unit) << 8 | u32::from(kind);
+        self.host.note(note::PMU_EVENT, code);
         self.keep(Err(Error::PmuFirmware))
     }
 }

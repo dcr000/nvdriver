@@ -496,6 +496,7 @@ A start with [`gp100_signed_gr=1`](MODULE_PARAMETERS.md) writes these notes, and
 | `43490014` | How often FECS reported a finished CILP save, at the first and at every 1024th. It is not expected. |
 | `4c470389` | From here on only with [`gp100_gr_recovery=1`](MODULE_PARAMETERS.md), when a program has left GR hung and GR is reset while the card is in use. First the two ends of the PMU's message queue, 16 bits each: when they differ, its firmware has sent something that nobody asked for. Then the reset repeats the steps `2`, `8`, `d` and `a` of the start. |
 | `4c47038c` | FECS's answer when it is asked to halt before this reset: `1` done, `2` failed, anything else no answer in time. The reset goes on in each case. |
+| `4c47038d` | How many events `0x1301` of the PMU this reset has dropped. Any other message that nobody asked for ends it. |
 | `4c47038a`, `4c47038b` | The end of this reset: `0` or the error, and how many milliseconds it took. After an error GR stays in reset, and the card does not open again until the module is loaded again. |
 | `4c470390`..`4c470393` | The registers `0x2640`, `0x409b00`, `0x400700` and `0x2634` when the driver decides whether to reset GR. `ffffffff`: did not read. |
 | `4c470394` | **GR is lost, and the driver has no room to remember it.** The other programs are not ended, and new ones are not refused. |

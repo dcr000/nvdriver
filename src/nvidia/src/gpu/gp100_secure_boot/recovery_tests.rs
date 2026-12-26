@@ -14,7 +14,7 @@ use super::{
 use crate::gpu::{
     gr_golden::FECS_METHOD_PUSH,
     legacy_hal::pre_gsp_boot::{FALCON_DMACTL_SCRUBBING, NV_PMC_ENABLE_PMU_BIT},
-    pmu_fbq::ELEMENTS,
+    pmu_fbq::{tests::message_element, ELEMENTS},
     pmu_ls_start::DMACTL,
 };
 use std::vec::Vec;
@@ -115,6 +115,7 @@ fn a_recovery_resets_graphics_alone_and_loads_both_falcons_again() {
             assert_eq!(card.note_values(note::LOAD_STAGE), [12, 13]);
             assert_eq!(card.note_values(note::BOOTSTRAP_REQUEST), [0, 0]);
             assert_eq!(card.note_values(note::REPLY_COPY), [2, 2]);
+            assert_eq!(card.note_values(note::PMU_EVENTS_DROPPED), [0]);
             assert_eq!(card.note_values(note::FAILED_STAGE), []);
             assert_eq!(card.note_values(note::RECOVERY_HALT), [1]);
             assert_eq!(card.note_values(note::RECOVERY_RESULT), [0]);
@@ -198,7 +199,7 @@ fn a_failed_recovery_gives_the_card_up_and_the_region_back() {
     for (wrong, error, requests) in [
         (Wrong::NoReply(3), Error::Timeout, 1),
         (Wrong::Refuses(3), Error::PmuFirmware, 1),
-        (Wrong::Event(3), Error::PmuFirmware, 1),
+        (Wrong::Event(3, (0x0a, 3)), Error::PmuFirmware, 1),
         (Wrong::Halts(3), Error::PmuFirmware, 1),
         (Wrong::VoltageAt(3), Error::Voltage, 1),
         (Wrong::NoReply(4), Error::Timeout, 2),
@@ -217,6 +218,103 @@ fn a_failed_recovery_gives_the_card_up_and_the_region_back() {
     }
     let with_fecs = |card: &mut Card| card.wrong = Wrong::VoltageWithFecs;
     check_failure(with_fecs, Error::Voltage, RecoveryStep::Voltage, 2);
+}
+
+/// The one event that a recovery drops.
+const KNOWN: (u8, u8) = (0x13, 1);
+
+/// The PMU sends an event that nobody asked for. A good one has the size 0x18 and the length 0x14.
+fn send_event(card: &mut Card, (unit, kind): (u8, u8), size: u8, length: u16) {
+    card.post(|number| message_element(unit, size, length, unit, kind, 0, 0, number, 0));
+}
+
+#[test]
+fn a_recovery_drops_the_known_events_that_wait() {
+    // The queue has room for 15. The PMU keeps the 16th and its answer until there is room.
+    for events in [1u32, 2, 14, 15, 16] {
+        let mut card = Card::new();
+        with_recovery(&mut card, |card, session, unload, recover| {
+            for _ in 0..events {
+                send_event(card, KNOWN, 0x18, 0x14);
+            }
+            assert_eq!(recover(card, session), Ok(()), "{events}");
+            // The start has left both at 4.
+            let head = (4 + events.min(15)) % ELEMENTS;
+            let queue = card.note_values(note::RECOVERY_QUEUE);
+            assert_eq!(queue, [head << 16 | 4], "{events}");
+            assert_eq!(card.requests[FIRST_REQUESTS..], TWO_REQUESTS);
+            assert_eq!(card.note_values(note::BOOTSTRAP_REQUEST), [0, 0]);
+            assert_eq!(card.note_values(note::PMU_EVENTS_DROPPED), [events]);
+            assert_eq!(card.note_values(note::PMU_EVENT), []);
+            assert_eq!(card.note_values(note::PMU_MESSAGES), [0, 0]);
+            assert!(!session.distrusted());
+            // Nothing is left for the next one, which has an event before its second answer.
+            card.notes.clear();
+            card.wrong = Wrong::Event(6, KNOWN);
+            assert_eq!(recover(card, session), Ok(()), "{events}");
+            let queue = card.note_values(note::RECOVERY_QUEUE)[0];
+            assert_eq!(queue >> 16, queue & 0xffff, "{events}");
+            assert_eq!(card.note_values(note::PMU_EVENTS_DROPPED), [1]);
+            assert_eq!(stop(card, session, Some(unload)), Ok(()));
+            card.assert_restored();
+        });
+    }
+}
+
+#[test]
+fn any_other_message_still_ends_the_recovery() {
+    for (kind, size, length, error) in [
+        // The same unit, and what the firmware says when it stops.
+        ((0x13, 0), 0x18, 0x14, Error::PmuFirmware),
+        ((0x0f, 1), 0x18, 0x14, Error::PmuFirmware),
+        // The known event without a length, and with one beyond its size.
+        (KNOWN, 0x18, 0, Error::PmuFirmware),
+        (KNOWN, 0x18, 0x15, Error::PmuFirmware),
+        // These stay in the queue, so the answer behind them is never read: a length beyond the
+        // element, and a size that no message has.
+        (KNOWN, 0x18, 0x3c, Error::Timeout),
+        (KNOWN, 0x34, 0x30, Error::Timeout),
+    ] {
+        // Alone, and behind one that is dropped.
+        for before in [0, 1] {
+            let sends = |card: &mut Card| {
+                for _ in 0..before {
+                    send_event(card, KNOWN, 0x18, 0x14);
+                }
+                send_event(card, kind, size, length);
+            };
+            check_failure(sends, error, RecoveryStep::Loaded, 1);
+        }
+    }
+    // One pass takes 32 messages, and the answer is one more.
+    let floods = |card: &mut Card| {
+        for _ in 0..32 {
+            send_event(card, KNOWN, 0x18, 0x14);
+        }
+    };
+    check_failure(floods, Error::PmuFirmware, RecoveryStep::Loaded, 1);
+    // A message is missing before it, or it is damaged.
+    for (gap, damage) in [(1, 0), (0, 1)] {
+        let irregular = |card: &mut Card| {
+            card.post(|number| {
+                message_element(0x13, 0x18, 0x14, 0x13, 1, 0, 0, number + gap, damage)
+            });
+        };
+        check_failure(irregular, Error::PmuFirmware, RecoveryStep::Loaded, 1);
+    }
+}
+
+#[test]
+fn dropped_events_are_no_answer() {
+    for (events, at, requests) in [(1, 3, 1), (15, 3, 1), (15, 4, 2)] {
+        let silent = |card: &mut Card| {
+            card.wrong = Wrong::NoReply(at);
+            for _ in 0..events {
+                send_event(card, KNOWN, 0x18, 0x14);
+            }
+        };
+        check_failure(silent, Error::Timeout, RecoveryStep::Loaded, requests);
+    }
 }
 
 #[test]

@@ -19,7 +19,7 @@ use crate::{
         pmu_fbq::{
             tests::{init_message, message_element},
             Transport, COMMAND_ELEMENT, ELEMENTS, LPQ_OFFSET, MESSAGE_ELEMENT, MSGQ_HEAD,
-            MSGQ_OFFSET, REQUEST_OFFSET,
+            MSGQ_OFFSET, MSGQ_TAIL, REQUEST_OFFSET,
         },
         pmu_irq_service::{BIT_HALT, BIT_MESSAGE, IRQSTAT},
     },
@@ -87,8 +87,8 @@ pub enum Wrong {
     Refuses(usize),
     /// The answer to request `.0` is a short one, which has no status.
     Short(usize),
-    /// An event comes instead of the answer to request `.0`.
-    Event(usize),
+    /// The event `.1` comes before the answer to request `.0`.
+    Event(usize, (u8, u8)),
     /// The PMU halts at request `.0`.
     Halts(usize),
     /// The voltage moves `.0` ms after the start.
@@ -178,7 +178,9 @@ pub struct Card {
     /// Unit, function and the first parameter of every request to the PMU's firmware, and its reset
     /// flag.
     pub requests: Vec<(u8, u8, u32, u8)>,
-    messages: u32,
+    /// How many messages the PMU's firmware has made, and those that found the queue full.
+    messages: u16,
+    held: Vec<[u8; MESSAGE_ELEMENT as usize]>,
     firmware_started_at: u64,
 }
 
@@ -244,6 +246,7 @@ impl Card {
             back_at: None,
             requests: Vec::new(),
             messages: 0,
+            held: Vec::new(),
             firmware_started_at: 0,
         }
     }
@@ -387,12 +390,27 @@ impl Card {
         }
     }
 
-    fn post(&mut self, message: &[u8]) {
-        let slot = self.messages % ELEMENTS;
+    /// The PMU's firmware sends what `message` makes of its number.
+    pub fn post(&mut self, message: impl FnOnce(u16) -> [u8; MESSAGE_ELEMENT as usize]) {
+        self.held.push(message(self.messages));
         self.messages += 1;
-        self.surface_put(MSGQ_OFFSET + slot * MESSAGE_ELEMENT, message);
-        self.set(MSGQ_HEAD, (slot + 1) % ELEMENTS);
-        self.set(IRQSTAT, BIT_MESSAGE);
+        self.fill_queue();
+    }
+
+    /// One element of the queue stays free. That the firmware waits for room, and sends nothing
+    /// until then, was not seen on a P100.
+    fn fill_queue(&mut self) {
+        while !self.held.is_empty() {
+            let slot = self.get(MSGQ_HEAD);
+            let head = (slot + 1) % ELEMENTS;
+            if head == self.get(MSGQ_TAIL) {
+                return;
+            }
+            let message = self.held.remove(0);
+            self.surface_put(MSGQ_OFFSET + slot * MESSAGE_ELEMENT, &message);
+            self.set(MSGQ_HEAD, head);
+            self.set(IRQSTAT, BIT_MESSAGE);
+        }
     }
 
     /// The PMU's CPU starts at the boot vector of the region image.
@@ -412,7 +430,7 @@ impl Card {
             Wrong::BadStatus => init_message(&[("status".into(), 1)].into()),
             _ => init_message(&BTreeMap::new()),
         };
-        self.post(&message);
+        self.post(|_| message);
     }
 
     /// A command queue's head moved: take the command and answer it.
@@ -427,19 +445,16 @@ impl Card {
         let index = self.requests.len();
         let call = ((word >> 8) as u8, (word >> 16) as u8, parameter, flag);
         self.requests.push(call);
-        let number = index as u16 + 1;
         let flags = if self.wrong == Wrong::Short(index) {
             2
         } else {
             0
         };
-        let answer = message_element(0x0f, 0x18, 0x14, 0x0f, 4, sequence, flags, number, 0);
         match self.wrong {
             Wrong::NoReply(at) if at == index => return,
             Wrong::Halts(at) if at == index => return self.set(IRQSTAT, BIT_HALT),
-            Wrong::Event(at) if at == index => {
-                let event = message_element(0x0a, 0x18, 0x14, 0x0a, 3, 0, 0, number, 0);
-                return self.post(&event);
+            Wrong::Event(at, (unit, kind)) if at == index => {
+                self.post(|number| message_element(unit, 0x18, 0x14, unit, kind, 0, 0, number, 0));
             }
             Wrong::Refuses(at) if at == index => {
                 let status = self.surface_get(request + 4) | 1 << 8;
@@ -454,7 +469,7 @@ impl Card {
             self.rule(!self.loaded[falcon], "a falcon is loaded while it may run");
             self.loaded[falcon] = true;
         }
-        self.post(&answer);
+        self.post(|number| message_element(0x0f, 0x18, 0x14, 0x0f, 4, sequence, flags, number, 0));
     }
 
     pub fn protected(&self) -> bool {
@@ -631,6 +646,7 @@ impl RegisterIo for Card {
             0x10_a130 if value == 2 => self.run_firmware(),
             0x10_a004 => self.set(IRQSTAT, 0),
             0x10_a4a4 => self.take_command(value),
+            MSGQ_TAIL => self.fill_queue(),
             0x40_9130 if self.fecs_answers && self.loaded == [true; 2] => {
                 if self.wrong == Wrong::VoltageWithFecs {
                     self.change_voltage();

@@ -251,7 +251,8 @@ a new entry starts at SD-26.
   voltage, power and temperature are among it is an assumption. How stock releases the region is not known.
 - **nvdriver:** `gp100_secure_boot` sends the same firmware three requests: the region, FECS, GPCCS. Then the firmware
   runs on without another one until `stop` resets the PMU; only a reset of the graphics engine (SD-264) repeats the
-  last two. No register of the board's two voltage regulators is written.
+  last two. Such a reset drops an event `0x1301` that waits in the PMU's message queue; any other message that was not
+  asked for makes it fail. No register of the board's two voltage regulators is written.
   Both are read before the ACR runs and compared after every step and during every wait for the firmware or FECS; the
   caller does it with `check_in_use` every 200 ms while the card is in use. On a change the PMU is reset, the voltage
   is left as it is, and the session is marked `distrusted`, as after any other failure once the firmware ran. A

@@ -151,6 +151,8 @@ pub mod note {
     /// time; the driver leaves all ones there. No note when FECS could not be asked, or when the
     /// voltage ended the wait.
     pub const RECOVERY_HALT: u32 = 0x4c47_038c;
+    /// How many events of the one kind that a recovery drops came while it waited for the PMU.
+    pub const PMU_EVENTS_DROPPED: u32 = 0x4c47_038d;
 }
 
 /// The steps of [`start`] as `note::STAGE` reports them. `Check` comes first; the gaps are steps of
