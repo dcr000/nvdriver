@@ -1652,10 +1652,12 @@ a new entry starts at SD-26.
   kernel's PCIe error recovery. What stock does with the GPU after such an error was not looked at.
 - **nvdriver:** has the callbacks. After a reset, `slot_reset` writes back the PCI configuration that probe kept, with
   Bus Master off, reads the GPU's ID, and turns Bus Master on. A GSP-RM session that was still open is quarantined and
-  the GPU is disconnected. A GPU without GSP-RM is not: when its teardown was not confirmed, the next start tries that
-  again first. A sleeping GPU is not restored here, and is disconnected as well. The kernel calls `slot_reset` only
-  when every function below the port has an error handler. `snd_hda_intel` in v6.8 has none, so a GPU with an audio
-  function is not recovered by this. `slot_reset` waits for the RM API lock, so a long call for another GPU delays it.
+  the GPU is disconnected. Linux v6.8 calls `slot_reset` after a non-fatal error without resetting the link; that
+  counts as a reset too, so an open session is given up there without need. A GPU without GSP-RM is not disconnected:
+  when its teardown was not confirmed, the next start tries that again first. A sleeping GPU is not restored here, and
+  is disconnected as well. The kernel calls `slot_reset` only when every function below the port has an error
+  handler. `snd_hda_intel` in v6.8 has none, so a GPU with an audio function is not recovered by this. `slot_reset`
+  waits for the RM API lock, so a long call for another GPU delays it.
 - **Why:** without the BARs no register can be read, so no recovery could work. The kernel leaves the restore to the
   driver. Whether the next open works after the reset was not tried on a card.
 - **Stock's likely reason:** guess: its state in system memory does not match a GPU that was reset.

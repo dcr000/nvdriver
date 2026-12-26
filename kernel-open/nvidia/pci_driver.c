@@ -1541,9 +1541,6 @@ static pci_ers_result_t nv_rs_aer_error_detected(struct pci_dev *pdev,
      * Bus Master clear afterward in case an in-flight bring-up re-enabled it. */
     pci_clear_master(pdev);
     if (owner) {
-        /* A reset always follows. After any other error slot_reset has only the PCI command register to tell. */
-        if (state == pci_channel_io_frozen)
-            nv_rs_gpu_owner_note_aer_link_reset(owner);
         nv_rs_gpu_owner_set_aer_recovering(owner, true);
         if (nv_rs_gpu_owner_trylock_diagnostic_open(owner)) {
             nv_rs_gpu_owner_unlock_diagnostic_open(owner);
@@ -1582,20 +1579,19 @@ void nv_rs_pci_notify_boot_ended(void)
 static void nv_rs_aer_restore_config(struct nv_rs_gpu_owner *owner, u32 gpu_id)
 {
     void *gpu = nv_rs_gpu_owner_state(owner);
-    bool was_reset = nv_rs_gpu_owner_take_aer_link_reset(owner);
 
     /* What the suspend of a sleeping GPU saved is for its resume. */
     if (!nv_rs_gpu_pm_is_suspended(gpu) && !nv_rs_gpu_pm_is_runtime_suspended(gpu) && !nv_rs_ga10x_asleep(gpu_id)) {
         struct nv_rs_pci *lease = nv_rs_gpu_owner_pci_get(owner);
 
-        if (nv_rs_pci_restore_after_reset(lease))
-            was_reset = true;
+        (void)nv_rs_pci_restore_after_reset(lease);
         nv_rs_pci_put(lease);
-        /* A reset ends GSP-RM, and video memory may be lost with it. A session that is still open cannot go on: this
-         * quarantines it, and slot_reset then disconnects. Otherwise the next open zeroes the heap again. */
-        if (was_reset)
-            nv_rs_gpu_pm_mark_suspend_teardown_skipped(gpu_id);
     }
+    /* A reset ends GSP-RM, and video memory may be lost with it, also while the GPU sleeps. A session that is still
+     * open cannot go on: this quarantines it, and slot_reset then disconnects. Otherwise the next open zeroes the heap
+     * again. The configuration does not tell whether there was a reset, since a platform can restore it by itself, so
+     * every slot_reset counts as one. */
+    nv_rs_gpu_pm_mark_suspend_teardown_skipped(gpu_id);
 }
 
 static pci_ers_result_t nv_rs_aer_recover_gpu(struct pci_dev *pdev, struct nv_rs_gpu_owner *owner, u32 gpu_id);

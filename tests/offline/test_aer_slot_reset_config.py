@@ -78,7 +78,7 @@ struct nv_rs_gpu_owner {
     struct nv_rs_pci *pci;
     struct mutex diagnostic_open;
     int diagnostic_wait;
-    bool aer_recovering, aer_link_reset;
+    bool aer_recovering;
 };
 
 static struct pci_dev pdev;
@@ -237,10 +237,10 @@ static int probed(bool firmware_master)
 /* pcie_do_recovery() calls slot_reset() after every error, since error_detected() asks for it. It resets the link when
  * the channel is frozen; newer kernels than v6.8 also do it after a non-fatal error. */
 enum recovery {
-    FATAL,              /* frozen, reset */
-    FATAL_KEEPS_CONFIG, /* the same on a platform that restores the configuration itself */
-    NONFATAL,           /* no reset */
+    FATAL,                 /* frozen, reset */
+    FATAL_KEEPS_CONFIG,    /* the same on a platform that restores the configuration itself */
     NONFATAL_RESET,
+    NONFATAL_KEEPS_CONFIG, /* reset and restored by the platform, or no reset at all: slot_reset cannot tell */
 };
 static pci_ers_result_t recover(enum recovery kind)
 {
@@ -289,40 +289,36 @@ int main(void)
     assert(recover(FATAL) == PCI_ERS_RESULT_RECOVERED);
     assert(bars_assigned() && !master_on());
 
-    /* An error without a reset: nothing is written back, and a session and the zeroed heap stay. */
-    assert(probed(false) == 0);
-    session_open = true;
-    assert(recover(NONFATAL) == PCI_ERS_RESULT_RECOVERED);
-    assert(state_restores == 0 && session_open && heap_zeroed && bars_assigned() && master_on());
+    /* When the BARs are there again nothing is written back, but the next open zeroes the heap. */
+    for (i = 0; i < 2; ++i) {
+        assert(probed(false) == 0);
+        assert(recover(i ? NONFATAL_KEEPS_CONFIG : FATAL_KEEPS_CONFIG) == PCI_ERS_RESULT_RECOVERED);
+        assert(state_restores == 0 && !heap_zeroed && bars_assigned() && master_on());
+    }
 
     /* A session that was open across a reset is gone with it, also when the BARs are there again. */
-    for (i = 0; i < 3; ++i) {
+    for (i = FATAL; i <= NONFATAL_KEEPS_CONFIG; ++i) {
         assert(probed(false) == 0);
         session_open = true;
-        assert(recover((enum recovery[]){ FATAL, FATAL_KEEPS_CONFIG, NONFATAL_RESET }[i]) == PCI_ERS_RESULT_DISCONNECT);
+        assert(recover((enum recovery)i) == PCI_ERS_RESULT_DISCONNECT);
         assert(quarantined && !master_on() && register_reads == 0);
     }
 
-    /* That a channel was frozen counts for one slot_reset: a session opened later outlives an error without a reset. */
-    assert(probed(false) == 0);
-    assert(recover(FATAL_KEEPS_CONFIG) == PCI_ERS_RESULT_RECOVERED);
-    assert(state_restores == 0 && !heap_zeroed && bars_assigned() && master_on());
-    session_open = true;
-    assert(recover(NONFATAL) == PCI_ERS_RESULT_RECOVERED && session_open);
-
     /* A sleeping GPU, one that sleeps with its video memory saved too: the state that its suspend saved is still there
-     * for its resume. */
-    for (i = 0; i < 3; ++i) {
+     * for its resume, and a session that was open is gone here as well. */
+    for (i = 0; i < 6; ++i) {
         assert(probed(false) == 0);
-        suspended = i == 0;
-        runtime_suspended = i == 1;
-        asleep = i == 2;
+        suspended = i % 3 == 0;
+        runtime_suspended = i % 3 == 1;
+        asleep = i % 3 == 2;
+        session_open = i >= 3;
         pdev.config[15] = 0x55;
         assert(pci_save_state(&pdev) == 0);
         pci_disable_device(&pdev);
         memcpy(slept, pdev.saved_config_space, sizeof slept);
         assert(recover(FATAL) == PCI_ERS_RESULT_DISCONNECT);
         assert(pdev.state_saved && !memcmp(slept, pdev.saved_config_space, sizeof slept) && !master_on());
+        assert(quarantined == (i >= 3) && !session_open && !heap_zeroed);
         assert(!owner.diagnostic_open.held);
     }
 
@@ -367,8 +363,6 @@ class AerSlotResetConfigTests(unittest.TestCase):
             extract_function(gpu_owner, "void", "nv_rs_gpu_owner_unlock_diagnostic_open"),
             extract_function(gpu_owner, "bool", "nv_rs_gpu_owner_lock_diagnostic_open"),
             extract_function(gpu_owner, "bool", "nv_rs_gpu_owner_wait_diagnostic_open"),
-            extract_function(gpu_owner, "void", "nv_rs_gpu_owner_note_aer_link_reset"),
-            extract_function(gpu_owner, "bool", "nv_rs_gpu_owner_take_aer_link_reset"),
             extract_function(driver, "static pci_ers_result_t", "nv_rs_aer_error_detected"),
             extract_function(driver, "static void", "nv_rs_aer_restore_config"),
             extract_function(driver, "static pci_ers_result_t", "nv_rs_aer_recover_gpu"),

@@ -145,10 +145,6 @@ bool nv_rs_gpu_owner_runtime_active(struct nv_rs_gpu_owner *owner);
  * worker clears it before it drops the lease, so read it after the reference count. */
 const bool *nv_rs_gpu_owner_runtime_pm_parked(struct nv_rs_gpu_owner *owner);
 void nv_rs_gpu_owner_set_aer_recovering(struct nv_rs_gpu_owner *owner, bool recovering);
-/* Remembers from error_detected to slot_reset that the PCI core resets the link; `take` also forgets it. Under the
- * device's lock, which the PCI core holds around both callbacks. */
-void nv_rs_gpu_owner_note_aer_link_reset(struct nv_rs_gpu_owner *owner);
-bool nv_rs_gpu_owner_take_aer_link_reset(struct nv_rs_gpu_owner *owner);
 int nv_rs_runtime_park(struct nv_rs_pci *pci);
 int nv_rs_runtime_park_wait(struct nv_rs_pci *pci);
 int nv_rs_runtime_publish_ready(struct nv_rs_pci *pci);
