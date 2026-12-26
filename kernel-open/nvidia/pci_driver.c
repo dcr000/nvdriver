@@ -1575,16 +1575,18 @@ void nv_rs_pci_notify_boot_ended(void)
 }
 
 /* stock divergence SD-272. The PCI core resets the link and leaves it to the driver to restore the BARs and the command
- * register, without which no register can be read. The caller holds the diagnostic open lock. */
-static void nv_rs_aer_restore_config(struct nv_rs_gpu_owner *owner, u32 gpu_id)
+ * register, without which no register can be read. After an error the GPU is given up without reading one. The caller
+ * holds the diagnostic open lock. */
+static int nv_rs_aer_restore_config(struct nv_rs_gpu_owner *owner, u32 gpu_id)
 {
     void *gpu = nv_rs_gpu_owner_state(owner);
+    int error = -EBUSY;
 
-    /* What the suspend of a sleeping GPU saved is for its resume. */
+    /* What the suspend of a sleeping GPU saved is for its resume, and it answers no read: that GPU is given up. */
     if (!nv_rs_gpu_pm_is_suspended(gpu) && !nv_rs_gpu_pm_is_runtime_suspended(gpu) && !nv_rs_ga10x_asleep(gpu_id)) {
         struct nv_rs_pci *lease = nv_rs_gpu_owner_pci_get(owner);
 
-        (void)nv_rs_pci_restore_after_reset(lease);
+        error = nv_rs_pci_restore_after_reset(lease);
         nv_rs_pci_put(lease);
     }
     /* A reset ends GSP-RM, and video memory may be lost with it, also while the GPU sleeps. A session that is still
@@ -1592,6 +1594,15 @@ static void nv_rs_aer_restore_config(struct nv_rs_gpu_owner *owner, u32 gpu_id)
      * again. The configuration does not tell whether there was a reset, since a platform can restore it by itself, so
      * every slot_reset counts as one. */
     nv_rs_gpu_pm_mark_suspend_teardown_skipped(gpu_id);
+    return error;
+}
+
+/* The end of a slot_reset that gives the GPU up before nv_rs_aer_restore_config(): the reset counts here as well. */
+static pci_ers_result_t nv_rs_aer_give_up(struct pci_dev *pdev, u32 gpu_id)
+{
+    pci_clear_master(pdev);
+    nv_rs_gpu_pm_mark_suspend_teardown_skipped(gpu_id);
+    return PCI_ERS_RESULT_DISCONNECT;
 }
 
 static pci_ers_result_t nv_rs_aer_recover_gpu(struct pci_dev *pdev, struct nv_rs_gpu_owner *owner, u32 gpu_id);
@@ -1601,13 +1612,13 @@ static pci_ers_result_t nv_rs_aer_slot_reset(struct pci_dev *pdev)
     struct nv_rs_gpu_owner *owner = pci_get_drvdata(pdev);
     u32 gpu_id = nv_rs_pdev_gpu_id(pdev);
     u32 quarantine_state;
+    int error;
     pci_ers_result_t result = PCI_ERS_RESULT_DISCONNECT;
 
     /* An admitted diagnostic open can still be on its way to reserving a boot slot. */
     if (!owner || !nv_rs_gpu_owner_wait_diagnostic_open(owner, 10000)) {
-        pci_clear_master(pdev);
         dev_err(&pdev->dev, "nvidia_rs: diagnostic open did not retire during AER slot_reset; disconnecting device\n");
-        return PCI_ERS_RESULT_DISCONNECT;
+        return nv_rs_aer_give_up(pdev, gpu_id);
     }
     quarantine_state = nv_rs_gpu_pm_quarantine_state(gpu_id);
     if (quarantine_state == NV_RS_PM_QUARANTINE_BOOT_IN_PROGRESS) {
@@ -1619,7 +1630,7 @@ static pci_ers_result_t nv_rs_aer_slot_reset(struct pci_dev *pdev)
             dev_err(&pdev->dev,
                     "nvidia_rs: GA10x boot did not retire during AER slot_reset (gpu_id=0x%08x); disconnecting device\n",
                     gpu_id);
-            return PCI_ERS_RESULT_DISCONNECT;
+            return nv_rs_aer_give_up(pdev, gpu_id);
         }
     }
 
@@ -1642,12 +1653,15 @@ static pci_ers_result_t nv_rs_aer_slot_reset(struct pci_dev *pdev)
 
     /* This lock keeps out a runtime suspend, which uses the same saved state in `pdev`, turns the GPU off and does not
      * take the device's lock. Nobody waits for it without a time limit, so holding it cannot block a task for good. */
-    if (!nv_rs_gpu_owner_lock_diagnostic_open(owner, 10000)) {
+    if (!nv_rs_gpu_owner_lock_diagnostic_open(owner, 10000))
+        return nv_rs_aer_give_up(pdev, gpu_id);
+    error = nv_rs_aer_restore_config(owner, gpu_id);
+    if (error) {
         pci_clear_master(pdev);
-        return PCI_ERS_RESULT_DISCONNECT;
-    }
-    nv_rs_aer_restore_config(owner, gpu_id);
-    if (pci_enable_device_mem(pdev)) {
+        dev_err(&pdev->dev,
+                "nvidia_rs: no PCI configuration on AER slot_reset (gpu_id=0x%08x, error %d); disconnecting device\n",
+                gpu_id, error);
+    } else if (pci_enable_device_mem(pdev)) {
         pci_clear_master(pdev);
     } else {
         result = nv_rs_aer_recover_gpu(pdev, owner, gpu_id);

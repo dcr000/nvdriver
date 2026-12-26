@@ -82,7 +82,7 @@ int nv_rs_pci_quiesce_dma(struct nv_rs_pci *pci);
 int nv_rs_pci_quiesce_retained_dma(struct nv_rs_pci *pci);
 int nv_rs_pci_save_state_master_disabled(struct pci_dev *pdev);
 int nv_rs_pci_keep_state_for_reset(struct nv_rs_pci *pci);
-bool nv_rs_pci_restore_after_reset(struct nv_rs_pci *pci);
+int nv_rs_pci_restore_after_reset(struct nv_rs_pci *pci);
 int nv_rs_pci_flr_unbound(struct pci_dev *pdev);
 void nv_rs_pci_retain_devinit_dma(struct nv_rs_pci *pci);
 int nv_rs_pci_drain_removed_dma(struct nv_rs_pci *pci);

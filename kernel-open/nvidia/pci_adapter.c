@@ -1818,23 +1818,32 @@ int nv_rs_pci_keep_state_for_reset(struct nv_rs_pci *p)
     return error;
 }
 
-/* Returns whether a reset cleared the PCI configuration, and then puts it back, with Bus Master off. The lease keeps
- * memory decoding on, and a reset turns it off. Without a reset nothing is written. The caller makes sure that the
+/* Puts the PCI configuration back when a reset cleared it, with Bus Master off. The lease keeps memory decoding on, and
+ * a reset turns it off; when it is still on, nothing is written. Returns 0 when the GPU decodes memory again. After an
+ * error no register may be read: the GPU does not answer, or nothing could be restored. The caller makes sure that the
  * GPU does not sleep: this replaces the state that a suspend saved in `pdev`. */
-bool nv_rs_pci_restore_after_reset(struct nv_rs_pci *p)
+int nv_rs_pci_restore_after_reset(struct nv_rs_pci *p)
 {
     u16 command;
-    bool was_reset;
+    int error = -ENODEV;
 
     if (!p)
-        return false;
+        return -EINVAL;
     mutex_lock(&p->access);
-    was_reset = !nv_rs_pci_is_removed(p) && !pci_read_config_word(p->pdev, PCI_COMMAND, &command) &&
-                !(command & PCI_COMMAND_MEMORY);
-    if (was_reset && p->reset_state && !pci_load_saved_state(p->pdev, p->reset_state))
-        pci_restore_state(p->pdev);
+    if (nv_rs_pci_is_removed(p) || pci_read_config_word(p->pdev, PCI_COMMAND, &command) || command == U16_MAX)
+        goto out;
+    error = 0;
+    if (command & PCI_COMMAND_MEMORY)
+        goto out;
+    error = p->reset_state ? pci_load_saved_state(p->pdev, p->reset_state) : -ENOENT;
+    if (error)
+        goto out;
+    pci_restore_state(p->pdev);
+    if (pci_read_config_word(p->pdev, PCI_COMMAND, &command) || command == U16_MAX || !(command & PCI_COMMAND_MEMORY))
+        error = -EIO;
+out:
     mutex_unlock(&p->access);
-    return was_reset;
+    return error;
 }
 
 static int nv_rs_pci_quiesce_function(struct pci_dev *pdev)

@@ -1655,7 +1655,8 @@ a new entry starts at SD-26.
   the GPU is disconnected. Linux v6.8 calls `slot_reset` after a non-fatal error without resetting the link; that
   counts as a reset too, so an open session is given up there without need. A GPU without GSP-RM is not disconnected:
   when its teardown was not confirmed, the next start tries that again first. A sleeping GPU is not restored here, and
-  is disconnected as well. The kernel calls `slot_reset` only when every function below the port has an error
+  is disconnected as well, also after an error without a reset. The same holds when the configuration cannot be
+  restored: no register is read then. The kernel calls `slot_reset` only when every function below the port has an error
   handler. `snd_hda_intel` in v6.8 has none, so a GPU with an audio function is not recovered by this. `slot_reset`
   waits for the RM API lock, so a long call for another GPU delays it.
 - **Why:** without the BARs no register can be read, so no recovery could work. The kernel leaves the restore to the

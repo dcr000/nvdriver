@@ -84,14 +84,14 @@ struct nv_rs_gpu_owner {
 static struct pci_dev pdev;
 static struct nv_rs_pci lease;
 static struct nv_rs_gpu_owner owner;
-static bool store_fails, diagnostic_only, suspended, runtime_suspended, asleep;
+static bool store_fails, load_fails, restore_lost, gone, diagnostic_only, suspended, runtime_suspended, asleep;
 static bool session_open, heap_zeroed, quarantined;
-static bool suspend_starts, suspend_at_read, lock_taken_late;
+static bool suspend_starts, suspend_at_read, lock_taken_late, open_hangs, boot_hangs;
 static int register_reads, state_restores, suspends_refused;
 
 static int pci_read_config_word(struct pci_dev *p, int where, u16 *value)
 {
-    *value = (u16)(p->config[where / 4] >> (where % 4 * 8));
+    *value = gone ? U16_MAX : (u16)(p->config[where / 4] >> (where % 4 * 8));
     return 0;
 }
 static void pci_set_master(struct pci_dev *p) { p->config[1] |= PCI_COMMAND_MASTER; }
@@ -120,7 +120,8 @@ static void pci_restore_state(struct pci_dev *p)
     if (!p->state_saved)
         return;
     assert(!(p->saved_config_space[1] & PCI_COMMAND_MASTER)); /* no DMA before the checks */
-    memcpy(p->config, p->saved_config_space, sizeof p->config);
+    if (!restore_lost)
+        memcpy(p->config, p->saved_config_space, sizeof p->config);
     p->state_saved = false;
     ++state_restores;
 }
@@ -137,7 +138,10 @@ static struct pci_saved_state *pci_store_saved_state(struct pci_dev *p)
 }
 static int pci_load_saved_state(struct pci_dev *p, struct pci_saved_state *state)
 {
+    p->state_saved = false;
     memcpy(p->saved_config_space, state->config, sizeof state->config);
+    if (load_fails)
+        return -EINVAL;
     p->state_saved = true;
     return 0;
 }
@@ -177,6 +181,8 @@ static u32 nv_rs_gpu_pm_quarantine_state(u32 gpu_id)
     (void)gpu_id;
     if (lock_taken_late) /* slot_reset asks for this after its first wait for the lock */
         owner.diagnostic_open.held = true;
+    if (boot_hangs)
+        return NV_RS_PM_QUARANTINE_BOOT_IN_PROGRESS;
     return quarantined ? NV_RS_PM_QUARANTINE_PERMANENT : NV_RS_PM_QUARANTINE_NONE;
 }
 static void nv_rs_gpu_pm_mark_suspend_teardown_skipped(u32 gpu_id)
@@ -228,7 +234,8 @@ static int probed(bool firmware_master)
     lease = (struct nv_rs_pci){ .pdev = &pdev };
     owner = (struct nv_rs_gpu_owner){ .pci = &lease };
     diagnostic_only = suspended = runtime_suspended = asleep = session_open = quarantined = false;
-    suspend_starts = suspend_at_read = lock_taken_late = false;
+    suspend_starts = suspend_at_read = lock_taken_late = open_hangs = boot_hangs = false;
+    load_fails = restore_lost = gone = false;
     heap_zeroed = true;
     register_reads = state_restores = suspends_refused = 0;
     return nv_rs_pci_keep_state_for_reset(&lease);
@@ -252,6 +259,8 @@ static pci_ers_result_t recover(enum recovery kind)
            PCI_ERS_RESULT_NEED_RESET);
     if (kind == FATAL || kind == NONFATAL_RESET)
         memset(pdev.config, 0, sizeof pdev.config);
+    if (open_hangs)
+        owner.diagnostic_open.held = true;
     result = nv_rs_aer_slot_reset(&pdev);
     assert(pdev.enable_cnt == enabled); /* unbind takes back one enable, that of probe */
     return result;
@@ -305,20 +314,25 @@ int main(void)
     }
 
     /* A sleeping GPU, one that sleeps with its video memory saved too: the state that its suspend saved is still there
-     * for its resume, and a session that was open is gone here as well. */
-    for (i = 0; i < 6; ++i) {
+     * for its resume, and a session that was open is gone here as well. No register is read, also when the BARs and
+     * memory decoding are there. */
+    for (i = 0; i < 24; ++i) {
+        enum recovery kind = (enum recovery)(i / 6);
+        bool open = i % 6 >= 3;
+
         assert(probed(false) == 0);
         suspended = i % 3 == 0;
         runtime_suspended = i % 3 == 1;
         asleep = i % 3 == 2;
-        session_open = i >= 3;
+        session_open = open;
         pdev.config[15] = 0x55;
         assert(pci_save_state(&pdev) == 0);
         pci_disable_device(&pdev);
         memcpy(slept, pdev.saved_config_space, sizeof slept);
-        assert(recover(FATAL) == PCI_ERS_RESULT_DISCONNECT);
+        assert(recover(kind) == PCI_ERS_RESULT_DISCONNECT);
+        assert(register_reads == 0 && state_restores == 0);
         assert(pdev.state_saved && !memcmp(slept, pdev.saved_config_space, sizeof slept) && !master_on());
-        assert(quarantined == (i >= 3) && !session_open && !heap_zeroed);
+        assert(quarantined == open && !session_open && !heap_zeroed);
         assert(!owner.diagnostic_open.held);
     }
 
@@ -332,16 +346,30 @@ int main(void)
         assert(suspends_refused == 1 && !runtime_suspended && state_restores == 1 && bars_assigned() && master_on());
     }
 
-    /* One that began before and does not end: the GPU is given up, and nothing is restored or read. */
-    assert(probed(false) == 0);
-    lock_taken_late = true;
-    assert(recover(FATAL) == PCI_ERS_RESULT_DISCONNECT);
-    assert(state_restores == 0 && register_reads == 0 && !master_on() && owner.diagnostic_open.held);
+    /* A suspend, an open or a boot that does not end: the GPU is given up, and nothing is restored or read. The reset
+     * still ended a session that was open, and the next open zeroes the heap. */
+    for (i = 0; i < 6; ++i) {
+        assert(probed(false) == 0);
+        lock_taken_late = i % 3 == 0;
+        open_hangs = i % 3 == 1;
+        boot_hangs = i % 3 == 2;
+        session_open = i >= 3;
+        assert(recover(FATAL) == PCI_ERS_RESULT_DISCONNECT);
+        assert(state_restores == 0 && register_reads == 0 && !master_on() && owner.diagnostic_open.held == !boot_hangs);
+        assert(quarantined == (i >= 3) && !session_open && !heap_zeroed);
+    }
 
-    /* Without a copy the GPU is given up, as its registers cannot be read. */
-    store_fails = true;
-    assert(probed(false) == -ENOMEM && !pdev.state_saved);
-    assert(recover(FATAL) == PCI_ERS_RESULT_DISCONNECT && !master_on());
+    /* The configuration cannot be put back, or the GPU does not answer: it is given up, and no register is read. */
+    for (i = 0; i < 4; ++i) {
+        store_fails = i == 0;
+        assert(probed(false) == (store_fails ? -ENOMEM : 0) && !pdev.state_saved);
+        load_fails = i == 1;
+        restore_lost = i == 2;
+        gone = i == 3;
+        assert(recover(FATAL) == PCI_ERS_RESULT_DISCONNECT && !master_on());
+        assert(register_reads == 0 && state_restores == restore_lost && !heap_zeroed);
+        assert(!owner.diagnostic_open.held);
+    }
 
     assert(lease.refs == 0 && !lease.access.held && !owner.diagnostic_open.held);
     free(lease.reset_state);
@@ -358,13 +386,14 @@ class AerSlotResetConfigTests(unittest.TestCase):
         src_text = "\n".join((
             FIXTURE,
             extract_function(adapter, "int", "nv_rs_pci_keep_state_for_reset"),
-            extract_function(adapter, "bool", "nv_rs_pci_restore_after_reset"),
+            extract_function(adapter, "int", "nv_rs_pci_restore_after_reset"),
             extract_function(gpu_owner, "bool", "nv_rs_gpu_owner_trylock_diagnostic_open"),
             extract_function(gpu_owner, "void", "nv_rs_gpu_owner_unlock_diagnostic_open"),
             extract_function(gpu_owner, "bool", "nv_rs_gpu_owner_lock_diagnostic_open"),
             extract_function(gpu_owner, "bool", "nv_rs_gpu_owner_wait_diagnostic_open"),
             extract_function(driver, "static pci_ers_result_t", "nv_rs_aer_error_detected"),
-            extract_function(driver, "static void", "nv_rs_aer_restore_config"),
+            extract_function(driver, "static int", "nv_rs_aer_restore_config"),
+            extract_function(driver, "static pci_ers_result_t", "nv_rs_aer_give_up"),
             extract_function(driver, "static pci_ers_result_t", "nv_rs_aer_recover_gpu"),
             extract_function(driver, "static pci_ers_result_t", "nv_rs_aer_slot_reset"),
             CHECKS,
