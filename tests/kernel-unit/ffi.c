@@ -969,17 +969,33 @@ static bool test_gr_reset_armed = false;
 static int test_gr_reset_rc = 0;
 static u32 test_gr_reset_calls = 0;
 static bool test_gr_reset_in_flight = false;
+/* What the runtime's thread does while the caller waits. */
+static void (*test_gr_reset_action)(void) = NULL;
 void nv_rs_test_gr_reset_arm(bool armed, int rc)
 {
     test_gr_reset_armed = armed;
     test_gr_reset_rc = rc;
     test_gr_reset_calls = 0;
+    test_gr_reset_action = NULL;
 }
+void nv_rs_test_gr_reset_act(void (*action)(void)) { test_gr_reset_action = action; }
 void nv_rs_test_gr_reset_set_in_flight(bool in_flight)
 {
     test_gr_reset_in_flight = in_flight;
 }
 u32 nv_rs_test_gr_reset_calls(void) { return test_gr_reset_calls; }
+/* Takes the answers of the runtime's thread. */
+static void (*test_gr_answer)(int) = NULL;
+void nv_rs_test_gr_answer_to(void (*answer)(int)) { test_gr_answer = answer; }
+void nv_rs_runtime_gr_reset_complete(void *pci, int rc)
+{
+    (void)pci;
+    if (!test_gr_answer) {
+        fprintf(stderr, "unexpected kernel call: nv_rs_runtime_gr_reset_complete\n");
+        abort();
+    }
+    test_gr_answer(rc);
+}
 int nv_rs_runtime_request_gr_reset(void *pci)
 {
     (void)pci;
@@ -988,6 +1004,8 @@ int nv_rs_runtime_request_gr_reset(void *pci)
         abort();
     }
     test_gr_reset_calls++;
+    if (test_gr_reset_action)
+        test_gr_reset_action();
     return test_gr_reset_rc;
 }
 UNEXPECTED_KERNEL_CALL(int, nv_rs_ga10x_bar0_write_sysmem_ptes, void *, u64, const u64 *, u64, u32)
@@ -1016,6 +1034,9 @@ void nv_rs_ga10x_link_caps(void *pci, u32 *gpu, u32 *root, u32 *gpu_ctrl_status,
 /* Armed: an interrupt owner that takes callbacks and can be armed and quiesced. */
 static bool test_irq_armed = false;
 void nv_rs_test_irq_arm(bool armed) { test_irq_armed = armed; }
+/* With an error the interrupt thread cannot be stopped. */
+static int test_irq_quiesce_error = 0;
+void nv_rs_test_irq_quiesce_error(int error) { test_irq_quiesce_error = error; }
 static int test_irq_call(const char *name)
 {
     if (!test_irq_armed) {
@@ -1024,10 +1045,19 @@ static int test_irq_call(const char *name)
     }
     return 0;
 }
-int nv_rs_irq_arm(void *irq) { (void)irq; return test_irq_call("nv_rs_irq_arm"); }
+static bool test_irq_quiesced = false;
+bool nv_rs_test_irq_quiesced(void) { return test_irq_quiesced; }
+int nv_rs_irq_arm(void *irq) { (void)irq; test_irq_quiesced = false; return test_irq_call("nv_rs_irq_arm"); }
 int nv_rs_irq_bind(void *irq, const struct nv_rs_irq_ops *ops, void *context)
 { (void)irq; (void)ops; (void)context; return test_irq_call("nv_rs_irq_bind"); }
-int nv_rs_irq_quiesce(void *irq) { (void)irq; return test_irq_call("nv_rs_irq_quiesce"); }
+int nv_rs_irq_quiesce(void *irq)
+{
+    (void)irq;
+    if (test_irq_quiesce_error)
+        return test_irq_quiesce_error;
+    test_irq_quiesced = true;
+    return test_irq_call("nv_rs_irq_quiesce");
+}
 UNEXPECTED_KERNEL_CALL(int, nv_rs_irq_close, void *)
 UNEXPECTED_KERNEL_CALL(int, nv_rs_irq_close_lost, void *)
 /* The adapters of these tests never sleep. */
@@ -1629,5 +1659,4 @@ int nv_rs_pci_bar0_info(void *, u64 *, u64 *, u64 *) { abort(); }
 u32 nv_rs_rmapi_gpu_dma_bits(u32) { abort(); }
 void nv_rs_rmapi_runtime_userd_ready(u32, bool) { abort(); }
 int nv_rs_runtime_park_wait(void *) { abort(); }
-void nv_rs_runtime_gr_reset_complete(void *, int) { abort(); }
 void nv_rs_runtime_hshub_complete(void *, int) { abort(); }

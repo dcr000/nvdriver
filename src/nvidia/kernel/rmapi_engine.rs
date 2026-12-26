@@ -45,7 +45,7 @@ use nv_rs_core::mmu::ramin::Aperture;
 use nv_rs_core::mmu::vram::RetiredPages;
 use nv_rs_core::rmapi::channel::{
     ContextBuffer, Engine, GrObject, Instance, KernelIds, Phase, PromoteEntry, RamfcPolicy,
-    RunlistOwner, CONTEXT_BUFFERS, RUNQUEUES,
+    RecoveryStep, RunlistOwner, CONTEXT_BUFFERS, RUNQUEUES,
 };
 use nv_rs_core::rmapi::memory::Extent;
 use nv_rs_core::rmapi::providers::kernel_ce::GP100_PCIE_PRESENT;
@@ -821,23 +821,26 @@ static GRAPHICS_LOST: [AtomicPtr<c_void>; MAX_LIVE_GPUS] =
     [const { AtomicPtr::new(core::ptr::null_mut()) }; MAX_LIVE_GPUS];
 
 #[cfg(not(nv_rs_edu_guest))]
-fn replace_graphics_lost(from: *mut c_void, to: *mut c_void) {
+fn replace_graphics_lost(from: *mut c_void, to: *mut c_void) -> bool {
     let (success, failure) = (Ordering::AcqRel, Ordering::Acquire);
-    let _ = GRAPHICS_LOST
+    GRAPHICS_LOST
         .iter()
-        .any(|slot| slot.compare_exchange(from, to, success, failure).is_ok());
+        .any(|slot| slot.compare_exchange(from, to, success, failure).is_ok())
 }
 
+/// Without a free slot nothing keeps runlist 0 paused, and the other programs are not told. Only the
+/// marks of cards that are gone can fill the slots, so that is logged and no more.
 #[cfg(not(nv_rs_edu_guest))]
 pub(crate) fn mark_graphics_lost(pci: *mut c_void) {
-    if !is_graphics_lost(pci) {
-        replace_graphics_lost(core::ptr::null_mut(), pci);
+    if !is_graphics_lost(pci) && !replace_graphics_lost(core::ptr::null_mut(), pci) {
+        // SAFETY: `pci` is the live handle of the GPU in recovery; the call only writes to the log.
+        unsafe { nv_rs_bringup_note(pci, NOTE_GRAPHICS_LOST_UNMARKED, 0) };
     }
 }
 
 #[cfg(not(nv_rs_edu_guest))]
 pub(crate) fn clear_graphics_lost(pci: *mut c_void) {
-    replace_graphics_lost(pci, core::ptr::null_mut());
+    let _ = replace_graphics_lost(pci, core::ptr::null_mut());
 }
 
 /// Logs a step of the recovery of a GP100's graphics engine: its letter, 0 or an errno or an NvStatus,
@@ -1158,6 +1161,12 @@ static LIVE_IRQ_OPS: IrqCallbacks = IrqCallbacks {
     thread: live_irq_thread,
 };
 
+/// The first of four: `0x2640`, `0x409b00`, `0x400700` and `0x2634` when a recovery decides whether to
+/// reset the graphics engine of a GP100. All ones: not readable.
+const NOTE_GR_RECOVERY: u32 = 0x4c47_0390;
+/// The graphics engine is lost, but no slot was free to mark it ([`mark_graphics_lost`]).
+#[cfg(not(nv_rs_edu_guest))]
+const NOTE_GRAPHICS_LOST_UNMARKED: u32 = 0x4c47_0394;
 const NOTE_GOLDEN: u32 = 0x474f_0001;
 const NOTE_GOLDEN_STEP: u32 = 0x474f_0002;
 const NOTE_GOLDEN_MB0: u32 = 0x474f_0003;
@@ -1237,6 +1246,22 @@ pub struct SignedGraphics<'a> {
     /// The geometry with the `sw_ctx_load`, `sw_bundle_init` and `sw_method_init` lists.
     pub regions: &'a nv_rs_core::gpu::gr_golden::GoldenRegions<'a>,
     pub pascal: &'a nv_rs_core::gpu::gr_golden::PascalTopology,
+    /// Whether a program error may reset the graphics engine (`gp100_gr_recovery`).
+    pub recovery: bool,
+}
+
+/// What became of the graphics engine in [`LiveEngine::reset_gp100_graphics`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum GraphicsReset {
+    /// It gets over the error by itself, or holds the context of another group, or the machine goes
+    /// down.
+    NotNeeded,
+    /// It was reset and runs again, without a context.
+    Done,
+    /// The runtime's thread still works on it, longer than the engine waited. It counts as lost.
+    InFlight,
+    /// It stays stopped, and runlist 0 paused, until the runtime ends.
+    Lost,
 }
 
 const PRAMIN_WIN_REG: u64 = 0x1700;
@@ -1886,6 +1911,10 @@ pub struct LiveEngine {
     /// A GP100 whose FECS and GPCCS this driver started (`gp100_signed_gr`): `gr_ctx_vram`
     /// holds a golden image. False on every other legacy chip.
     signed_gr: bool,
+    /// Whether a program error may reset the graphics engine of this GP100.
+    gr_recovery: bool,
+    /// When the last step of a recovery was logged.
+    gr_recovery_logged: u64,
     /// Contexts of this activation whose save counters were noted.
     context_saves_noted: u32,
     /// Per-TSG copies of the golden GR MAIN context buffer so concurrent processes/contexts
@@ -1931,6 +1960,8 @@ pub struct LiveEngine {
     preempt_waited_us: u32,
     /// The group last written to `TSG_PREEMPT`: a request that is still pending there is its.
     preempt_asked: u32,
+    /// The runlist of `preempt_asked` when it was written. `None`: not known.
+    preempt_asked_runlist: Option<u8>,
     /// Bitmask of client/UVM/GR runlists preempted for a CE topology switch whose post-switch
     /// resubmission has not yet been confirmed.
     pub ce_topo_resubmit_mask: u32,
@@ -2173,6 +2204,8 @@ impl LiveEngine {
             gr_ctx_count: 0,
             gr_ctx_vram: 0,
             signed_gr: false,
+            gr_recovery: false,
+            gr_recovery_logged: 0,
             context_saves_noted: 0,
             tsg_gr_ctxs: KernelVec::new(),
             free_blocks: KernelVec::new(),
@@ -2196,6 +2229,7 @@ impl LiveEngine {
             preempt_overdue: [0; 4096 / 8],
             preempt_waited_us: 0,
             preempt_asked: 0,
+            preempt_asked_runlist: None,
             ce_topo_resubmit_mask: 0,
             ce_topo_gr0_sched_restore: None,
             ce_topo_async_sched_restore_mask: 0,
@@ -6726,6 +6760,20 @@ impl LiveEngine {
         unsafe { nv_rs_bringup_note(self.pci, pascal_cilp::note::PREEMPT_TIMEOUT, value) };
     }
 
+    /// Notes that `TSG_PREEMPT` gets a preempt of `group` now.
+    fn note_preempt_asked(&mut self, group: u32) {
+        self.preempt_asked = group & 0xfff;
+        self.preempt_asked_runlist = self.tsg_runlist_of(group);
+    }
+
+    /// Whether the last preempt was not for a group on runlist 0. `TSG_PREEMPT` is one register for
+    /// all runlists: while a group on the runlist of a copy engine does not leave, a group on the
+    /// graphics engine is not even asked to, and a reset of that engine does not help. A group
+    /// whose runlist is not known counts as well: a reset for nothing can end every program there.
+    fn preempt_asked_elsewhere(&self) -> bool {
+        self.preempt_asked_runlist != Some(0)
+    }
+
     fn preempt_bit(group: u32) -> (usize, u8) {
         (((group & 0xfff) / 8) as usize, 1 << (group % 8))
     }
@@ -6744,7 +6792,7 @@ impl LiveEngine {
             Ok(waited_us) => waited_us,
             Err(st) => return st,
         };
-        self.preempt_asked = group & 0xfff;
+        self.note_preempt_asked(group);
         if self
             .pci_write32_checked(TSG_PREEMPT_REG, 0x0100_0000 | (group & 0xfff))
             .is_err()
@@ -6926,6 +6974,7 @@ impl LiveEngine {
         }
         self.arch_mode = EngineArchMode::VoltaGv100;
         self.signed_gr = false;
+        self.gr_recovery = false;
         let ce_caps = self.rd32(u64::from(
             nv_rs_core::mmu::placement::COPY_ENGINE_0_CAPABILITIES,
         ));
@@ -7746,13 +7795,15 @@ impl LiveEngine {
     }
 
     /// Positive hardware evidence that GR0 is physically stalled (`PGRAPH_STATUS != 0`,
-    /// `TSG_PREEMPT` bit 20 asserted, or `ENG_STATUS` bit 31 asserted), ignoring PRI faults.
+    /// `TSG_PREEMPT` bit 20 asserted, or `ENG_STATUS` bit 31 asserted), ignoring PRI faults. With
+    /// `gp100_gr_recovery` the preempt of a group that is not on runlist 0 does not count.
     fn is_hw_gr0_stuck(&self) -> bool {
         let gr_st = self.rd32(0x40_0700);
         let preempt_st = self.rd32(TSG_PREEMPT_REG);
         let eng_st = self.rd32(0x2640);
+        let preempt_counts = !self.gr_recovery || !self.preempt_asked_elsewhere();
         (!is_pri_fault_word(gr_st) && gr_st != 0)
-            || (!is_pri_fault_word(preempt_st) && (preempt_st & (1 << 20)) != 0)
+            || (preempt_counts && !is_pri_fault_word(preempt_st) && (preempt_st & (1 << 20)) != 0)
             || (!is_pri_fault_word(eng_st) && (eng_st & 0x8000_0000) != 0)
     }
 
@@ -7813,6 +7864,9 @@ impl LiveEngine {
     ) -> bool {
         const ERR_EBUSY: i32 = -16;
         const ERR_EINPROGRESS: i32 = -115;
+        if self.gr_recovery && runlist == 0 && !self.pci.is_null() {
+            return self.recover_gp100_preempt(allow_shared_gr_reset, is_faulting_context);
+        }
         if self.pci.is_null() || self.arch_mode != EngineArchMode::VoltaGv100 {
             return false;
         }
@@ -7893,6 +7947,249 @@ impl LiveEngine {
                 && (eng_rl & (1 << 20)) == 0;
         }
         cleared
+    }
+
+    fn log_step(&mut self, step: u8, error: i32) {
+        let now = crate::clock::LinuxClock.monotonic_ns();
+        let elapsed = now.saturating_sub(self.gr_recovery_logged) / 1_000;
+        self.gr_recovery_logged = now;
+        log_recovery_step(self.pci, step, error, elapsed);
+    }
+
+    /// [`Self::rc_recover_preempt_timeout_local`] for the graphics engine of a GP100. True once it was
+    /// reset, so that the preempt can be tried again. `sole`: no other group is on runlist 0.
+    ///
+    /// Never once the machine goes down (stock divergence SD-264). A group may have had only 50 ms to
+    /// leave then, so it need not hang, and a reset can take 3 s of the time for the release of the
+    /// protected region. The end of the runtime resets what is still busy.
+    ///
+    /// Nor while the preempt that ran out of time is one of another runlist: the group in recovery
+    /// was not asked to leave then, so it need not hang either.
+    #[inline(never)]
+    fn recover_gp100_preempt(
+        &mut self,
+        sole: bool,
+        is_faulting_context: Option<&dyn Fn(u64) -> bool>,
+    ) -> bool {
+        if self.shares_preempt_limit() {
+            return false;
+        }
+        if self.preempt_asked_elsewhere() {
+            self.log_step(b'n', 0);
+            return false;
+        }
+        let Some(was_paused) = self.pause_runlist_for_rc(0) else {
+            self.log_step(b'b', -5);
+            return false;
+        };
+        let is_faulting = |inst| is_faulting_context.map_or(sole, |is_faulting| is_faulting(inst));
+        let held = match self.hold_irq_thread() {
+            Ok(held) => held,
+            Err(error) => {
+                self.log_step(b'n', error);
+                let _ = self.restore_runlist_after_rc(0, was_paused);
+                return false;
+            }
+        };
+        let vetoed = self.has_unacknowledged_pgraph_intr();
+        let reset = self.reset_gp100_graphics(sole, true, vetoed, &is_faulting);
+        if held {
+            self.release_irq_thread();
+        }
+        if reset == GraphicsReset::InFlight {
+            self.defer_sched_restore_after_gr_reset();
+            return false;
+        }
+        self.restore_runlist_after_rc(0, was_paused) && reset == GraphicsReset::Done
+    }
+
+    /// Holds the interrupt thread back, which would take what PGRAPH's registers read in reset for
+    /// interrupts. The recovery from an Xid has done so already; a channel that closes has not.
+    /// `Ok(true)`: [`Self::release_irq_thread`] is due. An error, an errno: it may still run, so no
+    /// reset may begin.
+    fn hold_irq_thread(&self) -> Result<bool, i32> {
+        #[cfg(not(nv_rs_edu_guest))]
+        if self.live_irq_ctx().is_some_and(|irq| irq.armed.load(Ordering::Acquire))
+            && !self.irq_handle.is_null()
+        {
+            // SAFETY: `irq_handle` is live until `disarm_pgraph_irq`, and its callbacks use only
+            // the interrupt context, never the engine.
+            return match unsafe { quiesce_irq_handle(self.irq_handle) } {
+                0 => Ok(true),
+                error => Err(error),
+            };
+        }
+        Ok(false)
+    }
+
+    /// Lets the interrupt thread run again. After a reset that goes on the poll at its end does that,
+    /// and after a quarantine too: it brings a new servicer.
+    fn release_irq_thread(&self) {
+        #[cfg(not(nv_rs_edu_guest))]
+        {
+            // SAFETY: as in `hold_irq_thread`.
+            let rearm = || unsafe { rearm_irq_handle(self.irq_handle) };
+            if is_gr_reset_in_flight(self.pci) || rearm() != 0 {
+                mark_irq_rearm_after_gr_reset(self.gpu_id, self.pci);
+                if !is_gr_reset_in_flight(self.pci) {
+                    notify_gr_reset_complete(self.pci);
+                }
+            }
+        }
+    }
+
+    /// [`Self::rc_clear_engine_faults`] for runlist 0 of a GP100: resets the graphics engine if it does
+    /// not get over the error, and clears the fault state of PGRAPH and PFIFO. The TLBs are left
+    /// alone: those of the GPCs go with the reset, and no mapping changed.
+    #[inline(never)]
+    fn clear_gp100_graphics_faults(
+        &mut self,
+        sole: bool,
+        skip_inst_ptr: u64,
+        is_faulting_context: &dyn Fn(u64) -> bool,
+        follow_up: Option<&mut FatalFaultBatch>,
+    ) -> (u32, u32, u32, bool) {
+        let Some(was_paused) = self.pause_runlist_for_rc(0) else {
+            return (u32::MAX, u32::MAX, u32::MAX, is_gr_reset_in_flight(self.pci));
+        };
+        // With a reset in flight the registers of PGRAPH may not answer.
+        let vetoed = !is_gr_reset_in_flight(self.pci)
+            && (self.rc_clear_pgraph_exceptions_into(sole, skip_inst_ptr, follow_up)
+                == PgraphClearStatus::CaptureRefused
+                || self.has_unacknowledged_pgraph_intr());
+        let is_faulting = |inst| inst == skip_inst_ptr || is_faulting_context(inst);
+        let reset = self.reset_gp100_graphics(sole, false, vetoed, &is_faulting);
+        match reset {
+            GraphicsReset::InFlight => {
+                self.defer_sched_restore_after_gr_reset();
+                return (u32::MAX, u32::MAX, self.rd32(0x2640), true);
+            }
+            GraphicsReset::NotNeeded => self.clear_gp100_fifo_faults(),
+            // This group is told. The next poll finds the next one.
+            GraphicsReset::Lost => self.lose_graphics(),
+            GraphicsReset::Done => {}
+        }
+        let _ = self.restore_runlist_after_rc(0, was_paused);
+        if reset != GraphicsReset::Lost {
+            let _ = nv_rs_core::gpu::gr_golden::wait_gr_idle(self);
+        }
+        (self.rd32(0x40_0700), self.rd32(0x40_9b00), self.rd32(0x2640), false)
+    }
+
+    /// Resets the graphics engine if the group in recovery hangs in it: it did not leave in time
+    /// (`timed_out`), PGRAPH or PFIFO still work on it, or PFIFO holds the engine as faulted. Never
+    /// while the context of another group is loaded, which would be lost, nor when the machine goes
+    /// down ([`Self::recover_gp100_preempt`]). Runlist 0 is paused.
+    ///
+    /// The order of Nouveau's `nvkm_runl_rc` (Linux v6.8, MIT): PFIFO drops the context after a
+    /// triggered MMU fault, the engine is reset, the fault state of PFIFO is cleared. Not tested on
+    /// a card. There is no second try: after a failure the engine stays stopped.
+    #[inline(never)]
+    fn reset_gp100_graphics(
+        &mut self,
+        sole: bool,
+        timed_out: bool,
+        vetoed: bool,
+        is_faulting: &dyn Fn(u64) -> bool,
+    ) -> GraphicsReset {
+        const EBUSY: i32 = -16;
+        const ETIMEDOUT: i32 = -110;
+        const EINPROGRESS: i32 = -115;
+        const HOST_FAULTED: u32 = 1 << 30;
+        // Before the mark: an engine counts as lost too while such a reset goes on.
+        if is_gr_reset_in_flight(self.pci) {
+            return GraphicsReset::InFlight;
+        }
+        if is_graphics_lost(self.pci) {
+            return GraphicsReset::Lost;
+        }
+        for (index, register) in [0x2640, 0x40_9b00, 0x40_0700, 0x2634].into_iter().enumerate() {
+            let value = self.read_pci_checked(register).unwrap_or(u32::MAX);
+            // SAFETY: `pci` is the live handle of this engine; the call only writes to the kernel log.
+            unsafe { nv_rs_bringup_note(self.pci, NOTE_GR_RECOVERY + index as u32, value) };
+        }
+        let host = self.read_pri_register(0x2640);
+        let faulted = host.is_some_and(|host| host & HOST_FAULTED != 0);
+        let hangs = faulted || (timed_out && sole) || self.is_hw_gr0_stuck();
+        // With no context loaded, nobody else can lose one.
+        let alone = sole || faulted;
+        let context = self.read_pri_register(0x40_9b00);
+        let may_reset = context.is_some_and(|context| {
+            nv_rs_core::gpu::gr_golden::rc_may_reset_shared_gr(alone, context, true, is_faulting)
+        });
+        // In a shared engine another group's error may not be reported yet.
+        let unreported = !sole && (vetoed || self.rc_shared_gr_capture_vetoed);
+        let going_down = self.shares_preempt_limit();
+        if !hangs || !may_reset || unreported || going_down || host.is_none() {
+            self.log_step(b'n', 0);
+            return GraphicsReset::NotNeeded;
+        }
+        self.log_step(b'b', 0);
+
+        let intr_enable = self.read_pri_register(0x2140);
+        if !faulted && let Some(enabled) = intr_enable {
+            // The interrupt would report the fault that is triggered here.
+            self.wr32(0x2140, enabled & !(1 << 28));
+            self.rc_trigger_engine_mmu_fault(0x2a30, is_faulting);
+            self.wr32(0x2140, enabled);
+        }
+        let host = self.read_pri_register(0x2640);
+        let dropped = host.is_some_and(|host| host & HOST_FAULTED != 0);
+        // Only logged: the reset helps in either case.
+        self.log_step(b'c', if dropped { 0 } else { ETIMEDOUT });
+        // The trigger is not to stay on during the reset. Nouveau (`gf100_engn_mmu_fault_triggered`,
+        // Linux v6.8, MIT) and nvgpu (`gm20b_fifo_trigger_mmu_fault`, MIT) take it back before too.
+        self.wr32(0x2a30, 0);
+
+        // SAFETY: `pci` is the live handle of this engine.
+        let error = unsafe { nv_rs_runtime_request_gr_reset(self.pci) };
+        if error == EBUSY || error == EINPROGRESS || is_gr_reset_in_flight(self.pci) {
+            // It takes too long, and nobody comes back for steps j and k once it has ended. So the
+            // engine counts as lost, however this reset ends, and runlist 0 stays paused.
+            self.log_step(b'x', if error == 0 { EINPROGRESS } else { error });
+            self.clear_gp100_fifo_faults();
+            self.lose_graphics();
+            return GraphicsReset::InFlight;
+        }
+        self.gr_recovery_logged = crate::clock::LinuxClock.monotonic_ns();
+        if error != 0 {
+            self.log_step(b'x', error);
+            self.lose_graphics();
+            return GraphicsReset::Lost;
+        }
+        let cleared = self.rc_clear_pgraph_exceptions();
+        self.clear_gp100_fifo_faults();
+        self.log_step(b'j', if cleared { 0 } else { -5 });
+        // The preempt that the hung group did not answer. One of another runlist can go on: a reset
+        // of this engine does not end it.
+        let elsewhere = self.preempt_asked_elsewhere();
+        let limit_us = if elsewhere { 0 } else { MAXWELL_PREEMPT_RETRY_US };
+        let (ended, _) = self.wait_preempt_pending(limit_us);
+        let goes_on = elsewhere && ended == status::TIMEOUT;
+        self.log_step(b'k', if goes_on { EBUSY } else { ended.0 as i32 });
+        if !cleared || (ended != status::OK && !goes_on) {
+            self.lose_graphics();
+            return GraphicsReset::Lost;
+        }
+        GraphicsReset::Done
+    }
+
+    /// PFIFO may load contexts into the graphics engine again. A fault of another channel that is
+    /// still pending is queued.
+    fn clear_gp100_fifo_faults(&self) {
+        self.clear_pfifo_pbdma_intrs();
+        self.wr32(0x262c, 1);
+        self.flush_bus();
+    }
+
+    /// The poll that this asks for tells the other groups.
+    fn lose_graphics(&self) {
+        #[cfg(not(nv_rs_edu_guest))]
+        {
+            mark_graphics_lost(self.pci);
+            mark_poll_after_gr_reset(self.gpu_id, self.pci);
+            notify_gr_reset_complete(self.pci);
+        }
     }
 
     /// Submits `dwords` already encoded in `SCRUB_PB_SCRATCH` to the internal GV100 CE channel,
@@ -8327,8 +8624,8 @@ impl LiveEngine {
     /// `reason`: 1 the drain timed out, 2 the unbind failed, 4 GR is not idle. The note gets
     /// `reason`, with bit 8 set when every enable bit read back set again.
     ///
-    /// Before the teardown nothing resets a hung engine, [`Self::rc_clear_engine_faults`] included:
-    /// stock divergence SD-264.
+    /// Before the teardown nothing resets a hung engine, [`Self::rc_clear_engine_faults`] included,
+    /// except PGRAPH with `gp100_gr_recovery` ([`Self::reset_gp100_graphics`]): stock divergence SD-264.
     #[inline(never)]
     fn reset_gp100_channel_hardware(&self, reason: u32) -> bool {
         use nv_rs_core::gpu::{gr_golden::PMC_ENABLE_GR, nvlink_gv100};
@@ -8832,6 +9129,7 @@ impl LiveEngine {
         };
         self.active = false;
         self.signed_gr = false;
+        self.gr_recovery = false;
         if gr_idle_clean {
             self.gr_ctx_vram = 0;
             self.bundle_cb_phys = 0;
@@ -9603,6 +9901,7 @@ impl LiveEngine {
             EngineArchMode::Pascal(profile.id)
         };
         self.signed_gr = graphics.is_some();
+        self.gr_recovery = graphics.is_some_and(|graphics| graphics.recovery);
         self.context_saves_noted = 0;
         if let Some(irq) = self.live_irq_ctx() {
             irq.cilp_saves_reported.store(0, Ordering::Relaxed);
@@ -9729,6 +10028,7 @@ impl LiveEngine {
             if let Err(error) = self.save_gp100_golden_context(main_sz, graphics) {
                 self.active = false;
                 self.signed_gr = false;
+                self.gr_recovery = false;
                 self.gr_ctx_vram = 0;
                 self.rollback_pascal_userd_bar1_on_activation_error();
                 return Err(error);
@@ -10137,6 +10437,14 @@ impl LiveEngine {
         if !self.active || self.pci.is_null() {
             return (0, 0, 0, false);
         }
+        if self.gr_recovery && runlist == 0 {
+            return self.clear_gp100_graphics_faults(
+                allow_gr0_reset,
+                skip_inst_ptr,
+                is_faulting_context,
+                follow_up,
+            );
+        }
         let mut gr_reset_in_flight = is_gr_reset_in_flight(self.pci);
         let rl_bit = 1u32 << (runlist & 31);
         // 1. Disable scheduling on the faulting runlist (`0x2630`) with verified readback.
@@ -10212,7 +10520,8 @@ impl LiveEngine {
         //    `rc_may_reset_shared_gr`: either as sole occupant, or on shared GR0 (`runlist == 0`)
         //    ONLY when GR0 is physically stuck on a valid resident context of the faulting TSG
         //    and no unacknowledged PGRAPH exception (bit 21) or capture veto is pending.
-        //    Never on a GP100 that runs channels: its runtime refuses the reset, and the pulse of
+        //    Never on a GP100 that runs channels: its runtime refuses the reset without
+        //    `gp100_gr_recovery` (with it, runlist 0 has left this function above), and the pulse of
         //    `0x409614` below would hit NVIDIA's signed FECS, which may still save this context and
         //    serves the next program. Stock divergence SD-264.
         let shared_pgraph_vetoed = !allow_gr0_reset
@@ -11963,7 +12272,7 @@ impl Engine for LiveEngine {
             Ok(waited_us) => waited_us,
             Err(st) => return st,
         };
-        self.preempt_asked = group & 0xfff;
+        self.note_preempt_asked(group);
         if self
             .pci_write32_checked(TSG_PREEMPT_REG, 0x0100_0000 | (group & 0xfff))
             .is_err()
@@ -12071,6 +12380,22 @@ impl Engine for LiveEngine {
 
     fn graphics_lost(&self, _gpu: u32) -> bool {
         is_graphics_lost(self.pci)
+    }
+
+    fn recovery_step(&mut self, _gpu: u32, runlist: u32, step: RecoveryStep, st: NvStatus) {
+        if !self.gr_recovery || runlist != 0 {
+            return;
+        }
+        let letter = match step {
+            RecoveryStep::Start => {
+                self.gr_recovery_logged = crate::clock::LinuxClock.monotonic_ns();
+                return;
+            }
+            RecoveryStep::GroupOff => b'a',
+            RecoveryStep::GroupRemoved => b'l',
+            RecoveryStep::Notified => b'm',
+        };
+        self.log_step(letter, st.0 as i32);
     }
 
     fn video_notify_begin(&mut self, _gpu: u32, _address: u64, _size: u64) -> NvStatus {
@@ -14867,6 +15192,12 @@ impl Engine for LiveEnginePool {
         self.by_gpu(gpu).is_some_and(|e| e.graphics_lost(gpu))
     }
 
+    fn recovery_step(&mut self, gpu: u32, runlist: u32, step: RecoveryStep, st: NvStatus) {
+        if let Some(e) = self.by_gpu_mut(gpu) {
+            e.recovery_step(gpu, runlist, step, st);
+        }
+    }
+
     fn video_notify_begin(&mut self, gpu: u32, address: u64, size: u64) -> NvStatus {
         match self.by_gpu_mut(gpu) {
             Some(e) => e.video_notify_begin(gpu, address, size),
@@ -15629,6 +15960,11 @@ mod tests {
     }
 
     #[unsafe(no_mangle)]
+    extern "C" fn nv_rs_gp100_recovery_step(_pci: *mut c_void, step: u8, error: i32, _us: u64) {
+        RECOVERY_STEPS.with_borrow_mut(|steps| steps.push((char::from(step), error)));
+    }
+
+    #[unsafe(no_mangle)]
     extern "C" fn nv_rs_v100_internal_vram_mb() -> u32 {
         0
     }
@@ -15687,6 +16023,8 @@ mod tests {
         /// What the allocation of a fault ring returns.
         static RING_ALLOC_ERROR: Cell<i32> = const { Cell::new(-19) };
         static RINGS_HELD: Cell<u32> = const { Cell::new(0) };
+        /// The steps of a recovery that were logged, as `(letter, error)`.
+        static RECOVERY_STEPS: RefCell<Vec<(char, i32)>> = const { RefCell::new(Vec::new()) };
         /// The `live_pci_irq` module parameter.
         static LIVE_PCI_IRQ: Cell<bool> = const { Cell::new(false) };
         /// Whether a reboot, a power off or a kexec has begun.
@@ -15837,6 +16175,9 @@ mod tests {
         busy_until: BTreeMap<u64, (u64, u32)>,
         /// `TSG_PREEMPT` stays pending once a preempt is written.
         hang_after_preempt: bool,
+        /// PFIFO of a Pascal chip has a context in the graphics engine: a triggered MMU fault gets its
+        /// record and marks the engine as faulted, until `0x262c` is written.
+        gr_loaded: bool,
         reg_writes: Vec<(u64, u32)>,
         /// Register offsets whose writes fail.
         fail_reg_writes: Vec<u64>,
@@ -15920,6 +16261,7 @@ mod tests {
                 read_seq: BTreeMap::new(),
                 busy_until: BTreeMap::new(),
                 hang_after_preempt: false,
+                gr_loaded: false,
                 reg_writes: Vec::new(),
                 fail_reg_writes: Vec::new(),
                 fail_ccsr_command: None,
@@ -16154,6 +16496,23 @@ mod tests {
             }
             if offset == TSG_PREEMPT_REG && self.hang_after_preempt {
                 self.busy_until.insert(offset, (u64::MAX, TSG_PREEMPT_PENDING));
+            }
+            if self.gr_loaded {
+                let context = self.plain_regs.get(&0x40_9b00).copied().unwrap_or(0);
+                let mut update = |reg, clear: u32, set: u32| {
+                    let word = self.plain_regs.entry(reg).or_insert(0);
+                    *word = *word & !clear | set;
+                };
+                match offset {
+                    0x2a30 if val != 0 => {
+                        update(0x2800, u32::MAX, context & 0x0fff_ffff);
+                        update(0x259c, 0, 1);
+                        update(GR_ENGINE_STATUS, 0, 1 << 30);
+                    }
+                    0x259c => update(offset, val, 0),
+                    0x262c => update(GR_ENGINE_STATUS, (val & 1) << 30, 0),
+                    _ => {}
+                }
             }
             if offset as u32 == gg::FECS_METHOD_PUSH {
                 self.fecs_last_method = val;
@@ -29032,6 +29391,7 @@ mod tests {
         body(&SignedGraphics {
             regions: &regions,
             pascal: &pascal,
+            recovery: true,
         })
     }
 
@@ -29060,7 +29420,7 @@ mod tests {
                 Ok(())
             );
         });
-        assert!(eng.active && eng.has_signed_gr());
+        assert!(eng.active && eng.has_signed_gr() && eng.gr_recovery);
         // The RC reset path of GV100 must not take the scratch context of a GP100.
         assert_eq!(GOLDEN_SCRATCH_INST.load(Ordering::Acquire), scratch);
         mock.with(|m| {
@@ -29192,7 +29552,7 @@ mod tests {
                 sw_ctx_load: &[0; 5],
                 ..*graphics.regions
             };
-            let damaged = SignedGraphics { regions: &damaged, pascal: graphics.pascal };
+            let damaged = SignedGraphics { regions: &damaged, ..*graphics };
             assert_eq!(activate(0x2600, &damaged), Err(-5));
             assert!(!asked());
             assert_eq!(activate(0x2600, graphics), Ok(()));
@@ -29787,14 +30147,604 @@ mod tests {
         }
     }
 
+    unsafe extern "C" {
+        fn nv_rs_test_gr_reset_act(action: Option<extern "C" fn()>);
+        fn nv_rs_test_gr_reset_arm(armed: bool, rc: i32);
+        fn nv_rs_test_gr_reset_set_in_flight(in_flight: bool);
+        fn nv_rs_test_gr_reset_calls() -> u32;
+    }
+
+    /// Stands for the reset among the register writes, with `SCHED_DISABLE` at that time.
+    const GR_RESET: u64 = u64::MAX;
+    const GR_BUSY: u32 = 1 << 31;
+    const GR_FAULTED: u32 = 1 << 30;
+
+    /// The reset by the runtime's thread: nothing is loaded and no preempt pending afterwards.
+    extern "C" fn mock_graphics_reset() {
+        MOCK_PRAMIN.with(|m| {
+            let mut m = m.borrow_mut();
+            let m = m.as_mut().unwrap();
+            m.reg_writes.push((GR_RESET, m.sched_disabled));
+            m.plain_regs.insert(0x40_0700, 0);
+            m.plain_regs.insert(0x40_9b00, 0);
+            let status = m.plain_regs.entry(GR_ENGINE_STATUS).or_insert(0);
+            *status &= GR_FAULTED;
+            m.hang_after_preempt = false;
+            m.busy_until.remove(&TSG_PREEMPT_REG);
+        });
+    }
+
+    /// The next resets of the graphics engine end with `error` after `action`.
+    fn arm_graphics_reset(error: i32, action: extern "C" fn()) {
+        // SAFETY: test hooks in `tests/kernel-unit/ffi.c`; the tests run on one thread.
+        unsafe {
+            nv_rs_test_gr_reset_arm(true, error);
+            nv_rs_test_gr_reset_act(Some(action));
+        }
+        RECOVERY_STEPS.take();
+    }
+
+    fn graphics_resets() -> u32 {
+        // SAFETY: as in `arm_graphics_reset`.
+        unsafe { nv_rs_test_gr_reset_calls() }
+    }
+
+    /// Sets the graphics engine of a GP100: PFIFO's status, the context FECS holds, PGRAPH's status.
+    fn load_graphics(host: u32, context: u32, status: u32) {
+        MOCK_PRAMIN.with(|m| {
+            let mut m = m.borrow_mut();
+            let m = m.as_mut().unwrap();
+            m.gr_loaded = true;
+            m.sched_disabled = 0;
+            m.plain_regs.insert(GR_ENGINE_STATUS, host);
+            m.plain_regs.insert(0x40_9b00, context);
+            m.plain_regs.insert(0x40_0700, status);
+            m.plain_regs.insert(0x2140, 0x1000_0001);
+            m.reg_writes.clear();
+        });
+    }
+
+    /// The runtime of a GPU whose graphics may be lost has ended.
+    fn end_lost_runtime(mock: &MockPraminGuard, gpu_id: u32) {
+        clear_graphics_lost(mock.pci());
+        clear_gr_reset_deferred(gpu_id);
+    }
+
+    fn steps_of(letters: &str) -> Vec<(char, i32)> {
+        letters.chars().map(|letter| (letter, 0)).collect()
+    }
+
+    /// A group that hangs in the graphics engine: the whole way from its error to the free channel.
+    #[test]
+    fn a_program_that_hangs_a_gp100_is_taken_off_by_a_reset() {
+        let _host_time = HostTimeStopped::new();
+        let gp100 = legacy_hal::chip::profile_for_chip(ChipId::Gp100);
+        for recovery in [false, true] {
+            let mock = MockPraminGuard::install();
+            let mut pool = LiveEnginePool::new();
+            let mut table = RmTable::new_in();
+            let active =
+                pool.activate_legacy(TSG_GPU, mock.pci(), gp100, 0x1000, 0x1_0000_0000, false, None);
+            assert_eq!(active, Ok(()));
+            let group = open_tsg_on(&mut table, &mut pool, 1, 0x100, 1);
+            pool.engines[0].signed_gr = true;
+            pool.engines[0].gr_recovery = recovery;
+            let instance = table.channel(1, 0x101).unwrap().instance.address;
+            load_graphics(GR_BUSY | LOADED | group, GR_BUSY | (instance >> 12) as u32, 1);
+            mock.with(|m| m.hang_after_preempt = true);
+            arm_graphics_reset(0, mock_graphics_reset);
+
+            let mut recover = |instance| {
+                let mut os = nv_rs_core::rmapi::memory::NoOs;
+                let xid = nv_rs_core::gpu::rc_recovery::xid::GR_EXCEPTION;
+                table.rc_recover_by_instance(&mut pool, &mut os, TSG_GPU, instance, xid, 1)
+            };
+            // An error of a channel that is gone resets nothing.
+            assert_eq!(recover(instance + 0x1000), None);
+            assert_eq!((graphics_resets(), RECOVERY_STEPS.take()), (0, vec![]));
+            assert!(recover(instance).is_some());
+
+            assert_eq!(graphics_resets(), u32::from(recovery));
+            assert_eq!(table.channel(1, 0x101).unwrap().bound, !recovery);
+            assert_eq!(mock.with(|m| m.sched_disabled), 0);
+            let mut steps = RECOVERY_STEPS.take();
+            if recovery {
+                assert_eq!(steps.remove(0), ('a', status::TIMEOUT.0 as i32));
+                assert_eq!(steps, steps_of("bcjklm"));
+                let order = [SCHED_DISABLE_REG, 0x2140, 0x2a30, 0x259c, GR_RESET, 0x262c, TSG_PREEMPT_REG];
+                let writes: Vec<_> = mock.with(|m| {
+                    m.reg_writes.iter().copied().filter(|write| order.contains(&write.0)).collect()
+                });
+                let preempt = (TSG_PREEMPT_REG, 0x0100_0000 | group);
+                assert_eq!(
+                    writes,
+                    [
+                        preempt,
+                        (SCHED_DISABLE_REG, 1),
+                        (0x2140, 1),
+                        (0x2a30, 0x100),
+                        (0x259c, 1),
+                        (0x2140, 0x1000_0001),
+                        (0x2a30, 0),
+                        (GR_RESET, 1),
+                        (0x262c, 1),
+                        (SCHED_DISABLE_REG, 0),
+                        preempt,
+                    ]
+                );
+                // The second look of the recovery finds nothing left to reset.
+                let owns = |inst| inst == instance;
+                let left = pool.engines[0].rc_clear_engine_faults(0, false, true, instance, &owns, None);
+                assert_eq!((left, graphics_resets()), ((0, 0, 0, false), 1));
+                assert_eq!(RECOVERY_STEPS.take(), steps_of("n"));
+            } else {
+                assert_eq!(steps, []);
+            }
+            mock.with(|m| {
+                m.hang_after_preempt = false;
+                m.busy_until.clear();
+            });
+            pool.clear_and_free();
+        }
+    }
+
+    /// A killed program whose kernel does not end: no error is reported, and its channels ask for the
+    /// reset when they go. Without the reset they stay behind.
+    #[test]
+    fn a_killed_program_that_hangs_a_gp100_is_taken_off_by_a_reset() {
+        let _host_time = HostTimeStopped::new();
+        let gp100 = legacy_hal::chip::profile_for_chip(ChipId::Gp100);
+        for (recovery, channels) in [(false, 1), (true, 1), (true, 2)] {
+            let mock = MockPraminGuard::install();
+            let mut pool = LiveEnginePool::new();
+            let mut table = RmTable::new_in();
+            let active =
+                pool.activate_legacy(TSG_GPU, mock.pci(), gp100, 0x1000, 0x1_0000_0000, false, None);
+            assert_eq!(active, Ok(()));
+            let group = open_tsg_on(&mut table, &mut pool, 1, 0x100, channels);
+            pool.engines[0].signed_gr = true;
+            pool.engines[0].gr_recovery = recovery;
+            let instance = table.channel(1, 0x101).unwrap().instance.address;
+            load_graphics(GR_BUSY | LOADED | group, GR_BUSY | (instance >> 12) as u32, 1);
+            mock.with(|m| m.hang_after_preempt = true);
+            arm_graphics_reset(0, mock_graphics_reset);
+
+            for channel in 0x101..=0x100 + channels {
+                let unbind = (0x80_0000 + 8 * u64::from(table.channel(1, channel).unwrap().id), 0);
+                table.channel_free(&mut pool, 1, channel);
+                assert_eq!(mock.with(|m| m.reg_writes.contains(&unbind)), recovery);
+            }
+            assert_eq!(graphics_resets(), u32::from(recovery));
+            assert_eq!(mock.with(|m| m.sched_disabled), 0);
+            let mut steps = RECOVERY_STEPS.take();
+            if recovery {
+                assert_eq!(steps.remove(0), ('a', status::TIMEOUT.0 as i32));
+                assert_eq!(steps, steps_of("bcjk"));
+            } else {
+                assert_eq!(steps, []);
+            }
+            mock.with(|m| {
+                m.hang_after_preempt = false;
+                m.busy_until.clear();
+            });
+            pool.clear_and_free();
+        }
+    }
+
+    #[test]
+    fn a_gp100_is_reset_only_for_the_group_in_recovery() {
+        const INSTANCE: u64 = 0x1_7c4a_8000;
+        const OWN: u32 = GR_BUSY | (INSTANCE >> 12) as u32;
+        const OTHER: u32 = OWN + 1;
+        const FAULTED: u32 = GR_FAULTED | LOADED | 3;
+        let _host_time = HostTimeStopped::new();
+        let mock = MockPraminGuard::install();
+        let mut eng = signed_gp100_engine(&mock);
+        eng.gr_recovery = true;
+        let owns = |inst| inst == INSTANCE;
+        // Alone on runlist 0?, PFIFO's status, FECS's context, PGRAPH's status and exceptions.
+        for (sole, host, context, status, exceptions, reset) in [
+            // It hangs, or PFIFO has stopped the engine after an MMU fault.
+            (true, GR_BUSY, OWN, 1, 0, true),
+            (true, FAULTED, OWN, 0, 0, true),
+            (true, FAULTED, 0, 0, 0, true),
+            (false, FAULTED, OWN, 0, 0, true),
+            (false, FAULTED, 0, 0, 0, true),
+            (false, 0, OWN, 1, 0, true),
+            // It is only loaded, or nothing is.
+            (true, 0, OWN, 0, 0, false),
+            (true, 0, 0, 0, 0, false),
+            // Another group's context would be lost, or its error not reported.
+            (true, FAULTED, OTHER, 1, 0, false),
+            (false, FAULTED, OTHER, 1, 0, false),
+            (false, GR_BUSY, 0, 1, 0, false),
+            (false, FAULTED, OWN, 1, 1 << 21, false),
+            // The registers do not answer.
+            (true, FAULTED, 0xbadf_1100, 1, 0, false),
+            (true, u32::MAX, OWN, 1, 0, false),
+        ] {
+            let case = (sole, host, context, status, exceptions);
+            load_graphics(host, context, status);
+            set_reg(0x40_0100, exceptions);
+            arm_graphics_reset(0, mock_graphics_reset);
+            let _ = eng.rc_clear_engine_faults(0, true, sole, INSTANCE, &owns, None);
+            assert_eq!(graphics_resets(), u32::from(reset), "{case:x?}");
+            // The fault is triggered only when PFIFO has not stopped the engine by itself.
+            let triggers = mock_writes_to(0x2a30).iter().filter(|&&value| value != 0).count();
+            assert_eq!(triggers, usize::from(reset && host & GR_FAULTED == 0), "{case:x?}");
+            assert_eq!(mock_writes_to(0x262c), [1], "{case:x?}");
+            assert_eq!(mock_writes_to(SCHED_DISABLE_REG), [1, 0], "{case:x?}");
+            let letters = if reset { "bcjk" } else { "n" };
+            assert_eq!(RECOVERY_STEPS.take(), steps_of(letters), "{case:x?}");
+            assert!(!eng.graphics_lost(0x100));
+        }
+        eng.clear_and_free();
+    }
+
+    /// `TSG_PREEMPT` is one register for all runlists. While it waits for a group on a copy engine, a
+    /// program on the graphics engine that closes was not asked to leave, so it need not hang.
+    #[test]
+    fn a_hung_copy_group_does_not_cost_a_gp100_its_graphics() {
+        let _host_time = HostTimeStopped::new();
+        let gp100 = legacy_hal::chip::profile_for_chip(ChipId::Gp100);
+        for runlist_known in [true, false] {
+            let mock = MockPraminGuard::install();
+            let mut pool = LiveEnginePool::new();
+            let mut table = RmTable::new_in();
+            let active =
+                pool.activate_legacy(TSG_GPU, mock.pci(), gp100, 0x1000, 0x1_0000_0000, false, None);
+            assert_eq!(active, Ok(()));
+            // Copy engine 0 has runlist 6.
+            pool.engines[0].ptop_copy = Some(core::array::from_fn(|ce| (ce == 0).then_some(6)));
+            let group = open_tsg_on(&mut table, &mut pool, 1, 0x100, 1);
+            let copy_group = open_tsg_on(&mut table, &mut pool, 9, 0x200, 1);
+            pool.engines[0].signed_gr = true;
+            pool.engines[0].gr_recovery = true;
+            let channel = table.channel(1, 0x101).unwrap();
+            let unbind = (0x80_0000 + 8 * u64::from(channel.id), 0);
+            load_graphics(LOADED | group, GR_BUSY | (channel.instance.address >> 12) as u32, 0);
+            mock.with(|m| m.hang_after_preempt = true);
+            assert_eq!(pool.preempt_group(TSG_GPU, copy_group, true, None), status::TIMEOUT);
+            if !runlist_known {
+                pool.engines[0].preempt_asked_runlist = None;
+            }
+            arm_graphics_reset(0, mock_graphics_reset);
+
+            table.channel_free(&mut pool, 1, 0x101);
+            assert_eq!(graphics_resets(), 0);
+            assert_eq!(RECOVERY_STEPS.take(), [('a', status::TIMEOUT.0 as i32), ('n', 0)]);
+            assert!(mock_writes_to(SCHED_DISABLE_REG).is_empty());
+            assert!(!pool.graphics_lost(TSG_GPU));
+            // The channel stays behind until the copy group has left.
+            assert!(!mock.with(|m| m.reg_writes.contains(&unbind)));
+            mock.with(|m| {
+                m.hang_after_preempt = false;
+                m.busy_until.clear();
+            });
+            table.recover_retired_channels(&mut pool, TSG_GPU);
+            assert!(mock.with(|m| m.reg_writes.contains(&unbind)));
+            pool.clear_and_free();
+        }
+    }
+
+    /// The other signs of a hang still count then. The reset does not end that preempt, and need not.
+    #[test]
+    fn the_preempt_of_a_copy_group_is_no_sign_of_hung_graphics() {
+        const INSTANCE: u64 = 0x1_7c4a_8000;
+        const OWN: u32 = GR_BUSY | (INSTANCE >> 12) as u32;
+        let _host_time = HostTimeStopped::new();
+        let mock = MockPraminGuard::install();
+        let mut eng = signed_gp100_engine(&mock);
+        eng.gr_recovery = true;
+        eng.preempt_asked_runlist = Some(6);
+        let owns = |inst| inst == INSTANCE;
+        // Alone on runlist 0?, PGRAPH's status.
+        for (sole, status, resets, last) in [
+            (true, 0, 0, ('n', 0)),
+            (false, 0, 0, ('n', 0)),
+            (true, 1, 1, ('k', -16)),
+            (false, 1, 1, ('k', -16)),
+        ] {
+            load_graphics(0, OWN, status);
+            set_reg(TSG_PREEMPT_REG, TSG_PREEMPT_PENDING);
+            arm_graphics_reset(0, mock_graphics_reset);
+            let _ = eng.rc_clear_engine_faults(0, true, sole, INSTANCE, &owns, None);
+            assert_eq!(graphics_resets(), resets, "{sole} {status}");
+            assert_eq!(RECOVERY_STEPS.take().last(), Some(&last), "{sole} {status}");
+            assert_eq!(mock_writes_to(SCHED_DISABLE_REG), [1, 0]);
+            assert!(!eng.graphics_lost(0x100));
+        }
+        eng.clear_and_free();
+    }
+
+    /// The time is for the release of the protected region then. The group ran out of a shared limit
+    /// and may be slow only.
+    #[test]
+    fn a_gp100_is_not_reset_once_the_machine_goes_down() {
+        const INSTANCE: u64 = 0x1_7c4a_8000;
+        const OWN: u32 = GR_BUSY | (INSTANCE >> 12) as u32;
+        let _host_time = HostTimeStopped::new();
+        let owns = |inst| inst == INSTANCE;
+        for going_down in [false, true] {
+            let mock = MockPraminGuard::install();
+            let mut eng = signed_gp100_engine(&mock);
+            eng.gr_recovery = true;
+            eng.preempt_asked_runlist = Some(0);
+            let resets = u32::from(!going_down);
+            GOING_DOWN.set(going_down);
+            // The preempt ran out of time. Runlist 0 is not even paused for that.
+            load_graphics(GR_BUSY, OWN, 1);
+            arm_graphics_reset(0, mock_graphics_reset);
+            let recovered = eng.rc_recover_preempt_timeout_for_context(0x100, 0, true, &owns);
+            assert_eq!((recovered, graphics_resets()), (!going_down, resets));
+            let (steps, paused) = if going_down { ("", vec![]) } else { ("bcjk", vec![1, 0]) };
+            assert_eq!(RECOVERY_STEPS.take(), steps_of(steps));
+            assert_eq!(mock_writes_to(SCHED_DISABLE_REG), paused);
+            // The rest of the recovery from an Xid clears the faults, and other groups run on.
+            load_graphics(GR_BUSY, OWN, 1);
+            arm_graphics_reset(0, mock_graphics_reset);
+            let _ = eng.rc_clear_engine_faults(0, true, true, INSTANCE, &owns, None);
+            assert_eq!(graphics_resets(), resets);
+            assert_eq!(RECOVERY_STEPS.take(), steps_of(if going_down { "n" } else { "bcjk" }));
+            assert_eq!(mock_writes_to(0x262c), [1]);
+            assert_eq!(mock_writes_to(SCHED_DISABLE_REG), [1, 0]);
+            assert!(!eng.graphics_lost(0x100));
+            GOING_DOWN.set(false);
+            eng.clear_and_free();
+        }
+    }
+
+    #[test]
+    fn a_gp100_whose_reset_fails_stays_stopped() {
+        const INSTANCE: u64 = 0x1_7c4a_8000;
+        const OWN: u32 = GR_BUSY | (INSTANCE >> 12) as u32;
+        extern "C" fn nothing_helps() {}
+        let _host_time = HostTimeStopped::new();
+        let owns = |inst| inst == INSTANCE;
+        for (error, action, last) in [
+            (-5, mock_graphics_reset as extern "C" fn(), ('x', -5)),
+            (-110, nothing_helps, ('x', -110)),
+            // The reset works, but the preempt is still pending.
+            (0, nothing_helps, ('k', status::TIMEOUT.0 as i32)),
+        ] {
+            let mock = MockPraminGuard::install();
+            let mut eng = signed_gp100_engine(&mock);
+            eng.gr_recovery = true;
+            eng.preempt_asked_runlist = Some(0);
+            load_graphics(GR_BUSY, OWN, 1);
+            set_reg(TSG_PREEMPT_REG, TSG_PREEMPT_PENDING);
+            arm_graphics_reset(error, action);
+            assert!(!eng.rc_recover_preempt_timeout_for_context(0x100, 0, true, &owns));
+            assert_eq!(RECOVERY_STEPS.take().last(), Some(&last));
+            assert!(eng.graphics_lost(0x100) && graphics_resets() == 1);
+            // Nothing starts runlist 0 again, and there is no second try.
+            for _ in 0..2 {
+                assert_eq!(mock.with(|m| m.sched_disabled), 1);
+                assert!(!eng.retry_pending_rc_sched_restores());
+                let _ = eng.rc_clear_engine_faults(0, true, true, INSTANCE, &owns, None);
+                assert!(!eng.rc_recover_preempt_timeout(0x100, 0, true));
+            }
+            assert_eq!(graphics_resets(), 1);
+            end_lost_runtime(&mock, 0x100);
+            assert!(!eng.graphics_lost(0x100));
+            eng.clear_and_free();
+        }
+    }
+
+    /// Nobody waits for the end of the reset, so nobody would see whether graphics works after it.
+    #[test]
+    fn a_gp100_whose_reset_takes_too_long_stays_stopped() {
+        const INSTANCE: u64 = 0x1_7c4a_8000;
+        const OWN: u32 = GR_BUSY | (INSTANCE >> 12) as u32;
+        extern "C" fn goes_on() {
+            // SAFETY: as in `arm_graphics_reset`.
+            unsafe { nv_rs_test_gr_reset_set_in_flight(true) };
+        }
+        let _host_time = HostTimeStopped::new();
+        let mock = MockPraminGuard::install();
+        let mut eng = signed_gp100_engine(&mock);
+        eng.gr_recovery = true;
+        eng.preempt_asked_runlist = Some(0);
+        let owns = |inst| inst == INSTANCE;
+        load_graphics(GR_BUSY, OWN, 1);
+        arm_graphics_reset(-115, goes_on);
+        assert!(!eng.rc_recover_preempt_timeout_for_context(0x100, 0, true, &owns));
+        assert_eq!(graphics_resets(), 1);
+        assert_eq!(RECOVERY_STEPS.take(), [('b', 0), ('c', 0), ('x', -115)]);
+        // A second error meanwhile asks for no other reset.
+        let second = eng.rc_clear_engine_faults(0, true, true, INSTANCE, &owns, None);
+        assert_eq!((second.0, second.1, second.3), (u32::MAX, u32::MAX, true));
+        assert_eq!(graphics_resets(), 1);
+        assert_eq!(mock_writes_to(0x262c), [1]);
+        assert!(eng.retry_pending_rc_sched_restores());
+        assert_eq!(mock.with(|m| m.sched_disabled), 1);
+        // The reset has ended.
+        // SAFETY: as in `arm_graphics_reset`.
+        unsafe { nv_rs_test_gr_reset_set_in_flight(false) };
+        assert!(!eng.retry_pending_rc_sched_restores());
+        assert_eq!(mock.with(|m| m.sched_disabled), 1);
+        assert!(eng.graphics_lost(0x100));
+        end_lost_runtime(&mock, 0x100);
+        eng.clear_and_free();
+    }
+
+    /// The channel of a killed program closes with the interrupt armed.
+    #[test]
+    fn the_interrupt_thread_waits_while_a_gp100_is_reset() {
+        const INSTANCE: u64 = 0x1_7c4a_8000;
+        const OWN: u32 = GR_BUSY | (INSTANCE >> 12) as u32;
+        unsafe extern "C" {
+            safe fn nv_rs_test_irq_arm(armed: bool);
+            safe fn nv_rs_test_irq_quiesced() -> bool;
+        }
+        thread_local! {
+            static HELD: Cell<bool> = const { Cell::new(false) };
+        }
+        extern "C" fn reset() {
+            HELD.set(nv_rs_test_irq_quiesced());
+            mock_graphics_reset();
+        }
+        extern "C" fn goes_on() {
+            // SAFETY: as in `arm_graphics_reset`.
+            unsafe { nv_rs_test_gr_reset_set_in_flight(true) };
+        }
+        let _host_time = HostTimeStopped::new();
+        nv_rs_test_irq_arm(true);
+        let owns = |inst| inst == INSTANCE;
+        // The interrupt is armed or already held by the caller, the reset ends or goes on, and what
+        // is then left to the next poll.
+        for (armed, ends, left) in [(true, true, false), (false, true, false), (true, false, true)] {
+            let mock = MockPraminGuard::install();
+            let mut eng = signed_gp100_engine(&mock);
+            eng.gr_recovery = true;
+            eng.preempt_asked_runlist = Some(0);
+            eng.irq_handle = core::ptr::dangling_mut();
+            // As in `signed_gp100_counts_the_saves_it_clears_and_restarts_the_count`.
+            eng.irq_ctx_slot = (MAX_LIVE_GPUS - 1) as u8;
+            eng.live_irq_ctx().unwrap().armed.store(armed, Ordering::Release);
+            load_graphics(GR_BUSY, OWN, 1);
+            HELD.set(false);
+            arm_graphics_reset(if ends { 0 } else { -115 }, if ends { reset } else { goes_on });
+            let done = eng.rc_recover_preempt_timeout_for_context(0x100, 0, true, &owns);
+            assert_eq!((done, graphics_resets()), (ends, 1));
+            assert_eq!(HELD.get(), armed && ends);
+            assert_eq!(nv_rs_test_irq_quiesced(), left);
+            assert_eq!(take_irq_rearm_after_gr_reset(0x100), left);
+            // SAFETY: as in `arm_graphics_reset`.
+            unsafe { nv_rs_test_gr_reset_set_in_flight(false) };
+            end_lost_runtime(&mock, 0x100);
+            eng.live_irq_ctx().unwrap().armed.store(false, Ordering::Release);
+            eng.irq_handle = core::ptr::null_mut();
+            eng.active = false;
+            eng.clear_and_free();
+        }
+        nv_rs_test_irq_arm(false);
+    }
+
+    /// The interrupt thread would take what PGRAPH's registers read in reset for interrupts.
+    #[test]
+    fn a_gp100_is_not_reset_while_its_interrupt_thread_may_run() {
+        const INSTANCE: u64 = 0x1_7c4a_8000;
+        const OWN: u32 = GR_BUSY | (INSTANCE >> 12) as u32;
+        unsafe extern "C" {
+            safe fn nv_rs_test_irq_arm(armed: bool);
+            safe fn nv_rs_test_irq_quiesce_error(error: i32);
+        }
+        let _host_time = HostTimeStopped::new();
+        let mock = MockPraminGuard::install();
+        let mut eng = signed_gp100_engine(&mock);
+        eng.gr_recovery = true;
+        eng.preempt_asked_runlist = Some(0);
+        eng.irq_handle = core::ptr::dangling_mut();
+        // As in `signed_gp100_counts_the_saves_it_clears_and_restarts_the_count`.
+        eng.irq_ctx_slot = (MAX_LIVE_GPUS - 1) as u8;
+        eng.live_irq_ctx().unwrap().armed.store(true, Ordering::Release);
+        nv_rs_test_irq_arm(true);
+        nv_rs_test_irq_quiesce_error(-5);
+        load_graphics(GR_BUSY, OWN, 1);
+        arm_graphics_reset(0, mock_graphics_reset);
+        let owns = |inst| inst == INSTANCE;
+        assert!(!eng.rc_recover_preempt_timeout_for_context(0x100, 0, true, &owns));
+        assert_eq!((graphics_resets(), RECOVERY_STEPS.take()), (0, vec![('n', -5)]));
+        // The other groups run on.
+        assert_eq!(mock_writes_to(SCHED_DISABLE_REG), [1, 0]);
+        assert!(!eng.graphics_lost(0x100));
+        nv_rs_test_irq_quiesce_error(0);
+        nv_rs_test_irq_arm(false);
+        eng.live_irq_ctx().unwrap().armed.store(false, Ordering::Release);
+        eng.irq_handle = core::ptr::null_mut();
+        eng.active = false;
+        eng.clear_and_free();
+    }
+
+    /// The answer can let runlist 0 go on at once, so the mark comes first.
+    #[test]
+    fn a_gp100_is_lost_before_its_failed_reset_is_answered() {
+        unsafe extern "C" {
+            safe fn nv_rs_test_gr_answer_to(answer: Option<extern "C" fn(i32)>);
+        }
+        std::thread_local! {
+            /// The error of each answer, and whether graphics was lost by then.
+            static ANSWERS: RefCell<Vec<(i32, bool)>> = const { RefCell::new(Vec::new()) };
+        }
+        extern "C" fn answer(error: i32) {
+            let lost = is_graphics_lost(ACTIVE_MOCK_PCI.get());
+            ANSWERS.with_borrow_mut(|answers| answers.push((error, lost)));
+        }
+        let mock = MockPraminGuard::install();
+        nv_rs_test_gr_answer_to(Some(answer));
+        for (going_down, result, resets, answered) in [
+            (false, Some(Ok(())), 1, (0, false)),
+            (false, Some(Err(-110)), 1, (-110, true)),
+            // The machine has begun to go down since the engine asked.
+            (true, Some(Ok(())), 0, (-19, true)),
+            // A card without this reset, or `gp100_gr_recovery=0`.
+            (false, None, 0, (-95, false)),
+            (true, None, 0, (-95, false)),
+        ] {
+            let begun = &Cell::new(0);
+            let reset = result.map(|result| {
+                move || {
+                    begun.set(begun.get() + 1);
+                    result
+                }
+            });
+            GOING_DOWN.set(going_down);
+            crate::gp100_signed_gr::answer_reset(mock.pci(), reset);
+            GOING_DOWN.set(false);
+            assert_eq!((begun.get(), ANSWERS.take()), (resets, vec![answered]));
+            end_lost_runtime(&mock, 0x100);
+        }
+        nv_rs_test_gr_answer_to(None);
+    }
+
+    /// Without the mark nothing keeps runlist 0 paused after a failed reset.
+    #[test]
+    fn a_lost_gp100_that_cannot_be_marked_is_logged() {
+        let mock = MockPraminGuard::install();
+        let others: Vec<_> = (1..=MAX_LIVE_GPUS).map(|card| (card * 0x10) as *mut c_void).collect();
+        NOTES.take();
+        others.iter().for_each(|&card| mark_graphics_lost(card));
+        assert_eq!(NOTES.take(), []);
+        mark_graphics_lost(mock.pci());
+        assert_eq!(NOTES.take(), [(NOTE_GRAPHICS_LOST_UNMARKED, 0)]);
+        assert!(!is_graphics_lost(mock.pci()));
+        others.iter().for_each(|&card| clear_graphics_lost(card));
+        mark_graphics_lost(mock.pci());
+        assert!(is_graphics_lost(mock.pci()));
+        assert_eq!(NOTES.take(), []);
+        clear_graphics_lost(mock.pci());
+    }
+
+    #[test]
+    fn a_fault_during_the_reset_of_a_gp100_is_reported() {
+        const INSTANCE: u64 = 0x1_7c4a_8000;
+        const OWN: u32 = GR_BUSY | (INSTANCE >> 12) as u32;
+        extern "C" fn another_channel_faults() {
+            mock_graphics_reset();
+            for (reg, value) in [(0x2100, 1 << 28), (0x259c, 1 << 3), (0x2830, 0x12345), (0x283c, 0x80)] {
+                set_reg(reg, value);
+            }
+        }
+        let _host_time = HostTimeStopped::new();
+        RC_RING_FULL.set(false);
+        SCHEDULED_RC.take();
+        let mock = MockPraminGuard::install();
+        let mut eng = signed_gp100_engine(&mock);
+        eng.gr_recovery = true;
+        eng.preempt_asked_runlist = Some(0);
+        load_graphics(GR_BUSY, OWN, 1);
+        arm_graphics_reset(0, another_channel_faults);
+        let owns = |inst| inst == INSTANCE;
+        assert!(eng.rc_recover_preempt_timeout_for_context(0x100, 0, true, &owns));
+        assert_eq!(SCHEDULED_RC.take(), [(0x1234_5000, 31, 0, 0, 0x80)]);
+        assert_eq!(graphics_resets(), 1);
+        eng.clear_and_free();
+    }
+
     #[test]
     fn shared_gr0_resets_only_when_physically_stuck_on_faulting_context() {
         use nv_rs_core::rmapi::channel::Engine;
-        unsafe extern "C" {
-            fn nv_rs_test_gr_reset_arm(armed: bool, rc: i32);
-            fn nv_rs_test_gr_reset_set_in_flight(in_flight: bool);
-            fn nv_rs_test_gr_reset_calls() -> u32;
-        }
 
         let mock = MockPraminGuard::install();
         let mut eng = LiveEngine::new();
@@ -30861,9 +31811,6 @@ mod tests {
             ("graphics stuck before the save of A", &[], SWITCH_A, 0, true),
             ("graphics stuck loading A", &[], LOAD_A, 0, true),
         ];
-        unsafe extern "C" {
-            fn nv_rs_test_gr_reset_arm(armed: bool, rc: i32);
-        }
         let _lock = crate::rmapi_node::lock_test_engine_pool();
         for (case, first, later, copy, torn_down) in cases {
             let mock = MockPraminGuard::install();

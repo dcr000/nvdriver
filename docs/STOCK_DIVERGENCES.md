@@ -250,7 +250,8 @@ a new entry starts at SD-26.
   (seen on Tesla P100: the three requests below are enough). What else stock asks of it was not examined; that clocks,
   voltage, power and temperature are among it is an assumption. How stock releases the region is not known.
 - **nvdriver:** `gp100_secure_boot` sends the same firmware three requests: the region, FECS, GPCCS. Then the firmware
-  runs on without another one until `stop` resets the PMU. No register of the board's two voltage regulators is written.
+  runs on without another one until `stop` resets the PMU; only a reset of the graphics engine (SD-264) repeats the
+  last two. No register of the board's two voltage regulators is written.
   Both are read before the ACR runs and compared after every step and during every wait for the firmware or FECS; the
   caller does it with `check_in_use` every 200 ms while the card is in use. On a change the PMU is reset, the voltage
   is left as it is, and the session is marked `distrusted`, as after any other failure once the firmware ran. A
@@ -263,11 +264,12 @@ a new entry starts at SD-26.
   Once the machine goes down (reboot, power off, kexec), `gp100_signed_gr=1` opens no GP100 any more, and a card that
   holds a region gets up to 10 s instead of 3 s to release it, also when a direct open of its diagnostic node holds
   the region. From then on all its groups share one preempt limit of 4 s (SD-110), each with 50 ms at least, so that
-  slow ones leave time for the release. Only the time that a group is really waited for counts. A session that could
-  not release its region, for example because an error had frozen the PCIe link, is kept and gets one more try: after
-  the recovery from the error, before the driver gives the card up, and when the machine goes down, where it waits 3 s
-  at most for the lock of the registers. After a reset of the slot it is not reached yet: `slot_reset` does not
-  restore the card's PCI config, so the driver gives the card up without a try. When a reset has cleared the MMU's
+  slow ones leave time for the release. Only the time that a group is really waited for counts. No reset of the
+  graphics engine alone is begun any more; one that has begun ends first, which can take 3 s (SD-264). A session that
+  could not release its region, for example because an error had frozen the PCIe link, is kept and gets one more try:
+  after the recovery from the error, before the driver gives the card up, and when the machine goes down, where it
+  waits 3 s at most for the lock of the registers. After a reset of the slot it is not reached yet: `slot_reset` does
+  not restore the card's PCI config, so the driver gives the card up without a try. When a reset has cleared the MMU's
   debug buffers that the start had set, they are not put back and the voltage is not compared; if the region is free
   too, nothing is written. The card stays refused also when the region was released.
 - **Why:** nothing here can check yet what this firmware does with a clock or voltage request, and a wrong voltage can
@@ -1775,13 +1777,30 @@ a new entry starts at SD-26.
   (Xid) leaves out the reset and the pulse of FECS that a GV100 gets there. At the end of the runtime,
   `NV_PMC_ENABLE` pulses PFIFO, PGRAPH and the copy engines each time a check fails: the channels do not drain, do not
   unbind, or leave the engine busy. Then the teardown goes on.
-- **Why:** a reset of PGRAPH stops FECS and GPCCS. Starting them again while programs run is not written yet.
+  With `gp100_gr_recovery=1` as well (default 0, not tested on a card) a program error or a killed program that PGRAPH
+  does not get over resets it while the others run: runlist 0 is paused, PGRAPH goes through its reset and is set up as
+  at the start, the PMU firmware loads FECS and GPCCS again, and PFIFO is let into PGRAPH again. If that fails, or is not
+  over after 10 s, there is no second try: runlist 0 stays paused, and new programs get `GPU_IS_LOST` until the last one
+  has closed the card. After a failed step from `d` to `i`
+  the PMU and PGRAPH are reset as well, and later opens of that card fail with `-EIO` until the module is loaded again.
+  There is one preempt register for all runlists. While it waits for a group that is not on runlist 0, or whose runlist
+  is not known, that preempt is no sign that PGRAPH hangs, and a program that closes behind it gets no reset: its
+  channels stay behind until that group has left, as without the parameter. Nor is there a reset when the interrupt
+  thread cannot be held back.
+  Once the machine goes down, no such reset is begun: it can take 3 s of the 10 s that the card has to release its
+  region (SD-262), and a group that had only 50 ms to leave need not hang. The engine asks for none then, and the
+  thread that does it looks once more right before it starts. A reset that has begun by then ends first. What is still
+  busy is reset at the end of the runtime, as without the parameter.
+- **Why:** a reset of PGRAPH stops FECS and GPCCS, and no card has started them again with this code yet.
 - **Stock's likely reason:** the other programs on the GPU go on after one of them has failed.
 - **Suspect it when:** new CUDA programs hang or time out after one was killed or had an error, until the last program
   has closed the card; memory of a killed program stays allocated until then; bring-up note `4c470361` at the end of the
-  runtime (bit 0: not drained, bit 1: not unbound, bit 2: engine busy, bit 8: the enable bits came back).
+  runtime (bit 0: not drained, bit 1: not unbound, bit 2: engine busy, bit 8: the enable bits came back). With the
+  parameter: the log has a line `gp100_gr_recovery: step` for every step, step `x` is a reset that failed, and note
+  `4c470394` a card that could not be marked as lost.
 - **Code:** `src/nvidia/kernel/rmapi_engine.rs` (`reset_gp100_channel_hardware`, `rc_clear_engine_faults`, comments
-  `stock divergence SD-264`; `wait_earlier_preempt`).
+  `stock divergence SD-264`; `wait_earlier_preempt`; `reset_gp100_graphics`),
+  `src/nvidia/src/gpu/gp100_secure_boot/recovery.rs` (`recover`).
 - **Status:** open.
 
 ### SD-266: graphics preemption (GfxP) is refused where the driver writes the preemption mode itself
