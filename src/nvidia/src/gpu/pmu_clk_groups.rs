@@ -1,9 +1,9 @@
 //! GV100 UNIT_CLK wire formats from the 580.178.04 RM and Falcon, verified
 //! against the NVD-450 reference encoder and NVD-445 super-surface captures.
 //!
-//! The functions at the end write the rows of the VBIOS tables into the records. GP100 uses them too
-//! (`gp100_clk_records`): what differs between the chips is an argument.
-//! Names from nvgpu in this file are those of OE4T/linux-nvgpu, branch `l4t/l4t-r32.7.4` (MIT).
+//! The functions at the end write the rows of the VBIOS tables into the records. GP100 uses them
+//! too (`gp100_clk_records`): what differs between the chips is an argument. Names from nvgpu in
+//! this file are those of OE4T/linux-nvgpu, branch `l4t/l4t-r32.7.4` (MIT).
 
 use crate::le::{get, idx, set};
 

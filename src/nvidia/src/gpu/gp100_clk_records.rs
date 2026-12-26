@@ -12,20 +12,22 @@
 //!
 //! The rows have the same layout as GV100's, so `pmu_clk_groups` writes them. This file has what is
 //! different on GP100:
-//! - The ten domains are in another order (HAL 1) and are the doubled ("2x") clocks. Order and domain
-//!   bits are those of NVIDIA's driver on two P100s (`nvml_ctrl::clk_domains_info_gp100`) [O].
+//! - The ten domains are in another order (HAL 1) and are the doubled ("2x") clocks. Order and
+//!   domain bits are those of NVIDIA's driver on two P100s (`nvml_ctrl::clk_domains_info_gp100`)
+//!   [O].
 //! - There are two voltage rails, the core and the SRAM. A program has a voltage equation for each,
 //!   and each has points of its own.
 //!
 //! The internal clock IDs are nvgpu's (`CLKWHICH_*`, `include/nvgpu/pmu/clk/clk.h`), with two
-//! exceptions. GPC2CLK is 0x0d as on GP107 (Michael S. Tsirkin in #332); nvgpu has 17 there. LTC2CLK
-//! is 0x15, and no open source has it: NVIDIA's driver 580.178.04 sent two P100s this ID [O].
+//! exceptions. GPC2CLK is 0x0d as on GP107 (#332); nvgpu has 17 there. LTC2CLK is 0x15, and no open
+//! source has it: NVIDIA's driver 580.178.04 sent two P100s this ID [O].
 //!
-//! nvgpu is here OE4T/linux-nvgpu (MIT). The clock IDs are from its branch `patches-rel-36`, the rows
-//! of the VBIOS and of the records from the older `l4t/l4t-r32.7.4`.
+//! nvgpu is here OE4T/linux-nvgpu (MIT). The clock IDs are from its branch `patches-rel-36`, the
+//! rows of the VBIOS and of the records from the older `l4t/l4t-r32.7.4`.
 //!
 //! This builds bytes. It sends nothing and reads and writes no register. A table that is not as
-//! expected gives an error, and no clock goes above its P0 maximum: see `ClkRecords::new`.
+//! expected gives an error, and no program without an FLL goes above a P0 maximum: see
+//! `ClkRecords::new`.
 
 use super::{
     gp100_clock_domains::{GPC2CLK, HUB2CLK, LTC2CLK, MCLK, SYS2CLK, UNITS_HEADER, XBAR2CLK},
@@ -91,9 +93,9 @@ fn has_smoothing(program: &ClockProgram) -> bool {
     program.source == SOURCE_FLL && program.kind != PROGRAM_SLAVE
 }
 
-/// The highest step in MHz between two points of an FLL program's curve: the voltage step of the lookup
-/// table times the ramp rate, which has 12 bits behind the point, rounded down. The formula is the one
-/// for later chips in a newer nvgpu: `clkVfRelInModel10Construct_4X_RATIO_VOLT` in
+/// The highest step in MHz between two points of an FLL program's curve: the voltage step of the
+/// lookup table times the ramp rate, which has 12 bits behind the point, rounded down. The formula
+/// is the one for later chips in a newer nvgpu: `clkVfRelInModel10Construct_4X_RATIO_VOLT` in
 /// `common/pmu/clk/clk_vf_rel.c` of LineageOS/android_kernel_nvidia_nvgpu (blob 49e56987e638,
 /// "GPL-2.0-only OR MIT", used under MIT). The result is the word that NVIDIA's driver sent to two
 /// P100s [O]. `None` for more than 16 bits, which is an error there too (`-EOVERFLOW`).
@@ -111,8 +113,8 @@ pub enum Refused {
     NoP0,
     /// This domain has another usage or master than a P100's, or a fixed clock that is not P0's.
     Domain(u8),
-    /// This program belongs to two domains, it goes above a P0 maximum, or its ramp rate is too high:
-    /// see `max_step_mhz`.
+    /// This program belongs to two domains, it has no voltage equation for one of the rails, it
+    /// goes above a P0 maximum, or its ramp rate is too high: see `max_step_mhz`.
     Program(u8),
     /// The programs give no point, or more than a group holds (their number).
     Points(usize),
@@ -140,10 +142,13 @@ impl<'a> ClkRecords<'a> {
     /// from one table into another. This adds what the records need:
     /// - The domains are a P100's, and each program belongs to one of them.
     /// - A fixed clock, and so the memory clock, is the only one that P0 allows.
-    /// - The programs without an FLL, and the clocks they give to their slaves, end at the P0 maximum.
+    /// - The programs without an FLL, and the clocks they give to their slaves, end at the P0
+    ///   maximum.
+    /// - Each program of a master has a voltage equation for both rails. Without one the firmware
+    ///   would get no curve for that rail.
     ///
-    /// An FLL program ends where its voltage curve ends. That is not a request, and it is passed on as
-    /// it is: the clock that is asked for later has to be inside P0.
+    /// An FLL program ends where its voltage curve ends. That is not a request, and it is passed on
+    /// as it is: the clock that is asked for later has to be inside P0.
     pub fn new(rom: &Gp100Rom<'a>, tables: &'a Gp100Tables<'a>) -> Result<Self, Refused> {
         let records = Self::unchecked(rom, tables)?;
         let p0 = tables.pstates.by_level(P0_LEVEL).ok_or(Refused::NoP0)?;
@@ -198,17 +203,26 @@ impl<'a> ClkRecords<'a> {
                 let owned = domains
                     .owner(program.index)
                     .is_some_and(|owner| owner.index == domain.index);
+                let fll = program.source == SOURCE_FLL;
                 let slaves = program.slaves.iter().all(|slave| {
-                    let limit = match program.kind {
-                        MASTER_RATIO => 100, // percent: no slave is faster than its master
-                        MASTER_TABLE => max_mhz(slave.domain),
-                        _ => 0,
+                    let param = u32::from(slave.param);
+                    let limit = u32::from(max_mhz(slave.domain));
+                    let fits = match program.kind {
+                        // In percent: no slave is faster than its master.
+                        MASTER_RATIO => {
+                            let mhz = u32::from(program.max_mhz) * param / 100;
+                            param <= 100 && (fll || mhz <= limit)
+                        }
+                        MASTER_TABLE => param <= limit,
+                        _ => false,
                     };
-                    slave.domain == u8::MAX || slave.param <= limit
+                    slave.domain == u8::MAX || fits
                 });
-                let above = program.source != SOURCE_FLL && program.max_mhz > max_mhz(domain.index);
+                let above = !fll && program.max_mhz > max_mhz(domain.index);
+                let curves = domain.usage != MASTER
+                    || program.vf.iter().all(|vf| vf.vfe_equation != u8::MAX);
                 let step = !has_smoothing(program) || max_step_mhz(program).is_some();
-                if !owned || !slaves || above || !step {
+                if !owned || !slaves || above || !curves || !step {
                     return Err(Refused::Program(program.index));
                 }
             }
@@ -235,9 +249,8 @@ impl<'a> ClkRecords<'a> {
             .iter()
             .filter(|domain| domain.usage == MASTER)
             .flat_map(move |domain| self.programs_of(domain.programs))
-            .flat_map(|program| program.vf.iter().enumerate().map(move |vf| (program, vf)))
-            .filter(|(_, (_, vf))| vf.vfe_equation != u8::MAX)
-            .map(move |(program, (rail, _))| {
+            .flat_map(|program| (0..program.vf.len()).map(move |rail| (program, rail)))
+            .map(move |(program, rail)| {
                 let count = if program.source == SOURCE_FLL {
                     LUT_POINTS
                 } else {
@@ -264,14 +277,15 @@ impl<'a> ClkRecords<'a> {
         Ok(())
     }
 
-    /// Class 2. The FLL program of a master has three words more, at +0x50, which nvgpu names in the
-    /// record and leaves at 0. NVIDIA's driver sent these to two P100s [O]:
+    /// Class 2. The FLL program of a master has three words more, at +0x50, which nvgpu names in
+    /// the record and leaves at 0. NVIDIA's driver sent these to two P100s [O]:
     /// - `base_vfsmooth_volt_uv` and `max_vf_ramprate`: bytes 5 to 12 of the VBIOS row, unchanged.
     ///   nvgpu calls them `rsvd` and `rsvd1` there.
     /// - `max_freq_stepsize_mhz`: see `max_step_mhz`.
     ///
-    /// A slave's record has no such fields. Padding stays 0, NVIDIA's driver does not clear it [O]: the
-    /// second byte of a VF entry, and the one after the domain in a slave entry.
+    /// A slave's record has no such fields. Padding stays 0, NVIDIA's driver does not clear it [O]
+    /// (stock divergence SD-291): the second byte of a VF entry, and the one after the domain in a
+    /// slave entry.
     pub fn programs(&self, out: &mut [u8]) -> Result<(), Refused> {
         let out = window(ClkGroup::Prog, out)?;
         encode_programs(&self.programs, out);
@@ -298,7 +312,8 @@ impl<'a> ClkRecords<'a> {
     }
 
     /// Class 5. A point does not say which rail it is for: only the VF entries of the programs do.
-    /// NVIDIA's driver sent two P100s these 168 points in this order, with byte 4 at 0 on both rails [O].
+    /// NVIDIA's driver sent two P100s these 168 points in this order, with byte 4 at 0 on both
+    /// rails [O].
     pub fn points(&self, out: &mut [u8]) -> Result<(), Refused> {
         let out = window(ClkGroup::VfPoint, out)?;
         write_clk_header(out, ClkGroup::VfPoint, 5, 0xff, self.point_count() as u8);

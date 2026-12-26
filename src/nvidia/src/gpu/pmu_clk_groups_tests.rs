@@ -233,8 +233,9 @@ fn rejects_invalid_falcon_inputs() {
     assert!(parse(&rom).is_none());
 }
 
-/// All six sets of a VBIOS that uses every kind of row, as FNV-1a checksums from before GP100 shared
-/// this code (`gp100_clk_records`). A change made for one chip must not change the other's bytes.
+/// All six sets of a VBIOS that uses every kind of row, as FNV-1a checksums from before GP100
+/// shared this code (`gp100_clk_records`). A change made for one chip must not change the other's
+/// bytes.
 #[test]
 fn sets_keep_their_bytes() {
     let mut rom = rom();

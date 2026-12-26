@@ -409,6 +409,22 @@ Existing entries keep their original numbers.
 - **Code:** `src/nvidia/kernel/pmu_bringup.rs` (`pmu_ask_vfe_vars`, `log_card_rail`), comment `stock divergence
   SD-211`. **Status:** open.
 
+### SD-291: the padding in a P100's clock programs is 0
+
+- **Stock:** 580.178.04, observed in recordings of its register and memory writes on two Tesla P100s. In the group of
+  clock programs (unit CLK, class 2) it does not clear the padding: the second byte of a VF entry (`+0x0f` and `+0x15` of
+  a master's row), and the byte between a slave's domain and its clock (`+0x5f`, `+0x63`, `+0x67` and `+0x6b`). The first
+  two are the same in used and unused rows. The other four are not the same on the two cards.
+- **nvdriver:** writes 0 there. The rest of the group is as stock writes it.
+- **Why:** the bytes are no fields. nvgpu names none there in `ctrl_clk_clk_prog_1x_master_table_slave_entry`, and #332
+  says the same of the VF entries on GP107.
+- **Stock's likely reason:** guess: none, they are leftovers of the memory that the rows are built in.
+- **Suspect it when:** the PMU refuses the clock programs on a P100, or the voltage curves are wrong. The VBIOS has a second
+  equation for each VF entry, for the gain of the FLL. If the second byte were a field for it, 0 would name a real
+  equation.
+- **Code:** `src/nvidia/src/gpu/gp100_clk_records.rs` (`ClkRecords::programs`), comment `stock divergence SD-291`.
+- **Status:** open. Nothing calls this code yet.
+
 ### SD-213: the PMU gets its sample rings on GV100, but nothing fills or reads them
 
 - **Stock:** RM tells the PMU once per start where its two sample rings are (unit 0x04, function 0, `_nv052316rm`).
