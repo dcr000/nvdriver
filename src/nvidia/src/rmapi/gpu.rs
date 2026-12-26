@@ -4772,6 +4772,16 @@ fn is_gp100_board_without_links(gpu: &GpuFacts) -> bool {
     gpu.is_gp100() && matches!(gpu.pci_device_id >> 16, 0x15f7 | 0x15f8)
 }
 
+/// The NVLink profile that the caps and the status reply share: NVLink 1.0 with four links on GP100, GV100's on
+/// every other GPU.
+fn gp100_or_gv100_links(gpu: &GpuFacts) -> crate::gpu::nvlink::NvlinkProfile {
+    crate::gpu::nvlink::NvlinkProfile::for_family(if gpu.is_gp100() {
+        ArchFamily::Pascal
+    } else {
+        ArchFamily::Volta
+    })
+}
+
 /// `0x2080a097` on GP100 and GP102: the two words stock puts after a domain's percentage on a
 /// Tesla P100 (580.178.04, recorded under a compute load, the same on two boards) and on a GeForce
 /// GTX 1080 Ti (580.196.07, idle). No public header names them.
@@ -16654,11 +16664,8 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 status::NOT_SUPPORTED
             }
             // Tesla P100 on a PCIe board: no enabled link, as stock 580.178.04 answers on the 16 GB
-            // board [O]. 580 layout only.
-            CMD_NVLINK_STATUS
-                if is_gp100_board_without_links(gpu)
-                    && params.len() == crate::gpu::nvlink::STATUS_PARAMS_BYTES_580 =>
-            {
+            // board [O]. The larger 595 and 620 blocks get the same reply.
+            CMD_NVLINK_STATUS if is_gp100_board_without_links(gpu) => {
                 crate::gpu::nvlink::encode_status_no_enabled_links(params)
             }
             // Stock answers both NVLink controls on the CPU side; a GSP-RM GPU reaches this core when
@@ -16669,14 +16676,11 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 crate::gpu::nvlink::encode_status_tu102(entry.gpu_id, gpu.pci_device_id, params)
             }
             CMD_NVLINK_CAPS => {
-                use crate::gpu::chip_arch::ArchFamily;
-                let mut profile = crate::gpu::nvlink::NvlinkProfile::for_family(if is_tu102(gpu) {
-                    ArchFamily::Turing
-                } else if gpu.is_gp100() {
-                    ArchFamily::Pascal
+                let mut profile = if is_tu102(gpu) {
+                    crate::gpu::nvlink::NvlinkProfile::for_family(ArchFamily::Turing)
                 } else {
-                    ArchFamily::Volta
-                });
+                    gp100_or_gv100_links(gpu)
+                };
                 let link_mask = if is_gp100_board_without_links(gpu) {
                     // Stock on the 16 GB board finds no link, but says that a bridge can be sensed (0x118f) [O].
                     profile.caps_tbl |= crate::gpu::nvlink::CAPS_SLI_BRIDGE_SENSABLE;
@@ -16687,6 +16691,7 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 crate::gpu::nvlink::encode_caps(profile, link_mask, link_mask, params)
             }
             CMD_NVLINK_STATUS => {
+                let profile = gp100_or_gv100_links(gpu);
                 let local_pci = gpu.pci_device_id;
                 let links = gpu.nvlink_links;
                 let mut remote_pcis = [local_pci; 6];
@@ -16699,7 +16704,8 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                         }
                     }
                 }
-                let st = crate::gpu::nvlink::encode_status_gv100_with_pci(
+                let st = crate::gpu::nvlink::encode_status_with_pci(
+                    profile,
                     entry.gpu_id,
                     local_pci,
                     &links,
