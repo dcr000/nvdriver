@@ -268,6 +268,8 @@ impl<'t, 'rom> VoltRecords<'t, 'rom> {
 
         // nvgpu `nv_pmu_volt_volt_device_vid_boardobj_set`: base, scale, the lines and the mask of
         // the lines that are there.
+        // Bits 8 to 23 of the LOGIC row's first parameter have a value in the VBIOS that is not
+        // understood. [O] NVIDIA's record is the same without them.
         let row = slot(rows, logic.index)?;
         device_row(logic, logic.scale_uv.unsigned_abs()).write(row, DEVICE_TYPE_GPIO_VID);
         le::set::u32(row, 0x1c, logic.base_uv);
