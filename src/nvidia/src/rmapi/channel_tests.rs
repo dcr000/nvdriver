@@ -98,6 +98,8 @@ pub(super) struct RecordingEngine {
     ce2_runlist: Option<u32>,
     unavailable_userd_block: Option<u32>,
     pinned_userd_block_owner: Option<(u32, u64)>,
+    reserved_group_range: Option<(u32, u32)>,
+    pre_volta_ramfc: bool,
     instances: u64,
     /// Method buffers the core handed back for reuse.
     pub reused: Vec<u64>,
@@ -150,6 +152,8 @@ impl Default for RecordingEngine {
             unavailable_userd_block: None,
             reused: Vec::new(),
             pinned_userd_block_owner: None,
+            reserved_group_range: None,
+            pre_volta_ramfc: false,
             instances: 0,
             bar0: BTreeMap::new(),
             irq: None,
@@ -193,6 +197,13 @@ impl Engine for RecordingEngine {
     }
     fn kernel_ids(&mut self, _: u32) -> KernelIds {
         self.kernel
+    }
+    fn group_id_reserved(&self, _: u32, group: u32) -> bool {
+        self.reserved_group_range
+            .is_some_and(|(base, end)| (base..end).contains(&group))
+    }
+    fn uses_pre_volta_ramfc(&self, _: u32) -> bool {
+        self.pre_volta_ramfc
     }
     fn engine_runlist(&mut self, _: u32, engine: u32) -> Option<u32> {
         self.ce2_runlist
@@ -5943,7 +5954,7 @@ fn gp100_ce2_allocation_preserves_the_compute_channel_runlist() {
 
 #[test]
 fn pascal_userd_map_requires_owned_backing_and_revokes_the_mapping_cookie() {
-    for boot0 in [0x1300_00a1, 0x1340_00a1] {
+    for boot0 in [0x1300_00a1, 0x1340_00a1, 0x1360_00a1] {
         let mut world = World::bare();
         let mut facts = GpuFacts::new(boot0, 0x15f8_10de, 0x0000_10de, 0xa1);
         facts.video = v100().facts.unwrap().video;
@@ -5976,6 +5987,25 @@ fn pascal_userd_map_requires_owned_backing_and_revokes_the_mapping_cookie() {
         world.engine.unavailable_userd_block = Some(0);
         assert_eq!(allocate(&mut world), 0);
         assert_eq!(map_userd(&mut world, &map), status::NOT_SUPPORTED.0);
+        assert!(world.os.userd_calls.is_empty());
+        assert_eq!(world.free(CH0), 0);
+
+        // Validated caller-supplied contiguous video USERD (`params.userd != 0`) still
+        // proceeds through object extent validation and `os.map_video_with_cookie` when
+        // BAR1 takeover is not active.
+        let caller_params = ChannelParams::workload(0, NOTIFIER, SHARE);
+        assert_eq!(
+            world
+                .alloc(
+                    TSG,
+                    CH0,
+                    channel::CLASS_CHANNEL_PASCAL,
+                    &caller_params.bytes()
+                )
+                .0,
+            0
+        );
+        assert_eq!(map_userd(&mut world, &map), 0);
         assert!(world.os.userd_calls.is_empty());
         assert_eq!(world.free(CH0), 0);
 
@@ -8758,6 +8788,151 @@ fn pascal_userd_block_availability_uses_caller_file_owner() {
     assert_eq!(ids, vec![0, 1]);
 }
 
+#[test]
+fn rm_group_id_allocation_skips_reserved_uvm_ce_tsg_range() {
+    use crate::uvm::interface_dispatch::{UVM_CE_HW_TSG_BASE, UVM_CE_HW_TSG_END};
+
+    let mut world = World::new();
+    world.engine.reserved_group_range = Some((UVM_CE_HW_TSG_BASE, UVM_CE_HW_TSG_END));
+    let mut allocated = Vec::new();
+    for i in 0..(UVM_CE_HW_TSG_BASE + 2) {
+        let handle = 0x5c00_5000 + i;
+        assert_eq!(
+            world
+                .alloc(DEVICE, handle, channel::CLASS_GROUP, &group_params(0, 0, 1))
+                .0,
+            0
+        );
+        let group = world
+            .node
+            .classes
+            .channels
+            .group(world.client, handle)
+            .expect("allocated group");
+        allocated.push(group.id);
+    }
+    assert_eq!(allocated[0], 0);
+    assert_eq!(
+        allocated[(UVM_CE_HW_TSG_BASE - 1) as usize],
+        UVM_CE_HW_TSG_BASE - 1
+    );
+    assert_eq!(allocated[UVM_CE_HW_TSG_BASE as usize], UVM_CE_HW_TSG_END);
+    assert_eq!(
+        allocated[(UVM_CE_HW_TSG_BASE + 1) as usize],
+        UVM_CE_HW_TSG_END + 1
+    );
+    assert!(allocated
+        .iter()
+        .all(|id| !(UVM_CE_HW_TSG_BASE..UVM_CE_HW_TSG_END).contains(id)));
+}
+
+#[test]
+fn rm_channel_id_allocation_skips_reserved_uvm_ce_chid_range() {
+    use crate::uvm::interface_dispatch::{UVM_CE_HW_CHID_BASE, UVM_CE_HW_CHID_END};
+
+    let mut world = World::new();
+    world.compute_group(TSG, SHARE);
+    // Reserve blocks 0..7 (CHIDs 0..55) as already occupied and blocks 8..40 (CHIDs 64..319)
+    // for UVM CE channels, leaving block 7 (CHIDs 56..63) and block 40+ (CHIDs 320+) free.
+    let uvm_first_block = UVM_CE_HW_CHID_BASE / channel::CHID_BLOCK;
+    let uvm_block_count = (UVM_CE_HW_CHID_END - UVM_CE_HW_CHID_BASE) / channel::CHID_BLOCK;
+    let uvm_blocks = ((1u64 << uvm_block_count) - 1) << uvm_first_block;
+    world.engine.kernel.channel_blocks = 0x7f | uvm_blocks;
+
+    let mut ids = Vec::new();
+    for i in 0..10u32 {
+        let handle = 0x5c00_6000 + i;
+        assert_eq!(
+            world
+                .channel(
+                    TSG,
+                    handle,
+                    &ChannelParams::workload(u64::from(i), 0, SHARE)
+                )
+                .0,
+            0
+        );
+        let ch = world
+            .node
+            .classes
+            .channels
+            .channel(world.client, handle)
+            .expect("allocated channel");
+        ids.push(ch.id);
+    }
+    assert_eq!(ids, vec![56, 57, 58, 59, 60, 61, 62, 63, 320, 321]);
+    assert!(ids
+        .iter()
+        .all(|id| !(UVM_CE_HW_CHID_BASE..UVM_CE_HW_CHID_END).contains(id)));
+}
+
+#[test]
+fn pascal_pre_volta_channel_instance_uses_pre_volta_ramfc_and_skips_subcontext() {
+    let mut world = World::new();
+    world.engine.pre_volta_ramfc = true;
+    world.compute_group(TSG, SHARE);
+    assert_eq!(
+        world
+            .channel(TSG, CH0, &ChannelParams::workload(0, 0, SHARE))
+            .0,
+        0
+    );
+    let inst = world
+        .node
+        .classes
+        .channels
+        .channel(world.client, CH0)
+        .expect("allocated channel")
+        .instance
+        .address;
+
+    // Pre-Volta RAMFC words are emitted without Volta's 0x1000 PBENTRY trap bit,
+    // without Volta-only 0xac/0xb8/0xfc/0x218/0x220/0x224 slots, and without the
+    // Volta subcontext table (+0x298 / +0x2a0).
+    assert_eq!(world.engine.word(inst, 0x10), Some(0xface));
+    assert_eq!(world.engine.word(inst, 0x30), Some(0x7fff_f902));
+    assert_eq!(world.engine.word(inst, 0x84), Some(0x2040_0000));
+    assert_eq!(world.engine.word(inst, 0x9c), Some(0x100));
+    assert_eq!(world.engine.word(inst, 0xf4).unwrap_or(0) & 0x1000, 0);
+    assert_eq!(world.engine.word(inst, 0xf8), Some(0x1000_3080));
+    for zero_ramfc in [0xac, 0xb8, 0xfc] {
+        assert_eq!(
+            world.engine.word(inst, zero_ramfc),
+            Some(0),
+            "pre-Volta RAMFC offset {zero_ramfc:#x} must stay zero"
+        );
+    }
+    for volta_only in [0x218, 0x220, 0x224, 0x298, 0x2a0] {
+        assert_eq!(
+            world.engine.word(inst, volta_only),
+            None,
+            "pre-Volta instance block must not write Volta-only offset {volta_only:#x}"
+        );
+    }
+
+    // Contrast against Volta (`pre_volta_ramfc == false`): subcontext table and
+    // Volta's 0xf4 bit 0x1000 ARE written.
+    let mut volta = World::new();
+    volta.compute_group(TSG, SHARE);
+    assert_eq!(
+        volta
+            .channel(TSG, CH0, &ChannelParams::workload(0, 0, SHARE))
+            .0,
+        0
+    );
+    let v_inst = volta
+        .node
+        .classes
+        .channels
+        .channel(volta.client, CH0)
+        .expect("allocated volta channel")
+        .instance
+        .address;
+    assert_ne!(volta.engine.word(v_inst, 0xf4).unwrap_or(0) & 0x1000, 0);
+    assert!(volta.engine.word(v_inst, 0x298).is_some());
+    assert_ne!(volta.engine.word(v_inst, 0x2a0).unwrap_or(0), 0);
+}
+
 fn delayed_params(index: u64, share: u32) -> ChannelParams {
     ChannelParams {
         flags: 1 << 6,
@@ -10289,21 +10464,57 @@ fn physical_channel_count_follows_the_channel_table() {
     assert_eq!(world.free(TSG), 0);
     assert_eq!(count(&mut world), (0x1000, 0));
 
-    // The id of a freed group stays in use while a channel of it can still be on the GPU.
+    // Pre-Volta reserved UVM CE TSG ids (`32..160`) are unavailable to `allocate_group_id` and
+    // therefore count once toward `0x2080_1108`, without double-counting overlapping kernel ids.
+    world.engine.reserved_group_range = Some((32, 160));
+    assert_eq!(count(&mut world), (0x1000, 128));
+    world.engine.kernel.groups = (1u64 << 32) | (1u64 << 1);
+    assert_eq!(count(&mut world), (0x1000, 129));
+    world.compute_group(TSG, SHARE);
+    assert_eq!(count(&mut world), (0x1000, 130));
+    world.engine.kernel.channels = 0;
+    assert_eq!(count(&mut world), (u32::MAX, 0));
+    world.engine.kernel.channels = 0x1000;
+    world.engine.kernel.groups = 0;
+    world.engine.reserved_group_range = None;
+    assert_eq!(world.free(TSG), 0);
+    assert_eq!(count(&mut world), (0x1000, 0));
+
+    // The id of a freed group stays in use while a channel of it can still be on the GPU,
+    // and multiple retired channels sharing one group_id plus reserved overlaps count once.
     let mut world = World::new();
     world.compute_group(TSG, SHARE);
-    let params = ChannelParams::workload(0, NOTIFIER, SHARE);
-    assert_eq!(world.channel(TSG, CH0, &params).0, 0);
+    world.compute_group(COPY_TSG, 0x5c00_0031);
+    for (n, handle) in [CH0, CH1].into_iter().enumerate() {
+        let params = ChannelParams::workload(n as u64, NOTIFIER, SHARE);
+        assert_eq!(world.channel(TSG, handle, &params).0, 0);
+    }
     let client = world.client;
     let channels = &mut world.node.classes.channels;
     assert!(channels.set_context_bound(client, CH0, true));
+    assert!(channels.set_context_bound(client, CH1, true));
     assert_eq!(world.control(TSG, channel::CMD_SCHEDULE, &[1, 0, 0]).0, 0);
     world.engine.fail = Some(("runlist-begin", NvStatus(0x65)));
     assert_eq!(world.free(CH0), 0);
+    assert_eq!(world.free(CH1), 0);
     let channels = &world.node.classes.channels.channels;
-    assert!(channels.iter().flatten().any(|ch| ch.retire_pending));
-    assert_eq!(count(&mut world).1, 1);
+    assert_eq!(
+        channels
+            .iter()
+            .flatten()
+            .filter(|ch| ch.retire_pending)
+            .count(),
+        2
+    );
+    assert_eq!(count(&mut world).1, 2);
     assert_eq!(world.free(TSG), 0);
+    assert_eq!(count(&mut world).1, 2);
+    // Reserved range overlapping both retired group_id 0 and live COPY_TSG id 1 counts each once.
+    world.engine.reserved_group_range = Some((0, 4));
+    assert_eq!(count(&mut world), (0x1000, 4));
+    world.engine.reserved_group_range = None;
+    world.engine.fail = None;
+    assert_eq!(world.free(COPY_TSG), 0);
     assert_eq!(count(&mut world).1, 1);
 
     // Without a running engine there are no ids. Stock without its id lists gives 0xffffffff and 0

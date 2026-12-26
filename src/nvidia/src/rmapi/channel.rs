@@ -338,6 +338,13 @@ pub trait Engine {
     /// `pChidMgr->channelGrpMgr.pHwIdInUse`). No hardware access. Level 6.
     fn kernel_ids(&mut self, gpu: u32) -> KernelIds;
 
+    /// Whether hardware group (TSG) id `group` on `gpu` is reserved by a kernel
+    /// subsystem outside the 64-bit [`KernelIds::groups`] bitmap (for example UVM's
+    /// CE TSG range `32..160`). No hardware access.
+    fn group_id_reserved(&self, _gpu: u32, _group: u32) -> bool {
+        false
+    }
+
     /// Runlist of an engine given by its NV2080 type: column 3 of the engine table
     /// (`kfifoEngineInfoXlate_GV100` `_nv040256rm`; `mmu/engine_discovery.rs`, built from
     /// the PTOP registers). `None` when the table has no such engine. Level 6.
@@ -346,6 +353,15 @@ pub trait Engine {
     /// GPU-object inputs of the RAMFC image (`_nv027965rm`, `_nv027989rm`,
     /// `_nv028020rm`). No hardware access.
     fn ramfc_policy(&mut self, gpu: u32) -> RamfcPolicy;
+
+    /// True on pre-Volta architectures (Maxwell `0xb06f` / Pascal `0xc06f`) whose
+    /// instance blocks use the stock 580.178.04 pre-Volta RAMFC layout (`+0x30 = acquire_word`,
+    /// `+0x9c = 0x100`, `+0xf4 = 0x100` when `flag_3f9`/privileged else `0` without Volta's
+    /// `0x1000` bit, and `+0xac`/`+0xb8`/`+0xfc` left zero) and have no Volta subcontext
+    /// table (`+0x298..0x69f`) or fault method buffer (`+0x220/+0x224`).
+    fn uses_pre_volta_ramfc(&self, _gpu: u32) -> bool {
+        false
+    }
 
     /// `tmrGetCurrentTime` for a notification record: R 0x9410 (high word), R 0x9400 (low
     /// word), R 0x9410 again (the high word must not have changed). Returns the two words
@@ -2747,20 +2763,31 @@ impl<A: RmAlloc> Table<A> {
         self.unique
     }
 
+    fn is_kernel_group(kernel: &KernelIds, id: u32) -> bool {
+        id < 64 && kernel.groups >> id & 1 != 0
+    }
+
+    fn has_live_group(&self, gpu: u32, id: u32) -> bool {
+        self.groups
+            .iter()
+            .flatten()
+            .any(|group| group.gpu == gpu && group.id == id)
+    }
+
+    fn has_retired_group(&self, gpu: u32, id: u32) -> bool {
+        self.channels
+            .iter()
+            .flatten()
+            .any(|ch| ch.gpu == gpu && ch.retire_pending && ch.group_id == id)
+    }
+
     /// `kfifoChidMgrAllocChannelGroupHwID_IMPL`: the least unused group id.
-    fn allocate_group_id(&self, gpu: u32, kernel: &KernelIds) -> Option<u32> {
-        (0..kernel.channels).find(|id| {
-            !(*id < 64 && kernel.groups >> id & 1 != 0)
-                && !self
-                    .groups
-                    .iter()
-                    .flatten()
-                    .any(|group| group.gpu == gpu && group.id == *id)
-                && !self
-                    .channels
-                    .iter()
-                    .flatten()
-                    .any(|ch| ch.gpu == gpu && ch.retire_pending && ch.group_id == *id)
+    fn allocate_group_id(&self, gpu: u32, kernel: &KernelIds, engine: &dyn Engine) -> Option<u32> {
+        (0..kernel.channels).find(|&id| {
+            !Self::is_kernel_group(kernel, id)
+                && !engine.group_id_reserved(gpu, id)
+                && !self.has_live_group(gpu, id)
+                && !self.has_retired_group(gpu, id)
         })
     }
 
@@ -2769,14 +2796,10 @@ impl<A: RmAlloc> Table<A> {
     ///
     /// The ids are those below `kernel.channels`. Without a running engine there are none, and 0 are
     /// in use, whatever the table still holds; the engine that starts again finds them in use.
-    pub fn group_ids_in_use(&self, gpu: u32, kernel: &KernelIds) -> u32 {
+    pub fn group_ids_in_use(&self, gpu: u32, kernel: &KernelIds, engine: &dyn Engine) -> u32 {
         if kernel.channels == 0 {
             return 0;
         }
-        let live = |id: u32| {
-            let mut groups = self.groups.iter().flatten();
-            groups.any(|group| group.gpu == gpu && group.id == id)
-        };
         let retired = |ch: &&Channel| ch.gpu == gpu && ch.retire_pending;
         let mut count = kernel.groups.count_ones();
         count += self
@@ -2788,7 +2811,20 @@ impl<A: RmAlloc> Table<A> {
         // A retired channel keeps the id of its freed group; count each such id once.
         for (index, ch) in self.channels.iter().flatten().filter(retired).enumerate() {
             let mut before = self.channels.iter().flatten().filter(retired).take(index);
-            if !live(ch.group_id) && before.all(|other| other.group_id != ch.group_id) {
+            if !self.has_live_group(gpu, ch.group_id)
+                && before.all(|other| other.group_id != ch.group_id)
+            {
+                count += 1;
+            }
+        }
+        // Reserved engine TSG ids (e.g. pre-Volta UVM CE range `32..160`) are unavailable to
+        // `allocate_group_id`; count each reserved id below `kernel.channels` once.
+        for id in 0..kernel.channels {
+            if engine.group_id_reserved(gpu, id)
+                && !Self::is_kernel_group(kernel, id)
+                && !self.has_live_group(gpu, id)
+                && !self.has_retired_group(gpu, id)
+            {
                 count += 1;
             }
         }
@@ -2869,7 +2905,7 @@ impl<A: RmAlloc> Table<A> {
         // kchangrpInit: group id, default timeslice, the heaps, the method buffers, the
         // unique id.
         let kernel = engine.kernel_ids(request.gpu);
-        let Some(id) = self.allocate_group_id(request.gpu, &kernel) else {
+        let Some(id) = self.allocate_group_id(request.gpu, &kernel, engine) else {
             // `_nv040225rm` with a full bitmap.
             return status::NO_FREE_FIFOS;
         };
@@ -3769,10 +3805,11 @@ impl<A: RmAlloc> Table<A> {
                 space.fault_capable && replay,
             )))
         };
+        let pre_volta = engine.uses_pre_volta_ramfc(gpu);
         let mut result = image::directory_words(base, physical.space.space.limit, &mut |op| {
             apply(engine, gpu, instance, op)
         });
-        if result == status::OK {
+        if result == status::OK && !pre_volta {
             result =
                 image::subcontext_words(&mut space_of, &mut |op| apply(engine, gpu, instance, op));
         }
@@ -3780,7 +3817,7 @@ impl<A: RmAlloc> Table<A> {
         if result != status::OK {
             return Err(result);
         }
-        // `_nv028300rm`.
+        // `_nv028300rm` (GV100+) or pre-Volta Maxwell/Pascal RAMFC setup.
         let policy = engine.ramfc_policy(gpu);
         let parameters = RamfcParameters {
             gpfifo_va: physical.gpfifo,
@@ -3802,7 +3839,13 @@ impl<A: RmAlloc> Table<A> {
         }
         let mut result = engine.instance_zero(gpu, instance, 0, image::RAMFC_BYTES);
         if result == status::OK {
-            result = ramfc(&parameters, &mut |op| apply(engine, gpu, instance, op));
+            result = if pre_volta {
+                image::ramfc_words_pre_volta(&parameters, &mut |op| {
+                    apply(engine, gpu, instance, op)
+                })
+            } else {
+                ramfc(&parameters, &mut |op| apply(engine, gpu, instance, op))
+            };
         }
         engine.instance_end(gpu, instance, Phase::Ramfc);
         if result != status::OK {
@@ -9218,5 +9261,52 @@ mod unit_tests {
             table.channels.iter().flatten().any(|ch| ch.id == 6),
         ];
         assert_eq!(remaining, [true, false]);
+    }
+
+    #[test]
+    fn pre_volta_ramfc_slots_match_stock_580_and_omit_pbentry_trap() {
+        let params = RamfcParameters {
+            gpfifo_va: 0x1_2345_6000,
+            gpfifo_entries: 1024,
+            channel_id: 7,
+            veid: 3,
+            device_mask: 0,
+            default_device: 0,
+            acquire_timeout_ms: 0,
+            acquire_timeout_enabled: false,
+            privileged: true,
+            flag_3f9: true,
+            engine_mode_84c: Some(2),
+            method_buffer: Some(0xdead_beef_0000),
+        };
+        let slots = image::ramfc_pre_volta_slots(&params).unwrap();
+        assert!(slots.contains(&(0x10, 0xface)));
+        assert!(slots.contains(&(0x30, 0x7fff_f902)));
+        assert!(slots.contains(&(0x48, 0x2345_6000)));
+        assert!(slots.contains(&(0x4c, 0x000a_0001)));
+        assert!(slots.contains(&(0x84, 0x2040_0000)));
+        assert!(slots.contains(&(0x94, 0x3000_0001)));
+        assert!(slots.contains(&(0x9c, 0x100)));
+        assert!(slots.contains(&(0xe4, 0x20)));
+        assert!(slots.contains(&(0xe8, 7)));
+        assert!(slots.contains(&(0xf4, 0x100)));
+        assert!(slots.contains(&(0xf8, 0x1000_3080)));
+        // Must NOT set Volta's 0x1000 PBENTRY trap bit in 0xf4, non-stock 0xac/0xb8/0xfc,
+        // or Volta-only 0x218 (VEID) / 0x220-0x224 (method buffer).
+        assert!(!slots
+            .iter()
+            .any(|&(off, _)| matches!(off, 0xac | 0xb8 | 0xfc | 0x218 | 0x220 | 0x224)));
+
+        // Unprivileged channel with acquire timeout enabled: 0xe4=0, 0xf4=0, 0x30=acquire_word.
+        let unpriv = RamfcParameters {
+            acquire_timeout_enabled: true,
+            privileged: false,
+            flag_3f9: false,
+            ..params
+        };
+        let unpriv_slots = image::ramfc_pre_volta_slots(&unpriv).unwrap();
+        assert!(unpriv_slots.contains(&(0x30, 0xf735_a902)));
+        assert!(unpriv_slots.contains(&(0xe4, 0)));
+        assert!(unpriv_slots.contains(&(0xf4, 0)));
     }
 }
