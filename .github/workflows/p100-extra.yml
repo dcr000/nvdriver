@@ -1,0 +1,147 @@
+name: P100 extra checks
+on:
+  push:
+    branches: ["ci-extra/**"]
+permissions:
+  contents: read
+env:
+  CARGO_INCREMENTAL: "0"
+jobs:
+  codegen:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: packages and kernel headers
+        run: |
+          set -euo pipefail
+          sudo rm -f /etc/apt/sources.list.d/microsoft-prod.list*
+          sudo apt-get update -q
+          sudo apt-get install -y -q --no-install-recommends build-essential binutils bc bison flex libelf-dev dwarves zstd kmod linux-headers-generic 
+          hdr=$(ls -d /usr/src/linux-headers-*-generic | sort -V | tail -1)
+          echo "KERNEL_OUTPUT=$hdr" >> "$GITHUB_ENV"
+          echo "KERNEL_UNAME=${hdr##*/linux-headers-}" >> "$GITHUB_ENV"
+      - name: pinned Rust toolchain
+        run: |
+          set -euo pipefail
+          pin=$(sed -n 's/^channel *= *"\([^"]*\)".*/\1/p' rust-toolchain.toml)
+          rustup toolchain install "$pin" --profile minimal --target x86_64-unknown-none
+          rustc --version | grep "^rustc $pin"
+      - name: codegen
+        run: |
+          set -uo pipefail
+          r=FAIL; rm -f reports/native-path-codegen-validation.json
+          make -C src/nvidia audit-codegen && python3 tools/check_native_codegen.py && r=PASS
+          d=$(python3 -c "import json; d=json.load(open('reports/native-path-codegen-validation.json')); print('%d of %d rules, largest frame %d B' % (sum(d['checks'].values()), len(d['checks']), d['largest_conservative_function_stack_bytes']))") || d="no report"
+          echo "CI-EXTRA codegen $r: $d, kernel $KERNEL_UNAME"
+          [ "$r" = PASS ]
+  archive:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: packages and kernel headers
+        run: |
+          set -euo pipefail
+          sudo rm -f /etc/apt/sources.list.d/microsoft-prod.list*
+          sudo apt-get update -q
+          sudo apt-get install -y -q --no-install-recommends build-essential binutils bc bison flex libelf-dev dwarves zstd kmod linux-headers-generic 
+          hdr=$(ls -d /usr/src/linux-headers-*-generic | sort -V | tail -1)
+          echo "KERNEL_OUTPUT=$hdr" >> "$GITHUB_ENV"
+          echo "KERNEL_UNAME=${hdr##*/linux-headers-}" >> "$GITHUB_ENV"
+      - name: pinned Rust toolchain
+        run: |
+          set -euo pipefail
+          pin=$(sed -n 's/^channel *= *"\([^"]*\)".*/\1/p' rust-toolchain.toml)
+          rustup toolchain install "$pin" --profile minimal --target x86_64-unknown-none
+          rustc --version | grep "^rustc $pin"
+      - name: archive
+        run: |
+          set -uo pipefail
+          r=FAIL
+          python3 tests/kernel-module-gate/test_kernel_archive.py 2>&1 | tee "$RUNNER_TEMP/archive.log" && r=PASS
+          echo "CI-EXTRA archive $r: $(grep -E '^Ran [0-9]+ test' "$RUNNER_TEMP/archive.log" || echo 'no test ran')"
+          [ "$r" = PASS ]
+  qemu:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: packages and kernel headers
+        run: |
+          set -euo pipefail
+          sudo rm -f /etc/apt/sources.list.d/microsoft-prod.list*
+          sudo apt-get update -q
+          sudo apt-get install -y -q --no-install-recommends build-essential binutils bc bison flex libelf-dev dwarves zstd kmod linux-headers-generic qemu-system-x86 busybox-static cpio
+          hdr=$(ls -d /usr/src/linux-headers-*-generic | sort -V | tail -1)
+          echo "KERNEL_OUTPUT=$hdr" >> "$GITHUB_ENV"
+          echo "KERNEL_UNAME=${hdr##*/linux-headers-}" >> "$GITHUB_ENV"
+      - name: pinned Rust toolchain
+        run: |
+          set -euo pipefail
+          pin=$(sed -n 's/^channel *= *"\([^"]*\)".*/\1/p' rust-toolchain.toml)
+          rustup toolchain install "$pin" --profile minimal --target x86_64-unknown-none
+          rustc --version | grep "^rustc $pin"
+      - name: guest kernel and KVM
+        run: |
+          set -euo pipefail
+          # the image that belongs to the headers, from the Ubuntu archive, unpacked and not installed
+          d=$(mktemp -d); cd "$d"
+          apt-get download "linux-image-$KERNEL_UNAME"
+          dpkg-deb -x linux-image-*.deb x
+          test -s "x/boot/vmlinuz-$KERNEL_UNAME"
+          echo "NV_RS_VMLINUZ=$d/x/boot/vmlinuz-$KERNEL_UNAME" >> "$GITHUB_ENV"
+          if [ -c /dev/kvm ]; then sudo chmod 666 /dev/kvm; a=kvm; else a=tcg; fi
+          echo "NV_RS_VM_ACCEL=$a" >> "$GITHUB_ENV"
+          qemu-system-x86_64 --version | head -1; echo "accelerator $a, guest kernel $KERNEL_UNAME"
+      - name: qemu
+        run: |
+          set -uo pipefail
+          if ! { sh tools/vm/build_guest_test.sh && sh tools/vm/build_initramfs.sh; }; then
+            echo "CI-EXTRA qemu FAIL: the guest does not build"; echo "CI-EXTRA qemu-iommu FAIL: the guest does not build"; exit 1
+          fi
+          rc=0
+          for n in qemu qemu-iommu; do
+            opt=; suf=; [ "$n" = qemu ] || { opt=--iommu; suf=-iommu; }
+            rm -f "reports/vm-adapter$suf-validation.json" "reports/vm-adapter$suf-serial.log"
+            r=FAIL; python3 tools/vm/run_guest.py $opt > "$RUNNER_TEMP/$n.json" && r=PASS
+            [ "$r" = PASS ] || { rc=1; echo "--- serial log of $n"; tail -n 200 "reports/vm-adapter$suf-serial.log"; }
+            d=$(python3 -c "import json,sys; d=json.load(open(sys.argv[1])); g=d['guest_results']; print('interrupt modes %s, %s assertions, DMA through the IOMMU %s, exit %s, timeout %s, errors %s' % ([x.get('irq_mode') for x in g], [x.get('checks') for x in g], [x.get('iommu_dma_domain') for x in g], d['exit_code'], d['timeout'], d['validation_errors']))" "reports/vm-adapter$suf-validation.json") || d="no report"
+            echo "CI-EXTRA $n $r: $d, kernel $KERNEL_UNAME, $NV_RS_VM_ACCEL"
+          done
+          exit $rc
+  kunit:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: packages and kernel headers
+        run: |
+          set -euo pipefail
+          sudo rm -f /etc/apt/sources.list.d/microsoft-prod.list*
+          sudo apt-get update -q
+          sudo apt-get install -y -q --no-install-recommends build-essential binutils bc bison flex libelf-dev dwarves zstd kmod linux-headers-generic 
+          hdr=$(ls -d /usr/src/linux-headers-*-generic | sort -V | tail -1)
+          echo "KERNEL_OUTPUT=$hdr" >> "$GITHUB_ENV"
+          echo "KERNEL_UNAME=${hdr##*/linux-headers-}" >> "$GITHUB_ENV"
+      - name: pinned Rust toolchain
+        run: |
+          set -euo pipefail
+          pin=$(sed -n 's/^channel *= *"\([^"]*\)".*/\1/p' rust-toolchain.toml)
+          rustup toolchain install "$pin" --profile minimal --target x86_64-unknown-none
+          rustc --version | grep "^rustc $pin"
+      - name: kunit
+        run: |
+          set -uo pipefail
+          r=FAIL
+          sh tools/test_kernel_unit.sh 2>&1 | tee "$RUNNER_TEMP/kunit.log" && r=PASS
+          echo "CI-EXTRA kunit $r: $(grep -E '^test result: ' "$RUNNER_TEMP/kunit.log" | sed 's/^test result: //; s/ measured.*//' | tr '\n' ' ')"
+          [ "$r" = PASS ]
