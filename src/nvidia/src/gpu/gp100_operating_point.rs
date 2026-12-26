@@ -1,11 +1,13 @@
 //! Moves a Tesla P100 (GP100) to another operating point, through messages to its PMU's firmware.
 //!
-//! An operating point is the four clocks of [`ClockPlan`] and the voltages of the two rails. The
-//! firmware sets both when it is asked to. The driver's part is to ask for the right values in the
-//! right order, and to stop when an answer is not the expected one:
+//! An operating point is the four clocks of [`ClockPlan`] and two voltages for each of the two
+//! rails: the one to set, and the lowest one that the clocks which don't follow the voltage need
+//! ([`PointVoltage`]). The firmware sets the clocks and the first voltage when it is asked to. The
+//! driver's part is to ask for the right values in the right order, and to stop when an answer is
+//! not the expected one:
 //! - The clocks come from the card's plan, so none is above the P0 maximum of its VBIOS.
-//! - A voltage is one that the rail's regulator can make, within its limits. Any other is refused,
-//!   not rounded.
+//! - A voltage is one that the rail's regulator can make, within its limits, and the lowest one is
+//!   not above the one to set. Any other is refused, not rounded.
 //! - Both rails are read back after the firmware's own controllers were stopped. If one is not
 //!   where the caller read it last, nothing is changed: it may have to go the other way.
 //! - A higher voltage is asked for before the clocks, and read back before them. A lower one is
@@ -14,20 +16,23 @@
 //! - After a refusal nothing more is sent. The caller has to go back to the boot clocks.
 //!
 //! Whether the voltages are enough for the clocks can't be seen here. They have to come from the
-//! voltage curve that the firmware calculates for the card it runs on.
+//! voltage curve that the firmware calculates for the card it runs on, see
+//! [`choose`](super::gp100_secure_boot::point_voltage::choose).
 //!
 //! [O] The messages are those of NVIDIA's 580 driver, recorded on two P100s
-//! (`gp100_operating_point` in #2277). The tests compare them with checksums of the recorded ones.
+//! (`gp100_operating_point` in #2277). The tests compare them with checksums of the recorded ones,
+//! which have the same voltage twice for each rail. Other recorded ones have a lower second one.
 //! The order differs: NVIDIA sends the clocks before a rising voltage and after a falling one, here
 //! it is the other way round. Reading the rails back is an addition too.
 //!
 //! [O] A clock message also has the voltages of its own point in it. On the way down these are the
-//! lower ones already, in NVIDIA's messages as in the ones here. Whether the firmware does something
-//! with them before the clock has settled is not known. If it did, the voltage would fall first, as
-//! in NVIDIA's order.
+//! lower ones already, in NVIDIA's messages as in the ones here. Whether the firmware does
+//! something with them before the clock has settled is not known. If it did, the voltage would fall
+//! first, as in NVIDIA's order.
 
 use super::{
     gp100_clock_plan::{ClockPlan, CLOCKS},
+    gp100_secure_boot::point_voltage::PointVoltage,
     gp100_voltage::{VoltageDevice, VoltageTables, DEVICE_PSV, DOMAIN_LOGIC, DOMAIN_SRAM},
     pmu_clk_groups::UNIT_CLK,
     pmu_volt::{
@@ -78,7 +83,11 @@ pub trait Firmware {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Error {
-    /// The regulator of this rail can't make the voltage, or it is above a limit.
+    /// The plan has another GPC clock for the wanted one, so the voltages are not for the clock
+    /// that would be sent.
+    Clock,
+    /// The regulator of this rail can't make one of the voltages, or it is above a limit, or the
+    /// lowest voltage is above the one to set.
     Voltage(u8),
     /// One rail would have to rise and the other one to fall.
     Mixed,
@@ -145,26 +154,41 @@ fn nearest(device: &VoltageDevice, uv: u32) -> Option<i64> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Point {
     clocks_khz: [u32; CLOCKS.len()],
-    rails_uv: [u32; RAILS],
+    rails: [PointVoltage; RAILS],
 }
 
 impl Point {
-    /// The plan's point for a wanted GPC2CLK, with the voltages that the card's curve gives for it.
+    /// The plan's point for a GPC2CLK, with the voltages that the card's curve gives for it. The
+    /// clock has to be one that the plan sends unchanged: see [`ClockPlan::point_khz`].
     pub fn new(
         plan: &ClockPlan,
         gpc2_khz: u32,
         rails: &Rails,
-        rails_uv: [u32; RAILS],
+        voltages: [PointVoltage; RAILS],
     ) -> Result<Self, Error> {
-        for (rail, uv) in rails_uv.iter().enumerate() {
-            if !rails.allows(rail, *uv) {
+        for (rail, voltage) in voltages.iter().enumerate() {
+            let PointVoltage {
+                target_uv,
+                lowest_uv,
+            } = *voltage;
+            let possible = rails.allows(rail, target_uv) && rails.allows(rail, lowest_uv);
+            if !possible || lowest_uv > target_uv {
                 return Err(Error::Voltage(rail as u8));
             }
         }
+        let clocks_khz = plan.point_khz(gpc2_khz);
+        if clocks_khz[0] != gpc2_khz {
+            return Err(Error::Clock);
+        }
         Ok(Self {
-            clocks_khz: plan.point_khz(gpc2_khz),
-            rails_uv,
+            clocks_khz,
+            rails: voltages,
         })
+    }
+
+    /// The voltages that the rails have at this point.
+    pub fn rails_uv(&self) -> [u32; RAILS] {
+        self.rails.map(|voltage| voltage.target_uv)
     }
 
     fn reached(&self, measured_khz: u32) -> bool {
@@ -202,7 +226,8 @@ struct Run<'a, F> {
 
 impl<F: Firmware> Run<'_, F> {
     fn steps(&mut self, now_uv: [u32; RAILS], to: &Point) -> Result<(), Error> {
-        let pairs = || now_uv.iter().zip(&to.rails_uv);
+        let to_uv = to.rails_uv();
+        let pairs = || now_uv.iter().zip(&to_uv);
         let rises = pairs().any(|(now, to)| to > now);
         let falls = pairs().any(|(now, to)| to < now);
         if rises && falls {
@@ -216,10 +241,10 @@ impl<F: Firmware> Run<'_, F> {
             self.clocks(to, true)?;
             self.measure(to)?;
             self.set_voltage(to)?;
-            self.read_back(to.rails_uv)
+            self.read_back(to_uv)
         } else {
             self.set_voltage(to)?;
-            self.read_back(to.rails_uv)?;
+            self.read_back(to_uv)?;
             self.clocks(to, false)?;
             self.measure(to)
         }
@@ -250,11 +275,11 @@ impl<F: Firmware> Run<'_, F> {
     }
 
     fn put_rails(&mut self, at: usize, to: &Point) {
-        for (rail, uv) in to.rails_uv.iter().enumerate() {
+        for (rail, voltage) in to.rails.iter().enumerate() {
             let record = at + rail * RAIL_RECORD;
             self.message[record] = rail as u8;
-            idx::put_u32(self.message, record + 4, *uv);
-            idx::put_u32(self.message, record + 8, *uv);
+            idx::put_u32(self.message, record + 4, voltage.target_uv);
+            idx::put_u32(self.message, record + 8, voltage.lowest_uv);
         }
     }
 
@@ -365,8 +390,18 @@ mod tests {
         Rails::new(&tables, [highest_uv; RAILS]).unwrap()
     }
 
+    /// The lowest voltage of each rail is the one to set.
+    fn same(rails_uv: [u32; RAILS]) -> [PointVoltage; RAILS] {
+        rails_uv.map(|uv| PointVoltage {
+            target_uv: uv,
+            lowest_uv: uv,
+        })
+    }
+
     fn point(gpc2_khz: u32, rails_uv: [u32; RAILS]) -> Point {
-        Point::new(&p100_plan(), gpc2_khz, &rails(1_000_000), rails_uv).unwrap()
+        let plan = p100_plan();
+        let [gpc2_khz, ..] = plan.point_khz(gpc2_khz);
+        Point::new(&plan, gpc2_khz, &rails(1_000_000), same(rails_uv)).unwrap()
     }
 
     /// CRC-32 of a message without its header, which the transport fills.
@@ -397,6 +432,8 @@ mod tests {
         delay: u32,
         left: u32,
         sent: Vec<((u8, u8), u32)>,
+        /// The two voltages of LOGIC and of SRAM in each message that has them.
+        voltages: Vec<((u8, u8), [[u32; 2]; RAILS])>,
         /// The message (counted from 0) that is refused.
         refused: usize,
         /// A rail that does not change.
@@ -414,6 +451,7 @@ mod tests {
                 delay: 20,
                 left: 0,
                 sent: Vec::new(),
+                voltages: Vec::new(),
                 refused: usize::MAX,
                 stuck: usize::MAX,
                 until_stopped: None,
@@ -443,6 +481,15 @@ mod tests {
             let kind = (message[1], message[2]);
             let index = self.sent.len();
             self.sent.push((kind, checksum(message)));
+            let records = match kind {
+                CHECK | SET_VOLTAGE => Some([0x18, 0x30]),
+                SET_CLOCKS => Some([0xa8, 0xc0]),
+                _ => None,
+            };
+            if let Some(records) = records {
+                let both = records.map(|at| [4, 8].map(|field| idx::u32(message, at + field)));
+                self.voltages.push((kind, both));
+            }
             if index == self.refused {
                 return false;
             }
@@ -508,6 +555,35 @@ mod tests {
         let mut pmu = Pmu::at(1_037_000, [687_500, 693_750]);
         assert_eq!(pmu.go(&point(810_000, [681_250, 687_500])), Ok(()));
         assert_eq!(pmu.checksum_of(SET_CLOCKS), Some(0x4482_10d9));
+    }
+
+    #[test]
+    fn gp100_move_sends_both_voltages_and_goes_by_the_first() {
+        let to = |target: [u32; RAILS], lowest: [u32; RAILS]| {
+            let voltages = [0, 1].map(|rail| PointVoltage {
+                target_uv: target[rail],
+                lowest_uv: lowest[rail],
+            });
+            Point::new(&p100_plan(), 2_657_000, &rails(1_000_000), voltages).unwrap()
+        };
+        let lowest = [687_500, 700_000];
+        for (from_uv, voltage_first) in [(LOW_UV, true), ([850_000; RAILS], false)] {
+            let mut pmu = Pmu::at(2_657_000, HIGH_UV);
+            pmu.rails_uv = from_uv;
+            if voltage_first {
+                (pmu.gpc2_khz, pmu.wanted_khz) = (810_000, 810_000);
+            }
+            let high = to(HIGH_UV, lowest);
+            assert_eq!(high.rails_uv(), HIGH_UV);
+            assert_eq!(pmu.go(&high), Ok(()));
+            assert_eq!(pmu.rails_uv, HIGH_UV);
+            let both = [[HIGH_UV[0], lowest[0]], [HIGH_UV[1], lowest[1]]];
+            let mut order = [CHECK, SET_VOLTAGE, SET_CLOCKS];
+            if !voltage_first {
+                order.swap(1, 2);
+            }
+            assert_eq!(pmu.voltages, order.map(|kind| (kind, both)));
+        }
     }
 
     #[test]
@@ -680,9 +756,22 @@ mod tests {
     }
 
     #[test]
+    fn gp100_point_takes_only_clocks_that_are_sent_as_they_are() {
+        let plan = p100_plan();
+        let refused = |khz| Point::new(&plan, khz, &rails(1_000_000), same(HIGH_UV)).err();
+        for khz in [810_000, 1_037_000, 2_657_000] {
+            assert_eq!(refused(khz), None);
+        }
+        // Below P0, between two steps, and above the highest clock.
+        for khz in [0, 809_000, 1_037_001, 1_040_000, 2_658_000, u32::MAX] {
+            assert_eq!(refused(khz), Some(Error::Clock), "{khz}");
+        }
+    }
+
+    #[test]
     fn gp100_point_takes_only_voltages_the_regulators_can_make() {
         let plan = p100_plan();
-        let refused = |rails: &Rails, uv| Point::new(&plan, 0, rails, uv).err();
+        let refused = |rails: &Rails, uv| Point::new(&plan, 810_000, rails, same(uv)).err();
         let limited = rails(1_000_000);
         for uv in (487_500..=1_000_000).step_by(6_250) {
             assert_eq!(refused(&limited, [uv; RAILS]), None);
@@ -704,6 +793,24 @@ mod tests {
         ] {
             assert_eq!(refused(rails, uv), Some(Error::Voltage(rail)));
         }
+        // The lowest voltage alone: as high as the one to set, above it, between two steps, and
+        // below the regulator's minimum.
+        for (lowest_uv, fits) in [
+            ([800_000; RAILS], true),
+            ([487_500, 300_000], true),
+            ([806_250; RAILS], false),
+            ([799_999; RAILS], false),
+            ([481_250, 293_750], false),
+            ([0; RAILS], false),
+        ] {
+            for (rail, uv) in lowest_uv.into_iter().enumerate() {
+                let mut voltages = same([800_000; RAILS]);
+                voltages[rail].lowest_uv = uv;
+                let refused = Point::new(&plan, 810_000, &limited, voltages).err();
+                let expected = (!fits).then_some(Error::Voltage(rail as u8));
+                assert_eq!(refused, expected, "{rail} {uv}");
+            }
+        }
     }
 
     #[test]
@@ -719,7 +826,8 @@ mod tests {
             for tenths in -160..=160 {
                 let uv = base.saturating_add_signed(tenths * 625);
                 let fits = tenths % 10 == 0 && steps.contains(&(tenths / 10));
-                let refused = Point::new(&plan, 0, &rails, [uv, 800_000]).err();
+                let voltages = same([uv, 800_000]);
+                let refused = Point::new(&plan, 810_000, &rails, voltages).err();
                 let expected = (!fits).then_some(Error::Voltage(0));
                 assert_eq!(refused, expected, "{step} {uv}");
             }

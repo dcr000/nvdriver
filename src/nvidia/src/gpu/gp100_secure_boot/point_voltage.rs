@@ -65,8 +65,11 @@ pub enum Refused {
     Limit(usize),
 }
 
-/// The voltages of both rails for a GPC2CLK. `window` and `limits` are the last answers of the
-/// firmware. `display_khz` is the display clock that the second voltage has to be enough for.
+/// The voltages of both rails for a GPC2CLK. That has to be a clock that is sent, the first one of
+/// `ClockPlan::point_khz`: the clock in a point is rounded down to a step and is never below P0.
+/// `window` and `limits` are the last answers of the firmware. They have to be new for each move:
+/// `warm_uv` falls when the card gets warm. `display_khz` is the display clock that the second
+/// voltage has to be enough for.
 pub fn choose(
     window: &[u8; CURVE_BYTES],
     slots: &Slots<'_>,
