@@ -25,6 +25,20 @@ Existing entries keep their original numbers.
 
 ## PMU and FBQ
 
+### SD-3224: a fault hold keeps GV100 scheduling paused and requeues recovery by channel group
+
+- **Stock:** 580.178.04 reports Xid 62 for a halted power management unit (`_nv052650rm`, `0xa1875a`). It has no such
+  hold.
+- **nvdriver:** a per-GPU flag refuses channel enables and keeps the paused runlists disabled through engine close and
+  memory clock restore, and a helper queues one recovery per running channel group. No runtime path sets the flag or
+  calls the helper yet.
+- **Why:** an engine close or a clock restore must not restart scheduling while a fault is still being recovered.
+- **Stock's likely reason:** not applicable.
+- **Suspect it when:** channel enables fail with INVALID_STATE after a PMU fault.
+- **Code:** `src/nvidia/kernel/rmapi_node.rs` (`hold_sched_for_fault`, `recover_running_groups`), comment `stock
+  divergence SD-3224`.
+- **Status:** open.
+
 ### SD-3265: `PERF_BOOST` is validated but not applied on the CPU-RM path
 
 - **Stock:** 580.178.04 `_nv058209rm` -> `_nv042113rm` -> `_nv058095rm` sets a boost for `BOOST_TO_MAX` and clears it
@@ -764,7 +778,9 @@ Existing entries keep their original numbers.
   Only the GPU VA space concerned is then held back:
   - A channel resource, global GR context buffer, SKED-reflected range or external mapping whose entries are not
     confirmed clear: the VA space takes no new mapping and no new channel until it is unregistered. Nothing retries the
-    clear.
+    clear. From then on, until the GPU is confirmed stopped, no unmap of external memory in that VA space counts as
+    confirmed, because the entries may be those of a piece cut off the same mapping: the page tree keeps the memory, and
+    `UVM_UNMAP_EXTERNAL` returns `NO_MEMORY`, or the status of its own TLB invalidate if that fails.
   - A 64 KiB split that fails and whose rollback is refused: what is missing (the 64 KiB entry, or the clear of the
     4 KiB entries under it) is recorded and tried again at the next map, bind or unmap. Until it lands and a TLB
     invalidate completes, the VA space takes no new mapping. Until it lands, no other 64 KiB entry of it is split
@@ -789,7 +805,8 @@ Existing entries keep their original numbers.
   pinned until the tree is destroyed, and the unregister of the GPU VA space can return before that.
 - **Code**: `src/nvidia/kernel/uvm_node.rs` (`clear_channel_range`, `note_refused_clear`, `PendingBigRestore`, and
   `PendingOrphanClear`, comments `stock divergence SD-82`; `split_64k_if_valid`, `write_pte_4k_batch_converted`,
-  `retry_pending_big_restore`, `retry_pending_orphan_clear`, `ensure_ready`, `is_quarantined`).
+  `retry_pending_big_restore`, `retry_pending_orphan_clear`, `ensure_ready`, `is_quarantined`,
+  `unmap_external_checked`).
 - **Status**: open.
 
 ### SD-24: the membar WAR is set on client TLB invalidates after most maps, not only on downgrades

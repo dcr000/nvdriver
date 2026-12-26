@@ -71,6 +71,8 @@ pub const CMD_GET_ACCOUNTING_STATE: u32 = 0xb02;
 pub const CMD_GET_ACCOUNTING_PIDS: u32 = 0xb04;
 /// `NV0000_CTRL_CMD_GPUACCT_GET_PROC_ACCOUNTING_INFO` (48 bytes).
 pub const CMD_GET_PROC_ACCOUNTING_INFO: u32 = 0x0b03;
+/// `NV0000_CTRL_CMD_GPUACCT_GET_PROC_ACCOUNTING_INFO_V2` (64 bytes, 615/620 interfaces).
+pub const CMD_GET_PROC_ACCOUNTING_INFO_V2: u32 = 0x0b06;
 pub const CMD_SET_INHERITED_SHARE_POLICY: u32 = 0xd04;
 /// `NV0000_CTRL_CMD_SYSTEM_GET_CLASSLIST` (132 bytes).
 pub const CMD_SYSTEM_CLASSLIST: u32 = 0x108;
@@ -1670,6 +1672,26 @@ pub fn get_accounting_state(system: &dyn SystemView, params: &mut [u8]) -> NvSta
 /// 580.178.04 answers on a Quadro RTX 6000 with accounting disabled [O].
 pub fn get_proc_accounting_info(system: &dyn SystemView, params: &[u8]) -> NvStatus {
     if params.len() != 48 {
+        return status::INVALID_ARGUMENT;
+    }
+    let gpu_id = get(params, 0);
+    let attached = (0..MAX_GPUS)
+        .filter_map(|i| system.attached(i))
+        .any(|g| g.gpu_id == gpu_id);
+    if !attached {
+        return status::INVALID_ARGUMENT;
+    }
+    status::OBJECT_NOT_FOUND
+}
+
+/// 0x0b06 (`NV0000_CTRL_CMD_GPUACCT_GET_PROC_ACCOUNTING_INFO_V2`, 64 bytes, 615/620 interfaces): `gpuId` (+0),
+/// `pid` (+4), `subPid` (+8), then the V1 fields with `sampleCount`, `sumGpuUtil` and `sumFbUtil` added.
+/// `cliresCtrlCmdGpuAcctGetProcAccountingInfo_v2_IMPL` and `_gpuacctGetProcAcctInfo` (620.85.02 open RM
+/// `client_resource.c`, `gpu_acct.c:1239-`) answer an unknown `gpuId` with INVALID_ARGUMENT and a process without an
+/// entry with OBJECT_NOT_FOUND. Accounting is always disabled here, so no process has one: OBJECT_NOT_FOUND,
+/// parameters untouched, as stock 620.85.02 answers on an RTX 3090 with accounting disabled [O].
+pub fn get_proc_accounting_info_v2(system: &dyn SystemView, params: &[u8]) -> NvStatus {
+    if params.len() != 64 {
         return status::INVALID_ARGUMENT;
     }
     let gpu_id = get(params, 0);

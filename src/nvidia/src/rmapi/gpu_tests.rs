@@ -6786,6 +6786,22 @@ fn nvml_complete_parity_controls() {
         super::client::get_proc_accounting_info(&OneGpu, &request[..47]),
         status::INVALID_ARGUMENT
     );
+    // Its 615/620 V2 (0x00000b06, 64 bytes) answers the same way.
+    let mut proc_v2 = [0xa5u8; 64];
+    proc_v2[0..4].copy_from_slice(&0x0000_0100u32.to_le_bytes());
+    assert_eq!(
+        super::client::get_proc_accounting_info_v2(&OneGpu, &proc_v2),
+        status::OBJECT_NOT_FOUND
+    );
+    proc_v2[0..4].copy_from_slice(&0x0000_0200u32.to_le_bytes());
+    assert_eq!(
+        super::client::get_proc_accounting_info_v2(&OneGpu, &proc_v2),
+        status::INVALID_ARGUMENT
+    );
+    assert_eq!(
+        super::client::get_proc_accounting_info_v2(&OneGpu, &proc_v2[..48]),
+        status::INVALID_ARGUMENT
+    );
 
     // 10. Accounting PIDs (0x00000b04): exact 16012-byte buffer, count at +16008.
     let mut pids = [0xa5u8; 16012];
@@ -11251,6 +11267,33 @@ fn r620_resized_controls_execute_cleanly_on_gv100() {
         0
     );
     assert_eq!(word(&p3d0f_sentinel, 0), 0);
+
+    // 1b. 0x0000_0b06 (NV0000_CTRL_CMD_GPUACCT_GET_PROC_ACCOUNTING_INFO_V2, 64 bytes, not in the 580 table): the
+    //     attached GPU's process has no accounting entry -> OBJECT_NOT_FOUND, nothing written; an unknown GPU id ->
+    //     INVALID_ARGUMENT.
+    let mut ids = std::vec![0u8; 128];
+    assert_eq!(run_ctrl(&mut node, client, 0x0000_0201, &mut ids), 0);
+    let mut acct = std::vec![0xa5u8; 64];
+    acct[0..4].copy_from_slice(&ids[0..4]);
+    acct[4..8].copy_from_slice(&1234u32.to_le_bytes());
+    let sent = acct.clone();
+    assert_eq!(
+        run_ctrl(&mut node, client, 0x0000_0b06, &mut acct),
+        status::OBJECT_NOT_FOUND.0
+    );
+    assert_eq!(acct, sent);
+    acct[0..4].copy_from_slice(&0xdead_0000u32.to_le_bytes());
+    assert_eq!(
+        run_ctrl(&mut node, client, 0x0000_0b06, &mut acct),
+        status::INVALID_ARGUMENT.0
+    );
+    // At another size it is the unknown method it is to 580.178.04.
+    let mut acct48 = std::vec![0u8; 48];
+    acct48[0..4].copy_from_slice(&ids[0..4]);
+    assert_eq!(
+        run_ctrl(&mut node, client, 0x0000_0b06, &mut acct48),
+        status::NOT_SUPPORTED.0
+    );
 
     // 2. 0x2080_0110 (NV2080_CTRL_CMD_GPU_GET_NAME_STRING): 68 B (R620) & 132 B (580).
     let mut name620 = std::vec![0u8; 68];

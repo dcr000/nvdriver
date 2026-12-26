@@ -236,6 +236,8 @@ extern u32 nv_rs_rmapi_rc_recover_pgraph_fault(u32 gpu_id, u64 runtime_gen, u64 
                                                u32 xid_code, u32 mmu_fault_info, u32 *ch_out,
                                                u32 *tsg_out, u32 *diag_out, bool *stale_out,
                                                bool *retry_out);
+extern void nv_rs_rmapi_rc_abandon_pgraph_fault(u32 gpu_id, u64 runtime_gen, u64 inst_ptr,
+                                                u32 xid_code);
 extern void nv_rs_rmapi_mmu_fault_text(u32 gpu_id, u64 va, u32 info, char *out, size_t len);
 extern void nv_rs_rmapi_service_interrupts_for_gpu(u32 gpu_id);
 extern void nv_rs_rmapi_hbm_slot_reclaim(void *node, u32 gpu_id);
@@ -15827,6 +15829,17 @@ static bool nv_rs_pgraph_rc_requeue_retry(const struct nv_rs_pgraph_rc_req *req,
     return queued;
 }
 
+static void nv_rs_rmapi_abandon_rc_fault(const struct nv_rs_pgraph_rc_req *req)
+{
+    if (!nv_rs_rmapi_state || !req->inst_ptr)
+        return;
+    nv_rs_rmapi_lock_acquire();
+    if (!nv_rs_pgraph_rc_inflight_is_stale())
+        nv_rs_rmapi_rc_abandon_pgraph_fault(req->gpu_id, req->runtime_gen, req->inst_ptr,
+                                            req->xid_code);
+    mutex_unlock(&nv_rs_rmapi_lock);
+}
+
 static void nv_rs_pgraph_rc_work_fn(struct work_struct *work)
 {
     (void)work;
@@ -15932,6 +15945,7 @@ static void nv_rs_pgraph_rc_work_fn(struct work_struct *work)
         }
         if (have_req) {
             bool worker_slot_released = false;
+            bool abandoned = false;
             nv_rs_rmapi_handle_rc_fault_ex(req.gpu_id, true, req.runtime_gen, req.inst_ptr,
                                            ((u64)req.ex_mask << 32) | (u64)req.detail,
                                            req.xid_code, req.warp_esr, &retry_needed);
@@ -15941,6 +15955,7 @@ static void nv_rs_pgraph_rc_work_fn(struct work_struct *work)
                     msleep(5);
                     worker_slot_released = true;
                     if (!nv_rs_pgraph_rc_requeue_retry(&req, req_epoch)) {
+                        abandoned = true;
                         pr_err("NVRM: Xid (PCI:%04x:%02x:%02x.0): %u, PGRAPH RC retry reinsertion aborted during teardown/saturation (retries=%u inst=0x%llx ex=0x%x detail=0x%x warp_esr=0x%x)\n",
                                (req.gpu_id >> 16) & 0xffffu, (req.gpu_id >> 8) & 0xffu,
                                req.gpu_id & 0xffu, req.xid_code, (u32)req.retries,
@@ -15948,6 +15963,7 @@ static void nv_rs_pgraph_rc_work_fn(struct work_struct *work)
                                req.warp_esr);
                     }
                 } else {
+                    abandoned = true;
                     pr_err("NVRM: Xid (PCI:%04x:%02x:%02x.0): %u, PGRAPH RC IRQ quiesce failed after %u retries; channel recovery aborted (inst=0x%llx ex=0x%x detail=0x%x warp_esr=0x%x)\n",
                            (req.gpu_id >> 16) & 0xffffu, (req.gpu_id >> 8) & 0xffu,
                            req.gpu_id & 0xffu, req.xid_code, (u32)req.retries,
@@ -15956,6 +15972,8 @@ static void nv_rs_pgraph_rc_work_fn(struct work_struct *work)
             }
             if (!worker_slot_released)
                 nv_rs_rmapi_pgraph_rc_release_slots(req.gpu_id, req_epoch, 1u);
+            if (abandoned)
+                nv_rs_rmapi_abandon_rc_fault(&req);
         }
         if (poll_gpu_id != 0 && nv_rs_rmapi_state) {
             nv_rs_rmapi_lock_acquire();

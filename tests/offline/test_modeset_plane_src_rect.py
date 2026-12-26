@@ -413,7 +413,7 @@ int main(void) {
      *    and nv_rs_plane_atomic_check (primary plane). */
     /* Exact 64U pitch boundary (guards >= 64U vs > 64U) and 63U rejection. */
     check_fb_create_case(16U, 4U, 64U, DRM_MODE_FB_MODIFIERS,
-                         DRM_FORMAT_MOD_NV_BL, 1U, 0, 0, 0);
+                         DRM_FORMAT_MOD_NV_BL, 1U, 0, 0, -EINVAL);
     check_fb_create_case(8U, 4U, 63U, DRM_MODE_FB_MODIFIERS,
                          DRM_FORMAT_MOD_NV_BL, 1U, -EINVAL, 0, 0);
 
@@ -441,12 +441,16 @@ int main(void) {
     check_fb_create_case(3840U, 2160U, 15392U, DRM_MODE_FB_MODIFIERS,
                          0ULL, 0U, 0, -EINVAL, -EINVAL);
 
-    /* Small linear FB (8x8, pitch=32U): fb_create succeeds, cursor succeeds,
-     * primary returns -EINVAL (both explicit linear modifier and flags=0). */
+    /* Registration accepts a small linear FB. Its pitch is too short
+     * for the primary and 8x8 is not a hardware cursor size. */
     check_fb_create_case(8U, 8U, 32U, DRM_MODE_FB_MODIFIERS, 0ULL, 0U,
-                         0, -EINVAL, 0);
+                         0, -EINVAL, -EINVAL);
     check_fb_create_case(8U, 8U, 32U, 0U, 0ULL, 0U,
-                         0, -EINVAL, 0);
+                         0, -EINVAL, -EINVAL);
+
+    /* Legacy CURSOR synthesizes a 128-byte pitch for a 32x32 image.
+     * The object has room for the hardware's 256-byte rows. */
+    check_fb_create_case(32U, 32U, 128U, 0U, 0ULL, 0U, 0, 0, 0);
 
     /* Unscannable imported multi-segment dma-buf FB: fb_create succeeds even with
      * non-64B or <64B pitch and explicit BL modifier; primary returns -EINVAL. */

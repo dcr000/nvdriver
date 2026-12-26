@@ -13192,7 +13192,10 @@ static bool nv_rs_modeset_check_mode_validation(const u8 *mv,
 static void nv_rs_modeset_encode_nv_mode_timings(u8 dst[48],
 						 const struct nv_rs_nvkms_mode_timing *mt)
 {
-	u64 pclk_hz = (u64)mt->pixel_clock_khz * 1000ULL;
+	/* R580 stores pclk in 10 kHz units after computing refresh from
+	 * the 1 kHz clock (DisplayID Type VII). */
+	u64 pclk_hz = (u64)((mt->pixel_clock_khz + 5u) / 10u) * 10000ULL;
+	u32 refresh_mhz = mt->refresh_mhz;
 	u16 hv = (u16)mt->hdisplay;
 	u16 hss = (u16)mt->hsync_start;
 	u16 hse = (u16)mt->hsync_end;
@@ -13201,10 +13204,23 @@ static void nv_rs_modeset_encode_nv_mode_timings(u8 dst[48],
 	u16 vss = (u16)mt->vsync_start;
 	u16 vse = (u16)mt->vsync_end;
 	u16 vt = (u16)mt->vtotal;
+	u8 interlaced = (mt->flags & 0x10u) ? 1u : 0u;
 
+	/* R580 NVT_TIMINGtoNvModeTimings doubles the whole lines per field.
+	 * Keep the half-lines in the timing used for refresh calculations. */
+	if (interlaced)
+		vt &= ~1u;
+	/* IsEdid640x480_60_NVT_TIMING restores the precise VGA clock. */
+	if (pclk_hz == 25180000ULL && (mt->flags & 0x1fu) == 0x0au &&
+	    hv == 640 && hss == 656 && hse == 752 && ht == 800 &&
+	    vv == 480 && vss == 490 && vse == 492 && vt == 525 &&
+	    (refresh_mhz == 60000u || refresh_mhz == 59940u)) {
+		pclk_hz = 25175000ULL;
+		refresh_mhz = 59940u;
+	}
 	memset(dst, 0, 48);
 	memcpy(dst + 0u, &pclk_hz, 8);
-	memcpy(dst + 8u, &mt->refresh_mhz, 4);
+	memcpy(dst + 8u, &refresh_mhz, 4);
 	memcpy(dst + 12u, &hv, 2);
 	memcpy(dst + 14u, &hss, 2);
 	memcpy(dst + 16u, &hse, 2);
@@ -13214,7 +13230,7 @@ static void nv_rs_modeset_encode_nv_mode_timings(u8 dst[48],
 	memcpy(dst + 26u, &vse, 2);
 	memcpy(dst + 28u, &vt, 2);
 	memcpy(dst + 30u, mt->image_size_mm, sizeof(mt->image_size_mm));
-	dst[34] = (mt->flags & 0x10u) ? 1u : 0u; /* interlaced */
+	dst[34] = interlaced;
 	dst[36] = (mt->flags & 0x01u) ? 1u : 0u; /* hSyncPos */
 	dst[37] = (mt->flags & 0x02u) ? 1u : 0u; /* hSyncNeg */
 	dst[38] = (mt->flags & 0x04u) ? 1u : 0u; /* vSyncPos */
