@@ -220,7 +220,7 @@ pub const fn pre_gsp_kernel_nvlink_present(architecture: u32, implementation: u3
 }
 
 use crate::le::idx::{self, zero};
-use crate::rmapi::r620_translate::SIZE_620_NVLINK_STATUS;
+use crate::rmapi::r620_translate;
 
 /// `NV2080_CTRL_CMD_NVLINK_GET_NVLINK_CAPS` (`0x20803001`) when the GPU has no `KernelNvlink`:
 /// `_nv047202rm` clears `enabledLinkMask` (+0x0c), the `enabledLinkMask` bitmask (+0x20, 16
@@ -257,7 +257,7 @@ pub fn encode_status_no_enabled_links(out: &mut [u8]) -> NvStatus {
     if st != NvStatus::OK {
         return st;
     }
-    out[0x08] = if out.len() == SIZE_620_NVLINK_STATUS {
+    out[0x08] = if out.len() == r620_translate::SIZE_620_NVLINK_STATUS {
         2
     } else {
         1
@@ -268,6 +268,31 @@ pub fn encode_status_no_enabled_links(out: &mut [u8]) -> NvStatus {
 /// Offset and stride of `linkInfo[]` in the 580 status layout.
 const LINK_INFO_OFFSET_580: usize = 0x20;
 const LINK_INFO_BYTES_580: usize = 0xd0;
+
+/// Moves the first `links` records of a status reply in the 580 layout to where the 595 and 620 blocks have them, as
+/// `r620_translate` lays them out: 216 bytes each, the last 8 zero, and in the 620 block from +0x28, with `lenMasks` 2.
+/// A block of another size stays as it is.
+pub fn spread_link_records(links: usize, out: &mut [u8]) {
+    let first = match out.len() {
+        r620_translate::SIZE_595_NVLINK_STATUS => LINK_INFO_OFFSET_580,
+        r620_translate::SIZE_620_NVLINK_STATUS => r620_translate::NVLINK_LINKS_OFFSET_620,
+        _ => return,
+    };
+    let bytes = r620_translate::NVLINK_LINK_INFO_620;
+    // Each record moves up, so the last one goes first.
+    let mut i = links;
+    while i > 0 {
+        i -= 1;
+        let src = LINK_INFO_OFFSET_580 + i * LINK_INFO_BYTES_580;
+        let dst = first + i * bytes;
+        idx::copy_within(out, src, LINK_INFO_BYTES_580, dst);
+        zero(&mut out[dst + LINK_INFO_BYTES_580..dst + bytes]);
+    }
+    zero(&mut out[LINK_INFO_OFFSET_580..first]);
+    if out.len() == r620_translate::SIZE_620_NVLINK_STATUS {
+        out[0x08] = 2;
+    }
+}
 
 /// A link device record carries the PCI flag, DBDF, PCI ID and GPU type.
 fn put_link_device_info(
