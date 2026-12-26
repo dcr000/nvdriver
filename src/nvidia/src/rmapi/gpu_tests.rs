@@ -6401,7 +6401,7 @@ fn nvml_complete_parity_controls() {
     for (index, v1_status) in [
         (0x04u32, status::NOT_SUPPORTED),
         (0x1c, status::NOT_SUPPORTED),
-        (0x31, status::NOT_SUPPORTED),
+        (0x33, status::NOT_SUPPORTED),
         (0x34, status::INVALID_ARGUMENT),
         (0xffff, status::INVALID_ARGUMENT),
     ] {
@@ -21320,14 +21320,17 @@ fn gm107_throttle_reason_words_come_from_the_board() {
 /// `0x20800102` (GET_INFO_V2) and `0x20800182` (GET_CACHED_INFO) answer from one table, as `getGpuInfos` of NVIDIA's
 /// open source does. The cached one refuses NETLIST_REV1 (0x13) and NVSWITCH_PROXY_DETECTED (0x28), as stock 580.178.04
 /// does on a Tesla P100 PCIe 16 GB, and the indexes that the source does not name (0x11, the PDI at 0x23 and 0x24, 0x3e).
-/// Those four are inferred: no card was asked. The values of a P100 are stock's.
+/// Those four are inferred: no card was asked. The values of a P100 are stock's; the other chips without GSP-RM get
+/// only what the source gives every GPU.
 #[test]
 fn gpu_cached_info_answers_from_the_table_of_gpu_info() {
     let refused = (status::INVALID_ARGUMENT.0, 0);
-    for (boot0, pci, sm_version) in [
-        (0x1300_00a1, 0x15f8_10de, 0x600),
-        (0x1400_00a1, 0x1db5_10de, 0x700),
+    for (boot0, pci) in [
+        (0x1300_00a1, 0x15f8_10de),
+        (0x1340_00a1, 0x1bb3_10de),
+        (0x1400_00a1, 0x1db5_10de),
     ] {
+        let gp100 = pci == 0x15f8_10de;
         let mut gpu = Gp100Subdevice::with_chip(boot0, pci);
         gpu.facts().gp100_pdi = Some(0x4567_89ab_cdef);
         let mut ask = |cmd: u32, index: u32| {
@@ -21339,39 +21342,79 @@ fn gpu_cached_info_answers_from_the_table_of_gpu_info() {
         for index in 0..0x46 {
             let info = ask(CMD_GPU_INFO_V2, index);
             let cached = ask(CMD_GPU_CACHED_INFO, index);
-            if matches!(index, 0x11 | 0x13 | 0x23 | 0x24 | 0x28 | 0x3e) {
-                assert_eq!((info.0, cached), (status::OK.0, refused), "{index:#x}");
-            } else {
-                assert_eq!(info, cached, "{index:#x}");
+            match index {
+                0x11 | 0x13 | 0x23 | 0x24 | 0x3e => {
+                    assert_eq!((info.0, cached), (status::OK.0, refused), "{index:#x}");
+                }
+                0x28 => assert_eq!(cached, refused),
+                0x2a if !gp100 => assert_eq!(cached, refused),
+                _ => assert_eq!(info, cached, "{index:#x}"),
             }
         }
-        for (index, value) in [
-            (0x12, 0),
-            (0x1f, 1),
-            (0x2a, 0),
-            (0x2b, 0),
-            (0x2c, sm_version),
-            (0x2f, 0),
-            (0x30, 0),
-            (0x36, 1),
-            (0x3f, 0),
-            (0x41, 0),
-            (0x42, 0),
-        ] {
+        for (index, value) in [(0x12, 0), (0x1f, 1), (0x36, 1)] {
             assert_eq!(ask(CMD_GPU_CACHED_INFO, index), (0, value), "{index:#x}");
         }
-        // What depends on the board, and 4K_PAGE_ISOLATION_REQUIRED: only a P100 was asked.
-        for index in [0x04, 0x25, 0x29, 0x33, 0x34, 0x35] {
-            let expected = match sm_version {
-                0x600 => (0, u32::from(index == 0x33)),
-                _ => refused,
+        // What the chip or the board decides: only a P100 was asked.
+        for index in [
+            0x04, 0x25, 0x28, 0x29, 0x2b, 0x2f, 0x30, 0x33, 0x34, 0x35, 0x3f, 0x41, 0x42,
+        ] {
+            let expected = if gp100 {
+                (0, u32::from(index == 0x33))
+            } else {
+                refused
             };
-            assert_eq!(ask(CMD_GPU_CACHED_INFO, index), expected, "{index:#x}");
+            assert_eq!(ask(CMD_GPU_INFO_V2, index), expected, "{index:#x}");
         }
         // The three ECID words name one card: neither answers them.
         for index in [1, 2, 0x1b] {
             assert_eq!(ask(CMD_GPU_CACHED_INFO, index), refused, "{index:#x}");
         }
+    }
+}
+
+/// GPU_SM_VERSION (0x2c) is INVALID_STATE until graphics is loaded, and again after the runtime ended; a chip whose
+/// runtime does not publish that is refused. GPU_PROFILING_CAPABILITY (0x36) of a virtual GPU comes from its profile,
+/// which nvdriver does not read: refused. Both in `getGpuInfos` [S].
+#[test]
+fn gpu_info_waits_for_graphics_and_knows_no_virtual_profile() {
+    use crate::gpu::pascal_sm_order::PesMasks;
+
+    fn both(gpu: &mut Gp100Subdevice, index: u32) -> (u32, u32) {
+        let [info, cached] = [CMD_GPU_INFO_V2, CMD_GPU_CACHED_INFO].map(|cmd| {
+            let mut query = std::vec![0u8; 564];
+            query[..4].copy_from_slice(&1u32.to_le_bytes());
+            query[4..8].copy_from_slice(&index.to_le_bytes());
+            (gpu.control(cmd, &mut query), word(&query, 8))
+        });
+        assert_eq!(info, cached, "{index:#x}");
+        info
+    }
+    let refused = (status::INVALID_ARGUMENT.0, 0);
+    let not_ready = (status::INVALID_STATE.0, 0);
+    let mut p100 = Gp100Subdevice::new();
+    let mut v100 = Gp100Subdevice::with_chip(0x1400_00a1, 0x1db5_10de);
+    let mut p4 = Gp100Subdevice::with_chip(0x1340_00a1, 0x1bb3_10de);
+    let pes = PesMasks {
+        gpcs: 1,
+        ppc_nr: 1,
+        masks: Default::default(),
+    };
+    for ready in [false, true, false] {
+        p100.facts().gr_pes = ready.then_some(pes);
+        v100.facts().gv100_gr_static_info_loaded = ready;
+        let [gp100, gv100] = if ready {
+            [(0, 0x600), (0, 0x700)]
+        } else {
+            [not_ready; 2]
+        };
+        assert_eq!(both(&mut p100, 0x2c), gp100);
+        assert_eq!(both(&mut v100, 0x2c), gv100);
+        assert_eq!(both(&mut p4, 0x2c), refused);
+    }
+    for gpu in [&mut p100, &mut v100, &mut p4] {
+        assert_eq!(both(gpu, 0x36), (0, 1));
+        gpu.facts().props.is_virtual = true;
+        assert_eq!(both(gpu, 0x36), refused);
     }
 }
 
@@ -36360,7 +36403,7 @@ fn pre_gsp_bus_info_reports_live_irq_line() {
 /// card, in both forms of the control. One index that RM does not know still refuses the whole list.
 #[test]
 fn bus_info_answers_the_entries_that_need_no_card() {
-    const ENTRIES: [(u32, u32); 5] = [(0x00, 3), (0x0e, 2), (0x13, 3), (0x2e, 3), (0x33, 0)];
+    const ENTRIES: [(u32, u32); 4] = [(0x00, 3), (0x0e, 2), (0x13, 3), (0x2e, 3)];
     let mut sub = Gp100Subdevice::new();
     let mut inline = std::vec![0u8; 420];
     inline[0..4].copy_from_slice(&(ENTRIES.len() as u32).to_le_bytes());
@@ -36379,7 +36422,7 @@ fn bus_info_answers_the_entries_that_need_no_card() {
         assert_eq!(word(&inline, 8 + 8 * i), want, "inline {index:#x}");
         assert_eq!(word(&nested, 4 + 8 * i), want, "nested {index:#x}");
     }
-    inline[4 + 8 * 4..8 + 8 * 4].copy_from_slice(&0x34u32.to_le_bytes());
+    inline[4 + 8 * 3..8 + 8 * 3].copy_from_slice(&0x34u32.to_le_bytes());
     assert_eq!(
         sub.control(CMD_BUS_INFO_V2, &mut inline),
         status::INVALID_ARGUMENT.0
