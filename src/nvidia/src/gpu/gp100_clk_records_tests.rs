@@ -23,14 +23,16 @@ const P0: [(u16, u16, u16); DOMAIN_COUNT] = [
     (3, 3, 3),
 ];
 
-/// The clocks table, the clock programs and P0 of the synthetic image. The offsets are in the table.
+/// The clocks table, the clock programs and P0 of the synthetic image. The offsets are in the
+/// table.
 const CLOCKS: usize = 0x08;
 const PROGRAMS: usize = 0x0c;
 const CLOCK_ROW: usize = 7;
 const PROGRAM_ROW: usize = 8;
 
-/// A synthetic P100 image: GPC with one FLL program (4) for two rails, DISP with four programs (0 to
-/// 3) for two rails, four slaves and four fixed clocks. Its one P-state has the VBIOS level `level`.
+/// A synthetic P100 image: GPC with one FLL program (4) for two rails, DISP with four programs (0
+/// to 3) for two rails, four slaves and four fixed clocks. Its one P-state has the VBIOS level
+/// `level`.
 fn image(level: u8, p0: &[(u16, u16, u16); DOMAIN_COUNT]) -> Image {
     let mut image = Image::new();
     voltage_fixture::install(&mut image);
@@ -316,26 +318,16 @@ fn gp100_clk_records_programs_and_points_agree() {
     });
 }
 
+/// A rail without an equation would have no curve, and nothing would ask for its voltage.
 #[test]
-fn gp100_clk_records_leave_out_a_rail_without_equation() {
-    let mut image = p100();
-    // The SRAM entry of the first DISP program.
-    let at = pointer(&image, PROGRAMS) + PROGRAM_ROW + 27;
-    image.rom[at] = 0xff;
-    let (programs, points) = with(&image, |r| {
-        let records = r.unwrap();
-        (
-            record(&records, ClkGroup::Prog),
-            record(&records, ClkGroup::VfPoint),
-        )
-    });
-    let first = row(&programs, ClkGroup::Prog, 0);
-    assert_eq!(
-        first[0x10..0x1a],
-        [160, 0, 160, 0, 0xff, 0, 0xff, 0xff, 0xff, 0xff]
-    );
-    assert_eq!(row(&programs, ClkGroup::Prog, 1)[0x10], 161);
-    assert_eq!(points[4], 167);
+fn gp100_clk_records_refuse_a_rail_without_equation() {
+    for (program, rail) in [(0, 0), (0, 1), (4, 0), (4, 1)] {
+        let mut image = p100();
+        let at = pointer(&image, PROGRAMS) + PROGRAM_ROW + program * 29 + 25 + 2 * rail;
+        image.rom[at] = 0xff;
+        let refused = Some(Refused::Program(program as u8));
+        assert_eq!(with(&image, |r| r.err()), refused, "{program}, {rail}");
+    }
 }
 
 #[test]
@@ -380,14 +372,25 @@ fn gp100_clk_records_refuse_what_is_not_a_p100() {
     let ratio = PROGRAM_ROW + 4 * 29 + 14;
     assert_eq!(refused(PROGRAMS, ratio, &[100]), None);
     assert_eq!(refused(PROGRAMS, ratio, &[101]), Some(Refused::Program(4)));
-    // No equation in any program, so no point.
-    let mut image = p100();
-    for program in 0..5 {
-        let at = pointer(&image, PROGRAMS) + PROGRAM_ROW + program * 29 + 25;
-        image.rom[at] = 0xff;
-        image.rom[at + 2] = 0xff;
-    }
-    assert_eq!(with(&image, |r| r.err()), Some(Refused::Points(0)));
+}
+
+/// A ratio is of the program's clock. Without an FLL the slave's clock is known, and P0 limits it.
+#[test]
+fn gp100_clk_records_refuse_a_ratio_that_goes_above_p0() {
+    // DISP may go higher than HUB, and its last program has HUB as a ratio.
+    let mut p0 = P0;
+    p0[8].2 = 1300;
+    let refused = |percent: u8| {
+        let mut image = image(15, &p0);
+        let at = pointer(&image, PROGRAMS) + PROGRAM_ROW + 3 * 29;
+        image.rom[at] = 0;
+        image.rom[at + 1..at + 3].copy_from_slice(&1300u16.to_le_bytes());
+        image.rom[at + 14..at + 16].copy_from_slice(&[percent, 0]);
+        with(&image, |r| r.err())
+    };
+    // 1287 and 1300 MHz. HUB's maximum is 1296.
+    assert_eq!(refused(99), None);
+    assert_eq!(refused(100), Some(Refused::Program(3)));
 }
 
 #[test]
@@ -435,9 +438,9 @@ fn gp100_clk_records_leave_the_output_alone_on_an_error() {
 }
 
 /// The CLK groups in a recording of what NVIDIA's driver sent to a card's PMU: the replay image of
-/// #2277 (`gp100_replay.rs`). A 16-byte header (`GP1RPLY1` or `GP1RPLY2`, number of records, length),
-/// then for each record 20 bytes (kind at 1, unit at 2, class at 3, offset at 4, size at 8, number of
-/// bytes that follow at 16) and its bytes up to the last one that is not zero.
+/// #2277 (`gp100_replay.rs`). A 16-byte header (`GP1RPLY1` or `GP1RPLY2`, number of records,
+/// length), then for each record 20 bytes (kind at 1, unit at 2, class at 3, offset at 4, size at
+/// 8, number of bytes that follow at 16) and its bytes up to the last one that is not zero.
 fn recorded(recording: &[u8], group: ClkGroup) -> Option<Vec<u8>> {
     let window = group.set_window();
     assert!(recording.starts_with(b"GP1RPLY"), "not a replay image");
@@ -461,7 +464,8 @@ fn recorded(recording: &[u8], group: ClkGroup) -> Option<Vec<u8>> {
     None
 }
 
-/// Whether byte `at` of a program's row of type `kind` is padding. NVIDIA's driver does not clear it [O].
+/// Whether byte `at` of a program's row of type `kind` is padding. NVIDIA's driver does not clear
+/// it [O].
 /// - 0x0f and 0x15, the second byte of a VF entry: padding according to #332 (GP107). The unused
 ///   programs have the same bytes there as the used ones [O].
 /// - 0x5f to 0x6b, between the byte for a slave's domain and the 16 bits for its clock (nvgpu
@@ -549,9 +553,10 @@ fn gp100_clk_records_difference_names_places_only() {
     assert_eq!(recorded(&recording, ClkGroup::VfPoint), None);
 }
 
-/// Compares the records of one card with the ones that NVIDIA's driver sent to it. Both files belong
-/// to that card and stay private: `GP100_BOARD_ROM` is its raw PROM image, `GP100_STOCK_IMAGE` its
-/// replay image. The padding of the programs is not compared: see `is_padding`.
+/// Compares the records of one card with the ones that NVIDIA's driver sent to it. Both files
+/// belong to that card and stay private: `GP100_BOARD_ROM` is its raw PROM image,
+/// `GP100_STOCK_IMAGE` its replay image. The padding of the programs is not compared: see
+/// `is_padding`.
 #[test]
 #[ignore = "needs the private VBIOS image and recording of one Tesla P100"]
 fn gp100_clk_records_equal_the_recorded_ones() {
