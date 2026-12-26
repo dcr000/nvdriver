@@ -220,6 +220,7 @@ pub const fn pre_gsp_kernel_nvlink_present(architecture: u32, implementation: u3
 }
 
 use crate::le::idx::{self, zero};
+use crate::rmapi::r620_translate::SIZE_620_NVLINK_STATUS;
 
 /// `NV2080_CTRL_CMD_NVLINK_GET_NVLINK_CAPS` (`0x20803001`) when the GPU has no `KernelNvlink`:
 /// `_nv047202rm` clears `enabledLinkMask` (+0x0c), the `enabledLinkMask` bitmask (+0x20, 16
@@ -249,13 +250,18 @@ pub fn encode_status_without_kernel_nvlink(out: &mut [u8]) -> NvStatus {
 /// `NV2080_CTRL_CMD_NVLINK_GET_NVLINK_STATUS` (`0x20803002`) on a GPU that has NVLink but no
 /// enabled link (Tesla P100 PCIe): `enabledLinkMask` 0, `enabledLinks.lenMasks` 1 (+0x08),
 /// `enabledLinks.masks[0]` 0 and every `linkInfo` entry zero, as stock 580.178.04 answers on a
-/// Tesla P100 PCIe 16 GB [O] (`ctrl2080nvlink.h` / `ctrl2080nvlink_common.h` layout).
+/// Tesla P100 PCIe 16 GB [O] (`ctrl2080nvlink.h` / `ctrl2080nvlink_common.h` layout). The 595 and
+/// 620 blocks say the same; `lenMasks` is 2 in the 620 block.
 pub fn encode_status_no_enabled_links(out: &mut [u8]) -> NvStatus {
     let st = encode_status(0, out);
     if st != NvStatus::OK {
         return st;
     }
-    out[0x08] = 1;
+    out[0x08] = if out.len() == SIZE_620_NVLINK_STATUS {
+        2
+    } else {
+        1
+    };
     NvStatus::OK
 }
 
@@ -368,14 +374,27 @@ pub fn encode_status_gv100(
     out: &mut [u8],
 ) -> NvStatus {
     const PCI_ID: u32 = 0x1db5_10de;
-    encode_status_gv100_with_pci(local_gpu_id, PCI_ID, links, &[PCI_ID; 6], None, out)
+    let profile = NvlinkProfile::for_family(ArchFamily::Volta);
+    encode_status_with_pci(
+        profile,
+        local_gpu_id,
+        PCI_ID,
+        links,
+        &[PCI_ID; 6],
+        None,
+        out,
+    )
 }
 
 /// Encodes full `NV2080_CTRL_CMD_NVLINK_GET_NVLINK_STATUS` (`0x20803002`, 13344 bytes)
 /// for GV100 NVLink 2.0 with enumerated local/remote PCI identities, stock active link
 /// caps (`0x110a` with `VALID` set), `remoteDeviceInfo` at `+0x60`, and `localDeviceInfo`
 /// at `+0x98` (matching 580.178.04 ABI and fixing `#165` dual-NV6 LCE4 selection).
-pub fn encode_status_gv100_with_pci(
+///
+/// `profile` gives the number of links and their version: GV100's, or GP100's four NVLink 1.0 links.
+/// The clocks and rates of an active link are GV100's for both; no GP100 link was recorded.
+pub fn encode_status_with_pci(
+    profile: NvlinkProfile,
     local_gpu_id: u32,
     local_pci_dev_id: u32,
     links: &[NvlinkLiveLinkInfo; 6],
@@ -395,7 +414,7 @@ pub fn encode_status_gv100_with_pci(
         out[0x19] = 0;
         NvStatus::OK
     } else {
-        encode_status(0x3f, out)
+        encode_status((1u64 << profile.max_links) - 1, out)
     };
     if st != NvStatus::OK {
         return st;
@@ -406,7 +425,8 @@ pub fn encode_status_gv100_with_pci(
         0x1db5_10de
     };
 
-    for (idx, info) in links.iter().enumerate() {
+    let version = profile.version as u8;
+    for (idx, info) in links.iter().enumerate().take(profile.max_links as usize) {
         let bit = 1 << idx;
         if caps.is_some_and(|caps| caps.enabled & bit == 0) {
             continue;
@@ -425,8 +445,9 @@ pub fn encode_status_gv100_with_pci(
             idx::put_u32(out, base, if connected { 0x110a } else { 0 });
             out[base + 0x04] = 1;
             out[base + 0x05] = 8;
-            idx::put_u16(out, base + 0x0f, 0x0202);
-            out[base + 0x11] = 2;
+            out[base + 0x0f] = version; // nvlinkVersion
+            out[base + 0x10] = version; // nciVersion
+            out[base + 0x11] = version; // phyVersion
         }
         idx::put_u32(out, base + 0x08, if connected { 3 } else { 0 });
         // Untrained links have no DLPL sample (stock divergence SD-235).
