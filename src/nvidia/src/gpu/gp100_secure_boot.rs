@@ -33,6 +33,7 @@ pub mod graphics;
 pub mod memory;
 pub mod pmu;
 pub mod voltage;
+pub mod voltage_move;
 
 use checks::{check_idle, devices, protects, regions, Bounds};
 use firmware::PmuFirmware;
@@ -137,6 +138,9 @@ pub mod note {
     pub const PMU_INTERRUPTS: u32 = 0x4c47_0387;
     /// After each request: 0 no reply, 1 a short one, which has no status, 2 a whole one.
     pub const REPLY_COPY: u32 = 0x4c47_0388;
+    /// Whether the driver has put the voltages back itself, see
+    /// [`put_back`](super::voltage_move::put_back): 0 or an errno.
+    pub const VOLTAGE_BACK: u32 = 0x4c47_038e;
 }
 
 /// The steps of [`start`] as `note::STAGE` reports them. `Check` comes first; the gaps are steps of

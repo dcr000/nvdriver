@@ -8,7 +8,7 @@ use crate::gpu::gp100_voltage::{GPIO_LINE_BASE, VID_PWM_CHANNEL_STRIDE, VID_PWM_
 /// inverted output. Bit 14 is the level read back. Nouveau's `nvkm/subdev/gpio/gf119.c`
 /// (Linux v6.8, MIT) uses bits 14 to 12 and 7 to 0. Bit 15 and the names are from envytools'
 /// `PGPIO.GPIO`, as in `gp100_voltage`.
-const LINE_SETTING: u32 = 0xb0df;
+pub(super) const LINE_SETTING: u32 = 0xb0df;
 /// The duty of a PWM channel, without bit 31. Nouveau sets that bit with each duty it writes
 /// (`gk104_volt_set` in `nvkm/subdev/volt/gk104.c`, Linux v6.8, MIT). In our recording of a P100
 /// PCIe 16 GB it was all that changed when a test of ours wrote the same duty again.
@@ -46,15 +46,15 @@ pub const REGISTERS: [(u32, u32); 11] = [
 pub type Voltage = [u32; REGISTERS.len()];
 
 /// Stands for a register that does not read. None can read as this, see [`read_twice`].
-const UNREADABLE: u32 = u32::MAX;
+pub(super) const UNREADABLE: u32 = u32::MAX;
 
-fn words<H: Host>(host: &mut H) -> Voltage {
+pub(super) fn words<H: Host>(host: &mut H) -> Voltage {
     REGISTERS.map(|(register, compared)| {
         read_twice(host, register).map_or(UNREADABLE, |value| value & compared)
     })
 }
 
-fn note_words<H: Host>(host: &mut H, code: u32, words: &Voltage) {
+pub(super) fn note_words<H: Host>(host: &mut H, code: u32, words: &Voltage) {
     for word in words {
         host.note(code, *word);
     }
