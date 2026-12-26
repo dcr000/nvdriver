@@ -744,7 +744,8 @@ pub fn stop<H: Host>(
     // The ACR may still run after a start that failed there, and its unload image after a `stop`
     // that failed. `release` resets the PMU then.
     let mut idle = !session.acr_ran;
-    // The PMU's firmware goes first: nothing else may change under it.
+    // The PMU's firmware goes first: nothing here may change under it. The caller may have reset
+    // GR, PFIFO or a copy engine before that, to stop a channel that hangs.
     if session.pmu_runs {
         if let Some(before) = &session.voltage {
             keep(5, voltage::check(host, before));
