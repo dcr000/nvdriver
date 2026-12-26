@@ -912,6 +912,21 @@ fn a_late_try_without_the_registers_keeps_the_session_until_the_last_one() {
     forget_region(pci);
 }
 
+/// A shutdown must not wait for a start that was refused, but for what an earlier session left.
+#[test]
+fn a_refused_start_leaves_the_mark_of_the_region_as_it_was() {
+    let pci = ptr::null_mut();
+    for held in [false, true] {
+        REGIONS.set(super::card(pci), held);
+        assert_eq!(with_test_stop(pci, || mark_region(pci)), Err(-5));
+        assert_eq!(held_and_kept(pci), (held, false));
+    }
+    REGIONS.set(super::card(pci), false);
+    assert_eq!(mark_region(pci), Ok(()));
+    assert_eq!(held_and_kept(pci), (true, false));
+    forget_region(pci);
+}
+
 #[test]
 fn a_region_is_held_until_its_own_card_releases_it() {
     // Card 0 is a valid place in the machine.

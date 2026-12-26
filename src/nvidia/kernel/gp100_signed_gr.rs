@@ -23,7 +23,7 @@ use core::{
     ffi::{c_void, CStr},
     mem::MaybeUninit,
     ptr,
-    sync::atomic::{AtomicPtr, AtomicU64, Ordering},
+    sync::atomic::{fence, AtomicPtr, AtomicU64, Ordering},
 };
 use nv_rs_core::gpu::{
     firmware_pack::Pack,
@@ -980,6 +980,26 @@ fn prepare(
     })
 }
 
+/// Marks the region as held, or says why the card must not be started. Another card, or an earlier
+/// session of this one, may have stopped it since this open began, or the machine goes down.
+///
+/// The mark comes first. A shutdown looks for it after it has begun, so it waits for this start, or
+/// the start ends here.
+fn mark_region(pci: *mut c_void) -> Result<(), i32> {
+    let held = REGIONS.held(card(pci));
+    REGIONS.set(card(pci), true);
+    // Pairs with the barrier in `nv_rs_gpu_owner_runtime_stop_at_shutdown`.
+    fence(Ordering::SeqCst);
+    // SAFETY: the token of the adapter whose registers the caller holds.
+    match unsafe { nv_rs_gp100_check_stopped(pci) } {
+        0 => Ok(()),
+        error => {
+            REGIONS.set(card(pci), held);
+            Err(error)
+        }
+    }
+}
+
 /// Starts FECS and GPCCS. On an error the caller holds nothing: the falcons are stopped and the
 /// region is released again, or the log says that it is not and [`KEPT`] has the session. No
 /// channel may exist.
@@ -991,12 +1011,6 @@ pub(super) fn start(
     vram_bytes: u64,
 ) -> Result<SignedGr, i32> {
     let pci = guard.pci_token();
-    // Another card, or an earlier session of this one, may have stopped it since this open began.
-    // SAFETY: the token of the adapter this guard holds.
-    match unsafe { nv_rs_gp100_check_stopped(pci) } {
-        0 => {}
-        error => return Err(error),
-    }
     #[cfg(test)]
     if tests::start_works() {
         return Ok(tests::running(firmware));
@@ -1035,7 +1049,8 @@ pub(super) fn start(
         },
     };
     let topology = &mut graphics.get().topology;
-    REGIONS.set(card(pci), true);
+    // Until here the card was only read.
+    mark_region(pci)?;
     let started = secure_boot::start(guard, session.get(), layout, &images, pmu, |guard| {
         *topology = gp100_gr_init::init(&mut RegsGoldenIo(guard), firmware.sw_nonctx())?;
         Ok(())

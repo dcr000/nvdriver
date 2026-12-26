@@ -11,6 +11,7 @@
 #include <linux/sched/task.h>
 #include <linux/wait.h>
 #include <linux/delay.h>
+#include <linux/iopoll.h>
 #include <linux/jiffies.h>
 #include <linux/mutex.h>
 #include <linux/interrupt.h>
@@ -42,6 +43,8 @@ struct nv_rs_gpu_owner {
     wait_queue_head_t diagnostic_wait;
     bool retiring_dma;
     atomic_t operation_waiters;
+    /* Shuts the machine down, so it does not wait long for `operation`. */
+    struct task_struct *shutdown_task;
     struct nv_rs_gpu_key key;
     struct miscdevice open_device;
     bool open_registered;
@@ -2163,19 +2166,41 @@ void nv_rs_gpu_owner_release_late(struct nv_rs_gpu_owner *owner, bool last)
     nv_rs_gp100_release_late(owner->gpu, owner->pci, last);
 }
 
+static unsigned int ms_until(unsigned long deadline)
+{
+    unsigned long now = jiffies;
+
+    return time_before(now, deadline) ? jiffies_to_msecs(deadline - now) : 0;
+}
+
 /* The machine goes down. Every GPU gets 3 s. A P100 whose signed firmware holds a region of its video memory gets 10 s
- * in all, because NVIDIA's driver cannot start a card with such a region. A preempt of a program that hangs may take 4 s,
- * and each try of the unload image 2 s. There are four tries when it never answers; the last two may come too late.
- * A region that an earlier session left protected gets its late try first. One whose release fails below gets no other:
- * there is no time for it. Stock divergence SD-262. */
+ * in all, because NVIDIA's driver cannot start a card with such a region. The runtime worker releases it, or a direct
+ * open of the diagnostic node, which starts and stops the card in its caller. A preempt of a program that hangs may
+ * take 4 s, and each try of the unload image 2 s. There are four tries when it never answers; the last two may come too
+ * late. A region that an earlier session left protected gets its late try first, unless another task keeps the
+ * registers for 3 s. One whose release fails below gets no other: there is no time for it. Stock divergence SD-262. */
 void nv_rs_gpu_owner_runtime_stop_at_shutdown(struct nv_rs_gpu_owner *owner)
 {
     struct device *dev = nv_rs_pci_device(owner->pci);
+    unsigned long deadline = jiffies + msecs_to_jiffies(10000);
+    bool stopped;
 
+    WRITE_ONCE(owner->shutdown_task, current);
     nv_rs_gpu_owner_release_late(owner, false);
-    if (!nv_rs_gpu_owner_runtime_stop_bounded(owner, 3000) && nv_rs_gp100_region_held(owner->pci)) {
-        dev_warn(dev, "gp100_signed_gr: up to 7 s more for the release of a protected video memory region\n");
-        (void)nv_rs_gpu_owner_runtime_stop_bounded(owner, 7000);
+    WRITE_ONCE(owner->shutdown_task, NULL);
+    stopped = nv_rs_gpu_owner_runtime_stop_bounded(owner, 3000);
+    /* Pairs with the fence in `mark_region` (gp100_signed_gr.rs): a start marks the region and then looks whether the
+     * machine goes down, so it ends there or its mark is seen here. */
+    smp_mb();
+    if (nv_rs_gp100_region_held(owner->pci)) {
+        if (stopped && nv_rs_gpu_owner_trylock_diagnostic_open(owner)) {
+            nv_rs_gpu_owner_unlock_diagnostic_open(owner);
+        } else {
+            dev_warn(dev, "gp100_signed_gr: waiting up to 10 s in all for the release of a protected video memory region\n");
+            if (!stopped)
+                (void)nv_rs_gpu_owner_runtime_stop_bounded(owner, ms_until(deadline));
+            (void)nv_rs_gpu_owner_wait_diagnostic_open(owner, ms_until(deadline));
+        }
     }
     if (nv_rs_gp100_region_held(owner->pci))
         dev_crit(dev, "gp100_signed_gr: the machine goes down and a video memory region is STILL PROTECTED; a restart may not be enough, cut the machine's power before NVIDIA's driver is loaded\n");
@@ -2305,7 +2330,11 @@ static void wait_operation(struct nv_rs_gpu_owner *owner)
 static int lock_operation(void *opaque)
 {
     struct nv_rs_gpu_owner *owner=opaque;
+    bool locked;
+
     if (in_interrupt() || irqs_disabled() || in_atomic()) return -EWOULDBLOCK;
+    if (READ_ONCE(owner->shutdown_task) == current)
+        return read_poll_timeout(mutex_trylock, locked, locked, 10000, 3000000, false, &owner->operation);
     wait_operation(owner);
     return 0;
 }
