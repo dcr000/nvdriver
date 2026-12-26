@@ -4023,7 +4023,8 @@ impl GpuFacts {
             6 => groups,
             // Channel RAM for each runlist: not on these chips.
             7 => 0,
-            // The ids, and the group ids in use, of the runlist of the request's engine.
+            // The ids, and the group ids in use, of the runlist of the request's engine. Without one: stock
+            // divergence SD-288.
             8 | 9 if !has_runlist => return Err(status::OBJECT_NOT_FOUND),
             8 => channels,
             9 => groups,
@@ -5171,6 +5172,13 @@ pub const fn is_multi_gpu_board(pci_device_id: u32, pci_subsystem_id: u32) -> bo
         || (dev_id == 0x25b6 && sub_ven == 0x10de && sub_dev == 0x14a9)
 }
 
+/// The engines (`NV2080_ENGINE_TYPE_*`) for which stock's `FIFO_GET_INFO` gives the ids of a runlist on a P100 [O]:
+/// GR0, COPY0 to COPY5, NVDEC0, NVENC0 to NVENC2, SW and SEC2. It refuses 0 and COPY6 to COPY9. nvdriver does not start
+/// all of them, but every runlist has the same ids.
+const fn gp100_fifo_info_engine(engine: u32) -> bool {
+    matches!(engine, 0x01 | 0x09..=0x0e | 0x13 | 0x1b..=0x1d | 0x22 | 0x26)
+}
+
 /// 0x20800102 `NV2080_CTRL_CMD_GPU_GET_INFO_V2` (`_nv057817rm` -> `_nv029324rm`, 564 bytes).
 pub fn gpu_info_v2(params: &mut [u8]) -> NvStatus {
     gpu_info_v2_with_pdi_and_gemini(0x0000_d2c3_d23f_25ce, false, params)
@@ -5247,18 +5255,18 @@ pub(super) fn gpu_info_v2_for_gpu(
     for i in 0..count {
         let idx = get(params, 4 + 8 * i) & 0x7fff_ffff;
         let val = match idx {
-            // 0x28: `getGpuInfos` refuses it without the hardware [S], and so does stock on a P100 [O]. The source does not
-            // name 0x11, 0x23, 0x24 and 0x3e, and refuses then what it does not name; no card was asked for these four [I].
-            0x11 | 0x23 | 0x24 | 0x28 | 0x3e if cmd == CMD_GPU_CACHED_INFO => {
+            // `getGpuInfos` refuses 0x28 without the hardware, and every index that it does not name, as the other
+            // three [S]. Stock on a P100 refuses all four too [O].
+            0x23 | 0x24 | 0x28 | 0x3e if cmd == CMD_GPU_CACHED_INFO => {
                 return status::INVALID_ARGUMENT;
             }
             // Here stock 580.178.04 on a P100 is not as the source: without the hardware it refuses NETLIST_REV1 (0x13)
-            // and answers GPU_SMC_MODE (0x2a) [O]. The GPUs with GSP-RM get what the source says [S]. The other chips
-            // without GSP-RM were not asked, and get neither.
+            // and answers TESLA_GRID_VWS_CAPABILITY (0x11) and GPU_SMC_MODE (0x2a) [O]. The GPUs with GSP-RM get what
+            // the source says [S]. The other chips without GSP-RM were not asked, and get none of the three.
             0x13 if cmd == CMD_GPU_CACHED_INFO && gpu.is_some_and(GpuFacts::is_pre_gsp) => {
                 return status::INVALID_ARGUMENT;
             }
-            0x2a if cmd == CMD_GPU_CACHED_INFO && !gpu.is_some_and(GpuFacts::is_gp100) => {
+            0x11 | 0x2a if cmd == CMD_GPU_CACHED_INFO && !gpu.is_some_and(GpuFacts::is_gp100) => {
                 return status::INVALID_ARGUMENT;
             }
             // NETLIST_REV0 and NETLIST_REV1: 0. SYSMEM_ACCESS: YES.
@@ -18189,9 +18197,11 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
             ctrl_ext6::CMD_FIFO_1109 if gpu.maxwell_pascal_chip().is_some() || gpu.is_gv100() => {
                 let ids = self.engine.kernel_ids(entry.gpu_id);
                 let groups = self.classes.channels.group_ids_in_use(entry.gpu_id, &ids);
-                // `engineType` is behind the table of 256 entries.
+                // `engineType` is behind the table of 256 entries. An engine that nvdriver has no runlist for is
+                // refused, except on a P100 whose answer is known: stock divergence SD-288.
                 let engine = get(params, 4 + 8 * 0x100);
-                let has_runlist = self.engine.engine_runlist(entry.gpu_id, engine).is_some();
+                let has_runlist = self.engine.engine_runlist(entry.gpu_id, engine).is_some()
+                    || (ids.channels != 0 && gpu.is_gp100() && gp100_fifo_info_engine(engine));
                 let value = |index| gpu.fifo_info_value(index, ids.channels, groups, has_runlist);
                 ctrl_ext6::fifo_info(params, &value)
             }

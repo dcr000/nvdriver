@@ -10169,6 +10169,38 @@ fn fifo_info_gives_the_group_ids_in_use_and_the_ids_of_one_engine() {
         }
         // USERD in BAR1 is for a host of virtual GPUs.
         assert_eq!(ask(1, 4), (0x3f, 0xa5a5_a5a5), "{boot:#x}");
+        // NVDEC0, NVENC0 to NVENC2, SW and SEC2 have no runlist here. NVIDIA's driver gives their ids on a P100, and
+        // refuses COPY6 to COPY9 there. On the other chips they are refused (stock divergence SD-288).
+        for engine in [0x13, 0x1b, 0x1c, 0x1d, 0x22, 0x26] {
+            let expected = if pci == 0x15f8 {
+                [(0, channels), (0, 2)]
+            } else {
+                [(0x57, 0xa5a5_a5a5); 2]
+            };
+            let got = [8, 9].map(|index| ask(engine, index));
+            assert_eq!(got, expected, "{boot:#x} {engine:#x}");
+        }
+        for engine in 0x11..=0x12 {
+            assert_eq!(ask(engine, 8), (0x57, 0xa5a5_a5a5), "{boot:#x} {engine:#x}");
+        }
+        // A list ends at the first refused entry: the one before it has its value, the one behind it is as sent.
+        let mut params = [0u8; 2056];
+        put(&mut params, 0, 3);
+        for (i, index) in [8, 4, 9].into_iter().enumerate() {
+            put(&mut params, 4 + 8 * i, index);
+            put(&mut params, 8 + 8 * i, 0xa5a5_a5a5);
+        }
+        put(&mut params, 2052, 1);
+        let (status, reply) = world.control(SUBDEVICE, 0x2080_1109, &params);
+        let values = [8, 16, 24].map(|at| word(&reply, at));
+        let expected = [channels, 0xa5a5_a5a5, 0xa5a5_a5a5];
+        assert_eq!((status, values), (0x3f, expected), "{boot:#x}");
+        // Without channel ids no engine runs, and only the runlists that are known count.
+        world.engine.kernel.channels = 0;
+        put(&mut params, 0, 1);
+        put(&mut params, 2052, 0x13);
+        let (status, _) = world.control(SUBDEVICE, 0x2080_1109, &params);
+        assert_eq!(status, 0x57, "{boot:#x}");
     }
 }
 

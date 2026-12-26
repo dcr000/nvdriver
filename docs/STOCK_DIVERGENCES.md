@@ -4347,6 +4347,23 @@ a new entry starts at SD-26.
 - **Code:** `src/nvidia/src/rmapi/gpu.rs` (`bus_info_lookup`, `bus_info_list`).
 - **Status:** open.
 
+### SD-288: `FIFO_GET_INFO` refuses an engine that nvdriver has no runlist for
+
+- **Stock:** the indices 8 and 9 of `0x20801109` give the number of channel ids, and the group ids in use, of the
+  runlist of the request's engine (580.178.04 open source, `subdeviceCtrlCmdFifoGetInfo_IMPL`). On a Tesla P100 PCIe
+  16 GB it gives them for GR0, COPY0 to COPY5, NVDEC0, NVENC0 to NVENC2, SW and SEC2, and refuses engine 0 and COPY6 to
+  COPY9 with `0x57` (queries on a card).
+- **nvdriver:** on GPUs without GSP-RM it answers for the engines whose runlist it knows, and for the listed ones of a
+  P100 while its channel ids exist. Every other engine is refused with `0x57`: on the other chips the ones that
+  nvdriver does not start, for example NVDEC and NVENC, and on every chip all engines while the GPU is not started.
+- **Why:** the engine table of a chip says which engines exist, but not which of them stock gives a runlist here. No
+  other chip was asked, and a refusal is easier to notice than a wrong number.
+- **Stock's likely reason:** guess: it builds a runlist for every engine of the chip, also for the ones nobody uses.
+- **Suspect it when:** a program gets `0x57` from `0x20801109` for a video engine, SW or SEC2 on Maxwell, GP10x or
+  Volta.
+- **Code:** `src/nvidia/src/rmapi/gpu.rs` (`fifo_info_value`, `gp100_fifo_info_engine`, `subdevice_control_tail`).
+- **Status:** open.
+
 ## Pascal `0xc0e1` ECC controls
 
 ### SD-148 — Volatile GP100 LTC ECC counts, nonzero ECC fault-address logs, and on Pascal the ECC counts of every memory but DRAM fail closed (`NV_ERR_NOT_SUPPORTED`)

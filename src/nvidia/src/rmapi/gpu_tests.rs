@@ -21343,11 +21343,11 @@ fn gpu_cached_info_answers_from_the_table_of_gpu_info() {
             let info = ask(CMD_GPU_INFO_V2, index);
             let cached = ask(CMD_GPU_CACHED_INFO, index);
             match index {
-                0x11 | 0x13 | 0x23 | 0x24 | 0x3e => {
+                0x13 | 0x23 | 0x24 | 0x3e => {
                     assert_eq!((info.0, cached), (status::OK.0, refused), "{index:#x}");
                 }
                 0x28 => assert_eq!(cached, refused),
-                0x2a if !gp100 => assert_eq!(cached, refused),
+                0x11 | 0x2a if !gp100 => assert_eq!(cached, refused),
                 _ => assert_eq!(info, cached, "{index:#x}"),
             }
         }
@@ -21369,6 +21369,16 @@ fn gpu_cached_info_answers_from_the_table_of_gpu_info() {
         for index in [1, 2, 0x1b] {
             assert_eq!(ask(CMD_GPU_CACHED_INFO, index), refused, "{index:#x}");
         }
+        // The entries of a list are 8 bytes apart, and nothing behind the list is written.
+        let mut list = std::vec![0xa5u8; 564];
+        list[..4].copy_from_slice(&3u32.to_le_bytes());
+        for (entry, index) in list[4..].chunks_exact_mut(8).zip([0x1fu32, 0x12, 0x36]) {
+            entry[..4].copy_from_slice(&index.to_le_bytes());
+        }
+        assert_eq!(gpu.control(CMD_GPU_CACHED_INFO, &mut list), 0);
+        let reply = [0, 1, 2].map(|i| (word(&list, 4 + 8 * i), word(&list, 8 + 8 * i)));
+        assert_eq!(reply, [(0x1f, 1), (0x12, 0), (0x36, 1)]);
+        assert!(list[4 + 8 * 3..].iter().all(|&byte| byte == 0xa5));
     }
 }
 
