@@ -25006,6 +25006,7 @@ mod pr10_tests {
         const DUPLICATE: u32 = 0x4201;
         const IMPORT: u32 = 0x4202;
         const NOT_REGISTERED: u32 = status::OBJECT_NOT_FOUND.0;
+        const REFUSED: u32 = status::INVALID_ARGUMENT.0;
 
         fn send(rig: &mut Rig, escape: u32, size: usize, head: &[u32], params: &[u32]) -> u32 {
             let bytes = |words: &[u32]| -> Vec<u8> {
@@ -25061,6 +25062,15 @@ mod pr10_tests {
             assert_eq!(unregister(&mut rig, peer, copy), NOT_REGISTERED);
             assert_eq!(register(&mut rig, peer, copy, address), 0);
         }
+
+        // The ThirdPartyP2P object itself has no copy, in no client and in no file descriptor (`resCanCopy_IMPL`).
+        for client in [source, peer] {
+            let head = [client, SUBDEV, 0x5032, source, P2P];
+            let copied = send(&mut rig, escape::RM_DUP_OBJECT, 28, &head, &[]);
+            assert_eq!(copied, REFUSED);
+        }
+        let export = [1, dev, 0, P2P, 11, 0];
+        assert_eq!(control(&mut rig, source, source, 0x3d05, &export), REFUSED);
 
         // The memory outlives its ThirdPartyP2P object and registers with the next one. The registrations of the
         // other client, with an object of the same handle, stay.
