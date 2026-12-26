@@ -584,12 +584,13 @@ fn a_teardown_keeps_its_rules_whatever_fails() {
             assert!(!load_hangs || !session.distrusted());
         };
         with_images(|layout, files| {
-            let firmware = PmuFirmware {
+            let mut firmware = PmuFirmware {
                 boot_vector: BOOT_VECTOR,
                 transport: &mut Transport::default(),
+                start_list: None,
             };
             let init = |_: &mut Card| Ok(());
-            let result = run(&mut started, &mut state, layout, files, firmware, init);
+            let result = run(&mut started, &mut state, layout, files, &mut firmware, init);
             assert_eq!(result.is_ok(), !load_hangs && wrong == Wrong::Nothing);
             started.stores.clear();
             for ((resets, graphics, image, read), stops) in faults.clone() {

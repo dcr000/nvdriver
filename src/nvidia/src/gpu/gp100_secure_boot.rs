@@ -32,6 +32,7 @@ pub mod firmware;
 pub mod graphics;
 pub mod memory;
 pub mod pmu;
+pub mod start_list;
 pub mod voltage;
 pub mod voltage_move;
 
@@ -130,7 +131,7 @@ pub mod note {
     pub const BOOTSTRAP_REQUEST: u32 = 0x4c47_0383;
     /// SCTL of FECS and GPCCS after the requests.
     pub const GRAPHICS_SCTL: u32 = 0x4c47_0384;
-    /// Type of an unexpected event message.
+    /// Unit << 8 and type of a message that no request asked for.
     pub const PMU_EVENT: u32 = 0x4c47_0385;
     /// After the last request or the first failure: irregular messages, refused messages.
     pub const PMU_MESSAGES: u32 = 0x4c47_0386;
@@ -141,6 +142,14 @@ pub mod note {
     /// Whether the driver has put the voltages back itself, see
     /// [`put_back`](super::voltage_move::put_back): 0 or an errno.
     pub const VOLTAGE_BACK: u32 = 0x4c47_038e;
+
+    // The list that describes the board.
+    /// Number in NVIDIA's list << 16, unit << 8 and function of a request.
+    pub const LIST_REQUEST: u32 = 0x4c47_03a7;
+    /// Its status; bit 16 for an error on the driver's side.
+    pub const LIST_STATUS: u32 = 0x4c47_03aa;
+    /// Voltages in the answers, in microvolts: the two rails, then three limits of each.
+    pub const LIST_VOLTAGE: u32 = 0x4c47_03ab;
 }
 
 /// The steps of [`start`] as `note::STAGE` reports them. `Check` comes first; the gaps are steps of
@@ -159,6 +168,7 @@ pub enum Stage {
     Check = 11,
     PmuFirmware = 12,
     Requests = 13,
+    StartList = 15,
 }
 
 /// Register access with time and notes. `monotonic_ns` must advance across `tick`.
@@ -472,7 +482,7 @@ fn run<H: Host>(
     session: &mut Session,
     layout: Layout,
     images: &Images<'_>,
-    mut pmu_firmware: PmuFirmware<'_>,
+    pmu_firmware: &mut PmuFirmware<'_>,
     init_graphics: impl FnOnce(&mut H) -> Result<(), Error>,
 ) -> Result<ContextSizes, Error> {
     step(host, Stage::Memory, |host| {
@@ -505,11 +515,22 @@ fn run<H: Host>(
         Ok(before)
     })?;
     step(host, Stage::PmuFirmware, |host| {
-        firmware::start(host, session, layout, &before, &mut pmu_firmware)
+        firmware::start(host, session, layout, &before, pmu_firmware)
     })?;
     step(host, Stage::Requests, |host| {
         firmware::request_graphics(host, layout.surface(), &before, pmu_firmware.transport)
     })?;
+    if let Some(list) = &mut pmu_firmware.start_list {
+        step(host, Stage::StartList, |host| {
+            start_list::send(
+                host,
+                layout.surface(),
+                &before,
+                pmu_firmware.transport,
+                list,
+            )
+        })?;
+    }
     step(host, Stage::Falcons, |host| {
         let sizes = graphics::start_falcons(host, &before)?;
         voltage::check(host, &before)?;
@@ -536,7 +557,7 @@ pub fn start<H: Host>(
     session: &mut Session,
     layout: Layout,
     images: &Images<'_>,
-    pmu_firmware: PmuFirmware<'_>,
+    mut pmu_firmware: PmuFirmware<'_>,
     init_graphics: impl FnOnce(&mut H) -> Result<(), Error>,
 ) -> Result<ContextSizes, Error> {
     let marks = [
@@ -550,6 +571,10 @@ pub fn start<H: Host>(
         return Err(error);
     }
     let (regions, pmc_enable) = step(host, Stage::Check, |host| {
+        // Later its error would count against the card, whose firmware runs by then.
+        if let Some(list) = &mut pmu_firmware.start_list {
+            start_list::try_records(list)?;
+        }
         // Until the bounds are read.
         session.protected = true;
         let found = regions(host)?;
@@ -565,7 +590,15 @@ pub fn start<H: Host>(
         pmc_enable,
         ..Session::default()
     };
-    let result = run(host, session, layout, images, pmu_firmware, init_graphics);
+    let result = run(
+        host,
+        session,
+        layout,
+        images,
+        &mut pmu_firmware,
+        init_graphics,
+    );
+    pmu_firmware.transport.shut_down();
     if let Err(error) = result {
         match error {
             Error::Voltage => {

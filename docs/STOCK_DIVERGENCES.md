@@ -343,13 +343,19 @@ Existing entries keep their original numbers.
 - **Code.** `src/nvidia/src/gpu/pmu_fbq.rs` (`Transport::receive`, comment
   `Stock divergences SD-36 and SD-107`).
 
-### SD-262: on a GP100 the PMU firmware loads FECS and GPCCS and is asked for nothing else
+### SD-262: on a GP100 the PMU firmware loads FECS and GPCCS and is never asked for a voltage or a clock
 
 - **Stock:** 580.178.04 has a PMU firmware for GP100 that loads FECS and GPCCS out of the protected region on request
-  (seen on Tesla P100: the three requests below are enough). What else stock asks of it was not examined; that clocks,
-  voltage, power and temperature are among it is an assumption. How stock releases the region is not known.
-- **nvdriver:** `gp100_secure_boot` sends the same firmware three requests: the region, FECS, GPCCS. Then the firmware
-  runs on without another one until `stop` resets the PMU. No register of the board's two voltage regulators is written.
+  (seen on Tesla P100: the three requests below are enough). At its start it sends 42 more, which describe the board,
+  and then sets voltages and clocks through this firmware (seen in recordings of two Tesla P100s, see #2277). How stock
+  releases the region is not known.
+- **nvdriver:** `gp100_secure_boot` sends the same firmware three requests: the region, FECS, GPCCS. A caller with
+  records of the board can have `start_list` send 28 more. They describe the board and read back the voltage of both
+  rails, their limits and the card's voltage curve. None asks for a voltage or a clock. Two temperature requests of
+  stock's list (24 and 27) are left out because no public source says what is in them. They may set a thermal limit, so
+  no clock may be raised after this list before that is known. This list was not tested on a card, and no caller has
+  such records yet. Then the firmware runs on without another request until `stop` resets the
+  PMU. No register of the board's two voltage regulators is written.
   Both are read before the ACR runs and compared after every step and during every wait for the firmware or FECS; the
   caller does it with `check_in_use` every 200 ms while the card is in use. On a change the PMU is reset, the voltage
   is left as it is, and the session is marked `distrusted`, as after any other failure once the firmware ran. A
@@ -360,6 +366,12 @@ Existing entries keep their original numbers.
   power sensor then. The start is refused when a retired page is where the region goes, when the list of retired pages
   does not read, and when `p100_hbm_ndiv` or its map asks for another memory clock.
   Once the machine goes down (reboot, power off, kexec), `gp100_signed_gr=1` opens no GP100 any more.
+- **Events:** a message that no request asked for ends the start. The one exception is event `0x1301` (unit 0x13, type
+  1) from the list's request 38 on, which makes the firmware evaluate the board's equations: it is noted and dropped.
+  Two Tesla P100s sent it, 1 to about 95 seconds apart while programs ran, to a branch that sends more of stock's
+  requests (see #2277). Stock has a function for it (`pmu_events.rs`); what that does and what the event means is not
+  known. After the start nothing empties the firmware's queue of 15 messages. At this rate it is full after 15 seconds
+  to 24 minutes, and what the firmware does then is not known.
 - **Why:** nothing here can check yet what this firmware does with a clock or voltage request, and a wrong voltage can
   damage the card. No unload image for GP100 is known in 580.178.04. No channel was tried behind this start, nor another
   memory clock. The firmware may use the sensor's I2C bus. The region has one place here, at the end of the video
@@ -372,7 +384,8 @@ Existing entries keep their original numbers.
   `NV_PMC_ENABLE` bit 13 is off while graphics still runs; the bring-up notes have `4c47037c` (a voltage word changed),
   `4c47037d` (one did not read) or a nonzero `4c470360` (a step of the teardown failed; bit 3 means that the region is
   still protected and the stock driver cannot start the card).
-- **Code:** `src/nvidia/src/gpu/gp100_secure_boot/firmware.rs` (`REQUESTS`), `src/nvidia/src/gpu/gp100_secure_boot/voltage.rs`
+- **Code:** `src/nvidia/src/gpu/gp100_secure_boot/firmware.rs` (`REQUESTS`, `EQUATIONS_EVENT`),
+  `src/nvidia/src/gpu/gp100_secure_boot/start_list.rs` (`LIST`), `src/nvidia/src/gpu/gp100_secure_boot/voltage.rs`
   (`check`), `src/nvidia/src/gpu/gp100_secure_boot.rs` (`stop`, `Session::distrusted`, `Session::voltage_changed`,
   `Session::unreadable`), `kernel-open/nvidia/gpu_owner.c` (`nv_rs_going_down`).
 - **Status:** open. `gp100_signed_gr=1` starts it (`src/nvidia/kernel/gp100_signed_gr.rs`; default 0). After a mark of

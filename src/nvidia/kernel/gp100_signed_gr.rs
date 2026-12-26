@@ -788,6 +788,7 @@ pub(super) fn start(
     let pmu = PmuFirmware {
         boot_vector,
         transport: transport.get(),
+        start_list: None,
     };
     let images = Images {
         region: buffers.region.as_slice(),

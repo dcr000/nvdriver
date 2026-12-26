@@ -658,7 +658,7 @@ fn end_a_failed_start<T>(
     };
     let layout = Layout::new(16 << 30, &[]).unwrap();
     let (mut session, left) = (Session::default(), card.refused > 0 || card.free_at > 0);
-    let pmu = PmuFirmware { boot_vector: 0, transport: &mut Transport::default() };
+    let pmu = PmuFirmware { boot_vector: 0, transport: &mut Transport::default(), start_list: None };
     let started = secure_boot::start(&mut card, &mut session, layout, &images, pmu, |_| Ok(()));
     assert!(started.is_err());
     assert_eq!(session.still_protected(), card.free_at > 0);
