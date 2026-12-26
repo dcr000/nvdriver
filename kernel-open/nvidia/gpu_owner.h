@@ -53,6 +53,7 @@ u32 nv_rs_gp100_stop_reason(struct nv_rs_pci *);
 bool nv_rs_gp100_region_held(struct nv_rs_pci *);
 /* The same file: one more try to release a region that the end of a session left protected. */
 void nv_rs_gp100_release_late(void *storage, struct nv_rs_pci *, bool last);
+bool nv_rs_going_down(void);
 /* 0, or an error with a log line for a GP100: -EIO when it has such a reason, -ESHUTDOWN with gp100_signed_gr=1 when
  * the machine goes down. */
 int nv_rs_gp100_check_stopped(struct nv_rs_pci *);

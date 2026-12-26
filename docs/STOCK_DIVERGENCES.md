@@ -197,7 +197,8 @@ a new entry starts at SD-26.
   after 4.6 s, and the die was usable again.
 - **Ours.** Waits 4 s (`MAXWELL_PREEMPT_LIMIT_US`) when the client gives no timeout, and only reads
   `0x2634`. Once a group has used that up, each further default wait for it ends after 50 ms
-  (`MAXWELL_PREEMPT_RETRY_US`), until it is seen gone. On Pascal the recovery after a GPU fault
+  (`MAXWELL_PREEMPT_RETRY_US`), until it is seen gone. When the machine goes down, the groups of a
+  GP100 with the signed firmware share one limit (SD-262). On Pascal the recovery after a GPU fault
   waits 50 ms from the start (`preempt_faulted_group`): it clears the fault only after this wait,
   and #2037 reports a GP107 on which a channel behind a fault was never preempted.
 - **Why.** GM107 stops compute only when the running grid has ended. Pascal
@@ -261,13 +262,14 @@ a new entry starts at SD-26.
   goes, when the list of retired pages does not read, and when `p100_hbm_ndiv` or its map asks for another memory clock.
   Once the machine goes down (reboot, power off, kexec), `gp100_signed_gr=1` opens no GP100 any more, and a card that
   holds a region gets up to 10 s instead of 3 s to release it, also when a direct open of its diagnostic node holds
-  the region. A session that could not release its region, for example because an error had frozen the PCIe link, is
-  kept and gets one more try: after the recovery from the error, before the driver gives the card up, and when the
-  machine goes down, where it waits 3 s at most for the lock of the registers. After a reset of the slot it is not
-  reached yet: `slot_reset` does not restore the card's PCI config, so the driver gives the card up without a try.
-  When a reset has cleared the MMU's debug buffers that the start had set, they are not put back and the voltage is
-  not compared; if the region is free too, nothing is written. The card stays refused also when the region was
-  released.
+  the region. From then on all its groups share one preempt limit of 4 s (SD-110), each with 50 ms at least, so that
+  slow ones leave time for the release. Only the time that a group is really waited for counts. A session that could
+  not release its region, for example because an error had frozen the PCIe link, is kept and gets one more try: after
+  the recovery from the error, before the driver gives the card up, and when the machine goes down, where it waits 3 s
+  at most for the lock of the registers. After a reset of the slot it is not reached yet: `slot_reset` does not
+  restore the card's PCI config, so the driver gives the card up without a try. When a reset has cleared the MMU's
+  debug buffers that the start had set, they are not put back and the voltage is not compared; if the region is free
+  too, nothing is written. The card stays refused also when the region was released.
 - **Why:** nothing here can check yet what this firmware does with a clock or voltage request, and a wrong voltage can
   damage the card. No unload image for GP100 is known in 580.178.04. Another memory clock was not tried
   behind this start. The firmware may use the sensor's I2C bus. The region has one place here, at the end of the video
@@ -285,7 +287,7 @@ a new entry starts at SD-26.
   (`check`), `src/nvidia/src/gpu/gp100_secure_boot.rs` (`stop`, `stop_late`, `Session::distrusted`,
   `Session::voltage_changed`, `Session::unreadable`),
   `kernel-open/nvidia/gpu_owner.c` (`nv_rs_gpu_owner_runtime_stop_at_shutdown`,
-  `nv_rs_going_down`).
+  `nv_rs_going_down`), `src/nvidia/kernel/rmapi_engine.rs` (`default_preempt_limit`).
 - **Status:** open. `gp100_signed_gr=1` starts it (`src/nvidia/kernel/gp100_signed_gr.rs`; default 0). After a mark of
   the session no GP100 (a voltage word changed) or this one (any other mark, or a register or the region that could not
   be put back) opens until the module is loaded again (`nv_rs_gp100_check_stopped`). That FECS saves no golden context

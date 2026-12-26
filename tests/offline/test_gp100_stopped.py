@@ -81,7 +81,7 @@ class Gp100StoppedTests(unittest.TestCase):
     def test_only_a_stopped_gp100_is_refused_with_its_reason(self) -> None:
         src_text = "\n".join((
             FIXTURE,
-            extract_function("kernel-open/nvidia/gpu_owner.c", "static bool", "nv_rs_going_down"),
+            extract_function("kernel-open/nvidia/gpu_owner.c", "bool", "nv_rs_going_down"),
             extract_function("kernel-open/nvidia/gpu_owner.c", "int", "nv_rs_gp100_check_stopped"),
             CHECKS,
         ))

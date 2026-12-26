@@ -80,6 +80,7 @@ unsafe extern "C" {
     #[cfg(not(nv_rs_edu_guest))]
     fn nv_rs_os_sleep_us(microseconds: u32);
     fn nv_rs_live_pci_irq() -> bool;
+    fn nv_rs_going_down() -> bool;
     fn nv_rs_irq_bind(irq: *mut c_void, ops: *const IrqCallbacks, context: *mut c_void) -> i32;
     fn nv_rs_irq_arm(irq: *mut c_void) -> i32;
     fn nv_rs_irq_quiesce(irq: *mut c_void) -> i32;
@@ -1888,6 +1889,9 @@ pub struct LiveEngine {
     pub ce_topo_hw_dirty: bool,
     /// One bit per 12-bit TSG id: remembering a timeout must not allocate during teardown.
     preempt_overdue: [u8; 4096 / 8],
+    /// Once the machine goes down: how long preempts were waited for in all, against the limit that
+    /// the groups share ([`Self::default_preempt_limit`]).
+    preempt_waited_us: u32,
     /// The group last written to `TSG_PREEMPT`: a request that is still pending there is its.
     preempt_asked: u32,
     /// Bitmask of client/UVM/GR runlists preempted for a CE topology switch whose post-switch
@@ -2152,6 +2156,7 @@ impl LiveEngine {
             ce_topo_switch_pending: false,
             ce_topo_hw_dirty: false,
             preempt_overdue: [0; 4096 / 8],
+            preempt_waited_us: 0,
             preempt_asked: 0,
             ce_topo_resubmit_mask: 0,
             ce_topo_gr0_sched_restore: None,
@@ -6563,8 +6568,46 @@ impl LiveEngine {
         })
     }
 
+    /// Whether the groups share one preempt limit: on a GP100 that runs channels, once the machine
+    /// goes down. The release of the protected region has to fit into the time that the shutdown
+    /// waits (stock divergence SD-262).
+    fn shares_preempt_limit(&self) -> bool {
+        // SAFETY: it only reads the state of the machine.
+        self.signed_gr && unsafe { nv_rs_going_down() }
+    }
+
+    /// The limit of a preempt wait that has no timeout of its own, the `waited_us` before it
+    /// included: [`MAXWELL_PREEMPT_LIMIT_US`], or [`MAXWELL_PREEMPT_RETRY_US`] when `overdue`. Of a
+    /// shared limit it is what the waits for other groups have left, but a retry's time at least.
+    fn default_preempt_limit(&self, overdue: bool, waited_us: u32) -> u32 {
+        if overdue {
+            return MAXWELL_PREEMPT_RETRY_US;
+        }
+        if !self.shares_preempt_limit() {
+            return MAXWELL_PREEMPT_LIMIT_US;
+        }
+        let others_us = self.preempt_waited_us.saturating_sub(waited_us);
+        MAXWELL_PREEMPT_LIMIT_US
+            .saturating_sub(others_us)
+            .max(MAXWELL_PREEMPT_RETRY_US)
+    }
+
+    /// Waits up to `limit_us` while `TSG_PREEMPT` holds a request that is not done, as
+    /// [`wait_while`] does. Returns also the microseconds it took. Only these count against a
+    /// shared limit, not the time between two waits, in which another card may go down.
+    fn wait_preempt_pending(&mut self, limit_us: u32) -> (NvStatus, u32) {
+        let start = crate::clock::LinuxClock.monotonic_ns();
+        let st = wait_while(limit_us, || self.tsg_preempt_pending());
+        let waited = crate::clock::LinuxClock.monotonic_ns().saturating_sub(start) / 1_000;
+        let waited = u32::try_from(waited).unwrap_or(u32::MAX);
+        if self.shares_preempt_limit() {
+            self.preempt_waited_us = self.preempt_waited_us.saturating_add(waited);
+        }
+        (st, waited)
+    }
+
     /// Waits until the preempt of `group` written to `TSG_PREEMPT` is done: TIMEOUT (0x65) after
-    /// `timeout_us`, by default [`MAXWELL_PREEMPT_LIMIT_US`]; INVALID_STATE when the register
+    /// `timeout_us`, by default [`Self::default_preempt_limit`]; INVALID_STATE when the register
     /// cannot be read. `waited_us` of that time went to an earlier preempt; a retry's time is left
     /// in any case.
     fn maxwell_wait_preempt(
@@ -6575,12 +6618,11 @@ impl LiveEngine {
     ) -> NvStatus {
         let (byte, bit) = Self::preempt_bit(group);
         let overdue = self.preempt_overdue[byte] & bit != 0;
-        let default = if overdue { MAXWELL_PREEMPT_RETRY_US } else { MAXWELL_PREEMPT_LIMIT_US };
-        let limit = timeout_us.unwrap_or(default);
+        let limit = timeout_us.unwrap_or_else(|| self.default_preempt_limit(overdue, waited_us));
         let left = limit
             .saturating_sub(waited_us)
             .max(limit.min(MAXWELL_PREEMPT_RETRY_US));
-        let st = wait_while(left, || self.tsg_preempt_pending());
+        let (st, _) = self.wait_preempt_pending(left);
         if st == status::OK {
             self.preempt_overdue[byte] &= !bit;
         } else if st == status::TIMEOUT && timeout_us.is_none() {
@@ -6614,10 +6656,8 @@ impl LiveEngine {
             return Ok(0);
         }
         let overdue = self.preempt_overdue.iter().any(|&bits| bits != 0);
-        let default = if overdue { MAXWELL_PREEMPT_RETRY_US } else { MAXWELL_PREEMPT_LIMIT_US };
-        let start = crate::clock::LinuxClock.monotonic_ns();
-        let st = wait_while(timeout_us.unwrap_or(default), || self.tsg_preempt_pending());
-        let waited = crate::clock::LinuxClock.monotonic_ns().saturating_sub(start) / 1_000;
+        let limit = timeout_us.unwrap_or_else(|| self.default_preempt_limit(overdue, 0));
+        let (st, waited) = self.wait_preempt_pending(limit);
         if st == status::OK {
             let (byte, bit) = Self::preempt_bit(group);
             // Nothing is pending, so every other group is done. The bit of `group` can be the one
@@ -6631,7 +6671,7 @@ impl LiveEngine {
         }
         self.note_signed_preempt(1, st);
         if st == status::OK {
-            Ok(u32::try_from(waited).unwrap_or(u32::MAX))
+            Ok(waited)
         } else {
             Err(st)
         }
@@ -15603,6 +15643,8 @@ mod tests {
         static RINGS_HELD: Cell<u32> = const { Cell::new(0) };
         /// The `live_pci_irq` module parameter.
         static LIVE_PCI_IRQ: Cell<bool> = const { Cell::new(false) };
+        /// Whether a reboot, a power off or a kexec has begun.
+        static GOING_DOWN: Cell<bool> = const { Cell::new(false) };
     }
 
     #[unsafe(no_mangle)]
@@ -15611,6 +15653,11 @@ mod tests {
     #[unsafe(no_mangle)]
     extern "C" fn nv_rs_live_pci_irq() -> bool {
         LIVE_PCI_IRQ.with(Cell::get)
+    }
+
+    #[unsafe(no_mangle)]
+    extern "C" fn nv_rs_going_down() -> bool {
+        GOING_DOWN.with(Cell::get)
     }
 
     #[unsafe(no_mangle)]
@@ -29371,6 +29418,80 @@ mod tests {
         assert_eq!(mock_writes_to(TSG_PREEMPT_REG).len(), 4);
         eng.active = false;
         eng.clear_and_free();
+    }
+
+    /// Once the machine goes down all groups share one limit: three slow ones would hold the RM
+    /// node lock for 9 s, and the release of the protected region would come too late.
+    #[test]
+    fn signed_gp100_gives_all_groups_one_preempt_limit_when_the_machine_goes_down() {
+        const SLOW_US: u64 = 3_000_000;
+        let _host_time = HostTimeStopped::new();
+        let mock = MockPraminGuard::install();
+        let pending_for = |us: u64| {
+            let end = crate::clock::LinuxClock.monotonic_ns() + us * 1_000;
+            mock.with(|m| m.busy_until.insert(TSG_PREEMPT_REG, (end, TSG_PREEMPT_PENDING)));
+        };
+        let (ok, late) = (status::OK, status::TIMEOUT);
+        let own_limits = [(ok, SLOW_US); 3];
+        for (signed, going_down, expected) in [
+            (true, false, own_limits),
+            (false, true, own_limits),
+            (true, true, [(ok, SLOW_US), (late, 1_000_000), (late, 50_000)]),
+        ] {
+            let mut eng = signed_gp100_engine(&mock);
+            eng.signed_gr = signed;
+            GOING_DOWN.with(|on| on.set(going_down));
+            for (group, (st, us)) in (3..).zip(expected) {
+                pending_for(SLOW_US);
+                let (got, waited) = waited_us(|| eng.maxwell_wait_preempt(group, None, 0));
+                assert_eq!(got, st, "{signed} {going_down} {group}");
+                assert!(waited.abs_diff(us) < 20_000, "{signed} {going_down} {group} {waited}");
+            }
+            GOING_DOWN.with(|on| on.set(false));
+            eng.active = false;
+            eng.clear_and_free();
+        }
+        // The wait for an earlier preempt counts once, not twice.
+        mock.with(|m| m.hang_after_preempt = true);
+        let mut eng = signed_gp100_engine(&mock);
+        GOING_DOWN.with(|on| on.set(true));
+        pending_for(SLOW_US);
+        let (st, us) = waited_us(|| eng.preempt_group_checked(0x100, 3));
+        GOING_DOWN.with(|on| on.set(false));
+        assert_eq!(st, late);
+        assert!(us.abs_diff(4_000_000) < 20_000, "{us}");
+        eng.active = false;
+        eng.clear_and_free();
+    }
+
+    /// Two cards go down one after the other. The second one's groups still have the whole limit
+    /// after the 4 s of the first, although one of them was waited for before.
+    #[test]
+    fn signed_gp100_does_not_count_the_time_between_two_waits_when_the_machine_goes_down() {
+        let _host_time = HostTimeStopped::new();
+        let mock = MockPraminGuard::install();
+        let mut second = signed_gp100_engine(&mock);
+        let mut wait = |group, pending_us: u64| {
+            let end = crate::clock::LinuxClock.monotonic_ns() + pending_us * 1_000;
+            mock.with(|m| m.busy_until.insert(TSG_PREEMPT_REG, (end, TSG_PREEMPT_PENDING)));
+            waited_us(|| second.maxwell_wait_preempt(group, None, 0))
+        };
+        GOING_DOWN.with(|on| on.set(true));
+        let quick = wait(3, 10_000);
+        // The shutdown of the first card.
+        // SAFETY: as in `HostTimeStopped::new`.
+        unsafe { fixture_clock_advance(4_000_000_000) };
+        let slow = wait(4, 3_900_000);
+        let hung = wait(5, 60_000_000);
+        GOING_DOWN.with(|on| on.set(false));
+        let (ok, late) = (status::OK, status::TIMEOUT);
+        let expected = [(ok, 10_000), (ok, 3_900_000), (late, 90_000)];
+        for ((got, waited), (st, us)) in [quick, slow, hung].into_iter().zip(expected) {
+            assert_eq!(got, st);
+            assert!(waited.abs_diff(us) < 5_000, "{waited} {us}");
+        }
+        second.active = false;
+        second.clear_and_free();
     }
 
     #[test]
