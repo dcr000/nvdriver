@@ -51,6 +51,8 @@ bool nv_rs_gp100_signed_gr(void);
 u32 nv_rs_gp100_stop_reason(struct nv_rs_pci *);
 /* The same file: whether the signed firmware may hold a region of this card's video memory. No register access. */
 bool nv_rs_gp100_region_held(struct nv_rs_pci *);
+/* The same file: one more try to release a region that the end of a session left protected. */
+void nv_rs_gp100_release_late(void *storage, struct nv_rs_pci *, bool last);
 /* 0, or an error with a log line for a GP100: -EIO when it has such a reason, -ESHUTDOWN with gp100_signed_gr=1 when
  * the machine goes down. */
 int nv_rs_gp100_check_stopped(struct nv_rs_pci *);
@@ -149,6 +151,9 @@ void nv_rs_nvlink_hshub_log(u32 gpu_id, u32 peer_id, u32 link_mask, u32 cfg0, u3
 int nv_rs_gpu_owner_runtime_start(struct nv_rs_gpu_owner *owner);
 int nv_rs_gpu_owner_runtime_stop(struct nv_rs_gpu_owner *owner);
 bool nv_rs_gpu_owner_runtime_stop_bounded(struct nv_rs_gpu_owner *owner, unsigned int timeout_ms);
+/* A P100 whose last session could not release its protected video memory region gets one more try, now that its
+ * registers may answer again. After the last one the driver forgets the session. Other cards are not touched. */
+void nv_rs_gpu_owner_release_late(struct nv_rs_gpu_owner *owner, bool last);
 /* For nv_rs_shutdown(): 3 s at most, 10 s for a P100 with a protected region. */
 void nv_rs_gpu_owner_runtime_stop_at_shutdown(struct nv_rs_gpu_owner *owner);
 bool nv_rs_gpu_owner_runtime_active(struct nv_rs_gpu_owner *owner);

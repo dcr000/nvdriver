@@ -260,7 +260,12 @@ a new entry starts at SD-26.
   card, the CPU does not read the board's power sensor. The start is refused when a retired page is where the region
   goes, when the list of retired pages does not read, and when `p100_hbm_ndiv` or its map asks for another memory clock.
   Once the machine goes down (reboot, power off, kexec), `gp100_signed_gr=1` opens no GP100 any more, and a card that
-  holds a region gets up to 10 s instead of 3 s to release it.
+  holds a region gets up to 10 s instead of 3 s to release it. A session that could not release its region, for
+  example because an error had frozen the PCIe link, is kept and gets one more try: after the recovery from the error,
+  before the driver gives the card up, and when the machine goes down. After a reset of the slot it is not reached
+  yet: `slot_reset` does not restore the card's PCI config, so the driver gives the card up without a try. When a
+  reset has cleared the MMU's debug buffers that the start had set, they are not put back and the voltage is not
+  compared; if the region is free too, nothing is written. The card stays refused also when the region was released.
 - **Why:** nothing here can check yet what this firmware does with a clock or voltage request, and a wrong voltage can
   damage the card. No unload image for GP100 is known in 580.178.04. Another memory clock was not tried
   behind this start. The firmware may use the sensor's I2C bus. The region has one place here, at the end of the video
@@ -275,8 +280,9 @@ a new entry starts at SD-26.
   still protected and the stock driver cannot start the card); the log says `STILL PROTECTED`; a reboot takes up to
   10 s longer per P100.
 - **Code:** `src/nvidia/src/gpu/gp100_secure_boot/firmware.rs` (`REQUESTS`), `src/nvidia/src/gpu/gp100_secure_boot/voltage.rs`
-  (`check`), `src/nvidia/src/gpu/gp100_secure_boot.rs` (`stop`, `Session::distrusted`, `Session::voltage_changed`,
-  `Session::unreadable`), `kernel-open/nvidia/gpu_owner.c` (`nv_rs_gpu_owner_runtime_stop_at_shutdown`,
+  (`check`), `src/nvidia/src/gpu/gp100_secure_boot.rs` (`stop`, `stop_late`, `Session::distrusted`,
+  `Session::voltage_changed`, `Session::unreadable`),
+  `kernel-open/nvidia/gpu_owner.c` (`nv_rs_gpu_owner_runtime_stop_at_shutdown`,
   `nv_rs_going_down`).
 - **Status:** open. `gp100_signed_gr=1` starts it (`src/nvidia/kernel/gp100_signed_gr.rs`; default 0). After a mark of
   the session no GP100 (a voltage word changed) or this one (any other mark, or a register or the region that could not

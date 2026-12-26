@@ -110,6 +110,8 @@ unsafe extern "C" {
     #[cfg(test)]
     fn fixture_module_pins() -> u32;
     #[cfg(test)]
+    fn fixture_fail_module_gets(count: u32);
+    #[cfg(test)]
     fn fixture_mmio_writes() -> u32;
     #[cfg(test)]
     fn fixture_live_dma() -> u32;
@@ -3792,7 +3794,7 @@ fn retire_signed_gr(
     match unsafe { lease.lock_register_io() } {
         Ok(mut guard) => crate::gp100_signed_gr::retire(&mut guard, signed_gr, graphics_failed),
         Err(error) => {
-            crate::gp100_signed_gr::not_released(lease.pci_token(), error);
+            crate::gp100_signed_gr::not_released(lease.pci_token(), signed_gr, error);
             Err(error)
         }
     }
@@ -4403,7 +4405,7 @@ mod pm_verify_tests {
         fixture_live_dma, fixture_mmio_disable, fixture_mmio_enable, fixture_mmio_get,
         fixture_mmio_set,
         fixture_mmio_fail_read_nth, fixture_mmio_writes, fixture_mmio_after_reads_seen_count,
-        fixture_module_pins,
+        fixture_module_pins, fixture_fail_module_gets,
         fixture_pci_close, fixture_pci_create, fixture_pci_remove,
         fixture_gpu_owner_destroy, fixture_gpu_owner_lock, fixture_gpu_owner_retry,
         fixture_gpu_owner_unlock,
@@ -4834,6 +4836,36 @@ mod pm_verify_tests {
         unsafe { gpu::nv_rs_gpu_mark_removed(gpu.raw) };
         assert_eq!(retire(), (Err(-19), [true; 3], 4));
         assert_eq!(super::retire_signed_gr(&lease, None, false), Ok(()));
+    }
+
+    /// The late try reaches the card while the module is being unloaded, when it cannot be pinned.
+    /// The region reads as free by then, because the registers of the fixture are only memory. The
+    /// card stays refused.
+    #[test]
+    fn a_late_try_puts_the_card_back_when_its_registers_can_be_locked() {
+        use crate::gp100_signed_gr::{
+            not_released, nv_rs_gp100_release_late,
+            tests::{held_and_kept, take_stop, with_protected_region},
+        };
+        const PMC_ENABLE: u64 = 0x200;
+        let gpu = GpuFixture::new_board(DevinitProgress::Fresh, 0, 0x1300_0000, PCIE_16GB);
+        with_protected_region(|gr| {
+            not_released(gpu.pci, gr, -11);
+            assert_eq!(held_and_kept(gpu.pci), (true, true));
+            // SAFETY: the fixture's own GPU and adapter, the map of its registers, and the count of
+            // module references that are to fail.
+            let enabled = unsafe {
+                assert_eq!(fixture_mmio_get(PMC_ENABLE), 0);
+                fixture_fail_module_gets(u32::MAX);
+                nv_rs_gp100_release_late(gpu.raw, gpu.pci, false);
+                fixture_fail_module_gets(0);
+                fixture_mmio_get(PMC_ENABLE)
+            };
+            // What the session had read before its start.
+            assert_ne!(enabled, 0);
+            assert_eq!(held_and_kept(gpu.pci), (false, false));
+        });
+        assert_eq!(take_stop(gpu.pci), 4);
     }
 
     /// A GP100 whose PMU firmware must not run again is refused before its first register write,

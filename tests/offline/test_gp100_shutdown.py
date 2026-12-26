@@ -42,6 +42,9 @@ static bool region_held;
 /* The stop call, counted from 1, that ends the runtime worker and that releases the region. 0: none does. */
 static int retires_at, releases_at;
 static int stops;
+/* The late try for an earlier session releases the region. */
+static bool late_try_releases;
+static int late_tries;
 static unsigned int waited_ms;
 static char lines[8];
 
@@ -54,6 +57,14 @@ static void say(struct device *dev, char level, const char *format, ...)
 
 static struct device *nv_rs_pci_device(struct nv_rs_pci *pci) { return &pci->pdev.dev; }
 static bool nv_rs_gp100_region_held(struct nv_rs_pci *pci) { (void)pci; return region_held; }
+
+static void nv_rs_gpu_owner_release_late(struct nv_rs_gpu_owner *owner, bool last)
+{
+    assert(owner->pci != NULL && !last && stops == 0);
+    ++late_tries;
+    if (late_try_releases)
+        region_held = false;
+}
 
 static bool nv_rs_gpu_owner_runtime_stop_bounded(struct nv_rs_gpu_owner *owner, unsigned int timeout_ms)
 {
@@ -79,10 +90,12 @@ static void shut_down(bool held, int retires, int releases, int want_stops, unsi
     retires_at = retires;
     releases_at = releases;
     stops = 0;
+    late_tries = 0;
     waited_ms = 0;
     memset(lines, 0, sizeof(lines));
     nv_rs_gpu_owner_runtime_stop_at_shutdown(&owner);
     assert(stops == want_stops);
+    assert(late_tries == 1);
     assert(waited_ms == want_ms);
     assert(strcmp(lines, want) == 0);
 }
@@ -100,6 +113,9 @@ int main(void)
     shut_down(true, 0, 0, 2, 10000, "wc");
     /* The runtime ended but its unload failed: nothing to wait for. */
     shut_down(true, 1, 0, 1, 0, "c");
+    /* An earlier session left the region protected, and its late try releases it. */
+    late_try_releases = true;
+    shut_down(true, 1, 0, 1, 0, "");
     return 0;
 }
 """

@@ -5,7 +5,8 @@
 //! [`start`] runs `nv_rs_core::gpu::gp100_secure_boot`: the high-secure ACR on the PMU protects a
 //! region of video memory that holds the firmware of FECS, GPCCS and the PMU, and the PMU's loads the
 //! other two out of it. [`retire`] releases that region again, without which no other driver can
-//! start the card.
+//! start the card. A session that could not release it is kept for one more try when the card may
+//! answer again, see [`KEPT`].
 //!
 //! The firmware is that of driver 580.178.04 in `gp100.fw` ([`Records`]). Two files come from
 //! linux-firmware's `nvidia/gp100`: the ACR's bootloader and its unload image, which releases the
@@ -14,14 +15,15 @@ use crate::{
     devinit_bringup::HeapBuf,
     firmware_pack::{FirmwareFile, LoadedPack},
     ga10x_gsp::Heap,
-    gpu::{GpuLease, LockedGpuRegisters},
+    gpu::{self, GpuLease, KernelGpu, LockedGpuRegisters},
     gpu_registry::MAX_GPUS,
     pmu_bringup::RegsGoldenIo,
 };
 use core::{
     ffi::{c_void, CStr},
     mem::MaybeUninit,
-    sync::atomic::{AtomicU64, Ordering},
+    ptr,
+    sync::atomic::{AtomicPtr, AtomicU64, Ordering},
 };
 use nv_rs_core::gpu::{
     firmware_pack::Pack,
@@ -364,7 +366,8 @@ impl Regions {
         Self([const { AtomicU64::new(0) }; MAX_GPUS])
     }
 
-    /// Only the runtime worker of `card` calls this for `card`.
+    /// Nobody else calls this for `card` at the same time: its runtime worker or a direct open
+    /// does, and [`nv_rs_gp100_release_late`] only after a session that no start can follow.
     fn set(&self, card: u32, held: bool) {
         let entry = Self::HELD | u64::from(card);
         if !held {
@@ -379,9 +382,14 @@ impl Regions {
         }
     }
 
-    fn held(&self, card: u32) -> bool {
+    /// The slot of `card`, which it has while its region is held.
+    fn slot(&self, card: u32) -> Option<usize> {
         let entry = Self::HELD | u64::from(card);
-        self.0.iter().any(|slot| slot.load(Ordering::Acquire) == entry)
+        self.0.iter().position(|slot| slot.load(Ordering::Acquire) == entry)
+    }
+
+    fn held(&self, card: u32) -> bool {
+        self.slot(card).is_some()
     }
 }
 
@@ -485,6 +493,111 @@ pub unsafe extern "C" fn nv_rs_gp100_stop_reason(pci: *mut c_void) -> u32 {
     STOPS.reason(card(pci))
 }
 
+/// The sessions that ended with the region still protected, or that nobody could end, with their
+/// firmware and unload image. Without them only a power cut would be left when the registers can be
+/// reached again. [`nv_rs_gp100_release_late`] gives each of them one more try then.
+///
+/// A session is under the number of its card's slot in [`REGIONS`], and only while the card has
+/// that slot. [`STOPS`] has the card before the session is kept, so no start comes between.
+struct Kept([AtomicPtr<SignedGr>; MAX_GPUS]);
+
+static KEPT: Kept = Kept::new();
+
+impl Kept {
+    const fn new() -> Self {
+        Self([const { AtomicPtr::new(ptr::null_mut()) }; MAX_GPUS])
+    }
+
+    fn slot(&self, card: u32) -> Option<&AtomicPtr<SignedGr>> {
+        self.0.get(REGIONS.slot(card)?)
+    }
+
+    fn swap(&self, card: u32, new: *mut SignedGr) -> Option<Heap<SignedGr>> {
+        let old = self.slot(card).map_or(new, |slot| slot.swap(new, Ordering::AcqRel));
+        // SAFETY: every pointer here is null or from `Heap::into_raw`, and whoever swaps it out is
+        // its only owner. Without a slot that is `new` itself.
+        unsafe { Heap::from_raw(old) }
+    }
+
+    /// Without a slot for the card the session is freed: its region is not held any more.
+    fn put(&self, card: u32, session: Heap<SignedGr>) {
+        drop(self.swap(card, session.into_raw()));
+    }
+
+    fn take(&self, card: u32) -> Option<Heap<SignedGr>> {
+        self.swap(card, ptr::null_mut())
+    }
+
+    fn has(&self, card: u32) -> bool {
+        self.slot(card).is_some_and(|slot| !slot.load(Ordering::Acquire).is_null())
+    }
+}
+
+/// The end of a session: [`KEPT`] gets it if it left the region held. Otherwise it is freed here,
+/// and also when there is no memory for it.
+#[inline(never)]
+fn keep_if_held(pci: *mut c_void, gr: SignedGr) {
+    // A start that found the region protected cannot release it.
+    if !gr.session.as_ref().needs_stop() {
+        return;
+    }
+    if let Some(kept) = boxed(|| gr) {
+        KEPT.put(card(pci), kept);
+    }
+}
+
+/// The one late try for the session of this card in [`KEPT`]. It goes back there only when the
+/// region is still protected. The card stays refused in any case.
+#[inline(never)]
+fn release_kept<H: Host>(pci: *mut c_void, host: &mut H) {
+    let Some(mut kept) = KEPT.take(card(pci)) else {
+        return;
+    };
+    let gr = kept.get();
+    let cleared = gr.with_unload(pci, |session, unload| {
+        let late = secure_boot::stop_late(host, session, unload);
+        log_failed_stop(pci, late.map(|_| ()));
+        conclude(pci, session);
+        late == Ok(true)
+    });
+    KEPT.put(card(pci), kept);
+    if !REGIONS.held(card(pci)) {
+        let what = if cleared {
+            c"gp100_signed_gr: a RESET of the card has cleared its registers, so nothing is protected any more and nothing was put back; this card stays refused until the module is loaded again"
+        } else {
+            c"gp100_signed_gr: a late try RELEASED the video memory region, nothing is protected any more; this card stays refused until the module is loaded again"
+        };
+        log(pci, what, 0);
+    }
+}
+
+/// One more try to release a region that the end of a session left protected, for the moments when
+/// the card may answer again: after the recovery from a PCIe error, before the driver gives the
+/// card up, and when the machine goes down. Without a session in [`KEPT`] this does nothing. After
+/// the `last` one the session is freed, whatever came of it.
+///
+/// # Safety
+/// `pci` is the token of a live adapter, `storage` is the same adapter's, and the rest is as for
+/// [`gpu::with_registers_in_callback`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_gp100_release_late(
+    storage: *mut KernelGpu,
+    pci: *mut c_void,
+    last: bool,
+) {
+    if !KEPT.has(card(pci)) {
+        return;
+    }
+    let late = |guard: &mut LockedGpuRegisters| release_kept(pci, guard);
+    // SAFETY: the caller's contract.
+    if let Err(error) = unsafe { gpu::with_registers_in_callback(storage, late) } {
+        log(pci, NO_ACCESS, error);
+    }
+    if last {
+        drop(KEPT.take(card(pci)));
+    }
+}
+
 /// The end of a session that failed or was stopped. Only the session knows what the registers were,
 /// so what was not put back gets one more try here. A region that is still protected does too: the
 /// unload image does not run after a reset of GR that failed, and this call tries that reset again.
@@ -499,6 +612,11 @@ fn finish<H: Host>(
         // The session says below what is left.
         let _ = secure_boot::stop(host, session, unload);
     }
+    conclude(pci, session);
+}
+
+/// What the log, a shutdown and the later opens get to know of a session that has ended.
+fn conclude(pci: *mut c_void, session: &Session) {
     note_region(pci, session);
     if session.needs_stop() && !session.still_protected() {
         let what = c"gp100_signed_gr: the card's registers were NOT PUT BACK, see bringup note 4c470360; cut the machine's power before another driver uses the card";
@@ -691,18 +809,42 @@ impl SignedGr {
         regions.sw_method_init = records.list(REGION_METHOD_INIT);
         regions
     }
+
+    /// `end` with the session and its unload image.
+    fn with_unload<T>(
+        &mut self,
+        pci: *mut c_void,
+        end: impl FnOnce(&mut Session, Option<AcrImage<'_>>) -> T,
+    ) -> T {
+        // `start` has parsed the same bytes. Should they have changed, the falcons are stopped
+        // anyway.
+        let unload = self.firmware.unload_acr().ok();
+        if unload.is_none() {
+            let what = c"gp100_signed_gr: the unload firmware in memory is damaged";
+            log(pci, what, -22);
+        }
+        let unload = unload.as_ref().map(|firmware| AcrImage {
+            bytes: self.unload_image.as_slice(),
+            firmware,
+        });
+        end(self.session.get(), unload)
+    }
 }
 
-/// A default value, written in place: it is too large for the kernel's stack.
+/// A value, written in place: it may be too large for the kernel's stack.
 #[inline(never)]
-fn on_heap<T: Default>() -> Option<Heap<T>> {
+fn boxed<T>(value: impl FnOnce() -> T) -> Option<Heap<T>> {
     // SAFETY: `MaybeUninit` takes any bit pattern, and the storage becomes one of `T` only after
     // the value was written.
     unsafe {
         let mut storage = Heap::<MaybeUninit<T>>::zeroed()?;
-        storage.get().as_mut_ptr().write(T::default());
+        storage.get().as_mut_ptr().write(value());
         Heap::from_raw(storage.into_raw().cast())
     }
+}
+
+fn on_heap<T: Default>() -> Option<Heap<T>> {
+    boxed(T::default)
 }
 
 /// The InfoROM's list of retired pages, as stored and as read.
@@ -838,8 +980,9 @@ fn prepare(
     })
 }
 
-/// Starts FECS and GPCCS. On an error nothing is held: the falcons are stopped and the region is
-/// released again, or the log says that it is not. No channel may exist.
+/// Starts FECS and GPCCS. On an error the caller holds nothing: the falcons are stopped and the
+/// region is released again, or the log says that it is not and [`KEPT`] has the session. No
+/// channel may exist.
 #[inline(never)]
 pub(super) fn start(
     guard: &mut LockedGpuRegisters,
@@ -898,15 +1041,25 @@ pub(super) fn start(
         Ok(())
     });
     let unload = images.unload;
-    let sizes = started.map_err(|error| start_failed(guard, session.get(), unload, error))?;
-    graphics.get().sizes = sizes;
-    Ok(SignedGr {
-        ctx_size: sizes.main,
+    let started = started.map_err(|error| start_failed(guard, session.get(), unload, error));
+    let mut gr = SignedGr {
+        ctx_size: 0,
         graphics,
         firmware,
         unload_image: buffers.unload,
         session,
-    })
+    };
+    match started {
+        Ok(sizes) => {
+            gr.ctx_size = sizes.main;
+            gr.graphics.get().sizes = sizes;
+            Ok(gr)
+        }
+        Err(error) => {
+            keep_if_held(pci, gr);
+            Err(error)
+        }
+    }
 }
 
 /// Logs why the library's start failed. It has undone by then what it could.
@@ -991,30 +1144,34 @@ fn lines_in_use(again: bool, result: Result<(), Error>, pmu_runs: bool) -> [Opti
 #[inline(never)]
 pub(super) fn retire(
     guard: &mut LockedGpuRegisters,
-    gr: SignedGr,
+    mut gr: SignedGr,
     graphics_failed: bool,
 ) -> Result<(), i32> {
     #[cfg(test)]
     tests::retired(graphics_failed);
     let pci = guard.pci_token();
-    let SignedGr {
-        firmware,
-        unload_image,
-        mut session,
-        ..
-    } = gr;
-    let session = session.get();
-    // `start` has parsed the same bytes. Should they have changed, the falcons are stopped anyway.
-    let unload = firmware.unload_acr().ok();
-    if unload.is_none() {
-        let what = c"gp100_signed_gr: the unload firmware in memory is damaged";
-        log(pci, what, -22);
-    }
-    let unload = unload.as_ref().map(|firmware| AcrImage {
-        bytes: unload_image.as_slice(),
-        firmware,
+    let result = gr.with_unload(pci, |session, unload| {
+        release(pci, guard, session, unload, graphics_failed)
     });
-    release(pci, guard, session, unload, graphics_failed)
+    keep_if_held(pci, gr);
+    result
+}
+
+/// Logs what the library's stop did not do as it should.
+fn log_failed_stop(pci: *mut c_void, result: Result<(), Error>) {
+    let Err(error) = result else {
+        return;
+    };
+    let what = match error {
+        Error::Voltage => {
+            c"gp100_signed_gr: a voltage register CHANGED while the card was open; shut the machine down"
+        }
+        Error::Unreadable => {
+            c"gp100_signed_gr: a voltage register did not read when the card was released"
+        }
+        _ => c"gp100_signed_gr: the graphics engine was not released cleanly",
+    };
+    log(pci, what, error.errno());
 }
 
 /// The last part of [`retire`]. When the first try fails and the second one of [`finish`] leaves
@@ -1032,18 +1189,7 @@ fn release<H: Host>(
     } else {
         secure_boot::stop(host, session, unload)
     };
-    if let Err(error) = result {
-        let what = match error {
-            Error::Voltage => {
-                c"gp100_signed_gr: a voltage register CHANGED while the card was open; shut the machine down"
-            }
-            Error::Unreadable => {
-                c"gp100_signed_gr: a voltage register did not read when the card was released"
-            }
-            _ => c"gp100_signed_gr: the graphics engine was not released cleanly",
-        };
-        log(pci, what, error.errno());
-    }
+    log_failed_stop(pci, result);
     finish(pci, host, session, unload);
     match (result, Stop::of(session)) {
         (Err(error), Some(_)) => Err(error.errno()),
@@ -1055,14 +1201,17 @@ fn release<H: Host>(
     }
 }
 
+const NO_ACCESS: &CStr =
+    c"gp100_signed_gr: no access to the registers, the region was not released";
+
 /// The registers cannot be locked, so [`retire`] cannot run: the region stays protected, and the
-/// PMU's firmware runs on with nobody to compare the voltage.
-pub(super) fn not_released(pci: *mut c_void, error: i32) {
-    let what = c"gp100_signed_gr: no access to the registers, the region was not released";
-    log(pci, what, error);
+/// PMU's firmware runs on with nobody to compare the voltage. [`KEPT`] gets the session.
+pub(super) fn not_released(pci: *mut c_void, gr: SignedGr, error: i32) {
+    log(pci, NO_ACCESS, error);
     log_protected(pci);
     log(pci, PMU_RUNS.0, PMU_RUNS.1);
     refuse(pci, Stop::Restore);
+    keep_if_held(pci, gr);
 }
 
 #[cfg(test)]

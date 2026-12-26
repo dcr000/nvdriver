@@ -426,6 +426,8 @@ static void nv_rs_remove(struct pci_dev *pdev)
         int stop_err = nv_rs_gpu_owner_runtime_stop(owner);
         u32 gpu_id = nv_rs_pdev_gpu_id(pdev);
         int clean_err = nv_rs_gpu_pm_suspend_cleanup(gpu_id, true);
+
+        nv_rs_gpu_owner_release_late(owner, true);
         nv_rs_rmapi_node_release_power_slot(gpu_id);
         if (stop_err)
             dev_warn(&pdev->dev,
@@ -1706,7 +1708,8 @@ static void nv_rs_aer_resume(struct pci_dev *pdev)
     if (owner) {
         /* Reclaim any runtime worker whose stop timed out during error_detected
          * and retired while the PCIe slot was being reset. */
-        (void)nv_rs_gpu_owner_runtime_stop_bounded(owner, 10000);
+        if (nv_rs_gpu_owner_runtime_stop_bounded(owner, 10000))
+            nv_rs_gpu_owner_release_late(owner, false);
         nv_rs_gpu_owner_set_aer_recovering(owner, false);
     }
     dev_info(&pdev->dev, "nvidia_rs: PCIe AER resume complete\n");

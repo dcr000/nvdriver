@@ -639,6 +639,120 @@ fn without_an_unload_image_the_falcons_still_stop() {
     });
 }
 
+/// The link freezes while the card is in use: nothing answers in [`stop`], so all is left to
+/// [`stop_late`]. By then the card is as it was, or something has reset it, with or without the
+/// region.
+#[test]
+fn a_late_stop_ends_what_a_frozen_link_left() {
+    for (reset, released) in [(false, false), (true, true), (true, false)] {
+        let mut card = Card::new();
+        with_start(&mut card, |card, session, unload, started| {
+            assert!(started.is_ok());
+            card.gone = true;
+            assert!(stop(card, session, Some(unload)).is_err());
+            assert!(session.needs_stop() && session.still_protected() && session.unreadable());
+            // It is still frozen.
+            let late = stop_late(card, session, Some(unload));
+            assert_eq!(late, Err(Error::Protected));
+            assert!(session.needs_stop() && session.still_protected());
+
+            card.gone = false;
+            assert!(card.protected() && card.pmu_live);
+            if reset {
+                card.reset(released);
+            }
+            card.writes.clear();
+            card.stores.clear();
+            card.notes.clear();
+            let late = stop_late(card, session, Some(unload));
+            assert_eq!(late, Ok(released));
+            assert!(!card.protected() && !card.pmu_live);
+            assert!(!session.needs_stop() && !session.still_protected() && !session.pmu_runs());
+            // What the first `stop` found stays. The voltage after a reset says nothing.
+            assert!(session.unreadable() && !session.voltage_changed());
+            if released {
+                // Nothing is left to do.
+                card.assert_left_alone();
+                assert!(card.notes.is_empty());
+                return;
+            }
+            assert_eq!(card.note_values(note::ACR_MAILBOX), [0]);
+            assert_eq!(card.note_values(note::STOP_FAILURES), [0]);
+            if reset {
+                // The words from before the start do not go back over those of the reset.
+                card.assert_rules_kept();
+                assert_eq!(card.get(FB_MMU_WRITE), 0);
+                assert_eq!(card.get(PMC_ENABLE), PMC);
+            } else {
+                card.assert_restored();
+            }
+        });
+    }
+}
+
+/// Nobody could call [`stop`] when this session ended. Each late try fails in another step and
+/// leaves the rest to the next one.
+#[test]
+fn a_late_stop_that_fails_is_left_for_the_next_one() {
+    let mut card = Card::new();
+    with_start(&mut card, |card, session, unload, started| {
+        assert!(started.is_ok() && !session.still_protected());
+        let mut late = |card: &mut Card| {
+            card.writes.clear();
+            card.notes.clear();
+            let result = stop_late(card, session, Some(unload));
+            assert_eq!(session.needs_stop(), result.is_err());
+            assert_eq!(session.still_protected(), result.is_err());
+            card.assert_rules_kept();
+            result
+        };
+        // The bounds do not read, so nothing is written.
+        card.bad_reads = Some((WPR_INFO, u32::MAX, usize::MAX));
+        assert_eq!(late(card), Err(Error::Protected));
+        assert_eq!(card.writes, []);
+        card.bad_reads = None;
+
+        // FECS may still run, so the image does not.
+        card.graphics_stays_on = true;
+        assert!(late(card).is_err());
+        assert!(card.note_values(note::ACR_MAILBOX).is_empty());
+        card.graphics_stays_on = false;
+
+        card.unload_does_nothing = true;
+        assert_eq!(late(card), Err(Error::Protected));
+        assert_eq!(card.note_values(note::UNLOAD_RESULT), [0, 0]);
+        card.unload_does_nothing = false;
+
+        assert_eq!(late(card), Ok(false));
+        card.assert_restored();
+    });
+}
+
+/// Without a reset the firmware may have run on with nobody to compare the voltage, also when the
+/// first [`stop`] has released the region and only its bounds did not read.
+#[test]
+fn a_late_stop_still_finds_a_changed_voltage() {
+    for released in [false, true] {
+        let mut card = Card::new();
+        with_start(&mut card, |card, session, unload, started| {
+            assert!(started.is_ok());
+            if released {
+                card.bad_reads = Some((WPR_INFO, u32::MAX, usize::MAX));
+                let stopped = stop(card, session, Some(unload));
+                assert_eq!(stopped, Err(Error::Protected));
+                assert!(session.needs_stop() && session.still_protected());
+                card.bad_reads = None;
+            }
+            assert_eq!(card.protected(), !released);
+            card.change_voltage();
+            let late = stop_late(card, session, Some(unload));
+            assert_eq!(late, Err(Error::Voltage));
+            assert!(session.voltage_changed() && !session.needs_stop());
+            card.assert_restored();
+        });
+    }
+}
+
 #[test]
 fn a_pmu_that_hides_its_registers_is_reset_all_the_same() {
     let mut card = Card::new();

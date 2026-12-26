@@ -880,11 +880,18 @@ impl GpuLease {
     /// Caller executes in an active module context (file/probe/removal, or an
     /// exit-joined worker); release of the final module reference occurs there.
     pub unsafe fn acquire_pinned(storage: *mut KernelGpu) -> Result<Self, i32> {
+        // SAFETY: the caller's contract. The module cannot leave before its runtime worker ended.
+        unsafe { Self::acquire(storage, !nv_rs_is_runtime_kthread()) }
+    }
+    /// # Safety
+    /// As [`Self::acquire_pinned`]. Without `pin_module` something else keeps the module until the
+    /// lease is dropped.
+    unsafe fn acquire(storage: *mut KernelGpu, pin_module: bool) -> Result<Self, i32> {
+        // SAFETY: the caller's contract; the storage is only read after `valid`.
         unsafe {
             if !valid(storage) {
                 return Err(-22);
             }
-            let pin_module = !nv_rs_is_runtime_kthread();
             if pin_module && !nv_rs_gpu_module_get() {
                 return Err(-19);
             }
@@ -1104,25 +1111,8 @@ impl GpuLease {
     /// Drop must occur on the acquiring task. Registry/operation/PCI lock order
     /// must be consistent; do not acquire a removal-held registry lock inside.
     pub unsafe fn lock_register_io(&self) -> Result<LockedGpuRegisters, i32> {
-        unsafe {
-            let registers = self.register_io()?;
-            let cleanup = (*registers.gpu.raw.as_ptr()).cleanup.ok_or(-95)?;
-            let operation = cleanup.operation.ok_or(-95)?;
-            let status = (operation.lock)(cleanup.owner);
-            if status != 0 {
-                return Err(status);
-            }
-            // Acquisition may have slept while removal marked GPU removed.
-            if registers.gpu.removed() {
-                (operation.unlock)(cleanup.owner);
-                return Err(-19);
-            }
-            Ok(LockedGpuRegisters {
-                registers,
-                owner: cleanup.owner,
-                unlock: operation.unlock,
-            })
-        }
+        // SAFETY: the caller's contract.
+        unsafe { self.register_io()?.lock() }
     }
 }
 
@@ -1789,6 +1779,29 @@ pub struct GpuRegisters {
     gpu: GpuLease,
 }
 impl GpuRegisters {
+    /// # Safety
+    /// As [`GpuLease::lock_register_io`].
+    unsafe fn lock(self) -> Result<LockedGpuRegisters, i32> {
+        // SAFETY: the caller's contract, and `self` keeps the storage.
+        unsafe {
+            let cleanup = (*self.gpu.raw.as_ptr()).cleanup.ok_or(-95)?;
+            let operation = cleanup.operation.ok_or(-95)?;
+            let status = (operation.lock)(cleanup.owner);
+            if status != 0 {
+                return Err(status);
+            }
+            // Acquisition may have slept while removal marked GPU removed.
+            if self.gpu.removed() {
+                (operation.unlock)(cleanup.owner);
+                return Err(-19);
+            }
+            Ok(LockedGpuRegisters {
+                registers: self,
+                owner: cleanup.owner,
+                unlock: operation.unlock,
+            })
+        }
+    }
     pub fn read(&mut self, offset: u32) -> Result<u32, i32> {
         if self.gpu.removed() {
             return Err(-19);
@@ -2469,6 +2482,28 @@ pub(crate) unsafe fn with_pci_registers<T>(
     op: impl FnOnce(&mut DirectPciRegIo) -> T,
 ) -> T {
     op(&mut DirectPciRegIo(pci))
+}
+
+/// `body` with adapter power and the registers locked, for a callback of the PCI core. A lease of
+/// [`GpuLease::acquire_pinned`] cannot be had there while the module is being unloaded.
+///
+/// # Safety
+/// `storage` is a GPU that the PCI driver owns and has not given up. The caller is in a callback of
+/// the PCI core for its device, which the module's unload waits for, in sleepable process context,
+/// and holds no register lock.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn with_registers_in_callback<R>(
+    storage: *mut KernelGpu,
+    body: impl FnOnce(&mut LockedGpuRegisters) -> R,
+) -> Result<R, i32> {
+    // SAFETY: the caller's contract. The callback keeps the module and the PCI token until the
+    // lease, and after it the power reference, is dropped here.
+    unsafe {
+        let gpu = GpuLease::acquire(storage, false)?;
+        let _power = PowerReference::acquire((*storage).pci)?;
+        let mut guard = GpuRegisters { gpu }.lock()?;
+        Ok(body(&mut guard))
+    }
 }
 
 pub(crate) struct DirectPciRegIo(*mut c_void);

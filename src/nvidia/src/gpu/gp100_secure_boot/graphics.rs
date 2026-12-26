@@ -100,6 +100,12 @@ impl MmuBuffers {
         }
     }
 
+    /// Whether neither of the two addresses is set any more. `false` also when they do not read.
+    pub fn lost<H: Host>(self, host: &mut H) -> bool {
+        let [_, _, write_at, read_at] = self.hub;
+        words(host, 0).is_ok_and(|now| now[2] != write_at && now[3] != read_at)
+    }
+
     /// Copies that were saved go back also when the first four registers fail. The first error is
     /// returned.
     pub fn write<H: Host>(self, host: &mut H) -> Result<(), Error> {

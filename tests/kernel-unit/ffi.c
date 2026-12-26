@@ -1030,6 +1030,9 @@ int nv_rs_irq_bind(void *irq, const struct nv_rs_irq_ops *ops, void *context)
 int nv_rs_irq_quiesce(void *irq) { (void)irq; return test_irq_call("nv_rs_irq_quiesce"); }
 UNEXPECTED_KERNEL_CALL(int, nv_rs_irq_close, void *)
 UNEXPECTED_KERNEL_CALL(int, nv_rs_irq_close_lost, void *)
+/* The adapters of these tests never sleep. */
+int nv_rs_pci_power_get(void *pci) { (void)pci; return 0; }
+void nv_rs_pci_power_put(void *pci) { (void)pci; }
 /* The interrupt registration of a GP100 that runs channels; no test starts one. */
 UNEXPECTED_KERNEL_CALL(int, nv_rs_irq_close_notify, void *, void (*)(void *))
 UNEXPECTED_KERNEL_CALL(int, nv_rs_irq_cold_capabilities, void *, bool, u32 *, bool *, bool *)

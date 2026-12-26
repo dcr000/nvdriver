@@ -640,6 +640,9 @@ struct Plain {
     /// this one on it is free again.
     limit_reads: u32,
     free_at: u32,
+    /// Every register reads as all ones and takes no write, as behind a PCIe link that an error
+    /// froze.
+    frozen: bool,
     clock: u64,
 }
 
@@ -649,7 +652,7 @@ impl Plain {
         let words = [(PMC_ENABLE, PMC), (0x2_2700, 0x8000_1816), (0x2_2704, 3)];
         // Three resets of the PMU come before `start` puts the register back.
         let words = words.map(|(at, word)| ((0, at), word)).into();
-        Self { words, pmc_writes: 6, refused, limit_reads: 0, free_at, clock: 0 }
+        Self { words, pmc_writes: 6, refused, limit_reads: 0, free_at, frozen: false, clock: 0 }
     }
 
     fn key(&self, register: u32) -> (u32, u32) {
@@ -661,6 +664,9 @@ impl Plain {
 
 impl RegisterIo for Plain {
     fn read32(&mut self, register: u32) -> Result<u32, NvStatus> {
+        if self.frozen {
+            return Ok(u32::MAX);
+        }
         let word = self.words.get(&self.key(register)).copied().unwrap_or(0);
         if (register, word) != (0x10_0cd4, 3) {
             return Ok(word);
@@ -670,6 +676,9 @@ impl RegisterIo for Plain {
         Ok(word | u32::from(protected) << 8)
     }
     fn write32(&mut self, register: u32, value: u32) -> Result<(), NvStatus> {
+        if self.frozen {
+            return Ok(());
+        }
         if register == PMC_ENABLE {
             if self.pmc_writes == 0 && self.refused > 0 {
                 self.refused -= 1;
@@ -707,13 +716,8 @@ fn a_privilege_error_is_not_the_configuration_of_the_pmu() {
     }
 }
 
-/// `end` after a start that failed on a [`Plain`] card, and what the log and the later opens say.
-fn end_a_failed_start<T>(
-    firmware: &Firmware,
-    mut card: Plain,
-    reason: u32,
-    end: impl FnOnce(*mut c_void, &mut Plain, &mut Session, Option<AcrImage<'_>>) -> T,
-) -> (T, String) {
+/// A start that fails on a [`Plain`] card.
+fn fail_a_start(firmware: &Firmware, card: &mut Plain, session: &mut Session) {
     let (region, tables) = (vec![0; REGION_BYTES as usize], vec![0; TABLE_BYTES]);
     let (load, unload) = (firmware.load_acr().ok().unwrap(), firmware.unload_acr().ok().unwrap());
     let (load_bytes, unload_bytes) = (vec![0; load.image_size()], vec![0; unload.image_size()]);
@@ -724,17 +728,30 @@ fn end_a_failed_start<T>(
         unload: AcrImage { bytes: &unload_bytes, firmware: &unload },
     };
     let layout = Layout::new(16 << 30, &[]).unwrap();
-    let (mut session, left) = (Session::default(), card.refused > 0 || card.free_at > 0);
     let pmu = PmuFirmware { boot_vector: 0, transport: &mut Transport::default() };
-    let started = secure_boot::start(&mut card, &mut session, layout, &images, pmu, |_| Ok(()));
+    let started = secure_boot::start(card, session, layout, &images, pmu, |_| Ok(()));
     assert!(started.is_err());
+}
+
+/// `end` after a start that failed on a [`Plain`] card, and what the log and the later opens say.
+fn end_a_failed_start<T>(
+    firmware: &Firmware,
+    mut card: Plain,
+    reason: u32,
+    end: impl FnOnce(*mut c_void, &mut Plain, &mut Session, Option<AcrImage<'_>>) -> T,
+) -> (T, String) {
+    let unload = firmware.unload_acr().ok().unwrap();
+    let bytes = vec![0; unload.image_size()];
+    let unload = AcrImage { bytes: &bytes, firmware: &unload };
+    let (mut session, left) = (Session::default(), card.refused > 0 || card.free_at > 0);
+    fail_a_start(firmware, &mut card, &mut session);
     assert_eq!(session.still_protected(), card.free_at > 0);
     assert_eq!(session.needs_stop(), left);
 
     let pci = ptr::null_mut();
     log_lines();
     REGIONS.set(super::card(pci), true);
-    let result = end(pci, &mut card, &mut session, Some(images.unload));
+    let result = end(pci, &mut card, &mut session, Some(unload));
     // SAFETY: the stub of the PCI address takes any token.
     assert_eq!(unsafe { nv_rs_gp100_region_held(pci) }, session.still_protected());
     REGIONS.set(super::card(pci), false);
@@ -789,6 +806,110 @@ fn a_release_that_works_at_the_second_try_is_no_error() {
             assert_eq!(log.contains(again), line == again);
         }
     });
+}
+
+/// What [`start`] has in hand after it failed on `card`, whose region is marked as held.
+fn left_by_a_failed_start(card: &mut Plain) -> SignedGr {
+    let mut gr = running(Files::collected().ok().unwrap());
+    fail_a_start(&gr.firmware, card, gr.session.get());
+    let bytes = gr.firmware.unload_acr().ok().unwrap().image_size();
+    gr.unload_image = HeapBuf::alloc(bytes).unwrap();
+    REGIONS.set(super::card(ptr::null_mut()), true);
+    gr
+}
+
+/// Runs `test` with a session that could not release its region.
+pub(crate) fn with_protected_region<T>(test: impl FnOnce(SignedGr) -> T) -> T {
+    let mut card = Plain::new(0, u32::MAX);
+    Files::good().installed(|| test(left_by_a_failed_start(&mut card)))
+}
+
+/// Whether the region of the card of `pci` is held, and whether its session is kept.
+pub(crate) fn held_and_kept(pci: *mut c_void) -> (bool, bool) {
+    let card = super::card(pci);
+    (REGIONS.held(card), KEPT.has(card))
+}
+
+/// Takes the marks of the card back that a test leaves behind.
+fn forget_region(pci: *mut c_void) {
+    let card = super::card(pci);
+    drop(KEPT.take(card));
+    REGIONS.set(card, false);
+    forget_stops();
+}
+
+#[test]
+fn a_region_that_a_frozen_link_left_gets_a_late_try() {
+    let pci = ptr::null_mut();
+    // The failed start reads the limit five times. The late try reads it first of all, then after
+    // each reset of the PMU. So the region is free when it begins, or its first reset frees it.
+    for (free_at, released) in [(6, true), (7, true), (u32::MAX, false)] {
+        Files::good().installed(|| {
+            let mut card = Plain::new(0, free_at);
+            let mut gr = left_by_a_failed_start(&mut card);
+            card.frozen = true;
+            gr.with_unload(pci, |session, unload| {
+                finish(pci, &mut card, session, unload);
+            });
+            keep_if_held(pci, gr);
+            assert_eq!(held_and_kept(pci), (true, true));
+            // The first late try comes too early.
+            for (frozen, released) in [(true, false), (false, released)] {
+                card.frozen = frozen;
+                log_lines();
+                release_kept(pci, &mut card);
+                assert_eq!(held_and_kept(pci), (!released, !released));
+                let log = log_lines();
+                assert_eq!(log.contains("late try RELEASED"), released, "{log}");
+                assert_eq!(log.contains("STILL PROTECTED"), !released, "{log}");
+            }
+            // Its opens are refused in both cases.
+            assert_ne!(take_stop(pci), 0);
+            forget_region(pci);
+        });
+    }
+}
+
+#[test]
+fn a_session_with_nothing_left_to_release_is_not_kept() {
+    let pci = ptr::null_mut();
+    Files::good().installed(|| {
+        // The second stop frees the region.
+        let mut card = Plain::new(0, 6);
+        let mut gr = left_by_a_failed_start(&mut card);
+        gr.with_unload(pci, |session, unload| {
+            finish(pci, &mut card, session, unload);
+        });
+        keep_if_held(pci, gr);
+        assert_eq!(held_and_kept(pci), (false, false));
+        // A start that found the region protected wrote nothing, so it has nothing to put back.
+        REGIONS.set(super::card(pci), true);
+        keep_if_held(pci, running(Files::collected().ok().unwrap()));
+        assert_eq!(held_and_kept(pci), (true, false));
+    });
+    forget_region(pci);
+}
+
+/// Without access to the registers the session waits for the next try, and the last one frees it.
+/// [`Files::installed`] checks that.
+#[test]
+fn a_late_try_without_the_registers_keeps_the_session_until_the_last_one() {
+    let pci = ptr::null_mut();
+    let late = |last| {
+        log_lines();
+        // SAFETY: the stub of the PCI address takes any token, and there is no GPU to use.
+        unsafe { nv_rs_gp100_release_late(ptr::null_mut(), pci, last) };
+        (log_lines().contains("no access to the registers"), held_and_kept(pci))
+    };
+    with_protected_region(|gr| {
+        not_released(pci, gr, -19);
+        assert_eq!(late(false), (true, (true, true)));
+        assert_eq!(late(true), (true, (true, false)));
+        // Nothing is left for another one.
+        assert_eq!(late(true), (false, (true, false)));
+    });
+    assert_eq!(take_stop(pci), Stop::Restore as u32);
+    forget_region(pci);
 }
 
 #[test]

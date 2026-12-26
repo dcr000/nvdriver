@@ -2156,14 +2156,23 @@ bool nv_rs_gpu_owner_runtime_stop_bounded(struct nv_rs_gpu_owner *owner, unsigne
     return nv_rs_gpu_owner_runtime_stop_impl(owner, timeout_ms, false, NULL);
 }
 
+/* The caller holds the PCI core's lock of the device, so there is one such try at a time. No start runs beside it: a
+ * card with such a session is refused until the module is loaded again. Stock divergence SD-262. */
+void nv_rs_gpu_owner_release_late(struct nv_rs_gpu_owner *owner, bool last)
+{
+    nv_rs_gp100_release_late(owner->gpu, owner->pci, last);
+}
+
 /* The machine goes down. Every GPU gets 3 s. A P100 whose signed firmware holds a region of its video memory gets 10 s
  * in all, because NVIDIA's driver cannot start a card with such a region. A preempt of a program that hangs may take 4 s,
  * and each try of the unload image 2 s. There are four tries when it never answers; the last two may come too late.
- * Stock divergence SD-262. */
+ * A region that an earlier session left protected gets its late try first. One whose release fails below gets no other:
+ * there is no time for it. Stock divergence SD-262. */
 void nv_rs_gpu_owner_runtime_stop_at_shutdown(struct nv_rs_gpu_owner *owner)
 {
     struct device *dev = nv_rs_pci_device(owner->pci);
 
+    nv_rs_gpu_owner_release_late(owner, false);
     if (!nv_rs_gpu_owner_runtime_stop_bounded(owner, 3000) && nv_rs_gp100_region_held(owner->pci)) {
         dev_warn(dev, "gp100_signed_gr: up to 7 s more for the release of a protected video memory region\n");
         (void)nv_rs_gpu_owner_runtime_stop_bounded(owner, 7000);

@@ -33,6 +33,8 @@ const UNTOUCHED: u32 = 0xdead_dead;
 const PRAMIN_WINDOW: u32 = 0x1700;
 const DEVICE_TABLE: u32 = 0x2_2700;
 pub const PMC: u32 = 0x4c00_312d;
+/// Some other word.
+const PMC_AFTER_RESET: u32 = 0x4000_2120;
 /// The bits of `NV_PMC_ENABLE` that keep a one. All ones would read as a dead card.
 pub const PMC_BITS: u32 = 0x7fff_ffff;
 /// The bit of GR in the device table.
@@ -348,6 +350,20 @@ impl Card {
 
     pub fn change_voltage(&mut self) {
         self.set(REGISTERS[3].0, VOLTAGE_AT_REST[3] + 1);
+    }
+
+    /// Something resets the card, and no register holds what a driver wrote. Whether that releases
+    /// a protected region is not known.
+    pub fn reset(&mut self, releases: bool) {
+        if releases {
+            self.regions = RELEASED;
+        }
+        self.pmu_live = false;
+        self.change_voltage();
+        self.set(PMC_ENABLE, PMC_AFTER_RESET);
+        for (register, _) in MMU {
+            self.set(register, 0);
+        }
     }
 
     fn pass(&mut self, ns: u64) {

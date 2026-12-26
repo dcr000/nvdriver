@@ -271,6 +271,8 @@ pub struct Session {
     reset_mask: u32,
     /// What the MMU's buffers were, once they were changed.
     mmu_buffers: Option<MmuBuffers>,
+    /// They hold those of the layout, and no [`stop`] has tried to put the earlier ones back.
+    buffers_set: bool,
     /// The ACR ran, and no region was read as free since after a reset of the PMU that worked.
     acr_ran: bool,
     /// The last try of a [`stop`] read the regions as free.
@@ -491,7 +493,9 @@ fn run<H: Host>(
     })?;
     step(host, Stage::MmuBuffers, |host| {
         session.mmu_buffers = Some(MmuBuffers::read(host)?);
-        MmuBuffers::of(layout).write(host)
+        MmuBuffers::of(layout).write(host)?;
+        session.buffers_set = true;
+        Ok(())
     })?;
     step(host, Stage::GraphicsInit, init_graphics)?;
     let before = step(host, Stage::AcrLoad, |host| {
@@ -683,13 +687,15 @@ fn release<H: Host>(
 #[inline(never)]
 fn restore_buffers<H: Host>(
     host: &mut H,
-    session: &Session,
+    session: &mut Session,
     off: Result<(), Error>,
 ) -> Result<(), Error> {
-    match session.mmu_buffers {
-        Some(buffers) => off.and_then(|()| buffers.write(host)),
-        None => Ok(()),
-    }
+    let Some(buffers) = session.mmu_buffers else {
+        return Ok(());
+    };
+    off?;
+    session.buffers_set = false;
+    buffers.write(host)
 }
 
 fn restore_enables<H: Host>(host: &mut H, value: u32) -> Result<(), Error> {
@@ -804,6 +810,47 @@ pub fn stop_after_failure<H: Host>(
         session.mark_failed(host);
     }
     result
+}
+
+/// One more [`stop`] for a session whose region stayed protected, when the card may answer again.
+/// It may have been reset since, so the bounds of the regions are read first. When they do not
+/// read, nothing is written, the session keeps everything for another call, and the error is
+/// `Error::Protected`.
+///
+/// The start's addresses in the MMU's debug buffers show a reset: only that takes them away before
+/// a `stop` puts the earlier ones back. After one the PMU's firmware does not run any more. The
+/// buffers and the voltage registers need not hold the words from before the start then, and that
+/// says nothing about the firmware. So the first stay as they are, and the others are not compared.
+/// If the regions are free as well, the session ends without a write, and the result is
+/// `Ok(true)`.
+///
+/// In every other case `stop` runs. When the regions are free already it leaves the unload image
+/// out. A reset that comes after a `stop` has written the buffers is not seen here. The marks of
+/// the session stay.
+#[inline(never)]
+pub fn stop_late<H: Host>(
+    host: &mut H,
+    session: &mut Session,
+    unload: Option<AcrImage<'_>>,
+) -> Result<bool, Error> {
+    let Ok(bounds) = regions(host).or_else(|_| regions(host)) else {
+        session.protected = true;
+        return Err(Error::Protected);
+    };
+    session.regions_free = !bounds.into_iter().any(protects);
+    let set = session.layout.filter(|_| session.buffers_set);
+    if set.is_some_and(|layout| MmuBuffers::of(layout).lost(host)) {
+        session.mmu_buffers = None;
+        session.buffers_set = false;
+        session.pmu_runs = false;
+        session.voltage = None;
+        if session.regions_free {
+            session.protected = false;
+            session.layout = None;
+            return Ok(true);
+        }
+    }
+    stop(host, session, unload).map(|()| false)
 }
 
 #[cfg(test)]
