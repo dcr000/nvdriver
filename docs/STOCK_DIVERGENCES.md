@@ -1429,6 +1429,27 @@ Existing entries keep their original numbers.
   `abandon`).
 - **Status:** open.
 
+### SD-277: the replayable fault ring is not emptied around a global cancel, and the wait for an unwritten entry ends
+
+- **Stock:** before a replay `fault_buffer_flush_locked` (`uvm_gpu_replayable_faults.c:600-658`,
+  open-gpu-kernel-modules 580.178.04; policy `UVM_PERF_FAULT_REPLAY_POLICY_BATCH_FLUSH`, the default) drops every
+  entry up to `PUT`. It waits without a limit for an entry that is not `VALID` yet. A cancel names its target.
+- **nvdriver:** the service of the GV100's and of Pascal's ring drops the entries before a replay too, but
+  1. the wait for entries that are not `VALID` ends after 10,000 polls per replay. The ring stays as it is from that
+     entry on, and the replay goes out;
+  2. a pass that owes a `REPLAY_CANCEL_GLOBAL` drops nothing, and what the ring held at such a cancel, also at one of
+     RC recovery, is read by the next passes.
+- **Why:** (1) the service holds the lock of all UVM calls, and an entry that never comes would stop them all.
+  (2) A global cancel also ends accesses whose entries are still unread. They do not fault again, so a dropped entry
+  would leave a channel without its error.
+- **Stock's likely reason:** guess: hardware writes each entry soon after it moved `PUT`, and with a cancel that names
+  its target every other access faults again after the replay.
+- **Suspect it when:** a program that takes many GPU page faults gets slow after another program's Xid 31 (duplicates
+  are read), or the same fault is serviced twice in a row.
+- **Code:** `src/nvidia/src/uvm/replayable_faults.rs` (`skip_waiting_entries`, comment `stock divergence SD-277`;
+  `global_cancel_issued`), `src/nvidia/kernel/rmapi_engine.rs` (`rc_clear_engine_faults`).
+- **Status:** open.
+
 ### SD-175: the R620 fault service is one mutex for all GPUs, and some passes keep the RM API node lock
 
 - **Stock:** each GPU's replayable bottom half takes that GPU's ISR lock (`uvm_parent_gpu_replayable_faults_isr_lock`,

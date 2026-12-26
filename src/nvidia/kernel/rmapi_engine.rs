@@ -9631,6 +9631,7 @@ impl LiveEngine {
         if cancel_mmu_faults {
             let pmc0 = self.rd32(0x100);
             if pmc0 != u32::MAX && (pmc0 & 0x200) != 0 {
+                self.fault_ring.global_cancel_issued();
                 for _ in 0..10_000 {
                     let v = self.rd32(0x10_0c80);
                     if v == u32::MAX || (v & 0x00ff_0000) != 0 {
@@ -28508,6 +28509,20 @@ mod tests {
         }
     }
 
+    struct MapEveryFault(Vec<u64>);
+
+    impl FaultPageMapper for MapEveryFault {
+        fn map_fault_page(
+            &mut self,
+            fault: &CoalescedFault,
+        ) -> nv_rs_core::uvm::replayable_faults::FaultMapResult {
+            self.0.push(fault.page_va);
+            nv_rs_core::uvm::replayable_faults::FaultMapResult::Mapped {
+                pdb_phys: 0x40_0000,
+            }
+        }
+    }
+
     fn fatal_replayable_fault_packet(inst_ptr: u64, fault_addr: u64) -> [u32; 8] {
         let mut packet = [0u32; 8];
         packet[0] = (inst_ptr as u32) & !0xfff;
@@ -28527,7 +28542,7 @@ mod tests {
         engine: &mut LiveEngine,
         gpu_id: u32,
         pci: *mut c_void,
-        ring: &mut [[u32; 8]; 8],
+        ring: &mut [[u32; 8]],
     ) {
         engine.active = true;
         engine.gpu_id = gpu_id;
@@ -28666,6 +28681,39 @@ mod tests {
             }),
             1
         );
+    }
+
+    /// RC recovery's cancel is global too. A pass takes 16 pages: the replay after it must not drop the other faults
+    /// that were in the ring at that cancel.
+    #[test]
+    fn faults_in_the_ring_at_a_cancel_of_rc_recovery_are_all_read() {
+        const GPU: u32 = 0x0000_0e00;
+        const FAULTS: u64 = 20;
+        let va = |i: u64| 0x7b9b_a080_0000 + i * 0x1000;
+        let mock = MockPraminGuard::install();
+        let mut ring = [[0u32; 8]; 32];
+        for (i, slot) in (0..FAULTS).zip(ring.iter_mut()) {
+            *slot = fatal_replayable_fault_packet(0x7_fc12_0000, va(i));
+            // Non-fatal PTE fault (fault_type = 2, replayable bit 7 = 1, valid bit 31 = 1).
+            slot[7] = (1u32 << 31) | (1u32 << 7) | 2;
+        }
+        mock.with(|m| {
+            // The HUB fault interrupt (bit 9) makes RC recovery cancel.
+            m.plain_regs.insert(0x100, 0x200);
+            m.plain_regs.insert(0x10_0e44, FAULTS as u32);
+        });
+        let mut pool = LiveEnginePool::new();
+        install_replayable_fault_ring(&mut pool.engines[0], GPU, mock.pci(), &mut ring);
+
+        let _ = pool.engines[0].rc_clear_engine_faults(1, true, false, 0, &|_| false, None);
+        assert!(mock.with(|m| m.tlb_commands.iter().any(|command| command.2 == 0x8000_00e3)));
+
+        let mut mapper = MapEveryFault(Vec::new());
+        assert!(pool.service_all_replayable_faults(&mut mapper).is_some());
+        assert_eq!(mapper.0.len(), 16);
+        assert!(pool.service_all_replayable_faults(&mut mapper).is_some());
+        assert_eq!(mapper.0, (0..FAULTS).map(va).collect::<Vec<_>>());
+        assert!(pool.service_all_replayable_faults(&mut mapper).is_none());
     }
 
     #[test]
