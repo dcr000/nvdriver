@@ -3816,10 +3816,7 @@ pub fn volt_rail_equations(vb: &Vbios<'_>) -> Option<VoltRailEquations> {
         return None;
     };
     let byte = |at: usize| row.get(at).copied().unwrap_or(0xff);
-    let vfe = |at: usize| match byte(at) {
-        0xff => 0xffff,
-        index => u16::from(index),
-    };
+    let vfe = |at: usize| pmu_volt::vfe_index(byte(at));
     Some(VoltRailEquations {
         reliability: vfe(4),
         alt_reliability: vfe(5),
