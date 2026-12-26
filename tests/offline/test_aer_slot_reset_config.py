@@ -86,7 +86,7 @@ static struct nv_rs_pci lease;
 static struct nv_rs_gpu_owner owner;
 static bool store_fails, diagnostic_only, suspended, runtime_suspended, asleep;
 static bool session_open, heap_zeroed, quarantined;
-static bool suspend_starts, lock_taken_late;
+static bool suspend_starts, suspend_at_read, lock_taken_late;
 static int register_reads, state_restores, suspends_refused;
 
 static int pci_read_config_word(struct pci_dev *p, int where, u16 *value)
@@ -96,7 +96,6 @@ static int pci_read_config_word(struct pci_dev *p, int where, u16 *value)
 }
 static void pci_set_master(struct pci_dev *p) { p->config[1] |= PCI_COMMAND_MASTER; }
 static void pci_clear_master(struct pci_dev *p) { p->config[1] &= ~(u32)PCI_COMMAND_MASTER; }
-static bool pci_is_enabled(struct pci_dev *p) { return p->enable_cnt > 0; }
 /* As pci_enable_device_flags(): only the first user writes the command register. */
 static int pci_enable_device_mem(struct pci_dev *p)
 {
@@ -104,7 +103,12 @@ static int pci_enable_device_mem(struct pci_dev *p)
         p->config[1] |= PCI_COMMAND_MEMORY;
     return 0;
 }
-static void pci_disable_device(struct pci_dev *p) { assert(p->enable_cnt > 0); --p->enable_cnt; }
+static void pci_disable_device(struct pci_dev *p)
+{
+    assert(p->enable_cnt > 0);
+    if (--p->enable_cnt == 0)
+        pci_clear_master(p);
+}
 static int pci_save_state(struct pci_dev *p)
 {
     memcpy(p->saved_config_space, p->config, sizeof p->config);
@@ -150,6 +154,8 @@ static void runtime_suspend(struct nv_rs_gpu_owner *o)
     }
     runtime_suspended = true;
     pci_save_state(o->pci->pdev);
+    pci_disable_device(o->pci->pdev);
+    o->pci->pdev->config[BAR0] = 0; /* asleep, it answers no read */
     mutex_unlock(&o->diagnostic_open);
 }
 /* slot_reset gets its first lease between the check for a sleeping GPU and the restore. */
@@ -199,6 +205,8 @@ static const u32 bars[3] = { 0xf0000000, 0xc000000c, 0xe000000c };
 static int nv_rs_gpu_pm_verify_alive(void *gpu)
 {
     (void)gpu;
+    if (suspend_at_read)
+        runtime_suspend(&owner);
     ++register_reads;
     assert(!(pdev.config[1] & PCI_COMMAND_MASTER));
     return (pdev.config[1] & PCI_COMMAND_MEMORY) && pdev.config[BAR0] == bars[0] ? 0 : -ENODEV;
@@ -220,7 +228,7 @@ static int probed(bool firmware_master)
     lease = (struct nv_rs_pci){ .pdev = &pdev };
     owner = (struct nv_rs_gpu_owner){ .pci = &lease };
     diagnostic_only = suspended = runtime_suspended = asleep = session_open = quarantined = false;
-    suspend_starts = lock_taken_late = false;
+    suspend_starts = suspend_at_read = lock_taken_late = false;
     heap_zeroed = true;
     register_reads = state_restores = suspends_refused = 0;
     return nv_rs_pci_keep_state_for_reset(&lease);
@@ -237,12 +245,16 @@ enum recovery {
 static pci_ers_result_t recover(enum recovery kind)
 {
     bool frozen = kind == FATAL || kind == FATAL_KEEPS_CONFIG;
+    int enabled = pdev.enable_cnt;
+    pci_ers_result_t result;
 
     assert(nv_rs_aer_error_detected(&pdev, frozen ? pci_channel_io_frozen : pci_channel_io_normal) ==
            PCI_ERS_RESULT_NEED_RESET);
     if (kind == FATAL || kind == NONFATAL_RESET)
         memset(pdev.config, 0, sizeof pdev.config);
-    return nv_rs_aer_slot_reset(&pdev);
+    result = nv_rs_aer_slot_reset(&pdev);
+    assert(pdev.enable_cnt == enabled); /* unbind takes back one enable, that of probe */
+    return result;
 }
 
 static bool bars_assigned(void)
@@ -307,17 +319,22 @@ int main(void)
         asleep = i == 2;
         pdev.config[15] = 0x55;
         assert(pci_save_state(&pdev) == 0);
+        pci_disable_device(&pdev);
         memcpy(slept, pdev.saved_config_space, sizeof slept);
         assert(recover(FATAL) == PCI_ERS_RESULT_DISCONNECT);
         assert(pdev.state_saved && !memcmp(slept, pdev.saved_config_space, sizeof slept) && !master_on());
         assert(!owner.diagnostic_open.held);
     }
 
-    /* A runtime suspend that starts between the check for a sleeping GPU and the restore is refused. */
-    assert(probed(false) == 0);
-    suspend_starts = true;
-    assert(recover(FATAL) == PCI_ERS_RESULT_RECOVERED);
-    assert(suspends_refused == 1 && !runtime_suspended && state_restores == 1 && bars_assigned());
+    /* A runtime suspend is refused when it starts between the check for a sleeping GPU and the restore, and also when it
+     * starts before the register read that decides. */
+    for (i = 0; i < 2; ++i) {
+        assert(probed(false) == 0);
+        suspend_starts = i == 0;
+        suspend_at_read = i == 1;
+        assert(recover(FATAL) == PCI_ERS_RESULT_RECOVERED);
+        assert(suspends_refused == 1 && !runtime_suspended && state_restores == 1 && bars_assigned() && master_on());
+    }
 
     /* One that began before and does not end: the GPU is given up, and nothing is restored or read. */
     assert(probed(false) == 0);
@@ -353,7 +370,8 @@ class AerSlotResetConfigTests(unittest.TestCase):
             extract_function(gpu_owner, "void", "nv_rs_gpu_owner_note_aer_link_reset"),
             extract_function(gpu_owner, "bool", "nv_rs_gpu_owner_take_aer_link_reset"),
             extract_function(driver, "static pci_ers_result_t", "nv_rs_aer_error_detected"),
-            extract_function(driver, "static bool", "nv_rs_aer_restore_config"),
+            extract_function(driver, "static void", "nv_rs_aer_restore_config"),
+            extract_function(driver, "static pci_ers_result_t", "nv_rs_aer_recover_gpu"),
             extract_function(driver, "static pci_ers_result_t", "nv_rs_aer_slot_reset"),
             CHECKS,
         ))

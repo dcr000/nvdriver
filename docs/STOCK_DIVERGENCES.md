@@ -1655,14 +1655,15 @@ a new entry starts at SD-26.
   the GPU is disconnected. A GPU without GSP-RM is not: when its teardown was not confirmed, the next start tries that
   again first. A sleeping GPU is not restored here, and is disconnected as well. The kernel calls `slot_reset` only
   when every function below the port has an error handler. `snd_hda_intel` in v6.8 has none, so a GPU with an audio
-  function is not recovered by this.
+  function is not recovered by this. `slot_reset` waits for the RM API lock, so a long call for another GPU delays it.
 - **Why:** without the BARs no register can be read, so no recovery could work. The kernel leaves the restore to the
   driver. Whether the next open works after the reset was not tried on a card.
 - **Stock's likely reason:** guess: its state in system memory does not match a GPU that was reset.
 - **Suspect it when:** a GPU behaves differently after an AER message in the kernel log, or the log has a line with
   `AER slot_reset`.
-- **Code:** `kernel-open/nvidia/pci_driver.c` (`nv_rs_aer_slot_reset`, `nv_rs_aer_restore_config`) and
-  `kernel-open/nvidia/pci_adapter.c` (`nv_rs_pci_keep_state_for_reset`, `nv_rs_pci_restore_after_reset`).
+- **Code:** `kernel-open/nvidia/pci_driver.c` (`nv_rs_aer_slot_reset`, `nv_rs_aer_restore_config`,
+  `nv_rs_aer_recover_gpu`) and `kernel-open/nvidia/pci_adapter.c` (`nv_rs_pci_keep_state_for_reset`,
+  `nv_rs_pci_restore_after_reset`).
 - **Status:** open. Not tested on a card.
 
 ## NVLink

@@ -1578,18 +1578,12 @@ void nv_rs_pci_notify_boot_ended(void)
 }
 
 /* stock divergence SD-272. The PCI core resets the link and leaves it to the driver to restore the BARs and the command
- * register, without which no register can be read. Returns false when the diagnostic open lock was not free in time.
- *
- * That lock keeps out a runtime suspend, which uses the same saved state in `pdev` and does not take the device's lock.
- * Nobody waits for it without a time limit, so holding it here cannot block another task for good. */
-static bool nv_rs_aer_restore_config(struct nv_rs_gpu_owner *owner, u32 gpu_id)
+ * register, without which no register can be read. The caller holds the diagnostic open lock. */
+static void nv_rs_aer_restore_config(struct nv_rs_gpu_owner *owner, u32 gpu_id)
 {
     void *gpu = nv_rs_gpu_owner_state(owner);
-    bool was_reset;
+    bool was_reset = nv_rs_gpu_owner_take_aer_link_reset(owner);
 
-    if (!nv_rs_gpu_owner_lock_diagnostic_open(owner, 10000))
-        return false;
-    was_reset = nv_rs_gpu_owner_take_aer_link_reset(owner);
     /* What the suspend of a sleeping GPU saved is for its resume. */
     if (!nv_rs_gpu_pm_is_suspended(gpu) && !nv_rs_gpu_pm_is_runtime_suspended(gpu) && !nv_rs_ga10x_asleep(gpu_id)) {
         struct nv_rs_pci *lease = nv_rs_gpu_owner_pci_get(owner);
@@ -1602,15 +1596,16 @@ static bool nv_rs_aer_restore_config(struct nv_rs_gpu_owner *owner, u32 gpu_id)
         if (was_reset)
             nv_rs_gpu_pm_mark_suspend_teardown_skipped(gpu_id);
     }
-    nv_rs_gpu_owner_unlock_diagnostic_open(owner);
-    return true;
 }
+
+static pci_ers_result_t nv_rs_aer_recover_gpu(struct pci_dev *pdev, struct nv_rs_gpu_owner *owner, u32 gpu_id);
 
 static pci_ers_result_t nv_rs_aer_slot_reset(struct pci_dev *pdev)
 {
     struct nv_rs_gpu_owner *owner = pci_get_drvdata(pdev);
     u32 gpu_id = nv_rs_pdev_gpu_id(pdev);
     u32 quarantine_state;
+    pci_ers_result_t result = PCI_ERS_RESULT_DISCONNECT;
 
     /* An admitted diagnostic open can still be on its way to reserving a boot slot. */
     if (!owner || !nv_rs_gpu_owner_wait_diagnostic_open(owner, 10000)) {
@@ -1649,16 +1644,33 @@ static pci_ers_result_t nv_rs_aer_slot_reset(struct pci_dev *pdev)
         return PCI_ERS_RESULT_DISCONNECT;
     }
 
-    if (!nv_rs_aer_restore_config(owner, gpu_id) || pci_enable_device_mem(pdev)) {
+    /* This lock keeps out a runtime suspend, which uses the same saved state in `pdev`, turns the GPU off and does not
+     * take the device's lock. Nobody waits for it without a time limit, so holding it cannot block a task for good. */
+    if (!nv_rs_gpu_owner_lock_diagnostic_open(owner, 10000)) {
         pci_clear_master(pdev);
         return PCI_ERS_RESULT_DISCONNECT;
     }
+    nv_rs_aer_restore_config(owner, gpu_id);
+    if (pci_enable_device_mem(pdev)) {
+        pci_clear_master(pdev);
+    } else {
+        result = nv_rs_aer_recover_gpu(pdev, owner, gpu_id);
+        /* Probe's enable still counts, and unbind takes back only that one. */
+        pci_disable_device(pdev);
+    }
+    nv_rs_gpu_owner_unlock_diagnostic_open(owner);
+    return result;
+}
+
+/* With the BARs back: everything that must be right before Bus Master may come on again. */
+static pci_ers_result_t nv_rs_aer_recover_gpu(struct pci_dev *pdev, struct nv_rs_gpu_owner *owner, u32 gpu_id)
+{
+    u32 quarantine_state;
 
     pci_clear_master(pdev);
 
     quarantine_state = nv_rs_gpu_pm_quarantine_state(gpu_id);
     if (quarantine_state != NV_RS_PM_QUARANTINE_NONE) {
-        pci_disable_device(pdev);
         dev_err(&pdev->dev,
                 "nvidia_rs: AER slot_reset found DMA quarantine (gpu_id=0x%08x, state=%u); disconnecting device\n",
                 gpu_id, quarantine_state);
@@ -1671,8 +1683,6 @@ static pci_ers_result_t nv_rs_aer_slot_reset(struct pci_dev *pdev)
 
         if (nv_rs_gpu_pm_verify_alive(gpu) != 0) {
             pci_clear_master(pdev);
-            if (pci_is_enabled(pdev))
-                pci_disable_device(pdev);
             dev_err(&pdev->dev,
                     "nvidia_rs: GPU BAR0 PMC_BOOT_0 verification failed on AER slot_reset (gpu_id=0x%08x); preserving DMA revocation and disconnecting device\n",
                     gpu_id);
@@ -1682,8 +1692,6 @@ static pci_ers_result_t nv_rs_aer_slot_reset(struct pci_dev *pdev)
         lease = nv_rs_gpu_owner_pci_get(owner);
         if (!lease) {
             pci_clear_master(pdev);
-            if (pci_is_enabled(pdev))
-                pci_disable_device(pdev);
             dev_err(&pdev->dev,
                     "nvidia_rs: PCI lease unavailable on AER slot_reset (gpu_id=0x%08x); keeping bus mastering disabled and disconnecting device\n",
                     gpu_id);
@@ -1699,8 +1707,6 @@ static pci_ers_result_t nv_rs_aer_slot_reset(struct pci_dev *pdev)
                     nv_rs_gpu_pm_quarantine_state(gpu_id) != NV_RS_PM_QUARANTINE_NONE) {
                     nv_rs_pci_put(lease);
                     pci_clear_master(pdev);
-                    if (pci_is_enabled(pdev))
-                        pci_disable_device(pdev);
                     dev_err(&pdev->dev,
                             "nvidia_rs: AER slot_reset cannot clear suspend DMA revocation (gpu_id=0x%08x); keeping bus mastering disabled and disconnecting device\n",
                             gpu_id);
@@ -1717,8 +1723,6 @@ static pci_ers_result_t nv_rs_aer_slot_reset(struct pci_dev *pdev)
                         nv_rs_pci_revoke_bus_master_for_suspend(lease);
                     nv_rs_pci_put(lease);
                     pci_clear_master(pdev);
-                    if (pci_is_enabled(pdev))
-                        pci_disable_device(pdev);
                     dev_err(&pdev->dev,
                             "nvidia_rs: AER slot_reset Bus Master restore via PCI lease failed (gpu_id=0x%08x, err=%d); disconnecting device\n",
                             gpu_id, bm_err);
