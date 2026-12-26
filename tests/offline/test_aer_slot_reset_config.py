@@ -74,6 +74,7 @@ struct pci_dev {
     u32 saved_config_space[16];
     bool state_saved;
     int enable_cnt;
+    unsigned int is_busmaster : 1;
 };
 struct nv_rs_pci {
     struct pci_dev *pdev;
@@ -95,7 +96,8 @@ static struct nv_rs_gpu_owner owner;
 static bool store_fails, load_fails, restore_lost, gone, master_stuck;
 static bool diagnostic_only, suspended, runtime_suspended, asleep;
 static bool session_open, heap_zeroed, quarantined;
-static bool suspend_starts, suspend_at_read, lock_taken_late, open_hangs, boot_hangs;
+static bool suspend_early, suspend_starts, suspend_at_read, suspend_hangs, open_hangs, boot_hangs;
+static bool drops_after_read; /* the link is lost right after a read that found Bus Master on */
 static int register_reads, state_restores, suspends_refused, config_accesses;
 static int bar_lost; /* a register that the restore does not bring back */
 
@@ -103,6 +105,16 @@ static int pci_read_config_word(struct pci_dev *p, int where, u16 *value)
 {
     ++config_accesses;
     *value = gone ? U16_MAX : (u16)(p->config[where / 4] >> (where % 4 * 8));
+    if (drops_after_read && !gone && where == PCI_COMMAND && (*value & PCI_COMMAND_MASTER))
+        gone = true;
+    return 0;
+}
+/* A write arrives also when the read before it did not: the link can be back by then. */
+static int pci_write_config_word(struct pci_dev *p, int where, u16 value)
+{
+    ++config_accesses;
+    assert(where == PCI_COMMAND);
+    p->config[1] = value | (master_stuck ? PCI_COMMAND_MASTER : 0);
     return 0;
 }
 static int pci_read_config_dword(struct pci_dev *p, int where, u32 *value)
@@ -126,11 +138,12 @@ static uint64_t pci_bus_address(struct pci_dev *p, int bar)
     assert(bar == 0 || bar == 1 || bar == 3);
     return bars[(bar + 1) / 2] & (u32)PCI_BASE_ADDRESS_MEM_MASK;
 }
-static void pci_set_master(struct pci_dev *p) { p->config[1] |= PCI_COMMAND_MASTER; }
+static void pci_set_master(struct pci_dev *p) { p->config[1] |= PCI_COMMAND_MASTER; p->is_busmaster = 1; }
 /* As __pci_set_master(): it writes back what it read, also all ones from a GPU that does not answer. */
 static void pci_clear_master(struct pci_dev *p)
 {
     ++config_accesses;
+    p->is_busmaster = 0;
     if (master_stuck)
         return;
     if (gone)
@@ -222,10 +235,14 @@ static void nv_rs_gpu_owner_set_aer_recovering(struct nv_rs_gpu_owner *o, bool o
 static u32 nv_rs_gpu_pm_quarantine_state(u32 gpu_id)
 {
     (void)gpu_id;
-    if (lock_taken_late) /* slot_reset asks for this after its first wait for the lock */
-        owner.diagnostic_open.held = true;
-    if (boot_hangs)
+    if (suspend_early) { /* slot_reset asks for this first */
+        suspend_early = false;
+        runtime_suspend(&owner);
+    }
+    if (boot_hangs) {
+        pci_set_master(&pdev); /* what a boot does on its way */
         return NV_RS_PM_QUARANTINE_BOOT_IN_PROGRESS;
+    }
     return quarantined ? NV_RS_PM_QUARANTINE_PERMANENT : NV_RS_PM_QUARANTINE_NONE;
 }
 static void nv_rs_gpu_pm_mark_suspend_teardown_skipped(u32 gpu_id)
@@ -268,7 +285,7 @@ CHECKS = r"""
 static int probed(bool firmware_master)
 {
     free(lease.reset_state);
-    pdev = (struct pci_dev){ .enable_cnt = 1 };
+    pdev = (struct pci_dev){ .enable_cnt = 1, .is_busmaster = firmware_master };
     pdev.config[1] = PCI_COMMAND_MEMORY | (firmware_master ? PCI_COMMAND_MASTER : 0);
     pdev.config[BAR0] = bars[0];
     pdev.config[BAR1] = bars[1];
@@ -276,7 +293,8 @@ static int probed(bool firmware_master)
     lease = (struct nv_rs_pci){ .pdev = &pdev };
     owner = (struct nv_rs_gpu_owner){ .pci = &lease };
     diagnostic_only = suspended = runtime_suspended = asleep = session_open = quarantined = false;
-    suspend_starts = suspend_at_read = lock_taken_late = open_hangs = boot_hangs = false;
+    suspend_early = suspend_starts = suspend_at_read = suspend_hangs = open_hangs = boot_hangs = false;
+    drops_after_read = false;
     load_fails = restore_lost = gone = master_stuck = false;
     bar_lost = 0;
     heap_zeroed = true;
@@ -295,17 +313,21 @@ enum recovery {
 static pci_ers_result_t recover(enum recovery kind)
 {
     bool frozen = kind == FATAL || kind == FATAL_KEEPS_CONFIG;
-    int enabled = pdev.enable_cnt;
+    int enabled = pdev.enable_cnt - suspend_hangs; /* that suspend gives probe's enable back until the resume */
     pci_ers_result_t result;
 
     assert(nv_rs_aer_error_detected(&pdev, frozen ? pci_channel_io_frozen : pci_channel_io_normal) ==
            PCI_ERS_RESULT_NEED_RESET);
     if (kind == FATAL || kind == NONFATAL_RESET)
         memset(pdev.config, 0, sizeof pdev.config);
-    if (open_hangs)
+    if (suspend_hangs) /* it holds the lock, and the GPU is off already */
+        runtime_suspend(&owner);
+    if (suspend_hangs || open_hangs)
         owner.diagnostic_open.held = true;
     config_accesses = 0;
     result = nv_rs_aer_slot_reset(&pdev);
+    assert(!(pdev.config[1] & ~(u32)(PCI_COMMAND_MEMORY | PCI_COMMAND_MASTER))); /* all ones were never written back */
+    assert(master_stuck || gone || pdev.is_busmaster == !!(pdev.config[1] & PCI_COMMAND_MASTER));
     assert(pdev.enable_cnt == enabled); /* unbind takes back one enable, that of probe */
     return result;
 }
@@ -391,27 +413,41 @@ int main(void)
         assert(!owner.diagnostic_open.held);
     }
 
-    /* A runtime suspend is refused when it starts between the check for a sleeping GPU and the restore, and also when it
-     * starts before the register read that decides. */
+    /* A session that was quarantined before the error: Bus Master is off, and nothing is restored. The configuration of
+     * a GPU that also sleeps is left alone. */
     for (i = 0; i < 2; ++i) {
+        assert(probed(true) == 0);
+        quarantined = true;
+        runtime_suspended = i == 1;
+        assert(recover(NONFATAL_KEEPS_CONFIG) == PCI_ERS_RESULT_DISCONNECT);
+        assert(!master_on() && state_restores == 0 && register_reads == 0 && (config_accesses == 0) == (i == 1));
+        assert(!owner.diagnostic_open.held);
+    }
+
+    /* A runtime suspend is refused when it starts as soon as slot_reset has the lock, between the check for a sleeping
+     * GPU and the restore, and also when it starts before the register read that decides. */
+    for (i = 0; i < 3; ++i) {
         assert(probed(false) == 0);
         suspend_starts = i == 0;
         suspend_at_read = i == 1;
+        suspend_early = i == 2;
         assert(recover(FATAL) == PCI_ERS_RESULT_RECOVERED);
         assert(suspends_refused == 1 && !runtime_suspended && state_restores == 1 && bars_assigned() && master_on());
     }
 
     /* A suspend, an open or a boot that does not end: the GPU is given up, and nothing is restored or read. The reset
-     * still ended a session that was open, and the next open zeroes the heap. */
-    for (i = 0; i < 6; ++i) {
+     * still ended a session that was open, and the next open zeroes the heap. A suspend and an open hold the lock: the
+     * GPU may be off, so its configuration is not touched at all. */
+    for (i = 0; i < 12; ++i) {
         assert(probed(false) == 0);
-        lock_taken_late = i % 3 == 0;
+        suspend_hangs = i % 3 == 0;
         open_hangs = i % 3 == 1;
         boot_hangs = i % 3 == 2;
-        session_open = i >= 3;
-        assert(recover(FATAL) == PCI_ERS_RESULT_DISCONNECT);
+        session_open = i % 6 >= 3;
+        assert(recover(i < 6 ? FATAL : NONFATAL_KEEPS_CONFIG) == PCI_ERS_RESULT_DISCONNECT);
         assert(state_restores == 0 && register_reads == 0 && !master_on() && owner.diagnostic_open.held == !boot_hangs);
-        assert(quarantined == (i >= 3) && !session_open && !heap_zeroed);
+        assert((config_accesses == 0) == !boot_hangs);
+        assert(quarantined == (i % 6 >= 3) && !session_open && !heap_zeroed);
     }
 
     /* The configuration cannot be put back, or the GPU does not answer: it is given up, and no register is read. */
@@ -427,6 +463,13 @@ int main(void)
         assert(!gone || pdev.config[1] == 0); /* nothing is written to a GPU that does not answer */
         assert(!owner.diagnostic_open.held);
     }
+
+    /* The link is lost between the read of the command register and the write that turns Bus Master off: what is
+     * written is what was read before, without the Bus Master bit (asserted in recover()). */
+    assert(probed(false) == 0);
+    boot_hangs = drops_after_read = true;
+    assert(recover(NONFATAL_KEEPS_CONFIG) == PCI_ERS_RESULT_DISCONNECT && gone);
+    assert(state_restores == 0 && register_reads == 0 && !heap_zeroed && !owner.diagnostic_open.held);
 
     /* Bus Master stays on although it was turned off: the GPU is given up, and no register is read. */
     assert(probed(true) == 0);
@@ -454,12 +497,12 @@ class AerSlotResetConfigTests(unittest.TestCase):
             extract_function(gpu_owner, "bool", "nv_rs_gpu_owner_trylock_diagnostic_open"),
             extract_function(gpu_owner, "void", "nv_rs_gpu_owner_unlock_diagnostic_open"),
             extract_function(gpu_owner, "bool", "nv_rs_gpu_owner_lock_diagnostic_open"),
-            extract_function(gpu_owner, "bool", "nv_rs_gpu_owner_wait_diagnostic_open"),
             extract_function(driver, "static pci_ers_result_t", "nv_rs_aer_error_detected"),
+            extract_function(driver, "static bool", "nv_rs_aer_asleep"),
             extract_function(driver, "static int", "nv_rs_aer_restore_config"),
             extract_function(driver, "static bool", "nv_rs_aer_clear_master"),
-            extract_function(driver, "static pci_ers_result_t", "nv_rs_aer_give_up"),
             extract_function(driver, "static pci_ers_result_t", "nv_rs_aer_recover_gpu"),
+            extract_function(driver, "static pci_ers_result_t", "nv_rs_aer_slot_reset_locked"),
             extract_function(driver, "static pci_ers_result_t", "nv_rs_aer_slot_reset"),
             CHECKS,
         ))

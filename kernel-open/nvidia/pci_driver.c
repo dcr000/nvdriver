@@ -1574,16 +1574,23 @@ void nv_rs_pci_notify_boot_ended(void)
     wake_up_all(&nv_rs_aer_boot_wait);
 }
 
+/* The caller holds the diagnostic open lock, which keeps a runtime suspend from starting. */
+static bool nv_rs_aer_asleep(struct nv_rs_gpu_owner *owner, u32 gpu_id)
+{
+    void *gpu = nv_rs_gpu_owner_state(owner);
+
+    return nv_rs_gpu_pm_is_suspended(gpu) || nv_rs_gpu_pm_is_runtime_suspended(gpu) || nv_rs_ga10x_asleep(gpu_id);
+}
+
 /* stock divergence SD-3146. The PCI core resets the link and leaves it to the driver to restore the BARs and the
  * command register, without which no register can be read. After an error the GPU is given up without reading one. The
  * caller holds the diagnostic open lock. */
 static int nv_rs_aer_restore_config(struct nv_rs_gpu_owner *owner, u32 gpu_id)
 {
-    void *gpu = nv_rs_gpu_owner_state(owner);
     int error = -EBUSY;
 
     /* What the suspend of a sleeping GPU saved is for its resume, and it answers no read: that GPU is given up. */
-    if (!nv_rs_gpu_pm_is_suspended(gpu) && !nv_rs_gpu_pm_is_runtime_suspended(gpu) && !nv_rs_ga10x_asleep(gpu_id)) {
+    if (!nv_rs_aer_asleep(owner, gpu_id)) {
         struct nv_rs_pci *lease = nv_rs_gpu_owner_pci_get(owner);
 
         error = nv_rs_pci_restore_after_reset(lease);
@@ -1597,46 +1604,33 @@ static int nv_rs_aer_restore_config(struct nv_rs_gpu_owner *owner, u32 gpu_id)
     return error;
 }
 
-/* Bus Master off, for a GPU that may not answer. pci_clear_master() does not look at what it read: from a GPU that is
- * not back yet it would write all ones without the Bus Master bit into the command register. So nothing is written
- * unless the bit was read as on. Returns whether the bit was read as off at the end; a path that gives the GPU up
- * anyway does not need the answer. */
+/* Bus Master off, for a GPU that may not answer. pci_clear_master() reads the command register again and writes back
+ * what it got: when the link drops after the check here, that is all ones without the Bus Master bit. So the value that
+ * was checked is the one that is written, and only when the bit was read as on. Returns whether the bit was read as off
+ * at the end; a path that gives the GPU up anyway does not need the answer. The caller holds the diagnostic open lock:
+ * without it the GPU may be asleep, or be put to sleep at any moment. */
 static bool nv_rs_aer_clear_master(struct pci_dev *pdev)
 {
     u16 command;
 
     if (pci_read_config_word(pdev, PCI_COMMAND, &command) || command == U16_MAX)
         return false;
+    pdev->is_busmaster = 0; /* what pci_clear_master() keeps for the PCI core */
     if (!(command & PCI_COMMAND_MASTER))
         return true;
-    pci_clear_master(pdev);
+    if (pci_write_config_word(pdev, PCI_COMMAND, command & ~PCI_COMMAND_MASTER))
+        return false;
     return !pci_read_config_word(pdev, PCI_COMMAND, &command) && command != U16_MAX && !(command & PCI_COMMAND_MASTER);
-}
-
-/* The end of a slot_reset that gives the GPU up before nv_rs_aer_restore_config(): the reset counts here as well. */
-static pci_ers_result_t nv_rs_aer_give_up(struct pci_dev *pdev, u32 gpu_id)
-{
-    nv_rs_aer_clear_master(pdev);
-    nv_rs_gpu_pm_mark_suspend_teardown_skipped(gpu_id);
-    return PCI_ERS_RESULT_DISCONNECT;
 }
 
 static pci_ers_result_t nv_rs_aer_recover_gpu(struct pci_dev *pdev, struct nv_rs_gpu_owner *owner, u32 gpu_id);
 
-static pci_ers_result_t nv_rs_aer_slot_reset(struct pci_dev *pdev)
+static pci_ers_result_t nv_rs_aer_slot_reset_locked(struct pci_dev *pdev, struct nv_rs_gpu_owner *owner, u32 gpu_id)
 {
-    struct nv_rs_gpu_owner *owner = pci_get_drvdata(pdev);
-    u32 gpu_id = nv_rs_pdev_gpu_id(pdev);
-    u32 quarantine_state;
-    int error;
+    u32 quarantine_state = nv_rs_gpu_pm_quarantine_state(gpu_id);
     pci_ers_result_t result = PCI_ERS_RESULT_DISCONNECT;
+    int error;
 
-    /* An admitted diagnostic open can still be on its way to reserving a boot slot. */
-    if (!owner || !nv_rs_gpu_owner_wait_diagnostic_open(owner, 10000)) {
-        dev_err(&pdev->dev, "nvidia_rs: diagnostic open did not retire during AER slot_reset; disconnecting device\n");
-        return nv_rs_aer_give_up(pdev, gpu_id);
-    }
-    quarantine_state = nv_rs_gpu_pm_quarantine_state(gpu_id);
     if (quarantine_state == NV_RS_PM_QUARANTINE_BOOT_IN_PROGRESS) {
         nv_rs_aer_clear_master(pdev);
         if (!wait_event_timeout(nv_rs_aer_boot_wait,
@@ -1646,12 +1640,15 @@ static pci_ers_result_t nv_rs_aer_slot_reset(struct pci_dev *pdev)
             dev_err(&pdev->dev,
                     "nvidia_rs: GA10x boot did not retire during AER slot_reset (gpu_id=0x%08x); disconnecting device\n",
                     gpu_id);
-            return nv_rs_aer_give_up(pdev, gpu_id);
+            nv_rs_aer_clear_master(pdev);
+            nv_rs_gpu_pm_mark_suspend_teardown_skipped(gpu_id);
+            return PCI_ERS_RESULT_DISCONNECT;
         }
     }
 
     if (quarantine_state == NV_RS_PM_QUARANTINE_PERMANENT) {
-        if (!nv_rs_aer_clear_master(pdev)) {
+        /* The suspend of a sleeping GPU turned Bus Master off. */
+        if (!nv_rs_aer_asleep(owner, gpu_id) && !nv_rs_aer_clear_master(pdev)) {
             dev_err(&pdev->dev,
                     "nvidia_rs: could not confirm Bus Master disabled on AER slot_reset; disconnecting device\n");
             return PCI_ERS_RESULT_DISCONNECT;
@@ -1663,10 +1660,6 @@ static pci_ers_result_t nv_rs_aer_slot_reset(struct pci_dev *pdev)
         return PCI_ERS_RESULT_DISCONNECT;
     }
 
-    /* This lock keeps out a runtime suspend, which uses the same saved state in `pdev`, turns the GPU off and does not
-     * take the device's lock. Nobody waits for it without a time limit, so holding it cannot block a task for good. */
-    if (!nv_rs_gpu_owner_lock_diagnostic_open(owner, 10000))
-        return nv_rs_aer_give_up(pdev, gpu_id);
     error = nv_rs_aer_restore_config(owner, gpu_id);
     if (error) {
         /* -EBUSY: it sleeps. Its suspend turned Bus Master off, and its configuration is left alone. */
@@ -1682,6 +1675,28 @@ static pci_ers_result_t nv_rs_aer_slot_reset(struct pci_dev *pdev)
         /* Probe's enable still counts, and unbind takes back only that one. */
         pci_disable_device(pdev);
     }
+    return result;
+}
+
+static pci_ers_result_t nv_rs_aer_slot_reset(struct pci_dev *pdev)
+{
+    struct nv_rs_gpu_owner *owner = pci_get_drvdata(pdev);
+    u32 gpu_id = nv_rs_pdev_gpu_id(pdev);
+    pci_ers_result_t result;
+
+    /* This lock keeps out a diagnostic open, which can still be on its way to reserving a boot slot, and a runtime
+     * suspend, which uses the same saved state in `pdev`, turns the GPU off and does not take the device's lock. Nobody
+     * waits for it without a time limit, so holding it cannot block a task for good. Without it the GPU may be off
+     * already: it is given up with no access to its PCI configuration. error_detected turned Bus Master off, and the
+     * reset counts here as well. */
+    if (!owner || !nv_rs_gpu_owner_lock_diagnostic_open(owner, 10000)) {
+        dev_err(&pdev->dev,
+                "nvidia_rs: no diagnostic open lock during AER slot_reset (gpu_id=0x%08x); disconnecting device\n",
+                gpu_id);
+        nv_rs_gpu_pm_mark_suspend_teardown_skipped(gpu_id);
+        return PCI_ERS_RESULT_DISCONNECT;
+    }
+    result = nv_rs_aer_slot_reset_locked(pdev, owner, gpu_id);
     nv_rs_gpu_owner_unlock_diagnostic_open(owner);
     return result;
 }
