@@ -117,6 +117,16 @@ pub enum Error {
     Format(firmware_pack::Error),
 }
 
+impl Error {
+    /// The errno of the request, -22 for a file that is no container.
+    pub(crate) fn errno(self) -> i32 {
+        match self {
+            Self::Request(error) => error,
+            Self::Format(_) => -22,
+        }
+    }
+}
+
 pub struct LoadedPack(FirmwareFile);
 
 impl LoadedPack {

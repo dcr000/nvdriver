@@ -16,6 +16,15 @@ unsafe extern "C" {
     safe fn fixture_legacy_fw_log_take() -> *const core::ffi::c_char;
 }
 
+/// Calls the closure when it is dropped, so also when a test panics.
+pub(crate) struct Restore<F: Fn()>(pub(crate) F);
+
+impl<F: Fn()> Drop for Restore<F> {
+    fn drop(&mut self) {
+        (self.0)()
+    }
+}
+
 /// The log lines of this module since the last call.
 pub(crate) fn log_lines() -> String {
     // SAFETY: a string that stays as it is until the next call.
@@ -78,10 +87,27 @@ fn pack_with(records: &[(u32, Vec<u8>)], checksum: impl Fn(usize, &[u8]) -> [u8;
 /// `struct nvfw_hs_load_header`: code, data and one app of an image of 0x600 bytes or more.
 const LOAD_HEADER: [u32; 9] = [0, 0x100, 0x200, 0x400, 1, 0x100, 0x100, 0, 0];
 
+/// The records of the region that are not packed: the layouts of FECS and GPCCS, then the
+/// signatures of [`FALCONS`].
+fn stored_records() -> [u32; 5] {
+    let [_, _, fecs, fecs_signature, _, gpccs, gpccs_signature, _, _, pmu_signature] =
+        wpr_blob::GP100_IMAGE_RECORDS;
+    [fecs, gpccs, fecs_signature, gpccs_signature, pmu_signature]
+}
+
+const FALCONS: [u32; 3] = [wpr_blob::FALCON_FECS, wpr_blob::FALCON_GPCCS, wpr_blob::FALCON_PMU];
+
+/// `struct lsf_signature_v1` with nothing in it but the id of its Falcon.
+fn signature(falcon: u32) -> Vec<u8> {
+    let mut signature = [0; 48];
+    signature[18] = falcon;
+    words(&signature)
+}
+
 /// Every record a start needs. `register` is the only one of PGRAPH's register list.
 fn records(register: u32) -> Vec<(u32, Vec<u8>)> {
-    // Of the region's images, layouts and signatures only the checksums are looked at here. What
-    // is in them is checked when `wpr_blob` makes the region of them, and its tests do that.
+    // Of the region's packed records only the checksums are looked at here. What is in them is
+    // checked when `wpr_blob` makes the region of them, and its tests do that.
     let region = wpr_blob::GP100_IMAGE_RECORDS.into_iter();
     let mut records: Vec<_> = region
         .map(|descriptor| (descriptor, words(&[descriptor; 48])))
@@ -95,6 +121,12 @@ fn records(register: u32) -> Vec<(u32, Vec<u8>)> {
     };
     let netlist = words(&[0, 1, REGION_NONCTX, 8, 20, register, 0]);
     set(wpr_blob::GP100_NETLIST, netlist);
+    let [fecs, gpccs, signatures @ ..] = stored_records();
+    set(fecs, vec![0; 24]);
+    set(gpccs, vec![0; 24]);
+    for (descriptor, falcon) in signatures.into_iter().zip(FALCONS) {
+        set(descriptor, signature(falcon));
+    }
     set(ACR_RECORDS[1].0, words(&LOAD_HEADER));
     set(ACR_RECORDS[4].0, words(&[0x200]));
     records
@@ -133,6 +165,13 @@ impl Files {
 
     /// Runs `test` with these files installed, an empty one missing, and with the parameter on.
     pub(crate) fn installed<T>(&self, test: impl FnOnce() -> T) -> T {
+        let installed = Restore(|| {
+            fixture_gp100_signed_gr_set(false);
+            for slot in 0..3 {
+                // SAFETY: takes the file out.
+                unsafe { fixture_firmware_file_set(slot, ptr::null(), ptr::null(), 0) };
+            }
+        });
         let names = [
             c"nvidia-rs/580.178.04/gp100.fw",
             ACR_BOOTLOADER,
@@ -141,17 +180,13 @@ impl Files {
         let files = [&self.pack, &self.bootloader, &self.unload];
         for (slot, (name, file)) in (0..).zip(names.into_iter().zip(files)) {
             let data = if file.is_empty() { ptr::null() } else { file.as_ptr() };
-            // SAFETY: name and file outlive the test, which takes them out again.
+            // SAFETY: name and file outlive `installed`, which takes them out again.
             unsafe { fixture_firmware_file_set(slot, name.as_ptr().cast(), data, file.len()) };
         }
         let held = fixture_firmware_held();
         fixture_gp100_signed_gr_set(true);
         let result = test();
-        fixture_gp100_signed_gr_set(false);
-        for slot in 0..3 {
-            // SAFETY: takes the file out.
-            unsafe { fixture_firmware_file_set(slot, ptr::null(), ptr::null(), 0) };
-        }
+        drop(installed);
         assert_eq!(fixture_firmware_held(), held, "a file was not released");
         result
     }
@@ -162,7 +197,7 @@ impl Files {
         // SAFETY: the stubs of the loader, the notes and the log take any token.
         unsafe {
             let pack = LoadedPack::request_legacy(pci, ChipId::Gp100);
-            collect(pci, pack.as_ref().ok())
+            collect(pci, pack.as_ref().map_err(|error| error.errno()))
         }
     }
 
@@ -207,9 +242,11 @@ fn a_complete_set_of_files_is_accepted() {
 #[test]
 fn a_missing_file_is_named() {
     let good = Files::good;
-    // The caller has the line about a missing pack.
+    // The caller has the line about a pack that is missing or no container.
     let files = Files { pack: Vec::new(), ..good() };
     assert_eq!(files.failure(), Some((Prepare::Pack, -2)));
+    let files = Files { pack: vec![0; 64], ..good() };
+    assert_eq!(files.failure(), Some((Prepare::Pack, -22)));
     let files = Files { bootloader: Vec::new(), ..good() };
     assert_eq!(files.failure_naming("acr/bl.bin"), Some((Prepare::BootloaderFile, -2)));
     let files = Files::without_unload_image();
@@ -293,11 +330,31 @@ fn a_damaged_record_is_refused_and_the_log_names_the_file() {
     }
 }
 
+/// The checksums cover neither the header of a record nor whose bytes it holds.
+#[test]
+fn a_stored_record_the_region_cannot_use_is_refused() {
+    let refused = |files: Files, descriptor: u32| {
+        let failed = files.failure_naming("gp100.fw lacks a usable record");
+        assert_eq!(failed, Some((Prepare::AcrRecords, -22)), "{descriptor:#x}");
+    };
+    let good = records(REGISTER);
+    for descriptor in stored_records() {
+        // The flag of a packed record.
+        let mut files = Files::good();
+        let index = good.iter().position(|record| record.0 == descriptor);
+        files.pack[48 + 64 * index.unwrap() + 20] |= 1;
+        refused(files, descriptor);
+        refused(Files::with_record(descriptor, vec![0; 28]), descriptor);
+    }
+    let [_, _, fecs, ..] = stored_records();
+    refused(Files::with_record(fecs, signature(wpr_blob::FALCON_GPCCS)), fecs);
+}
+
 #[test]
 fn a_kernel_without_sha256_does_not_start_unchecked_firmware() {
+    let _restore = Restore(|| NO_SHA256.store(0, Ordering::Relaxed));
     NO_SHA256.store(-95, Ordering::Relaxed);
     let failed = Files::good().failure_naming("gp100.fw was not checked");
-    NO_SHA256.store(0, Ordering::Relaxed);
     assert_eq!(failed, Some((Prepare::Checksum, -95)));
 }
 

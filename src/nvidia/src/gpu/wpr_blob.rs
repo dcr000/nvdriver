@@ -1111,6 +1111,21 @@ pub fn gp100_scratch_bytes(pack: &Pack<'_>) -> Result<usize, Error> {
     scratch_bytes(pack, &GP100_RECORDS)
 }
 
+/// Whether `compose_gp100_into` can use the GP100 records that are stored unpacked: the layouts of
+/// FECS and GPCCS and the three signatures. The container's checksums cover the bytes of a record,
+/// not its header and not whose bytes they are.
+pub fn check_gp100_stored_records(pack: &Pack<'_>) -> Result<(), Error> {
+    let Records {
+        fecs, gpccs, pmu, ..
+    } = &GP100_RECORDS;
+    stored(pack, fecs.layout, 24)?;
+    stored(pack, gpccs.layout, 24)?;
+    signature(pack, fecs.signature, FALCON_FECS)?;
+    signature(pack, gpccs.signature, FALCON_GPCCS)?;
+    signature(pack, pmu.signature, FALCON_PMU)?;
+    Ok(())
+}
+
 /// The PMU layout, refused unless the boot loader and the application lie in the image, code and
 /// data lie in the application, the boot loader ends within the IMEM when it is placed at its
 /// offset in the 256-byte blocks its header states, and the data fits below the argument block at

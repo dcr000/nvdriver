@@ -279,14 +279,14 @@ fn report(pci: *mut c_void, (step, error): Failed) -> i32 {
 }
 
 /// Requests every firmware file and checks what a start uses of them, so that a missing or damaged
-/// one fails the open before the card is set up. `pack` is the caller's `gp100.fw`; when there is
-/// none, the caller has logged why.
+/// one fails the open before the card is set up. `pack` is the caller's `gp100.fw`, or the errno
+/// that kept it from loading, which the caller has logged.
 /// # Safety
 /// `pci` is the live adapter token of the calling owner, which is in sleepable process context
 /// without spinlocks held.
 pub(super) unsafe fn request(
     pci: *mut c_void,
-    pack: Option<&LoadedPack>,
+    pack: Result<&LoadedPack, i32>,
 ) -> Result<Firmware, i32> {
     // SAFETY: the caller's contract.
     unsafe { collect(pci, pack) }.map_err(|failed| report(pci, failed))
@@ -295,8 +295,8 @@ pub(super) unsafe fn request(
 /// # Safety
 /// As [`request`].
 #[inline(never)]
-unsafe fn collect(pci: *mut c_void, pack: Option<&LoadedPack>) -> Result<Firmware, Failed> {
-    let pack = pack.ok_or((Prepare::Pack, -2))?;
+unsafe fn collect(pci: *mut c_void, pack: Result<&LoadedPack, i32>) -> Result<Firmware, Failed> {
+    let pack = pack.map_err(|error| (Prepare::Pack, error))?;
     let damaged = (Prepare::Checksum, DAMAGED);
     let pack = pack.pack().map_err(|_| damaged)?;
     let old = wpr_blob::Error::Unsupported(wpr_blob::Unsupported::Gp100GraphicsRecords);
@@ -310,6 +310,7 @@ unsafe fn collect(pci: *mut c_void, pack: Option<&LoadedPack>) -> Result<Firmwar
         Err(_) => return Err(damaged),
     }
     compare_checksums(&pack)?;
+    wpr_blob::check_gp100_stored_records(&pack).map_err(|_| (Prepare::AcrRecords, -22))?;
     let file = |step, name: &CStr| {
         // SAFETY: the caller's contract; the name is NUL-terminated.
         unsafe { FirmwareFile::request(pci, name.as_ptr().cast()) }
