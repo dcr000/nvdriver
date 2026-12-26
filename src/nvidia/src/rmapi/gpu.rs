@@ -16712,19 +16712,8 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                     &remote_pcis,
                     params,
                 );
-                if st == status::OK
-                    && params.len() == crate::rmapi::r620_translate::SIZE_595_NVLINK_STATUS
-                {
-                    let mut i = links.len();
-                    while i > 0 {
-                        i -= 1;
-                        let src = 0x20 + i * 208;
-                        let dst = 0x20 + i * 216;
-                        if i > 0 {
-                            crate::le::idx::copy_within(params, src, 208, dst);
-                        }
-                        crate::le::idx::zero(&mut params[dst + 208..dst + 216]);
-                    }
+                if st == status::OK {
+                    crate::gpu::nvlink::spread_link_records(links.len(), params);
                 }
                 st
             }

@@ -17791,42 +17791,46 @@ fn gp100_pcie_nvlink_status_has_no_enabled_link() {
 
 /// `0x20803002` and `0x20803001` on GP100 name the same links with the same version, in each of the three sizes of
 /// the status block (580, 595, 620): none on the PCIe boards, four NVLink 1.0 links on the SXM2 module (not observed).
-/// `lenMasks` of the empty reply is 1, and 2 in the 620 block, whose mask is twice as long.
+/// GV100 has its six NVLink 2.0 links in each size. `lenMasks` is 1, and 2 in the 620 block, whose mask is twice as
+/// long; the records are where `r620_translate` has them.
 #[test]
 fn gp100_nvlink_status_names_the_links_of_the_caps_in_every_layout() {
-    for (pci, mask) in [(0x15f7_10de, 0), (0x15f8_10de, 0), (0x15f9_10de, 0xf)] {
-        let mut sub = Gp100Subdevice::with_chip(0x1300_00a1, pci);
+    for (boot0, pci, mask) in [
+        (0x1300_00a1, 0x15f7_10de, 0),
+        (0x1300_00a1, 0x15f8_10de, 0),
+        (0x1300_00a1, 0x15f9_10de, 0xf),
+        (0x1400_00a1, 0x1db5_10de, 0x3f),
+    ] {
+        let mut sub = Gp100Subdevice::with_chip(boot0, pci);
         let mut caps = std::vec![0xa5u8; 48];
         assert_eq!(sub.control(CMD_NVLINK_CAPS, &mut caps), status::OK.0);
         assert_eq!(word(&caps, 0x0c), mask, "{pci:#x}");
-        for bytes in [13_344, 13_864, 27_704] {
+        for (bytes, first, stride, masks) in [
+            (13_344, 0x20, 208, 1),
+            (13_864, 0x20, 216, 1),
+            (27_704, 0x28, 216, 2),
+        ] {
             let mut reply = std::vec![0xa5u8; bytes];
             assert_eq!(sub.control(CMD_NVLINK_STATUS, &mut reply), status::OK.0);
             assert_eq!(word(&reply, 0x00), mask, "{pci:#x} {bytes}");
             assert_eq!(word(&reply, 0x10), mask, "{pci:#x} {bytes}");
-            if mask == 0 {
-                let masks = if bytes == 27_704 { 2 } else { 1 };
-                assert_eq!(reply[0x08], masks, "{pci:#x} {bytes}");
-                reply[0x08] = 0;
-                assert!(reply.iter().all(|&b| b == 0), "{pci:#x} {bytes}");
-                continue;
+            assert_eq!(word(&reply, 0x08), masks, "{pci:#x} {bytes}");
+            // Each link of the mask: phyType, subLinkWidth, no active link, and the version three times. The bytes
+            // that the 595 and 620 records have more are zero.
+            for link in (0..6).filter(|&link| mask & (1 << link) != 0) {
+                let record = &mut reply[first + link * stride..][..stride];
+                assert_eq!(record[0x04..0x06], [1, 8], "{pci:#x} {bytes} {link}");
+                assert_eq!(record[0x0f..0x12], [caps[4]; 3], "{pci:#x} {bytes} {link}");
+                assert_eq!(record[0x38], 0, "{pci:#x} {bytes} {link}");
+                assert!(
+                    record[208..].iter().all(|&b| b == 0),
+                    "{pci:#x} {bytes} {link}"
+                );
+                record.fill(0);
             }
-            // nvlinkVersion, nciVersion and phyVersion of each link; a link outside the mask is empty. The records are
-            // checked in the 580 and 595 blocks.
-            let stride = match bytes {
-                13_344 => 0xd0,
-                13_864 => 0xd8,
-                _ => continue,
-            };
-            for link in 0..6 {
-                let record = &reply[0x20 + link * stride..][..stride];
-                if mask & (1 << link) != 0 {
-                    assert_eq!(record[0x0f..0x12], [caps[4]; 3], "{pci:#x} {bytes} {link}");
-                    assert_eq!(record[0x38], 0, "{pci:#x} {bytes} {link}");
-                } else {
-                    assert!(record.iter().all(|&b| b == 0), "{pci:#x} {bytes} {link}");
-                }
-            }
+            // Nothing else is in the reply.
+            reply[..0x18].fill(0);
+            assert!(reply.iter().all(|&b| b == 0), "{pci:#x} {bytes}");
         }
     }
 }

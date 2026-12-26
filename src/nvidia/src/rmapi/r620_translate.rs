@@ -449,9 +449,9 @@ pub const SIZE_580_NVLINK_STATUS: usize = 13_344;
 pub const SIZE_620_NVLINK_STATUS: usize = 27_704;
 const NVLINK_MAX_580: usize = 64;
 const NVLINK_LINK_INFO_580: usize = 208;
-const NVLINK_LINK_INFO_620: usize = 216;
+pub(crate) const NVLINK_LINK_INFO_620: usize = 216;
 const NVLINK_LINKS_OFFSET_580: usize = 32;
-const NVLINK_LINKS_OFFSET_620: usize = 40;
+pub(crate) const NVLINK_LINKS_OFFSET_620: usize = 40;
 pub const SIZE_595_NVLINK_STATUS: usize = 13_864;
 /// The 580 record plus a trailing `nvlpwIdx`; links still start at +32 (mask size 1).
 const NVLINK_LINK_INFO_595: usize = 216;
