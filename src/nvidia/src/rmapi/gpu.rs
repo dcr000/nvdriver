@@ -5253,26 +5253,33 @@ pub(super) fn gpu_info_v2_for_gpu(
                 return status::INVALID_ARGUMENT;
             }
             // Here stock 580.178.04 on a P100 is not as the source: without the hardware it refuses NETLIST_REV1 (0x13)
-            // and answers GPU_SMC_MODE (0x2a) [O]. The GPUs with GSP-RM get what the source says [S].
-            0x13 | 0x2a
-                if cmd == CMD_GPU_CACHED_INFO
-                    && (idx == 0x13) == gpu.is_some_and(GpuFacts::is_pre_gsp) =>
-            {
+            // and answers GPU_SMC_MODE (0x2a) [O]. The GPUs with GSP-RM get what the source says [S]. The other chips
+            // without GSP-RM were not asked, and get neither.
+            0x13 if cmd == CMD_GPU_CACHED_INFO && gpu.is_some_and(GpuFacts::is_pre_gsp) => {
                 return status::INVALID_ARGUMENT;
             }
-            // NETLIST_REV0 and NETLIST_REV1: 0. SYSMEM_ACCESS and GPU_PROFILING_CAPABILITY: YES (for a virtual GPU the
-            // open source takes the second one from its profile).
+            0x2a if cmd == CMD_GPU_CACHED_INFO && !gpu.is_some_and(GpuFacts::is_gp100) => {
+                return status::INVALID_ARGUMENT;
+            }
+            // NETLIST_REV0 and NETLIST_REV1: 0. SYSMEM_ACCESS: YES.
             0x12 | 0x13 => 0,
-            0x1f | 0x36 => 1,
-            // GPU_SM_VERSION: the word of GR_GET_INFO. The open source says INVALID_STATE until graphics is loaded.
-            0x2c if let Some(gpu) = gpu.filter(|gpu| gpu.is_pre_gsp()) => {
+            0x1f => 1,
+            // GPU_PROFILING_CAPABILITY: YES on a physical GPU. A virtual one has it from its profile [S], which
+            // nvdriver does not read.
+            0x36 if gpu.is_some_and(|gpu| !gpu.props.is_virtual) => 1,
+            // GPU_SM_VERSION: the word of GR_GET_INFO, and INVALID_STATE until graphics is loaded [S]. Only the
+            // runtimes of a GP100 and a GV100 publish that.
+            0x2c if let Some(gpu) = gpu.filter(|gpu| gpu.is_gp100() || gpu.is_gv100()) => {
+                if gpu.gr_pes.is_none() && !gpu.gv100_gr_static_info_loaded {
+                    return status::INVALID_STATE;
+                }
                 gr_arch_sm_params(gpu.arch()).1
             }
-            // What these chips do not have: NVSWITCH_PROXY_DETECTED, SPLIT_VAS_MGMT_SERVER_CLIENT_RM,
+            // What a P100 does not have [O]: NVSWITCH_PROXY_DETECTED, SPLIT_VAS_MGMT_SERVER_CLIENT_RM,
             // PER_RUNLIST_CHANNEL_RAM, GPU_ATS_CAPABILITY, IS_RESETLESS_MIG_SUPPORTED, IS_LOCALIZATION_SUPPORTED,
-            // GPU_NON_PASID_ATS_CAPABILITY.
+            // GPU_NON_PASID_ATS_CAPABILITY. No other chip was asked.
             0x28 | 0x2b | 0x2f | 0x30 | 0x3f | 0x41 | 0x42
-                if gpu.is_some_and(GpuFacts::is_pre_gsp) =>
+                if gpu.is_some_and(GpuFacts::is_gp100) =>
             {
                 0
             }
@@ -5414,8 +5421,6 @@ fn bus_info_lookup(
         // INTERFACE_TYPE and GPU_INTERFACE_TYPE: the bus type of index 0, because RM supports no AGP bridges any
         // more (580.178.04 `kern_bus_ctrl.c` `getBusInfos` [S]).
         0x13 | 0x2e => 3,
-        // SYSMEM_CONNECTION_TYPE: PCIe, the link that `sysmem_link` of the UVM interface reports too.
-        0x33 => 0,
         _ => return cpu_rm_info::bus_gart_info(idx, family),
     })
 }
