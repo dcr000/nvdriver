@@ -24994,6 +24994,85 @@ mod pr10_tests {
         assert_eq!(classes.eviction_candidate(&eng, gpu, |_| false), Ok(None));
     }
 
+    /// A registration with a ThirdPartyP2P object (0x503c0104) belongs to one handle: a copy of the memory in
+    /// another client, as CUDA IPC makes, starts without one. It ends with the ThirdPartyP2P object.
+    #[test]
+    fn p2p_registration_is_not_copied_and_ends_with_its_object() {
+        type Rig = (Box<Node>, TestOs, TestEngine);
+        const PEER_DEVICE: u32 = 0x8002;
+        const SUBDEV: u32 = 0x2081;
+        // One handle in both clients: two processes of one program make their objects in the same order.
+        const P2P: u32 = 0x5031;
+        const DUPLICATE: u32 = 0x4201;
+        const IMPORT: u32 = 0x4202;
+        const NOT_REGISTERED: u32 = status::OBJECT_NOT_FOUND.0;
+
+        fn send(rig: &mut Rig, escape: u32, size: usize, head: &[u32], params: &[u32]) -> u32 {
+            let bytes = |words: &[u32]| -> Vec<u8> {
+                words.iter().flat_map(|word| word.to_le_bytes()).collect()
+            };
+            let (mut top, mut params) = (bytes(head), bytes(params));
+            top.resize(size, 0);
+            let (node, os, eng) = rig;
+            let who = caller(74, false, 1);
+            run_escape(node, os, eng, who, escape, &mut top, &mut params)
+        }
+        fn create(rig: &mut Rig, [client, parent, handle, class]: [u32; 4], params: &[u32]) {
+            let head = [client, parent, handle, class, 0x1000];
+            assert_eq!(send(rig, escape::RM_ALLOC, 0x30, &head, params), 0);
+        }
+        fn control(rig: &mut Rig, client: u32, object: u32, cmd: u32, params: &[u32]) -> u32 {
+            let size = 4 * params.len() as u32;
+            let head = [client, object, cmd, 0, 0x1000, 0, size];
+            send(rig, escape::RM_CONTROL, 0x20, &head, params)
+        }
+        fn register(rig: &mut Rig, client: u32, handle: u32, address: u32) -> u32 {
+            let cmd = memory::CMD_P2P_REGISTER_VIDMEM;
+            let range = [handle, 0, address, 0, 0x2_0000, 0, 0, 0];
+            control(rig, client, P2P, cmd, &range)
+        }
+        fn unregister(rig: &mut Rig, client: u32, handle: u32) -> u32 {
+            let cmd = memory::CMD_P2P_UNREGISTER_VIDMEM;
+            control(rig, client, P2P, cmd, &[handle])
+        }
+
+        let (node, os, eng, object, dev) = eviction_fixture(v100(0));
+        let (source, original) = (object.client, object.handle);
+        let mut rig = (node, os, eng);
+        rig.1.ctl_fds.push((11, 0x9000_0001));
+        let peer = root(&mut rig.0, &caller(74, false, 1));
+        let mut device = [0; 14];
+        (device[1], device[12]) = (peer, 2);
+        create(&mut rig, [peer, peer, PEER_DEVICE, CLASS_DEVICE], &device);
+        for (client, parent) in [(source, dev), (peer, PEER_DEVICE)] {
+            create(&mut rig, [client, parent, SUBDEV, CLASS_SUBDEVICE], &[0]);
+            create(&mut rig, [client, SUBDEV, P2P, 0x503c], &[1]);
+        }
+        assert_eq!(register(&mut rig, source, original, 0x20_0000), 0);
+
+        // The other client gets the memory by file descriptor (0x3d05, 0x3d06) and by RM_DUP_OBJECT.
+        let export = [1, dev, 0, original, 11, 0];
+        assert_eq!(control(&mut rig, source, source, 0x3d05, &export), 0);
+        let import = [11, 1, 0, PEER_DEVICE, IMPORT];
+        assert_eq!(control(&mut rig, peer, peer, 0x3d06, &import), 0);
+        let head = [peer, PEER_DEVICE, DUPLICATE, source, original];
+        assert_eq!(send(&mut rig, escape::RM_DUP_OBJECT, 28, &head, &[]), 0);
+        for (copy, address) in [(DUPLICATE, 0x40_0000), (IMPORT, 0x60_0000)] {
+            assert_eq!(unregister(&mut rig, peer, copy), NOT_REGISTERED);
+            assert_eq!(register(&mut rig, peer, copy, address), 0);
+        }
+
+        // The memory outlives its ThirdPartyP2P object and registers with the next one. The registrations of the
+        // other client, with an object of the same handle, stay.
+        let head = [source, SUBDEV, P2P];
+        assert_eq!(send(&mut rig, escape::RM_FREE, 16, &head, &[]), 0);
+        create(&mut rig, [source, SUBDEV, P2P, 0x503c], &[1]);
+        assert_eq!(register(&mut rig, source, original, 0x20_0000), 0);
+        for copy in [DUPLICATE, IMPORT] {
+            assert_eq!(unregister(&mut rig, peer, copy), 0);
+        }
+    }
+
     #[test]
     fn gtt_spills_only_relocatable_local_memory_after_exhaustion() {
         let ampere = ga106(0, 0x1073);

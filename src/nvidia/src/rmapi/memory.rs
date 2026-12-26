@@ -3713,7 +3713,8 @@ pub struct Object {
     /// Bytes of the object (`Memory::Length`).
     pub size: u64,
     pub backing: Backing,
-    /// The ThirdPartyP2P object the video memory is registered with (0x503c0104).
+    /// The ThirdPartyP2P object the video memory is registered with (0x503c0104), 0 for none. A copy of the object
+    /// starts without a registration.
     pub p2p: u32,
     /// True when allocated with `NVOS32_ATTR2_PROTECTION_DEVICE_READ_ONLY`.
     pub device_read_only: bool,
@@ -8279,6 +8280,15 @@ impl<A: RmAlloc> Table<A> {
     pub fn find_mut(&mut self, client: u32, handle: u32) -> Option<&mut Object> {
         let slot = self.obj_slot(client, handle)?;
         self.objects[slot].as_mut()
+    }
+    /// Ends every registration with the ThirdPartyP2P object `p2p` of `client`, which is being freed
+    /// (`thirdpartyp2pDestruct_IMPL`, 580.178.04 `third_party_p2p.c`).
+    pub(super) fn end_p2p_registrations(&mut self, client: u32, p2p: u32) {
+        for object in self.objects.iter_mut().flatten() {
+            if object.client == client && object.p2p == p2p {
+                object.p2p = 0;
+            }
+        }
     }
     pub(super) fn object_id(&self, client: u32, handle: u32) -> Option<u64> {
         self.obj_slot(client, handle)

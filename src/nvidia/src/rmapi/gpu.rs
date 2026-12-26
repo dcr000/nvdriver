@@ -11838,6 +11838,7 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
                     if self.p2p[idx].is_some_and(|e| e.client == client && e.handle == handle)
                         && self.p2p.clear_slot(idx).is_some()
                     {
+                        self.memory.end_p2p_registrations(client, handle);
                         self.p2p_live = self.p2p_live.saturating_sub(1);
                     }
                 }

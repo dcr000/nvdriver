@@ -1676,6 +1676,8 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         if let Some(mut mem) = src_mem {
             mem.client = obj.client;
             mem.handle = obj.handle;
+            // the registration is of the source's handle (`CliAddThirdPartyP2PVidmemInfo`)
+            mem.p2p = 0;
             mem.duped = true;
             if self.classes.memory.insert(mem).is_err() {
                 rollback(self);
@@ -6602,7 +6604,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 gpu: mem_ref.gpu,
                 size: mem_ref.size,
                 backing: mem_ref.backing,
-                p2p: mem_ref.p2p,
+                p2p: 0,
                 device_read_only: mem_ref.device_read_only,
                 duped: true,
             };
