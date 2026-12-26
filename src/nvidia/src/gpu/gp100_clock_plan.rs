@@ -78,7 +78,7 @@ impl Steps {
 }
 
 /// `CLOCKS` index of the clock that an FLL makes. nvgpu's IDs, see `FreqController::id`: 3 to 9 are GPC.
-fn clock_of(fll: &Fll) -> usize {
+pub(super) fn clock_of(fll: &Fll) -> usize {
     match fll.device_id {
         0 => SYS,
         1 => LTC,
