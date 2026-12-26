@@ -6401,7 +6401,7 @@ fn nvml_complete_parity_controls() {
     for (index, v1_status) in [
         (0x04u32, status::NOT_SUPPORTED),
         (0x1c, status::NOT_SUPPORTED),
-        (0x33, status::NOT_SUPPORTED),
+        (0x31, status::NOT_SUPPORTED),
         (0x34, status::INVALID_ARGUMENT),
         (0xffff, status::INVALID_ARGUMENT),
     ] {
@@ -36354,6 +36354,36 @@ fn pre_gsp_bus_info_reports_live_irq_line() {
             "{irq:?}"
         );
     }
+}
+
+/// The entries that `getBusInfos` (580.178.04 `kern_bus_ctrl.c` [S]) answers for every PCIe GPU without asking the
+/// card, in both forms of the control. One index that RM does not know still refuses the whole list.
+#[test]
+fn bus_info_answers_the_entries_that_need_no_card() {
+    const ENTRIES: [(u32, u32); 5] = [(0x00, 3), (0x0e, 2), (0x13, 3), (0x2e, 3), (0x33, 0)];
+    let mut sub = Gp100Subdevice::new();
+    let mut inline = std::vec![0u8; 420];
+    inline[0..4].copy_from_slice(&(ENTRIES.len() as u32).to_le_bytes());
+    let mut top = [0u8; 16];
+    top[0..4].copy_from_slice(&(ENTRIES.len() as u32).to_le_bytes());
+    top[8..16].copy_from_slice(&0x1000u64.to_le_bytes());
+    let mut nested = [0xffu8; 8 * ENTRIES.len()];
+    for (i, &(index, _)) in ENTRIES.iter().enumerate() {
+        inline[4 + 8 * i..8 + 8 * i].copy_from_slice(&index.to_le_bytes());
+        inline[8 + 8 * i..12 + 8 * i].copy_from_slice(&u32::MAX.to_le_bytes());
+        nested[8 * i..4 + 8 * i].copy_from_slice(&index.to_le_bytes());
+    }
+    assert_eq!(sub.control(CMD_BUS_INFO_V2, &mut inline), 0);
+    assert_eq!(bus_info_v1(sub.gpu_id, &top, &mut nested), status::OK);
+    for (i, &(index, want)) in ENTRIES.iter().enumerate() {
+        assert_eq!(word(&inline, 8 + 8 * i), want, "inline {index:#x}");
+        assert_eq!(word(&nested, 4 + 8 * i), want, "nested {index:#x}");
+    }
+    inline[4 + 8 * 4..8 + 8 * 4].copy_from_slice(&0x34u32.to_le_bytes());
+    assert_eq!(
+        sub.control(CMD_BUS_INFO_V2, &mut inline),
+        status::INVALID_ARGUMENT.0
+    );
 }
 
 /// `PCIE_GEN_INFO` against stock 580.178.04. A GTX 750 Ti in a slot that runs at Gen2 x4 answered `0x211000` with
