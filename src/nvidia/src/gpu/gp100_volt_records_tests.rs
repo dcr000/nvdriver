@@ -12,6 +12,7 @@ use crate::gpu::{
 use std::{eprintln, string::String, vec, vec::Vec};
 
 // Pointers of BIT `P` to the tables that the tests change.
+const EQUATIONS: usize = 0x20;
 const POWER: usize = 0x40;
 const DEVICES: usize = 0x6c;
 const RAILS: usize = 0x68;
@@ -31,7 +32,24 @@ fn board() -> Image {
     row[0] = 5;
     let at = image.put(&table(&[0x10, 4, 25, 3], &[&row, &row, &[0; 25]]));
     image.perf_pointer(POWER, at);
+    // The equations 0 to 3, for the rails, give a voltage. Two new ones, for the policy, give a
+    // difference.
+    let mut vfe = table_at(&mut image, EQUATIONS)[..equation_at(5)].to_vec();
+    vfe[equation_at(0) + 0x17] = 2;
+    for index in [5, 6] {
+        vfe.extend_from_within(equation_at(0)..equation_at(1));
+        vfe[equation_at(index) + 0x17] = 4;
+    }
+    vfe[5] = 7;
+    let at = image.put(&vfe);
+    image.perf_pointer(EQUATIONS, at);
+    table_at(&mut image, POLICIES)[5 + 3..5 + 5].copy_from_slice(&[5, 6]);
     image
+}
+
+/// Where an equation starts in the VFE table of the fixture, which has four variables.
+fn equation_at(index: usize) -> usize {
+    7 + 4 * 0x19 + index * 0x18
 }
 
 fn vid_lines(image: &mut Image, count: usize) {
@@ -166,7 +184,7 @@ fn gp100_volt_records_policy() {
         &[
             (0x00, &[1, 0xff, 0x14, 0, 1, 0, 0, 0, 1]),
             (0x10, &[2]),
-            (0x16, &[0, 1, 0, 0, 1, 0]),
+            (0x16, &[0, 1, 5, 0, 6, 0]),
             (0x24, &[0x80, 0]),
         ],
     );
@@ -313,6 +331,23 @@ fn gp100_volt_records_refuse_a_policy_without_equations() {
         let change = |t: &mut [u8]| t[at] = 0xff;
         assert_eq!(refused(POLICIES, change), Some(Refused::Policy));
     }
+}
+
+#[test]
+fn gp100_volt_records_refuse_equations_with_another_output() {
+    // Each of the rails' equations and of the policy's, with every other output.
+    for (index, needs) in [(0, 2), (1, 2), (2, 2), (3, 2), (5, 4), (6, 4)] {
+        for output in 0..=4 {
+            let change = |t: &mut [u8]| t[equation_at(index) + 0x17] = output;
+            let answer = (output != needs).then_some(Refused::EquationOutput(index as u8));
+            assert_eq!(refused(EQUATIONS, change), answer, "{index} {output}");
+        }
+    }
+    // A rail with an equation of the policy, and the policy with one of a rail.
+    let change = |t: &mut [u8]| t[5 + 4] = 5;
+    assert_eq!(refused(RAILS, change), Some(Refused::EquationOutput(5)));
+    let change = |t: &mut [u8]| t[5 + 4] = 1;
+    assert_eq!(refused(POLICIES, change), Some(Refused::EquationOutput(1)));
 }
 
 #[test]

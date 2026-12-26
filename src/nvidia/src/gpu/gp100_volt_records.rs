@@ -63,6 +63,12 @@ const THERM_HEADER_BYTE_1: u8 = 1;
 const POWER_EQUATIONS_POINTER: usize = 0x40;
 /// The version of that table in the VBIOS of two P100s. No other one was seen.
 const POWER_EQUATIONS_VERSION: u8 = 0x10;
+/// Where a VFE equation says what it gives (nvgpu `output_type`), and the two kinds used here. [O]
+/// In the VBIOS of two P100s all equations of the rails give a voltage and both of the policy a
+/// difference of voltages.
+const EQUATION_OUTPUT: usize = 0x17;
+const OUTPUT_VOLTAGE: u8 = 2;
+const OUTPUT_VOLTAGE_DELTA: u8 = 4;
 
 /// Why the tables give no records.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -75,6 +81,8 @@ pub enum Refused {
     PowerEquations(Error),
     /// The policy lacks one of its two equations.
     Policy,
+    /// This VFE equation gives something else than the rail or the policy that names it needs.
+    EquationOutput(u8),
     /// This row of the temperature device table is not the plain GPU sensor, or there is not just
     /// one.
     ThermDevice(u8),
@@ -214,6 +222,16 @@ impl<'t, 'rom> VoltRecords<'t, 'rom> {
         check_power_equations(rom, tables).map_err(Refused::PowerEquations)?;
         if voltage.policy_vfe_equations().count() != 2 {
             return Err(Refused::Policy);
+        }
+        let gives = |index: u8, output: u8| match tables.vfe.equation(index) {
+            Some(equation) if equation[EQUATION_OUTPUT] == output => Ok(()),
+            _ => Err(Refused::EquationOutput(index)),
+        };
+        for index in voltage.rail_vfe_equations() {
+            gives(index, OUTPUT_VOLTAGE)?;
+        }
+        for index in voltage.policy_vfe_equations() {
+            gives(index, OUTPUT_VOLTAGE_DELTA)?;
         }
 
         // One GPU sensor, without the two bytes whose place in the record is not known.
