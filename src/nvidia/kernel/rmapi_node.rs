@@ -11093,9 +11093,20 @@ pub unsafe extern "C" fn nv_rs_rmapi_service_interrupts_for_gpu(gpu_id: u32) {
             }
             return;
         }
+        let end_next_group = || {
+            if let Some(node) = RMAPI_NODE_PTR.as_ref() {
+                let engines = &*ptr::addr_of!(LIVE_ENGINES);
+                crate::rmapi_engine::end_group_of_lost_graphics(
+                    engines,
+                    &node.classes.channels,
+                    gpu_id,
+                );
+            }
+        };
         let irq_handle = crate::rmapi_engine::lookup_live_irq_handle(gpu_id);
         let irq_quiesced = if !irq_handle.is_null() {
             if crate::rmapi_engine::quiesce_irq_handle(irq_handle) != 0 {
+                end_next_group();
                 return;
             }
             true
@@ -11132,11 +11143,34 @@ pub unsafe extern "C" fn nv_rs_rmapi_service_interrupts_for_gpu(gpu_id: u32) {
             eng_runtime_gen,
             &mut follow_up_faults,
         );
+        end_next_group();
         if irq_quiesced {
             let rearm_err = crate::rmapi_engine::rearm_irq_handle(irq_handle);
             if rearm_err != 0 {
                 crate::rmapi_engine::note_irq_rearm_failure(pci_for_note, rearm_err);
             }
+        }
+    }
+}
+
+/// Asks for a poll of `gpu_id` while a group waits for its lost graphics engine. The RC worker
+/// calls this at the end of every request, however that ended: a poll queues one such group, and
+/// the others would wait for ever if the request of that group were cancelled or dropped.
+///
+/// # Safety
+/// Caller holds `nv_rs_rmapi_lock`.
+#[unsafe(no_mangle)]
+#[inline(never)]
+pub unsafe extern "C" fn nv_rs_rmapi_rc_request_ended(gpu_id: u32) {
+    #[cfg(nv_rs_edu_guest)]
+    let _ = gpu_id;
+    // SAFETY: the caller's lock serialises every use of the node and of the live engines outside
+    // the interrupt, and both borrows only read.
+    #[cfg(not(nv_rs_edu_guest))]
+    unsafe {
+        if let Some(node) = RMAPI_NODE_PTR.as_ref() {
+            let engines = &*ptr::addr_of!(LIVE_ENGINES);
+            crate::rmapi_engine::poll_lost_graphics(engines, &node.classes.channels, gpu_id);
         }
     }
 }

@@ -237,6 +237,7 @@ extern u32 nv_rs_rmapi_rc_recover_pgraph_fault(u32 gpu_id, u64 runtime_gen, u64 
                                                bool *retry_out);
 extern void nv_rs_rmapi_mmu_fault_text(u32 gpu_id, u64 va, u32 info, char *out, size_t len);
 extern void nv_rs_rmapi_service_interrupts_for_gpu(u32 gpu_id);
+extern void nv_rs_rmapi_rc_request_ended(u32 gpu_id);
 extern void nv_rs_rmapi_hbm_slot_reclaim(void *node, u32 gpu_id);
 extern bool nv_rs_modeset_register_gpu(u32 gpu_id, u32 domain, u8 bus, u8 slot, u8 function,
                                        void *os_device_ptr);
@@ -15859,6 +15860,12 @@ static void nv_rs_pgraph_rc_work_fn(struct work_struct *work)
             }
             if (!worker_slot_released)
                 nv_rs_rmapi_pgraph_rc_release_slots(req.gpu_id, req_epoch, 1u);
+            /* Also after a request that was cancelled, stale or aborted. */
+            if (nv_rs_rmapi_state) {
+                nv_rs_rmapi_lock_acquire();
+                nv_rs_rmapi_rc_request_ended(req.gpu_id);
+                mutex_unlock(&nv_rs_rmapi_lock);
+            }
         }
         if (poll_gpu_id != 0 && nv_rs_rmapi_state) {
             nv_rs_rmapi_lock_acquire();

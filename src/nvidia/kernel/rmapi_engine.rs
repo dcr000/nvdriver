@@ -381,6 +381,52 @@ pub(crate) unsafe fn schedule_pgraph_rc_batch(
     batch.release_unused_reservations();
 }
 
+/// Asks for the next poll while a group waits for the lost graphics engine of `gpu_id`. Without one
+/// there is nothing to end, and an error that comes back at once would keep the polls going.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) fn poll_lost_graphics(
+    engines: &LiveEnginePool,
+    channels: &nv_rs_core::rmapi::channel::Table<impl nv_rs_core::rmapi::slab::RmAlloc>,
+    gpu_id: u32,
+) {
+    if engines.by_gpu(gpu_id).is_some_and(|engine| engine.graphics_lost(gpu_id))
+        && channels.running_instance(gpu_id, 0).is_some()
+    {
+        // SAFETY: it takes the lock of the RC worker's queue and wakes the worker, no more.
+        unsafe { nv_rs_rmapi_pgraph_rc_request_poll(gpu_id) };
+    }
+}
+
+/// Queues the recovery of one group that still waits for the lost graphics engine of `gpu_id`, as
+/// Xid 45: its program ends with an error instead of waiting for ever. The end of that request asks
+/// for the next poll ([`poll_lost_graphics`]), which queues the next group.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) fn end_group_of_lost_graphics(
+    engines: &LiveEnginePool,
+    channels: &nv_rs_core::rmapi::channel::Table<impl nv_rs_core::rmapi::slab::RmAlloc>,
+    gpu_id: u32,
+) {
+    const XID: u32 = nv_rs_core::gpu::rc_recovery::xid::PREEMPTIVE_REMOVAL;
+    let Some(engine) = engines.by_gpu(gpu_id).filter(|engine| engine.graphics_lost(gpu_id)) else {
+        return;
+    };
+    if let Some(instance) = channels.running_instance(gpu_id, 0) {
+        // SAFETY: it only puts the values into the queue of the RC worker, under the queue's lock.
+        unsafe {
+            nv_rs_rmapi_schedule_pgraph_rc_fault(
+                gpu_id,
+                engine.runtime_gen,
+                instance,
+                XID,
+                0,
+                0,
+                0,
+                0,
+            )
+        };
+    }
+}
+
 /// Returns the scratch instance block VRAM physical address and global CB layout
 /// used to recreate golden GR state after an RC `NV_PMC_ENABLE` GR reset.
 pub(crate) fn golden_reset_params() -> Option<(u64, nv_rs_core::gpu::gr_golden::GlobalCtxBuffers)> {
@@ -8065,9 +8111,7 @@ impl LiveEngine {
                 return (u32::MAX, u32::MAX, self.rd32(0x2640), true);
             }
             GraphicsReset::NotNeeded => self.clear_gp100_fifo_faults(),
-            // This group is told. The next poll finds the next one.
-            GraphicsReset::Lost => self.lose_graphics(),
-            GraphicsReset::Done => {}
+            GraphicsReset::Lost | GraphicsReset::Done => {}
         }
         let _ = self.restore_runlist_after_rc(0, was_paused);
         if reset != GraphicsReset::Lost {
@@ -12941,6 +12985,10 @@ impl LiveEnginePool {
         vram_probed: bool,
         graphics: Option<&SignedGraphics<'_>>,
     ) -> Result<(), i32> {
+        // The graphics engine was started anew. An engine that did not retire may have marked it lost
+        // after the end of its runtime had cleared that.
+        #[cfg(not(nv_rs_edu_guest))]
+        clear_graphics_lost(pci);
         if self.by_gpu(gpu_id).is_some() {
             return Ok(());
         }
@@ -15997,7 +16045,9 @@ mod tests {
     }
 
     #[unsafe(no_mangle)]
-    extern "C" fn nv_rs_rmapi_pgraph_rc_request_poll(_gpu_id: u32) {}
+    extern "C" fn nv_rs_rmapi_pgraph_rc_request_poll(_gpu_id: u32) {
+        RC_POLLS.set(RC_POLLS.get() + 1);
+    }
 
     #[unsafe(no_mangle)]
     extern "C" fn nv_rs_rmapi_schedule_pgraph_rc_fault(
@@ -16016,6 +16066,8 @@ mod tests {
     std::thread_local! {
         /// RC faults the engine queued, as `(inst_ptr, xid, ex_mask, detail, warp_esr)`.
         static SCHEDULED_RC: RefCell<Vec<(u64, u32, u32, u32, u32)>> = const { RefCell::new(Vec::new()) };
+        /// How often the RC worker was asked for a poll.
+        static RC_POLLS: Cell<u32> = const { Cell::new(0) };
         /// Makes the RC slot reservation fail, as with a full per-GPU ring.
         static RC_RING_FULL: Cell<bool> = const { Cell::new(false) };
         /// The notes that the engine logged, as `(code, value)`.
@@ -30529,6 +30581,71 @@ mod tests {
             assert!(!eng.graphics_lost(0x100));
             eng.clear_and_free();
         }
+    }
+
+    /// A poll queues one group, and the end of every request asks for the next poll: also of one whose
+    /// program was killed before the worker took it.
+    #[test]
+    fn the_other_groups_of_a_lost_gp100_are_ended_one_by_one() {
+        let _host_time = HostTimeStopped::new();
+        RC_RING_FULL.set(false);
+        SCHEDULED_RC.take();
+        RC_POLLS.take();
+        let gp100 = legacy_hal::chip::profile_for_chip(ChipId::Gp100);
+        let mock = MockPraminGuard::install();
+        let mut pool = LiveEnginePool::new();
+        let mut table = RmTable::new_in();
+        let start = |pool: &mut LiveEnginePool| {
+            pool.activate_legacy(TSG_GPU, mock.pci(), gp100, 0x1000, 0x1_0000_0000, false, None)
+        };
+        // A late poll of the runtime before this one.
+        mark_graphics_lost(mock.pci());
+        assert_eq!(start(&mut pool), Ok(()));
+        // Copy engine 0 has runlist 6. Three groups on the graphics engine, one on the copy engine.
+        pool.engines[0].ptop_copy = Some(core::array::from_fn(|ce| (ce == 0).then_some(6)));
+        for (engine, handle) in [(1, 0x100), (9, 0x200), (1, 0x300), (1, 0x400)] {
+            open_tsg_on(&mut table, &mut pool, engine, handle, 2);
+        }
+        pool.engines[0].signed_gr = true;
+        pool.engines[0].gr_recovery = true;
+        end_group_of_lost_graphics(&pool, &table, TSG_GPU);
+        poll_lost_graphics(&pool, &table, TSG_GPU);
+        assert_eq!((SCHEDULED_RC.take(), RC_POLLS.take()), (vec![], 0));
+
+        // A channel that closes can lose it too, without a request to the worker.
+        pool.engines[0].lose_graphics();
+        let (mut polls, mut ended) = (0, vec![]);
+        while RC_POLLS.take() != 0 {
+            polls += 1;
+            assert!(polls < 9, "{ended:?}");
+            end_group_of_lost_graphics(&pool, &table, TSG_GPU);
+            let Some((instance, xid, ..)) = SCHEDULED_RC.take().pop() else {
+                continue;
+            };
+            if polls == 1 {
+                assert_eq!(table.channel(1, 0x101).unwrap().instance.address, instance);
+                table.channel_free(&mut pool, 1, 0x101);
+                table.channel_free(&mut pool, 1, 0x102);
+            } else {
+                let mut os = nv_rs_core::rmapi::memory::NoOs;
+                let found =
+                    table.rc_recover_by_instance(&mut pool, &mut os, TSG_GPU, instance, xid, 1);
+                ended.push((found.unwrap().1, xid));
+            }
+            poll_lost_graphics(&pool, &table, TSG_GPU);
+        }
+        let group = |handle| table.group(1, handle).unwrap().id;
+        assert_eq!(ended, [(group(0x300), 45), (group(0x400), 45)]);
+        assert!(table.channel(1, 0x201).unwrap().enabled);
+        // Nobody waits any more, so the end of another request asks for nothing.
+        poll_lost_graphics(&pool, &table, TSG_GPU);
+        assert_eq!(RC_POLLS.take(), 0);
+        // The next start finds the engine that did not retire.
+        assert!(pool.engines[0].graphics_lost(TSG_GPU));
+        assert_eq!(start(&mut pool), Ok(()));
+        assert!(!pool.engines[0].graphics_lost(TSG_GPU));
+        end_lost_runtime(&mock, TSG_GPU);
+        pool.clear_and_free();
     }
 
     /// Nobody waits for the end of the reset, so nobody would see whether graphics works after it.

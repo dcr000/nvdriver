@@ -1780,8 +1780,8 @@ a new entry starts at SD-26.
   With `gp100_gr_recovery=1` as well (default 0, not tested on a card) a program error or a killed program that PGRAPH
   does not get over resets it while the others run: runlist 0 is paused, PGRAPH goes through its reset and is set up as
   at the start, the PMU firmware loads FECS and GPCCS again, and PFIFO is let into PGRAPH again. If that fails, or is not
-  over after 10 s, there is no second try: runlist 0 stays paused, and new programs get `GPU_IS_LOST` until the last one
-  has closed the card. After a failed step from `d` to `i`
+  over after 10 s, there is no second try: runlist 0 stays paused, its other programs end with Xid 45, one after the
+  other, and new ones get `GPU_IS_LOST` until the last program has closed the card. After a failed step from `d` to `i`
   the PMU and PGRAPH are reset as well, and later opens of that card fail with `-EIO` until the module is loaded again.
   There is one preempt register for all runlists. While it waits for a group that is not on runlist 0, or whose runlist
   is not known, that preempt is no sign that PGRAPH hangs, and a program that closes behind it gets no reset: its
