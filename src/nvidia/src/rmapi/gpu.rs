@@ -6925,6 +6925,19 @@ pub fn gr_sm_to_gpc_tpc(gpu: &GpuFacts, params: &mut [u8]) -> NvStatus {
     status::OK
 }
 
+/// The capabilities of one present copy engine of a GP104. Stock reads 0x104034 for each of them. `None`: that read did
+/// not answer.
+fn gp104_ce_caps(
+    os: &mut dyn OsMemory,
+    gpu_id: u32,
+    topology: kernel_ce::Gp104Topology,
+    instance: u32,
+) -> Option<u16> {
+    os.gp104_ce_config(gpu_id)
+        .filter(|&word| !kernel_ce::register_unreadable(word))
+        .map(|config| topology.caps(instance, config))
+}
+
 /// The answer of `gpu` to 0x20802a0a, which 0x20802a01 and 0x20802a03 give for one copy engine.
 #[inline(never)]
 fn ce_all_caps_of_gpu(
@@ -6937,20 +6950,13 @@ fn ce_all_caps_of_gpu(
         let Some(reply) = params.get_mut(..136) else {
             return status::INVALID_PARAM_STRUCT;
         };
-        // Stock reads 0x104034 for each present CE. Publish after all reads succeed.
+        // Publish after all reads succeed.
         let mut caps = [0u8; 12];
         for instance in (0..6).filter(|instance| topology.present & (1 << instance) != 0) {
-            let Some(config) = os
-                .gp104_ce_config(gpu_id)
-                .filter(|&word| !kernel_ce::register_unreadable(word))
-            else {
+            let Some(word) = gp104_ce_caps(os, gpu_id, topology, instance as u32) else {
                 return status::NOT_SUPPORTED;
             };
-            crate::le::idx::put_u16(
-                &mut caps,
-                2 * instance,
-                topology.caps(instance as u32, config),
-            );
+            crate::le::idx::put_u16(&mut caps, 2 * instance, word);
         }
         clear(&mut reply[caps.len()..]);
         crate::le::idx::copy(reply, &caps);
@@ -6980,7 +6986,18 @@ fn ce_caps_of_gpu(
         0x40..0x54 => engine - 0x40,
         _ => return status::NOT_SUPPORTED,
     };
-    // Words that the compiler does not know: 136 plain zero bytes would be a call of memset.
+    if let Some(topology) = gpu.gp104_topology {
+        // One engine needs one read. The other engines cannot make its answer fail.
+        if u32::from(topology.present) & (1 << instance) == 0 {
+            return status::NOT_SUPPORTED;
+        }
+        let Some(word) = gp104_ce_caps(os, gpu_id, topology, instance) else {
+            return status::NOT_SUPPORTED;
+        };
+        crate::le::idx::put_u16(table, 0, word);
+        return status::OK;
+    }
+    // hygiene-allow: 136 plain zero bytes would be a call of memset, which the kernel object may not make.
     let mut words = [core::hint::black_box([0u8; 8]); 17];
     let all = words.as_flattened_mut();
     let result = ce_all_caps_of_gpu(os, gpu_id, gpu, all);
