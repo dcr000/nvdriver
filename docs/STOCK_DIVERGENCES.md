@@ -233,29 +233,6 @@ a new entry starts at SD-26.
 - **Code.** `src/nvidia/src/gpu/pmu_fbq.rs` (`Transport::receive`, comment
   `Stock divergences SD-36 and SD-107`).
 
-### SD-193: how a script of the PMU's sequencer is sent, and when the memory's precharge time is set
-
-- **Stock:** sets the precharge time of the three 16 GB Tesla V100 boards (`_nv045929rm`) with a script for the PMU's
-  sequencer. It posts the script with a completion callback and waits with a limit of its own (`_nv016035rm`; it reads
-  as 10 s, the wait loop was not followed). It compares whatever it read from `0x9a0290`. With a display object the
-  script has more steps (`_nv056276rm`, `0xa488b8` to `0xa48abe`).
-- **nvdriver:** sends the same words for a board without a display object, and waits for the answer with the limit of the
-  PMU transport. A failed read of `0x9a0290` sends nothing, and the step is left out when the start ends anyway. Board
-  `0x1db2` gets the script without the display steps. The older NVLink script goes out with no variables, where stock
-  reserves ten for every script (`_nv056273rm`). When the precharge time is not confirmed (the PMU answers with an
-  error or not in time, or the time does not read back), nvdriver leaves the memory clock alone until the next start:
-  `v100_hbm_ndiv` is ignored, an ECC error lowers nothing, and the teardown writes no clock. The kernel log says so.
-- **Why:** nothing else can start before the script is through, so there is no use for a callback. The start of a GV100
-  has no display object. The PMU answers only after the script has ended, and its stop waits for the memory without a
-  limit. An error in a script halts the PMU, and nothing on that path lets the traffic go on. So after a missing answer
-  the memory may still be stopped, and a change of its clock would come on top (read in the PMU's code, not seen on a
-  card).
-- **Stock's likely reason:** guess: with a head running, the memory may only stop between two of its fetches.
-- **Suspect it when:** note `504d001f` appears at a start, the kernel log says "did not confirm the memory's precharge
-  time", or a picture on a `0x1db2` board flickers once at the start. No `0x1db2` was tested.
-- **Code:** `src/nvidia/kernel/pmu_bringup.rs` (`run_pmu_sequence`, `runtime_hbm_precharge`),
-  `src/nvidia/src/gpu/hbm_precharge.rs`. **Status:** open.
-
 ### SD-262: on a GP100 the PMU firmware loads FECS and GPCCS and is asked for nothing else
 
 - **Stock:** 580.178.04 has a PMU firmware for GP100 that loads FECS and GPCCS out of the protected region on request
@@ -280,6 +257,29 @@ a new entry starts at SD-26.
   (`check`), `src/nvidia/src/gpu/gp100_secure_boot.rs` (`stop`, `Session::distrusted`, `Session::voltage_changed`,
   `Session::unreadable`).
 - **Status:** open. Nothing calls `gp100_secure_boot` yet.
+
+### SD-193: how a script of the PMU's sequencer is sent, and when the memory's precharge time is set
+
+- **Stock:** sets the precharge time of the three 16 GB Tesla V100 boards (`_nv045929rm`) with a script for the PMU's
+  sequencer. It posts the script with a completion callback and waits with a limit of its own (`_nv016035rm`; it reads
+  as 10 s, the wait loop was not followed). It compares whatever it read from `0x9a0290`. With a display object the
+  script has more steps (`_nv056276rm`, `0xa488b8` to `0xa48abe`).
+- **nvdriver:** sends the same words for a board without a display object, and waits for the answer with the limit of the
+  PMU transport. A failed read of `0x9a0290` sends nothing, and the step is left out when the start ends anyway. Board
+  `0x1db2` gets the script without the display steps. The older NVLink script goes out with no variables, where stock
+  reserves ten for every script (`_nv056273rm`). When the precharge time is not confirmed (the PMU answers with an
+  error or not in time, or the time does not read back), nvdriver leaves the memory clock alone until the next start:
+  `v100_hbm_ndiv` is ignored, an ECC error lowers nothing, and the teardown writes no clock. The kernel log says so.
+- **Why:** nothing else can start before the script is through, so there is no use for a callback. The start of a GV100
+  has no display object. The PMU answers only after the script has ended, and its stop waits for the memory without a
+  limit. An error in a script halts the PMU, and nothing on that path lets the traffic go on. So after a missing answer
+  the memory may still be stopped, and a change of its clock would come on top (read in the PMU's code, not seen on a
+  card).
+- **Stock's likely reason:** guess: with a head running, the memory may only stop between two of its fetches.
+- **Suspect it when:** note `504d001f` appears at a start, the kernel log says "did not confirm the memory's precharge
+  time", or a picture on a `0x1db2` board flickers once at the start. No `0x1db2` was tested.
+- **Code:** `src/nvidia/kernel/pmu_bringup.rs` (`run_pmu_sequence`, `runtime_hbm_precharge`),
+  `src/nvidia/src/gpu/hbm_precharge.rs`. **Status:** open.
 
 ## GSP-RM events and RC
 
