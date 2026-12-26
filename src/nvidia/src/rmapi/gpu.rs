@@ -56,6 +56,7 @@ use crate::gpu::{
     chip_arch::{ArchFamily, MmuFormat},
     cpu_rm_info,
 };
+use crate::mmu::bar1_dynamic::force_64k_for_aperture;
 use crate::mmu::ramin::Aperture;
 use crate::resources::ResourceDescriptor;
 use crate::rmapi::channel::{self, Engine, MemoryInfo, PageDir, Resolver, SpaceInfo};
@@ -241,6 +242,7 @@ pub const CMD_FB_CAPS_V2: u32 = 0x80_1307;
 pub const CMD_FB_SET_ZBC_REFERENCED: u32 = 0x80_1308;
 pub const CMD_PERF_SET_CUDA_LIMIT: u32 = 0x80_1909;
 pub const CMD_GPU_INFO_V2: u32 = 0x2080_0102;
+pub const CMD_GPU_CACHED_INFO: u32 = 0x2080_0182;
 pub const CMD_GPU_NAME_STRING: u32 = 0x2080_0110;
 pub const CMD_GPU_SHORT_NAME_STRING: u32 = 0x2080_0111;
 pub const CMD_GPU_ECC_STATUS: u32 = 0x2080_012f;
@@ -256,7 +258,7 @@ pub const CMD_GR_GLOBAL_SM_ORDER: u32 = 0x2080_121b;
 pub const CMD_GR_CAPS_V2: u32 = 0x2080_1227;
 pub const CMD_GR_GPC_MASK: u32 = 0x2080_122a;
 pub const CMD_GR_TPC_MASK: u32 = 0x2080_122b;
-pub const CMD_GR_ZCULL_MASK: u32 = 0x2080_1234;
+pub const CMD_GR_NUM_TPCS_FOR_GPC: u32 = 0x2080_1234;
 pub const CMD_GR_PES_MASK: u32 = 0x2080_1237;
 pub const CMD_FB_INFO_V1: u32 = 0x2080_1301;
 pub const CMD_FB_INFO_V2: u32 = 0x2080_1303;
@@ -314,6 +316,8 @@ pub const CMD_GR_ECC_GET_ERRORS: u32 = 0xc3e0_0101;
 pub const CMD_FB_ECC_GET_ERRORS: u32 = 0xc3e1_0101;
 pub const CMD_BUS_SET_KBIF_PCIE_GEN: u32 = 0x2080_182c;
 pub const CMD_PERF_BOOST: u32 = 0x2080_200a;
+pub const CMD_CE_CAPS: u32 = 0x2080_2a01;
+pub const CMD_CE_CAPS_V2: u32 = 0x2080_2a03;
 pub const CMD_CE_ALL_CAPS: u32 = 0x2080_2a0a;
 pub const CMD_TIMER_GET_GPU_CPU_TIME_CORRELATION_INFO: u32 = 0x2080_0406;
 pub const CMD_GPU_GET_ENCODER_STATS: u32 = 0x2080_016d;
@@ -466,7 +470,7 @@ pub const IMPLEMENTED: [u32; 2075] = [
     CMD_GR_CAPS_V2,
     CMD_GR_GPC_MASK,
     CMD_GR_TPC_MASK,
-    CMD_GR_ZCULL_MASK,
+    CMD_GR_NUM_TPCS_FOR_GPC,
     CMD_GR_PES_MASK,
     CMD_FB_INFO_V2,
     CMD_FB_GET_GPU_CACHE_INFO,
@@ -827,7 +831,7 @@ pub const IMPLEMENTED: [u32; 2075] = [
     ctrl_ext3::CMD_GPU_0164,
     ctrl_ext3::CMD_GPU_016E,
     ctrl_ext3::CMD_GPU_017C,
-    ctrl_ext3::CMD_GPU_0182,
+    CMD_GPU_CACHED_INFO,
     ctrl_ext3::CMD_GPU_0185,
     ctrl_ext3::CMD_GPU_0186,
     ctrl_ext3::CMD_GPU_0187,
@@ -1401,8 +1405,8 @@ pub const IMPLEMENTED: [u32; 2075] = [
     ctrl_ext6::CMD_NVD_2409,
     ctrl_ext6::CMD_PMGR26_2608,
     ctrl_ext6::CMD_PMGR26_2621,
-    ctrl_ext6::CMD_CE_2A01,
-    ctrl_ext6::CMD_CE_2A03,
+    CMD_CE_CAPS,
+    CMD_CE_CAPS_V2,
     ctrl_ext6::CMD_NVLINK_3014,
     ctrl_ext6::CMD_NVLINK_3028,
     ctrl_ext6::CMD_NVLINK_3029,
@@ -3980,11 +3984,20 @@ impl GpuFacts {
         !self.props.is_virtual && !self.props.simulation[3] && !self.props.simulation[4]
     }
     /// 0x20801109 `NV2080_CTRL_CMD_FIFO_GET_INFO` (`_nv057711rm`) on a chip without GSP-RM.
-    /// `channels` is the number of channel ids of the GPU. The indices without a proven
-    /// value (0, 4, 6 to 9) give 0, as before.
-    fn fifo_info_value(&self, index: u32, channels: u32) -> u32 {
+    /// `channels` is the number of channel ids of the GPU, `groups` the number of group ids in use.
+    /// These chips have one set of ids for all runlists, so an engine with a runlist has the same two
+    /// numbers. The index without a proven value (0) gives 0, as before.
+    ///
+    /// 4 and 6 to 9 are from NVIDIA's open source (580.178.04 `subdeviceCtrlCmdFifoGetInfo_IMPL`).
+    fn fifo_info_value(
+        &self,
+        index: u32,
+        channels: u32,
+        groups: u32,
+        has_runlist: bool,
+    ) -> Result<u32, NvStatus> {
         let gv100 = self.is_gv100();
-        match index {
+        Ok(match index {
             1 => channels,
             // Channels in one group: `_nv040313rm`, `_nv040314rm`.
             2 if gv100 => channel::MAX_GROUP_CHANNELS as u32,
@@ -3995,10 +4008,19 @@ impl GpuFacts {
             3 | 10 if gv100 => channel::MAX_SUBCONTEXTS,
             3 | 10 if self.arch()[0] == 0x110 => 1,
             3 | 10 => 2,
+            // BAR1_USERD_START_OFFSET has an answer only on a host of virtual GPUs.
+            4 => return Err(status::INVALID_REQUEST),
             // Default time slice in microseconds: `_nv040210rm`, `_nv040211rm`.
             5 => channel::DEFAULT_TIMESLICE_US as u32,
+            6 => groups,
+            // Channel RAM for each runlist: not on these chips.
+            7 => 0,
+            // The ids, and the group ids in use, of the runlist of the request's engine.
+            8 | 9 if !has_runlist => return Err(status::OBJECT_NOT_FOUND),
+            8 => channels,
+            9 => groups,
             _ => 0,
-        }
+        })
     }
     /// MCLK (kHz) reported for a virtual P-state (`0x2080a026`): the VBIOS P0 rating until a
     /// live sample arrives, then that rating (or the architecture default), unless the live
@@ -4747,9 +4769,15 @@ fn pex_counter_reader_established(kind: Kind, gpu: &GpuFacts) -> bool {
 /// rating, the XBAR2CLK doubling and the N/A of a single unmeasured clock) are given on it
 /// only. Other GP100 boards (the 12 GB PCIe board 10de:15f7, the SXM2 module 10de:15f9) keep
 /// the merge-base doubled-domain answers (`uses_2x_clock_domains`) but none of the recorded
-/// overrides. The same board is the one where stock 580.178.04 enables no NVLink link [O].
+/// overrides.
 fn is_gp100_recorded_board(gpu: &GpuFacts) -> bool {
     gpu.is_gp100() && gpu.pci_device_id >> 16 == 0x15f8
+}
+
+/// A Tesla P100 on a PCIe board, which has no NVLink link. Stock 580.178.04 enables none on the 16 GB board (10de:15f8)
+/// [O]. The 12 GB board (10de:15f7) was not recorded; that it has none either is inferred [I].
+fn is_gp100_board_without_links(gpu: &GpuFacts) -> bool {
+    gpu.is_gp100() && matches!(gpu.pci_device_id >> 16, 0x15f7 | 0x15f8)
 }
 
 /// `0x2080a097` on GP100 and GP102: the two words stock puts after a domain's percentage on a
@@ -5193,14 +5221,16 @@ pub fn gpu_info_v2_with_pdi_and_gemini(
     gemini_board: bool,
     params: &mut [u8],
 ) -> NvStatus {
-    gpu_info_v2_for_gpu(Some(pdi), gemini_board, None, true, params)
+    gpu_info_v2_for_gpu(CMD_GPU_INFO_V2, None, Some(pdi), gemini_board, params)
 }
 
+/// The one table of [`CMD_GPU_INFO_V2`] and [`CMD_GPU_CACHED_INFO`], as `getGpuInfos` (580.178.04
+/// `subdevice_ctrl_gpu_kernel.c`) is for both. The second one does not touch the GPU and refuses a few indexes.
 pub(super) fn gpu_info_v2_for_gpu(
+    cmd: u32,
+    gpu: Option<&GpuFacts>,
     pdi: Option<u64>,
     gemini_board: bool,
-    props: Option<&GpuProps>,
-    tesla_brand: bool,
     params: &mut [u8],
 ) -> NvStatus {
     let max_count = params.len().saturating_sub(4) / 8;
@@ -5211,11 +5241,45 @@ pub(super) fn gpu_info_v2_for_gpu(
     for i in 0..count {
         let idx = get(params, 4 + 8 * i) & 0x7fff_ffff;
         let val = match idx {
+            // 0x28: `getGpuInfos` refuses it without the hardware [S], and so does stock on a P100 [O]. The source does not
+            // name 0x11, 0x23, 0x24 and 0x3e, and refuses then what it does not name; no card was asked for these four [I].
+            0x11 | 0x23 | 0x24 | 0x28 | 0x3e if cmd == CMD_GPU_CACHED_INFO => {
+                return status::INVALID_ARGUMENT;
+            }
+            // Here stock 580.178.04 on a P100 is not as the source: without the hardware it refuses NETLIST_REV1 (0x13)
+            // and answers GPU_SMC_MODE (0x2a) [O]. The GPUs with GSP-RM get what the source says [S].
+            0x13 | 0x2a
+                if cmd == CMD_GPU_CACHED_INFO
+                    && (idx == 0x13) == gpu.is_some_and(GpuFacts::is_pre_gsp) =>
+            {
+                return status::INVALID_ARGUMENT;
+            }
+            // NETLIST_REV0 and NETLIST_REV1: 0. SYSMEM_ACCESS and GPU_PROFILING_CAPABILITY: YES (for a virtual GPU the
+            // open source takes the second one from its profile).
+            0x12 | 0x13 => 0,
+            0x1f | 0x36 => 1,
+            // GPU_SM_VERSION: the word of GR_GET_INFO. The open source says INVALID_STATE until graphics is loaded.
+            0x2c if let Some(gpu) = gpu.filter(|gpu| gpu.is_pre_gsp()) => {
+                gr_arch_sm_params(gpu.arch()).1
+            }
+            // What these chips do not have: NVSWITCH_PROXY_DETECTED, SPLIT_VAS_MGMT_SERVER_CLIENT_RM,
+            // PER_RUNLIST_CHANNEL_RAM, GPU_ATS_CAPABILITY, IS_RESETLESS_MIG_SUPPORTED, IS_LOCALIZATION_SUPPORTED,
+            // GPU_NON_PASID_ATS_CAPABILITY.
+            0x28 | 0x2b | 0x2f | 0x30 | 0x3f | 0x41 | 0x42
+                if gpu.is_some_and(GpuFacts::is_pre_gsp) =>
+            {
+                0
+            }
+            // 4K_PAGE_ISOLATION_REQUIRED: YES on a P100 [O]. No other chip was asked.
+            0x33 if gpu.is_some_and(GpuFacts::is_gp100) => 1,
+            // MINOR_REVISION_EXT, SURPRISE_REMOVAL_POSSIBLE, GPU_SR_SUPPORT, DISPLAY_ENABLED and MOBILE_CONFIG_ENABLED
+            // depend on the board: 0 on the P100 PCIe 16 GB [O] (GPU_SR_SUPPORT was asked in the cached form only).
+            0x04 | 0x25 | 0x29 | 0x34 | 0x35 if gpu.is_some_and(is_gp100_recorded_board) => 0,
             // 0x3d DMABUF_CAPABILITY: nvdriver exports dma-bufs (NV_ESC_EXPORT_TO_DMABUF_FD),
             // as the kernel-side RM answers when the OS supports them.
             // 0x11 TESLA_GRID_VWS_CAPABILITY follows the board's Tesla brand flag;
             // unconditionally answering 1 made libnvidia-ml report GeForce boards as Tesla.
-            0x11 => u32::from(tesla_brand),
+            0x11 => u32::from(gpu.is_none_or(GpuFacts::is_tesla_brand)),
             0x31 | 0x37 | 0x3d => 1,
             0x22 => u32::from(gemini_board),
             // `_nv029324rm` ends the list with 0x56 when the chip has no PDI fuse words.
@@ -5228,7 +5292,7 @@ pub(super) fn gpu_info_v2_for_gpu(
             // _nv029324rm [D/E], COMPR_BIT_BACKING_COPY_TYPE. A virtual GPU
             // always uses a virtual copy, otherwise the memory manager decides.
             0x45 => {
-                let Some(props) = props else {
+                let Some(GpuFacts { props, .. }) = gpu else {
                     return status::INVALID_ARGUMENT;
                 };
                 u32::from(props.is_virtual || props.use_virtual_copy_on_suspend)
@@ -5330,12 +5394,18 @@ fn bus_info_lookup(
         | cpu_rm_info::BUS_INFO_INDEX_NONCOHERENT_DMA_FLAGS => {
             return cpu_rm_info::bus_info(idx, cpu_rm_info::LinkCaps::default());
         }
+        0xe => 2,       // GPU_GART_FLAGS: UNIFIED, for every GPU (`getBusInfos` [S])
         0xf => bus,     // BUS_NUMBER
         0x10 => slot,   // DEVICE_NUMBER
         0x2c => domain, // DOMAIN_NUMBER
         0x2d => link_caps
             .and_then(pcie_gen_info_from_caps)
             .unwrap_or(0x0022_2000), // PCIE_GEN_INFO
+        // INTERFACE_TYPE and GPU_INTERFACE_TYPE: the bus type of index 0, because RM supports no AGP bridges any
+        // more (580.178.04 `kern_bus_ctrl.c` `getBusInfos` [S]).
+        0x13 | 0x2e => 3,
+        // SYSMEM_CONNECTION_TYPE: PCIe, the link that `sysmem_link` of the UVM interface reports too.
+        0x33 => 0,
         _ => return cpu_rm_info::bus_gart_info(idx, family),
     })
 }
@@ -5427,7 +5497,16 @@ fn fb_info_index_val(
     idx: u32,
 ) -> Result<u32, NvStatus> {
     let val = match idx {
-        0x10 | 0x17 | 0x18 | 0x30 | 0x32 | 0x33 | 0x34 | 0x36 | 0x3a => 0,
+        // TILE_REGION_COUNT, TILE_REGION_FREE_COUNT, OVERLAY_OFFSET_ADJUSTMENT: 0 on every GPU.
+        0x0 | 0x3 | 0xf => 0,
+        // BANK_COUNT: 1 on every GPU.
+        0xe => 1,
+        0x10 | 0x17 | 0x18 | 0x33 | 0x34 | 0x36 | 0x3a => 0,
+        // P2P_MAILBOX_SIZE, _ALIGNMENT and _BAR1_MAX_OFFSET_64KB: 0 unless clients allocate the
+        // mailboxes, which stock does on Windows or with a registry key.
+        0x30..=0x32 => 0,
+        // FORCED_BAR1_64KB_MAPPING_ENABLED.
+        0x2f => u32::from(force_64k_for_aperture(u64::from(bar1_kib) << 10)),
         0x4 => match topology {
             Some(t) => t.partition_mask.count_ones(),
             None => return Err(status::NOT_SUPPORTED),
@@ -6310,6 +6389,16 @@ fn gr_info_list<'a>(params: &[u8], nested: &'a mut [u8]) -> Option<&'a mut [[u8;
     nested.as_chunks_mut::<8>().0.get_mut(..count)
 }
 
+/// The list of the second forms of GR_GET_INFO, 0x20801228 and 0x00801110. It is in the parameters, behind the count.
+fn gr_info_v2_list(params: &mut [u8]) -> Option<&mut [[u8; 8]]> {
+    let count = get(params, 0) as usize;
+    if count == 0 || count > crate::rmapi::abi::gr_info_max_size() {
+        return None;
+    }
+    let (entries, _) = params.get_mut(4..)?.as_chunks_mut::<8>();
+    entries.get_mut(..count)
+}
+
 /// GR info entries where GM107 differs from the GV100 values in `fill_gr_info`,
 /// as stock 580.178.04 returns them on a GTX 850M (`10de:1391`).
 const fn gm107_gr_info(idx: u32, sm_count: u32) -> Option<u32> {
@@ -6781,6 +6870,83 @@ pub fn gr_sm_to_gpc_tpc(gpu: &GpuFacts, params: &mut [u8]) -> NvStatus {
         _ => return status::INVALID_STATE,
     }
     crate::le::idx::put_u32(params, 8 * PAIRS, count as u32);
+    status::OK
+}
+
+/// The answer of `gpu` to 0x20802a0a, which 0x20802a01 and 0x20802a03 give for one copy engine.
+#[inline(never)]
+fn ce_all_caps_of_gpu(
+    os: &mut dyn OsMemory,
+    gpu_id: u32,
+    gpu: &GpuFacts,
+    params: &mut [u8],
+) -> NvStatus {
+    if let Some(topology) = gpu.gp104_topology {
+        let Some(reply) = params.get_mut(..136) else {
+            return status::INVALID_PARAM_STRUCT;
+        };
+        // Stock reads 0x104034 for each present CE. Publish after all reads succeed.
+        let mut caps = [0u8; 12];
+        for instance in (0..6).filter(|instance| topology.present & (1 << instance) != 0) {
+            let Some(config) = os
+                .gp104_ce_config(gpu_id)
+                .filter(|&word| !kernel_ce::register_unreadable(word))
+            else {
+                return status::NOT_SUPPORTED;
+            };
+            crate::le::idx::put_u16(
+                &mut caps,
+                2 * instance,
+                topology.caps(instance as u32, config),
+            );
+        }
+        clear(&mut reply[caps.len()..]);
+        crate::le::idx::copy(reply, &caps);
+        reply[0x80] = topology.present;
+        return status::OK;
+    }
+    let mapping = match gpu.ce {
+        CeState::Loaded(mapping) => mapping,
+        CeState::Unknown => match CeMapping::default_for_arch(gpu.arch()) {
+            Some(mapping) => mapping,
+            None => return status::NOT_SUPPORTED,
+        },
+        CeState::NotLoaded => return status::NOT_SUPPORTED,
+        CeState::Invalidated => return status::INVALID_STATE,
+    };
+    ce_all_caps_for_arch(gpu.arch(), gpu.active_nvlink_mask, &mapping, params)
+}
+
+/// The answer of `gpu` to 0x20802a01 and 0x20802a03: one copy engine of 0x20802a0a, for the two bytes of `table`. That is
+/// `None` for a request with another table size or a null pointer, which the open source refuses before it looks at the
+/// engine.
+#[inline(never)]
+fn ce_caps_of_gpu(
+    os: &mut dyn OsMemory,
+    gpu_id: u32,
+    gpu: &GpuFacts,
+    engine: u32,
+    table: Option<&mut [u8]>,
+) -> NvStatus {
+    let Some(table) = table else {
+        return status::INVALID_ARGUMENT;
+    };
+    // NV2080_ENGINE_TYPE_COPY0..COPY9
+    let instance = engine.wrapping_sub(9);
+    if instance >= 10 {
+        return status::NOT_SUPPORTED;
+    }
+    // Words that the compiler does not know: 136 plain zero bytes would be a call of memset.
+    let mut words = [core::hint::black_box([0u8; 8]); 17];
+    let all = words.as_flattened_mut();
+    let result = ce_all_caps_of_gpu(os, gpu_id, gpu, all);
+    if result != status::OK {
+        return result;
+    }
+    if get(all, 0x80) & (1 << instance) == 0 {
+        return status::NOT_SUPPORTED;
+    }
+    crate::le::idx::copy(table, &all[2 * instance as usize..][..2]);
     status::OK
 }
 
@@ -11863,6 +12029,7 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
                     if self.p2p[idx].is_some_and(|e| e.client == client && e.handle == handle)
                         && self.p2p.clear_slot(idx).is_some()
                     {
+                        self.memory.end_p2p_registrations(client, handle);
                         self.p2p_live = self.p2p_live.saturating_sub(1);
                     }
                 }
@@ -15785,16 +15952,18 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 None => status::NOT_SUPPORTED,
             },
             // Pascal (GP100..GP108) and Volta (GV100): the fuse PDI stock prints, when the words were read.
-            CMD_GPU_INFO_V2 if pdi_fuse_offsets(gpu).is_some() && gpu.gp100_pdi.is_some() => {
+            CMD_GPU_INFO_V2 | CMD_GPU_CACHED_INFO
+                if pdi_fuse_offsets(gpu).is_some() && gpu.gp100_pdi.is_some() =>
+            {
                 gpu_info_v2_for_gpu(
+                    method.id,
+                    Some(&*gpu),
                     gpu.gp100_pdi,
                     is_multi_gpu_board(gpu.pci_device_id, gpu.pci_subsystem_id),
-                    Some(&gpu.props),
-                    gpu.is_tesla_brand(),
                     params,
                 )
             }
-            CMD_GPU_INFO_V2 => {
+            CMD_GPU_INFO_V2 | CMD_GPU_CACHED_INFO => {
                 let pdi = if gpu.uuid.iter().any(|&b| b != 0) {
                     u64::from_le_bytes([
                         gpu.uuid[0],
@@ -15813,10 +15982,10 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 // stock: GSP-RM and virtual GPUs keep the bytes of the UUID.
                 let pdi = (gpu.uses_gsp_rm() || gpu.props.is_virtual).then_some(pdi);
                 gpu_info_v2_for_gpu(
+                    method.id,
+                    Some(&*gpu),
                     pdi,
                     is_multi_gpu_board(gpu.pci_device_id, gpu.pci_subsystem_id),
-                    Some(&gpu.props),
-                    gpu.is_tesla_brand(),
                     params,
                 )
             }
@@ -16349,34 +16518,12 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 status::OK
             }
             CMD_PERF_BOOST => status::OK,
+            // Every CUDA context sends this one, so it answers OK, but the mask is not applied. The
+            // debug modes (0x83de0301, 0302, 0307, 0308) and the controls that stop, step and resume
+            // the SMs get NOT_SUPPORTED from `ctrl_ext8::dispatch` (stock divergence SD-271).
             CMD_DEBUG_SET_EXCEPTION_MASK => {
                 gpu.props.hwpm.sm_debugger_attached = true;
                 status::OK
-            }
-            0x83de_0301 => {
-                gpu.props.hwpm.sm_debugger_attached = true;
-                gpu.props.hwpm.sm_stop_on_any_warp = true;
-                status::OK
-            }
-            0x83de_0302 => {
-                gpu.props.hwpm.sm_stop_on_any_warp = false;
-                status::OK
-            }
-            0x83de_0307 => {
-                if params.len() < 4 {
-                    status::INVALID_PARAM_STRUCT
-                } else {
-                    gpu.props.hwpm.sm_debugger_attached = get(params, 0) != 0;
-                    status::OK
-                }
-            }
-            0x83de_0308 => {
-                if params.len() < 4 {
-                    status::INVALID_PARAM_STRUCT
-                } else {
-                    put(params, 0, u32::from(gpu.props.hwpm.sm_debugger_attached));
-                    status::OK
-                }
             }
             // 0x83de030c `_nv042288rm` -> `_nv056718rm` -> `_nv016059rm` -> `_nv041130rm`:
             // NV83DE_CTRL_CMD_DEBUG_READ_ALL_SM_ERROR_STATES (4824 = 0x12d8 bytes).
@@ -16570,10 +16717,10 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             {
                 status::NOT_SUPPORTED
             }
-            // Tesla P100 PCIe 16 GB: no enabled link, as stock 580.178.04 answers on that
+            // Tesla P100 on a PCIe board: no enabled link, as stock 580.178.04 answers on the 16 GB
             // board [O]. 580 layout only.
             CMD_NVLINK_STATUS
-                if is_gp100_recorded_board(gpu)
+                if is_gp100_board_without_links(gpu)
                     && params.len() == crate::gpu::nvlink::STATUS_PARAMS_BYTES_580 =>
             {
                 crate::gpu::nvlink::encode_status_no_enabled_links(params)
@@ -16587,12 +16734,20 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             }
             CMD_NVLINK_CAPS => {
                 use crate::gpu::chip_arch::ArchFamily;
-                let profile = crate::gpu::nvlink::NvlinkProfile::for_family(if is_tu102(gpu) {
+                let mut profile = crate::gpu::nvlink::NvlinkProfile::for_family(if is_tu102(gpu) {
                     ArchFamily::Turing
+                } else if gpu.is_gp100() {
+                    ArchFamily::Pascal
                 } else {
                     ArchFamily::Volta
                 });
-                let link_mask = (1u64 << profile.max_links) - 1;
+                let link_mask = if is_gp100_board_without_links(gpu) {
+                    // Stock on the 16 GB board finds no link, but says that a bridge can be sensed (0x118f) [O].
+                    profile.caps_tbl |= crate::gpu::nvlink::CAPS_SLI_BRIDGE_SENSABLE;
+                    0
+                } else {
+                    (1u64 << profile.max_links) - 1
+                };
                 crate::gpu::nvlink::encode_caps(profile, link_mask, link_mask, params)
             }
             CMD_NVLINK_STATUS => {
@@ -16970,28 +17125,19 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 );
                 status::OK
             }
-            CMD_CE_ALL_CAPS if let Some(topology) = gpu.gp104_topology => {
-                let Some(reply) = params.get_mut(..136) else {
-                    return status::INVALID_PARAM_STRUCT;
+            CMD_CE_ALL_CAPS => ce_all_caps_of_gpu(&mut *self.os, entry.gpu_id, gpu, params),
+            // One copy engine of CE_GET_ALL_CAPS. The first form has the table at a pointer: { ceEngineType,
+            // capsTblSize, capsTbl }.
+            CMD_CE_CAPS | CMD_CE_CAPS_V2 => {
+                let engine = get(params, 0);
+                let table = if method.id == CMD_CE_CAPS_V2 {
+                    params.get_mut(4..6)
+                } else if get(params, 4) == 2 {
+                    self.nested.get_mut(..2)
+                } else {
+                    None
                 };
-                // Stock reads 0x104034 for each present CE. Publish after all reads succeed.
-                let mut caps = [0u8; 12];
-                for (instance, slot) in caps.as_chunks_mut::<2>().0.iter_mut().enumerate() {
-                    if topology.present & (1 << instance) != 0 {
-                        let Some(config) = self
-                            .os
-                            .gp104_ce_config(entry.gpu_id)
-                            .filter(|&word| !kernel_ce::register_unreadable(word))
-                        else {
-                            return status::NOT_SUPPORTED;
-                        };
-                        slot.copy_from_slice(&topology.caps(instance as u32, config).to_le_bytes());
-                    }
-                }
-                clear(&mut reply[caps.len()..]);
-                reply[..caps.len()].copy_from_slice(&caps);
-                reply[0x80] = topology.present;
-                status::OK
+                ce_caps_of_gpu(&mut *self.os, entry.gpu_id, gpu, engine, table)
             }
             ctrl_ext3::CMD_CE_2A02 if gpu.ce == CeState::Invalidated => status::INVALID_STATE,
             ctrl_ext3::CMD_CE_2A02 if let CeState::Loaded(mapping) = gpu.ce => {
@@ -17010,19 +17156,6 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 put(params, 4, mask);
                 status::OK
             }
-            CMD_CE_ALL_CAPS => match gpu.ce {
-                CeState::Loaded(mapping) => {
-                    ce_all_caps_for_arch(gpu.arch(), gpu.active_nvlink_mask, &mapping, params)
-                }
-                CeState::Unknown => match CeMapping::default_for_arch(gpu.arch()) {
-                    Some(mapping) => {
-                        ce_all_caps_for_arch(gpu.arch(), gpu.active_nvlink_mask, &mapping, params)
-                    }
-                    None => status::NOT_SUPPORTED,
-                },
-                CeState::NotLoaded => status::NOT_SUPPORTED,
-                CeState::Invalidated => status::INVALID_STATE,
-            },
             // 0x20800406 `_nv058659rm` [A]: NV2080_CTRL_CMD_TIMER_GET_GPU_CPU_TIME_CORRELATION_INFO
             // (264 bytes). `source` at +0 (u8), `count` at +1 (u8 <= 16), pairs `(cpu, gpu)` at
             // +0x08 + 16*i and +0x10 + 16*i.
@@ -17187,11 +17320,21 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 gpu.live_fan_pmu_status,
                 params,
             ),
-            ctrl_ext7::CMD_DEV_1104 | CMD_GR_INFO if gpu.is_gv100() => {
-                let Some(entries) = gr_info_list(params, self.nested) else {
+            // The four forms of GR_GET_INFO, of the device and of the subdevice, have one table.
+            CMD_GR_INFO
+            | ctrl_ext6::CMD_GR_1228
+            | ctrl_ext7::CMD_DEV_1104
+            | ctrl_ext3::CMD_DEV_GR_1110
+                if gpu.is_pre_gsp() =>
+            {
+                let entries = match method.id {
+                    CMD_GR_INFO | ctrl_ext7::CMD_DEV_1104 => gr_info_list(params, self.nested),
+                    _ => gr_info_v2_list(params),
+                };
+                let Some(entries) = entries else {
                     return status::INVALID_ARGUMENT;
                 };
-                if !gpu.gv100_gr_static_info_loaded {
+                if gpu.is_gv100() && !gpu.gv100_gr_static_info_loaded {
                     return status::INVALID_STATE;
                 }
                 match &gpu.gr_fs {
@@ -17511,6 +17654,12 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 status::OK
             }
             CMD_HOST_CAPS => host_caps(&system, &gpu.props, params),
+            ctrl_ext3::CMD_DEV_HOST_1401 => {
+                match legacy_caps_table(params, self.nested, kernel_bus::HOST_CAPS_BYTES) {
+                    Some(table) => host_caps(&system, &gpu.props, table),
+                    None => status::INVALID_ARGUMENT,
+                }
+            }
             CMD_ENGINES | ctrl_ext3::CMD_GPU_0123 => {
                 let stage = gpu.engine_stage();
                 let arch = gpu.arch();
@@ -17798,8 +17947,9 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 params[5] = 0;
                 status::NOT_SUPPORTED
             }
-            // `_nv058174rm` (`0x20801234`, 8 bytes): per-GPC ZCULL mask (`gpc_id < popcount(gpc_mask)` -> `tpc_masks[gpc_id]`).
-            CMD_GR_ZCULL_MASK => {
+            // `0x20801234` (8 bytes): `numTpcs` of `gpcId`, the number of its TPCs and not their mask
+            // (`subdeviceCtrlCmdKGrGetNumTpcsForGpc_IMPL`, 580.178.04 `kernel_graphics.c`).
+            CMD_GR_NUM_TPCS_FOR_GPC => {
                 if params.len() < 8 {
                     return NvStatus(0x3a);
                 }
@@ -17810,7 +17960,7 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 if gpc_id >= fs.gpc_mask.count_ones() as usize || gpc_id >= fs.tpc_masks.len() {
                     return status::INVALID_ARGUMENT;
                 }
-                put(params, 4, fs.tpc_masks[gpc_id]);
+                put(params, 4, fs.tpc_masks[gpc_id].count_ones());
                 status::OK
             }
             // `_nv058185rm` (`0x20801237`, 8 bytes) & `_nv057807rm` (`0x20800139`, 8 bytes, forwards to `0x20801237`):
@@ -17937,8 +18087,13 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
                 max_supported_page_size_control(params, gpu.max_supported_page_size())
             }
             ctrl_ext6::CMD_FIFO_1109 if gpu.maxwell_pascal_chip().is_some() || gpu.is_gv100() => {
-                let channels = self.engine.kernel_ids(entry.gpu_id).channels;
-                ctrl_ext6::fifo_info(params, &|index| gpu.fifo_info_value(index, channels))
+                let ids = self.engine.kernel_ids(entry.gpu_id);
+                let groups = self.classes.channels.group_ids_in_use(entry.gpu_id, &ids);
+                // `engineType` is behind the table of 256 entries.
+                let engine = get(params, 4 + 8 * 0x100);
+                let has_runlist = self.engine.engine_runlist(entry.gpu_id, engine).is_some();
+                let value = |index| gpu.fifo_info_value(index, ids.channels, groups, has_runlist);
+                ctrl_ext6::fifo_info(params, &value)
             }
             // `_nv057760rm`: channel ids of the GPU, then the group ids in use. Without channel ids
             // (no running engine) it gives 0xffffffff and 0.

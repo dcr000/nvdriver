@@ -1353,6 +1353,15 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 len: len as usize,
             });
         }
+        if cmd == crate::rmapi::gpu::CMD_CE_CAPS && params.len() == 16 {
+            // NV2080_CTRL_CMD_CE_GET_CAPS: { u32 ceEngineType; u32 capsTblSize; NvP64 capsTbl; }
+            let ptr = quad(params, 8);
+            return (word(params, 4) == 2 && ptr != 0).then_some(Nested {
+                input: ptr,
+                output: ptr,
+                len: 2,
+            });
+        }
         if cmd == 0x2080_0101 && params.len() == 16 {
             // NV2080_CTRL_CMD_GPU_GET_INFO: { u32 gpuInfoListSize; u32 pad; NvP64 gpuInfoList; }, up to the
             // interface's NV2080_CTRL_GPU_INFO_MAX_LIST_SIZE (0x46 in 580, 0x48 in 615)
@@ -1697,6 +1706,8 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         if let Some(mut mem) = src_mem {
             mem.client = obj.client;
             mem.handle = obj.handle;
+            // the registration is of the source's handle (`CliAddThirdPartyP2PVidmemInfo`)
+            mem.p2p = 0;
             mem.duped = true;
             if self.classes.memory.insert(mem).is_err() {
                 rollback(self);
@@ -6623,7 +6634,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 gpu: mem_ref.gpu,
                 size: mem_ref.size,
                 backing: mem_ref.backing,
-                p2p: mem_ref.p2p,
+                p2p: 0,
                 device_read_only: mem_ref.device_read_only,
                 duped: true,
             };

@@ -189,6 +189,18 @@ int main(void){
  mapped=11;physical=22;extent=33;CHECK(nv_rs_pci_bar0_info(lease,&mapped,&physical,&extent)==-ENODEV);
  CHECK(mapped==11&&physical==22&&extent==33);
  nv_rs_pci_put(lease);CHECK(p.references==2&&p.region==1);nv_rs_pci_put(lease);clean(&p);CHECK(!p.master);CHECK(warnings==0);
+ /* The copy of the PCI configuration for a slot reset: kept apart from the state of a suspend, Bus Master off in it. */
+ p=initial();CHECK(!nv_rs_pci_open(&p,&lease));p.master=true;
+ fail_at=1;CHECK(nv_rs_pci_keep_state_for_reset(lease)==-ENOMEM&&!p.state_saved);fail_at=0;
+ CHECK(!nv_rs_pci_keep_state_for_reset(lease)&&!p.state_saved&&p.master&&p.saves==2);
+ memset(p.saved_config_space,0xff,sizeof p.saved_config_space);
+ CHECK(!nv_rs_pci_restore_after_reset(NULL)&&!nv_rs_pci_restore_after_reset(lease)&&p.master);
+ for(int reset=0;reset<2;reset++){
+  p.config_cleared=true;
+  CHECK(nv_rs_pci_restore_after_reset(lease)&&!p.config_cleared&&!p.master&&!p.state_saved);
+ }
+ p.config_cleared=true;nv_rs_pci_mark_removed(lease);CHECK(!nv_rs_pci_restore_after_reset(lease)&&p.config_cleared);
+ nv_rs_pci_put(lease);clean(&p);
  /* Exercise the real remove and deferred-drain paths. */
  p=initial();p.pcie=true;
  CHECK(!nv_rs_pci_open(&p,&lease));

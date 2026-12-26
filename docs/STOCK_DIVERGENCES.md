@@ -482,7 +482,7 @@ a new entry starts at SD-26.
   whose last start succeeded and that reads cold may start once more, also when it lost its power before the sleep.
   This ends when the card reads as started at that resume or before a later runtime suspend. When a start is refused,
   the open fails with `-ENODEV`. On any other card without a measured size the open fails with `-EIO`, a log line and
-  note `4c470020`. It does not choose a size.
+  note `4c470020`. It does not choose a size. A P100's size counts only while `0x2240c` bit 1 says that devinit ran.
   The start after system sleep, or after D3cold with `rtd3_enable=1`, follows the same rule.
 - **Why:** devinit is not proven on the other cards, and a chosen size (16 GiB before) offers memory that does not exist.
 - **Stock's likely reason:** guess: a second card is often not initialized by the system firmware, and must work too.
@@ -1585,6 +1585,25 @@ a new entry starts at SD-26.
   in `src/nvidia/kernel/rmapi_engine.rs`.
 - **Status:** open. The write was not run on a card.
 
+### SD-272: the PCI configuration of a GPU is restored after a PCIe slot reset
+
+- **Stock:** the `pci_driver` in 580.178.04's open `nv-pci.c` has no `err_handler`, so the driver takes no part in the
+  kernel's PCIe error recovery. What stock does with the GPU after such an error was not looked at.
+- **nvdriver:** has the callbacks. After a reset, `slot_reset` writes back the PCI configuration that probe kept, with
+  Bus Master off, reads the GPU's ID, and turns Bus Master on. A GSP-RM session that was still open is quarantined and
+  the GPU is disconnected. A GPU without GSP-RM is not: when its teardown was not confirmed, the next start tries that
+  again first. A sleeping GPU is not restored here, and is disconnected as well. The kernel calls `slot_reset` only
+  when every function below the port has an error handler. `snd_hda_intel` in v6.8 has none, so a GPU with an audio
+  function is not recovered by this.
+- **Why:** without the BARs no register can be read, so no recovery could work. The kernel leaves the restore to the
+  driver. Whether the next open works after the reset was not tried on a card.
+- **Stock's likely reason:** guess: its state in system memory does not match a GPU that was reset.
+- **Suspect it when:** a GPU behaves differently after an AER message in the kernel log, or the log has a line with
+  `AER slot_reset`.
+- **Code:** `kernel-open/nvidia/pci_driver.c` (`nv_rs_aer_slot_reset`, `nv_rs_aer_restore_config`) and
+  `kernel-open/nvidia/pci_adapter.c` (`nv_rs_pci_keep_state_for_reset`, `nv_rs_pci_restore_after_reset`).
+- **Status:** open. Not tested on a card.
+
 ## NVLink
 
 ### SD-154: reading or clearing the error counters of a GV100 link that is not active, or that cannot be read, is an error
@@ -2439,6 +2458,28 @@ a new entry starts at SD-26.
   (`dup_object`, `import_slot`, the import batch).
 - **Status:** open.
 
+### SD-273: a ThirdPartyP2P object does not check the address range or the device of the memory registered with it
+- **Stock:** by the open source (580.178.04, `third_party_p2p_ctrl.c`, `third_party_p2p.c`), `0x503c0104` finds the
+  memory with `memGetByHandleAndDevice`: memory of another device object than the ThirdPartyP2P object's own is
+  OBJECT_NOT_FOUND. The object keeps its registrations by memory handle and in a tree of their address ranges
+  (`btreeInsert`): a range that overlaps another one is INSERT_DUPLICATE_NAME.
+- **nvdriver:** the memory object keeps the handle of the one ThirdPartyP2P object it is registered with, and no
+  address. An overlapping range and memory of another device of the client are accepted. A second ThirdPartyP2P object
+  gets NOT_SUPPORTED for memory that is registered with the first, not OBJECT_NOT_FOUND. The numbers of the request are
+  hardly checked either: a size of 0, a range that is not on 64 KiB and an address range that wraps are accepted (stock:
+  INVALID_ARGUMENT). An unknown memory handle, a range behind the end of the memory and a second registration with the
+  same object get NOT_SUPPORTED (stock: OBJECT_NOT_FOUND, INVALID_ARGUMENT and INSERT_DUPLICATE_NAME).
+- **Why:** nothing in nvdriver reads the range: `nv_rs_p2p_get_pages` takes a BAR1 offset. One registration for each
+  memory object is enough, because stock has no second one either: a memory object has one device, and a subdevice has
+  at most one ThirdPartyP2P object.
+- **Stock's likely reason:** `nvidia_p2p_get_pages` finds the memory by its address in that tree, so an address must
+  lead to one object.
+- **Suspect it when:** a program that registers a wrong range, or memory of another GPU, gets an error with stock and
+  none here.
+- **Code:** `src/nvidia/src/rmapi/gpu.rs` (`p2p_video_memory`), `src/nvidia/src/rmapi/memory.rs` (`Object::p2p`,
+  comment `stock divergence SD-273`).
+- **Status:** open.
+
 ### SD-121: a scheduled channel stays on the runlist while its timeslice is written
 - **Stock:** `0x0080170f` disables and preempts a scheduled channel, takes it off the runlist and unbinds it. Then it
   writes the word and does all of this in reverse (`_nv027720rm`). It stores the value in its software scheduler too.
@@ -2547,6 +2588,32 @@ a new entry starts at SD-26.
   container or with more than 950 processes.
 - **Code:** `src/nvidia/kernel/gsp_route.rs` (`get_pids`) and `src/nvidia/src/rmapi/node.rs` (`CMD_GET_PIDS`), comments
   `stock divergence SD-253`.
+- **Status:** open.
+
+### SD-271: a GPU without GSP-RM has no SM debugger, and its controls say so
+
+- **Stock:** a debugger session (class `0x83de`) can switch on the SM debug mode (`0x83de0301`) and the MMU debug mode
+  (`0x83de0307`), stop and resume a context (`0x83de0317`, `0x83de0318`), step single SMs (`0x83de0321`) and choose the
+  exceptions it hears of (`0x83de0309`). The commands and their meaning are in NVIDIA's `ctrl83dedebug.h`.
+  That header also says that the CUDA driver itself needs the SM debug mode "for some GPUs". It names neither the GPUs
+  nor the control. The table in `ctrl_ext8.rs` gives `0x56` (`NOT_SUPPORTED`) as the answer of NVIDIA's handlers on a
+  GV100. By the head of that file this comes from decompiled code and an emulator with a model of the GPU object, not
+  from a card. The table gives `0x56` for `0x83de0310` too, and `gpu.rs` answers that one, after the same handler, with
+  OK in a session with a debugged context. So `0x56` there does not mean that NVIDIA's driver cannot do it. What it
+  answers to a debugger on a card was not observed for `0x83de0301`, `0302`, `0307` and `0308`.
+- **nvdriver:** answers `NOT_SUPPORTED` to all of these but `0x83de0309`, on every GPU without GSP-RM. That includes
+  the requests that switch a debug mode off (`0x83de0302`, `DISABLE` of `0x83de0307`) and the one that asks for its
+  state (`0x83de0308`): the driver neither reads nor writes these modes, so it cannot say that they are off.
+  `0x83de0309` answers OK because every CUDA context sends it, but its mask is not applied. A session can read and
+  clear the SM errors that the recovery kept (SD-169). A GPU with GSP-RM gets these controls passed on to the
+  firmware; when that says `NOT_SUPPORTED`, the caller hears it.
+- **Why:** nothing here stops, steps or resumes an SM. An OK would let a debugger go on without a debug mode.
+- **Stock's likely reason:** not applicable, it has the debugger.
+- **Suspect it when:** `cuda-gdb` does not start a session, or `CUDA_ENABLE_COREDUMP_ON_EXCEPTION=1` gives no core
+  dump or an empty one, on a Maxwell, Pascal or Volta GPU. Also when a CUDA program that ran before stops after
+  `0x83de0301` was refused.
+- **Code:** `src/nvidia/src/rmapi/gpu.rs` (`CMD_DEBUG_SET_EXCEPTION_MASK`, comment `stock divergence SD-271`),
+  `src/nvidia/src/rmapi/ctrl_ext8.rs` (`dispatch`).
 - **Status:** open.
 
 ## Failed teardown

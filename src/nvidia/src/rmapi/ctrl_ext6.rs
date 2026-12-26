@@ -166,10 +166,6 @@ pub const CMD_NVD_2409: u32 = 0x2080_2409;
 pub const CMD_PMGR26_2608: u32 = 0x2080_2608;
 /// `_nv058606rm` (56 B): GV100 REA-verified [T5_GV100_UNSUP] (`st0=0x56`, `stA=0x56`).
 pub const CMD_PMGR26_2621: u32 = 0x2080_2621;
-/// `_nv057485rm` -> `_nv057486rm` (16 B): GV100 REA-verified [T4_GV100_HAL] (`st0=0x56`, `stA=0x56`).
-pub const CMD_CE_2A01: u32 = 0x2080_2a01;
-/// `_nv057482rm` -> `_nv057483rm` (8 B): GV100 REA-verified [T4_GV100_HAL] (`st0=0x56`, `stA=0x56`).
-pub const CMD_CE_2A03: u32 = 0x2080_2a03;
 /// `_nv058281rm` (3608 B): GV100 REA-verified [T1_UNICORN] (`st0=0x56`, `stA=0x56`).
 pub const CMD_NVLINK_3014: u32 = 0x2080_3014;
 /// `_nv058285rm` (216 B): GV100 REA-verified [T1_UNICORN] (`st0=0x56`, `stA=0x56`).
@@ -469,9 +465,10 @@ fn check_u32_0_ok_unsup(params: &mut [u8]) -> NvStatus {
 }
 
 /// `0x20801109` (`_nv057711rm`): `count = u32@0 <= 0x100`, each `idx <= 10` -> writes `value(idx)`,
-/// `OK`. `gpu.rs` gives the values of the GPU; [`dispatch`] has no GPU and writes 0.
+/// `OK`. An index whose value is an error ends the list. `gpu.rs` gives the values of the GPU; [`dispatch`] has no GPU
+/// and writes 0.
 #[inline(never)]
-pub fn fifo_info(params: &mut [u8], value: &dyn Fn(u32) -> u32) -> NvStatus {
+pub fn fifo_info(params: &mut [u8], value: &dyn Fn(u32) -> Result<u32, NvStatus>) -> NvStatus {
     if params.len() < 4 {
         return status::INVALID_PARAM_STRUCT;
     }
@@ -488,7 +485,10 @@ pub fn fifo_info(params: &mut [u8], value: &dyn Fn(u32) -> u32) -> NvStatus {
         if index > 10 {
             return status::INVALID_ARGUMENT;
         }
-        put_u32(params, 8 + i * 8, value(index));
+        match value(index) {
+            Ok(value) => put_u32(params, 8 + i * 8, value),
+            Err(status) => return status,
+        }
         i += 1;
     }
     status::OK
@@ -746,7 +746,7 @@ fn ecc_3405_ms(params: &mut [u8]) -> NvStatus {
 #[inline(never)]
 pub fn dispatch(cmd: u32, params: &mut [u8]) -> Option<NvStatus> {
     let st = match cmd {
-        CMD_FIFO_1109 => fifo_info(params, &|_| 0),
+        CMD_FIFO_1109 => fifo_info(params, &|_| Ok(0)),
         CMD_FIFO_110E => fifo_110e_ms(params),
         CMD_FIFO_1110 | CMD_GR_1212 | CMD_PERF20_205B | CMD_RC_220D => check_le1_ok_inv(params),
         CMD_FIFO_111A => fifo_111a_ms(params),
@@ -788,15 +788,14 @@ pub fn dispatch(cmd: u32, params: &mut [u8]) -> Option<NvStatus> {
         | CMD_MC17_170D | CMD_BUS_1812 | CMD_BUS_1815 | CMD_BUS_1816 | CMD_BUS_1818
         | CMD_BUS_1820 | CMD_BUS_1824 | CMD_BUS_1826 | CMD_BUS_1827 | CMD_BUS_1828
         | CMD_BUS_182E | CMD_BUS_182F | CMD_PERF20_200B | CMD_PERF20_2092 | CMD_PERF20_2096
-        | CMD_PMGR26_2621 | CMD_CE_2A01 | CMD_CE_2A03 | CMD_NVLINK_3028 | CMD_NVLINK_3029
-        | CMD_NVLINK_3042 | CMD_NVLINK_3043 | CMD_NVLINK_3046 | CMD_LPWR31_3124
-        | CMD_LPWR31_3125 | CMD_FLA_3501 | CMD_FLA_3503 | CMD_VGPU_4004 | CMD_VGPU_4005
-        | CMD_VGPU_4006 | CMD_VGPU_4007 | CMD_VGPU_4009 | CMD_VGPU_400C | CMD_VGPU_400E
-        | CMD_VGPU_400F | CMD_PERF_A043 | CMD_PERF_A0AB | CMD_PERF_A0BC | CMD_PERF_A0C5
-        | CMD_PERF_A0CD | CMD_PERF_A0E6 | CMD_PERF_A0E8 | CMD_PMGR_A643 | CMD_PMGR_A644
-        | CMD_PMGR_A645 | CMD_CTRL_2080A7_A7D7 | CMD_CTRL_2080B7_B703 | CMD_PERF_E0_E019
-        | CMD_PERF_E0_E08A | CMD_PERF_E0_E0E1 | CMD_PMGR_E6_E634 | CMD_PMGR_E6_E635
-        | CMD_PMGR_E6_E639 => status::NOT_SUPPORTED,
+        | CMD_PMGR26_2621 | CMD_NVLINK_3028 | CMD_NVLINK_3029 | CMD_NVLINK_3042
+        | CMD_NVLINK_3043 | CMD_NVLINK_3046 | CMD_LPWR31_3124 | CMD_LPWR31_3125 | CMD_FLA_3501
+        | CMD_FLA_3503 | CMD_VGPU_4004 | CMD_VGPU_4005 | CMD_VGPU_4006 | CMD_VGPU_4007
+        | CMD_VGPU_4009 | CMD_VGPU_400C | CMD_VGPU_400E | CMD_VGPU_400F | CMD_PERF_A043
+        | CMD_PERF_A0AB | CMD_PERF_A0BC | CMD_PERF_A0C5 | CMD_PERF_A0CD | CMD_PERF_A0E6
+        | CMD_PERF_A0E8 | CMD_PMGR_A643 | CMD_PMGR_A644 | CMD_PMGR_A645 | CMD_CTRL_2080A7_A7D7
+        | CMD_CTRL_2080B7_B703 | CMD_PERF_E0_E019 | CMD_PERF_E0_E08A | CMD_PERF_E0_E0E1
+        | CMD_PMGR_E6_E634 | CMD_PMGR_E6_E635 | CMD_PMGR_E6_E639 => status::NOT_SUPPORTED,
         CMD_FIFO_1104 | CMD_FIFO_1122 | CMD_HSHUB3D_3D03 => status::OK,
         _ => return None,
     };

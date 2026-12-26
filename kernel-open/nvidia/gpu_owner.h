@@ -26,6 +26,8 @@ int nv_rs_gpu_owner_register_open(struct nv_rs_gpu_owner *);
 void nv_rs_gpu_owner_unregister_open(struct nv_rs_gpu_owner *);
 bool nv_rs_gpu_owner_trylock_diagnostic_open(struct nv_rs_gpu_owner *owner);
 void nv_rs_gpu_owner_unlock_diagnostic_open(struct nv_rs_gpu_owner *owner);
+/* As trylock, but tries for up to `timeout_ms`. */
+bool nv_rs_gpu_owner_lock_diagnostic_open(struct nv_rs_gpu_owner *owner, unsigned int timeout_ms);
 bool nv_rs_gpu_owner_wait_diagnostic_open(struct nv_rs_gpu_owner *owner, unsigned int timeout_ms);
 /* Process context only; retires the prepared registry key, then may sleep
  * waiting for a sequence mutex. Caller holds no lock a sequence needs.
@@ -143,6 +145,10 @@ bool nv_rs_gpu_owner_runtime_active(struct nv_rs_gpu_owner *owner);
  * worker clears it before it drops the lease, so read it after the reference count. */
 const bool *nv_rs_gpu_owner_runtime_pm_parked(struct nv_rs_gpu_owner *owner);
 void nv_rs_gpu_owner_set_aer_recovering(struct nv_rs_gpu_owner *owner, bool recovering);
+/* Remembers from error_detected to slot_reset that the PCI core resets the link; `take` also forgets it. Under the
+ * device's lock, which the PCI core holds around both callbacks. */
+void nv_rs_gpu_owner_note_aer_link_reset(struct nv_rs_gpu_owner *owner);
+bool nv_rs_gpu_owner_take_aer_link_reset(struct nv_rs_gpu_owner *owner);
 int nv_rs_runtime_park(struct nv_rs_pci *pci);
 int nv_rs_runtime_park_wait(struct nv_rs_pci *pci);
 int nv_rs_runtime_publish_ready(struct nv_rs_pci *pci);
