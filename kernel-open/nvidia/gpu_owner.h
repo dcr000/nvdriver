@@ -44,6 +44,7 @@ bool nv_rs_pascal_cold_post_unverified(void);
 bool nv_rs_gp100_cold_post(void);
 unsigned int nv_rs_gp100_cold_fb(void);
 bool nv_rs_gp100_signed_gr(void);
+bool nv_rs_gp100_gr_recovery(void);
 /* gp100_signed_gr, src/nvidia/kernel/gp100_signed_gr.rs: 0, or why the PMU firmware must not run again
  * on this GP100: 1 a voltage register changed (holds for every GP100), 2 the firmware did not work as
  * expected, 3 a voltage register did not read, 4 the last stop did not put the card back. Nothing but

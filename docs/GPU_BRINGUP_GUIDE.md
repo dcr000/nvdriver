@@ -457,7 +457,7 @@ the driver proved the head was handed off.
 - `47530001`..`47530003`: GSP-RM boot milestones.
 - `fb_size=0x...` in bring-up logs: **BAR1 aperture size, not total VRAM** (mapped from `gpu.bar1_size` in `rmapi_node.rs`); total VRAM is reported on the `FB length` line in the same `dmesg` output.
 - `4c470020`: A Maxwell or Pascal GPU was not started, because no memory size could be measured. The value is register `0x100ce0`. On Pascal the size comes from this register, and 0 means that nothing initialized the card. On Maxwell the size comes from the FBPA registers and `0x100ce0` is only the second source: a healthy GTX 850M gives a PRI error (`0xbad.....`) there.
-- `4c470301`..`4c470388`, but for the next entry: Signed start of a Tesla P100 (`gp100_signed_gr=1`); see [the table](#notes-of-the-signed-start-of-a-tesla-p100).
+- `4c470301`..`4c47038c`, but for the next entry: Signed start of a Tesla P100 (`gp100_signed_gr=1`); see [the table](#notes-of-the-signed-start-of-a-tesla-p100).
 - `4c470350`..`4c47035f`: Start of a Tesla P100 that no firmware initialized (`gp100_cold_post=1`). `4c47035d` is the result, `4c470351` the reason of a refusal; see [the tables](INSTALL.md#starting-a-tesla-p100-that-no-firmware-initialized).
 - `4c470440`..`4c470448`: The memory-controller words after such a start (`gp100_cold_fb`). `4c470440` is the result: the groups that were written (`7` = all), `80` when `gp100_cold_fb=128` only logged the words, or `0x1000` plus a code. `1001`, `1002`, `1003` and `1005`: a check refused, and nothing was written. `1004`: a register access failed, before, during or after the writes, so nothing, a part or everything was written. `4c470441` then names the register, and `4c470442` its value (the errno for `1004`).
 - `RM_CONTROL 0x2080xxxx status 0x56` (`NV_ERR_NOT_SUPPORTED`), `0x57` (`NV_ERR_OBJECT_NOT_FOUND`), or `0x1f` (`NV_ERR_INVALID_ARGUMENT`): Identifies the exact RM control command that `nvidia-smi` or `libcuda.so` expected for your architecture. `0x56` has two distinct causes: the command can be genuinely unimplemented for the addressed class on this chip generation, or the command can simply have been sent to an object whose class does not own it — see below before diagnosing an architecture gap.
@@ -494,6 +494,9 @@ A start with [`gp100_signed_gr=1`](MODULE_PARAMETERS.md) writes these notes, and
 | `43490012` | A context did not take CILP: `1` it runs with CTA (between thread blocks), `2` that failed too. |
 | `43490015` | The preempt of a channel group ran out of time. Low half: the group. High half: `2` its own wait, `1` another group had to wait for it. |
 | `43490014` | How often FECS reported a finished CILP save, at the first and at every 1024th. It is not expected. |
+| `4c470389` | From here on only with [`gp100_gr_recovery=1`](MODULE_PARAMETERS.md), when a program has left GR hung and GR is reset while the card is in use. First the two ends of the PMU's message queue, 16 bits each: when they differ, its firmware has sent something that nobody asked for. Then the reset repeats the steps `2`, `8`, `d` and `a` of the start. |
+| `4c47038c` | FECS's answer when it is asked to halt before this reset: `1` done, `2` failed, anything else no answer in time. The reset goes on in each case. |
+| `4c47038a`, `4c47038b` | The end of this reset: `0` or the error, and how many milliseconds it took. After an error GR stays in reset, and the card does not open again until the module is loaded again. |
 
 ---
 

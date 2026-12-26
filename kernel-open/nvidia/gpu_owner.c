@@ -240,6 +240,10 @@ bool nv_rs_going_down(void)
 {
     return system_state == SYSTEM_HALT || system_state == SYSTEM_POWER_OFF || system_state == SYSTEM_RESTART;
 }
+static bool gp100_gr_recovery;
+module_param(gp100_gr_recovery, bool, 0400);
+MODULE_PARM_DESC(gp100_gr_recovery, "With gp100_signed_gr: reset the graphics engine of a Tesla P100 after a program error that it does not get over, and log every step; not tested on a card yet (default: 0)");
+bool nv_rs_gp100_gr_recovery(void) { return gp100_signed_gr && gp100_gr_recovery; }
 
 /* Refuses the opens after a failure with the signed firmware (stock divergence SD-262). */
 int nv_rs_gp100_check_stopped(struct nv_rs_pci *pci)
@@ -2176,9 +2180,11 @@ static unsigned int ms_until(unsigned long deadline)
 /* The machine goes down. Every GPU gets 3 s. A P100 whose signed firmware holds a region of its video memory gets 10 s
  * in all, because NVIDIA's driver cannot start a card with such a region. The runtime worker releases it, or a direct
  * open of the diagnostic node, which starts and stops the card in its caller. A preempt of a program that hangs may
- * take 4 s, and each try of the unload image 2 s. There are four tries when it never answers; the last two may come too
- * late. A region that an earlier session left protected gets its late try first, unless another task keeps the
- * registers for 3 s. One whose release fails below gets no other: there is no time for it. Stock divergence SD-262. */
+ * take 4 s, a reset of the graphics engine that has begun (gp100_gr_recovery) 3 s, and each try of the unload image
+ * 2 s. There are four tries when it never answers. After such a preempt and such a reset only the first one fits, the
+ * other three come too late. A region that an earlier session left protected gets its late try first, unless another
+ * task keeps the registers for 3 s. One whose release fails below gets no other: there is no time for it. Stock
+ * divergence SD-262. */
 void nv_rs_gpu_owner_runtime_stop_at_shutdown(struct nv_rs_gpu_owner *owner)
 {
     struct device *dev = nv_rs_pci_device(owner->pci);
@@ -2217,6 +2223,35 @@ void nv_rs_bringup_note(struct nv_rs_pci *pci, u32 code, u32 value)
     if (!pci)
         return;
     dev_info(nv_rs_pci_device(pci), "bringup note %08x %08x\n", code, value);
+}
+/* A step of the recovery of a GP100's graphics engine has ended. `error`: 0, negative an errno,
+ * positive an NvStatus. */
+void nv_rs_gp100_recovery_step(struct nv_rs_pci *pci, u8 step, int error, u64 microseconds)
+{
+    static const char *const names[] = {
+        "faulty group off",
+        "runlist 0 paused",
+        "PFIFO dropped the context",
+        "PFIFO kept out of PGRAPH",
+        "graphics engine reset",
+        "graphics engine set up",
+        "FECS and GPCCS loaded",
+        "FECS and GPCCS run",
+        "voltage compared",
+        "fault state cleared",
+        "earlier preempt ended",
+        "faulty group off the runlist",
+        "error notifiers written",
+        "no reset needed or allowed",
+    };
+    const char *name = "given up";
+
+    if (!pci)
+        return;
+    if (step >= 'a' && step - 'a' < ARRAY_SIZE(names))
+        name = names[step - 'a'];
+    dev_info(nv_rs_pci_device(pci), "gp100_gr_recovery: step %c, %s: %d, %llu us\n", step, name, error,
+             (unsigned long long)microseconds);
 }
 void nv_rs_gsp_falcon_stop_error(struct nv_rs_pci *pci, u32 status)
 {

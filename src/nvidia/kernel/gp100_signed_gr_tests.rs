@@ -88,6 +88,7 @@ pub(super) fn running(firmware: Firmware) -> SignedGr {
         firmware,
         unload_image: HeapBuf::alloc(4).unwrap(),
         session: on_heap().unwrap(),
+        transport: on_heap().unwrap(),
     }
 }
 
@@ -625,6 +626,29 @@ fn the_log_says_once_that_the_pmu_was_not_stopped() {
     assert_eq!(lines(false, Ok(()), true), [""; 2]);
 }
 
+#[test]
+fn the_log_says_how_a_recovery_ended_and_whether_the_pmu_runs() {
+    let lines = |result, pmu_runs| {
+        lines_recovered(result, pmu_runs)
+            .map(|line| line.map_or("", |(what, _)| what.to_str().unwrap()))
+    };
+    // The PMU's firmware runs on after a good one.
+    let [good, second] = lines(Ok(()), true);
+    assert!(good.contains("runs again"));
+    assert_eq!(second, "");
+    for error in [Error::Voltage, Error::Unreadable, Error::Fault] {
+        let [first, second] = lines(Err(error), false);
+        assert_eq!(first.contains("CHANGED"), error == Error::Voltage);
+        assert_eq!(first.contains("NOT run"), error == Error::Fault);
+        assert!(first.contains("still protected") && first.contains("unload the module"));
+        assert!(!first.to_lowercase().contains("stopped"));
+        assert_eq!(second, "");
+        let [same, second] = lines(Err(error), true);
+        assert_eq!(same, first);
+        assert!(second.contains("NOT STOPPED"));
+    }
+}
+
 const PMC_ENABLE: u32 = 0x200;
 /// With the PMU off.
 const PMC: u32 = 0x4c00_002d;
@@ -749,6 +773,13 @@ fn end_a_failed_start<T>(
     assert_eq!(session.needs_stop(), left);
 
     let pci = ptr::null_mut();
+    if session.needs_stop() {
+        // So does the session of a card that runs, and a recovery that worked refuses nothing.
+        for (result, refuses) in [(Ok(()), false), (Err(Error::Fault), true)] {
+            assert_eq!(recovered(pci, &session, result), result.map_err(Error::errno));
+            assert_eq!(take_stop(pci) != 0, refuses);
+        }
+    }
     log_lines();
     REGIONS.set(super::card(pci), true);
     let result = end(pci, &mut card, &mut session, Some(unload));

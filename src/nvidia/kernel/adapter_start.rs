@@ -132,8 +132,6 @@ unsafe extern "C" {
     #[cfg(not(nv_rs_edu_guest))]
     fn nv_rs_runtime_park_wait(pci: *mut core::ffi::c_void) -> i32;
     #[cfg(not(nv_rs_edu_guest))]
-    fn nv_rs_runtime_gr_reset_complete(pci: *mut core::ffi::c_void, rc: i32);
-    #[cfg(not(nv_rs_edu_guest))]
     fn nv_rs_runtime_hshub_complete(pci: *mut core::ffi::c_void, rc: i32);
     #[cfg(nv_rs_edu_guest)]
     fn vm_verify_open_irq(pci: *mut core::ffi::c_void, mode: u32) -> i32;
@@ -3625,8 +3623,9 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                     match nv_rs_runtime_park_wait(pci) {
                         0 => break,
                         1 => {
-                            nv_rs_runtime_gr_reset_complete(pci, -95);
-                            crate::rmapi_engine::notify_gr_reset_complete(pci);
+                            use crate::gp100_signed_gr::{answer_reset, recover, recovery_enabled};
+                            let signed_gr = signed_gr.as_mut().filter(|_| recovery_enabled());
+                            answer_reset(pci, signed_gr.map(|gr| move || recover(lease, gr)));
                         }
                         2 => {
                             let telemetry_power = if let Some(session) = pmu_i2c.as_mut() {
@@ -3735,6 +3734,7 @@ fn boot_maxwell_pascal_pre_gsp_inner(
             // Also when the engines did not retire: this puts GR and PFIFO in reset before it
             // touches the PMU, and the region must not outlive the driver.
             let retired = retired.and(retire_signed_gr(lease, signed_gr, false));
+            crate::rmapi_engine::clear_graphics_lost(pci);
             return stop_err.or(restore_err).or(park_err).map_or(retired, Err);
         }
     }
@@ -4815,6 +4815,31 @@ mod pm_verify_tests {
         unsafe { (&mut *test_engine_pool()).clear_test_engine() };
         assert_eq!(ended, (Err(NO_GOLDEN_CONTEXT), 1));
         assert!(graphics_failed());
+    }
+
+    /// The PMU's firmware does not run, or the registers cannot be locked: the runtime gets an error,
+    /// no register is written, and the log says that programs have to end.
+    #[test]
+    fn a_recovery_that_cannot_begin_is_in_the_log() {
+        use crate::gp100_signed_gr::{recover, tests::{log_lines, Files}};
+        let gpu = GpuFixture::new_board(DevinitProgress::Fresh, 0, 0x1300_0000, PCIE_16GB);
+        let lease = gpu.lease();
+        let recovery = || {
+            log_lines();
+            let before = gpu.writes();
+            // SAFETY: the test's own thread holds no register guard, and no channel exists.
+            let result = Files::good().with_running(|mut gr| unsafe { recover(&lease, &mut gr) });
+            let log = log_lines();
+            let lines = ["does NOT run again", "was NOT reset", "end every program"];
+            (result, lines.map(|line| log.contains(line)), gpu.writes() - before)
+        };
+        // The second one finds the lock free again.
+        for _ in 0..2 {
+            assert_eq!(recovery(), (Err(-71), [true, false, true], 0));
+        }
+        // SAFETY: the fixture's own GPU, which `Drop` marks again.
+        unsafe { gpu::nv_rs_gpu_mark_removed(gpu.raw) };
+        assert_eq!(recovery(), (Err(-19), [false, true, true], 0));
     }
 
     /// The registers cannot be locked: the log says what is left on the card, and the card does not

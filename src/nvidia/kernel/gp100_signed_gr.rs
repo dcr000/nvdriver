@@ -4,9 +4,9 @@
 //! The pre-GSP path asks FECS for a context size without ever starting it. With the parameter on,
 //! [`start`] runs `nv_rs_core::gpu::gp100_secure_boot`: the high-secure ACR on the PMU protects a
 //! region of video memory that holds the firmware of FECS, GPCCS and the PMU, and the PMU's loads the
-//! other two out of it. [`retire`] releases that region again, without which no other driver can
-//! start the card. A session that could not release it is kept for one more try when the card may
-//! answer again, see [`KEPT`].
+//! other two out of it. [`recover`] does that last part again after a program has left graphics hung.
+//! [`retire`] releases the region again, without which no other driver can start the card. A session
+//! that could not release it is kept for one more try when the card may answer again, see [`KEPT`].
 //!
 //! The firmware is that of driver 580.178.04 in `gp100.fw` ([`Records`]). Two files come from
 //! linux-firmware's `nvidia/gp100`: the ACR's bootloader and its unload image, which releases the
@@ -37,6 +37,7 @@ use nv_rs_core::gpu::{
         graphics::ContextSizes,
         memory::{AcrImage, Images, Layout, REGION_BYTES, TABLE_BYTES},
         pmu::debug_mode,
+        recovery::{self, RecoveryStep},
         Error, Host, Session,
     },
     gr_golden::GoldenRegions,
@@ -49,7 +50,10 @@ use nv_rs_core::le::idx;
 
 unsafe extern "C" {
     fn nv_rs_gp100_signed_gr() -> bool;
+    fn nv_rs_gp100_gr_recovery() -> bool;
     fn nv_rs_gp100_check_stopped(pci: *mut c_void) -> i32;
+    fn nv_rs_going_down() -> bool;
+    fn nv_rs_runtime_gr_reset_complete(pci: *mut c_void, rc: i32);
     fn nv_rs_gp100_signed_gr_log(pci: *mut c_void, main: u32, zcull: u32, pm: u32);
     fn nv_rs_pci_bdf(
         pci: *mut c_void,
@@ -145,6 +149,9 @@ impl Host for LockedGpuRegisters {
     fn note(&mut self, code: u32, value: u32) {
         // SAFETY: the token of the PCI function whose registers this guard holds locked.
         unsafe { nv_rs_bringup_note(self.pci_token(), code, value) };
+    }
+    fn recovery_step(&mut self, step: RecoveryStep, errno: i32, microseconds: u64) {
+        crate::rmapi_engine::log_recovery_step(self.pci_token(), step as u8, errno, microseconds);
     }
 }
 
@@ -283,6 +290,12 @@ fn compare_checksums(pack: &Pack<'_>) -> Result<(), Failed> {
 pub(super) fn enabled() -> bool {
     // SAFETY: gpu_owner.c returns a read-only (0400) module parameter; no argument, no state.
     unsafe { nv_rs_gp100_signed_gr() }
+}
+
+/// Whether the module parameter `gp100_gr_recovery` is on too: [`recover`] after a program error.
+pub(super) fn recovery_enabled() -> bool {
+    // SAFETY: as in `enabled`.
+    unsafe { nv_rs_gp100_gr_recovery() }
 }
 
 /// Whether the start may run on the board with PCI device id `device`: only the Tesla P100 PCIe
@@ -768,6 +781,7 @@ pub(super) struct SignedGr {
     firmware: Firmware,
     unload_image: HeapBuf,
     session: Heap<Session>,
+    transport: Heap<Transport>,
 }
 
 // The compiler moves a larger value with a call of `memcpy`, which the module must not have.
@@ -1063,6 +1077,7 @@ pub(super) fn start(
         firmware,
         unload_image: buffers.unload,
         session,
+        transport,
     };
     match started {
         Ok(sizes) => {
@@ -1110,6 +1125,85 @@ fn start_failed(
     log(pci, what, error.errno());
     finish(pci, guard, session, Some(unload));
     error.errno()
+}
+
+/// Resets the graphics engine alone and has the PMU's firmware start FECS and GPCCS again. On an
+/// error nothing runs in it, and every later open of this card is refused. When the registers cannot
+/// be locked nothing is reset, and nothing is refused.
+/// # Safety
+/// Sleepable process context, the caller holds no register guard, and runlist 0 is paused.
+#[inline(never)]
+pub(super) unsafe fn recover(lease: &GpuLease, gr: &mut SignedGr) -> Result<(), i32> {
+    // SAFETY: the caller's contract.
+    let guard = unsafe { lease.lock_register_io() };
+    let mut guard = guard.inspect_err(|&error| log(lease.pci_token(), NOT_RESET, error))?;
+    let (session, transport) = (gr.session.get(), gr.transport.get());
+    let (sw_nonctx, first) = (gr.firmware.sw_nonctx(), gr.graphics.as_ref());
+    let init = |guard: &mut LockedGpuRegisters| {
+        // The contexts in memory are for the units of the first start.
+        match gp100_gr_init::init(&mut RegsGoldenIo(guard), sw_nonctx)? {
+            found if found.is_same(&first.topology) => Ok(()),
+            _ => Err(Error::Fault),
+        }
+    };
+    let result = recovery::recover(&mut guard, session, transport, first.sizes, init);
+    recovered(guard.pci_token(), session, result)
+}
+
+/// Answers a request of the channel engine for a reset of graphics: with `reset`, which is
+/// [`recover`], or with -EOPNOTSUPP on a card that has none. When `reset` fails or does not begin,
+/// graphics counts as lost. That is marked before the answer, which could let runlist 0 go on.
+///
+/// The engine does not ask once the machine goes down. That may have changed since, so here is one
+/// more look. A reset that has begun is not broken off: the same thread serves the stop after it.
+#[inline(never)]
+pub(super) fn answer_reset(pci: *mut c_void, reset: Option<impl FnOnce() -> Result<(), i32>>) {
+    const ENODEV: i32 = -19;
+    const EOPNOTSUPP: i32 = -95;
+    let result = match reset {
+        None => Err(EOPNOTSUPP),
+        Some(reset) => {
+            // SAFETY: it only reads the state of the machine.
+            let going_down = unsafe { nv_rs_going_down() };
+            let result = if going_down { Err(ENODEV) } else { reset() };
+            result.inspect_err(|_| crate::rmapi_engine::mark_graphics_lost(pci))
+        }
+    };
+    // SAFETY: `pci` is the card of this runtime, whose thread took the request.
+    unsafe { nv_rs_runtime_gr_reset_complete(pci, result.err().unwrap_or(0)) };
+    crate::rmapi_engine::notify_gr_reset_complete(pci);
+}
+
+const NOT_RESET: &CStr = c"gp100_signed_gr: the graphics engine was NOT reset, the registers cannot be locked; end every program on this card";
+
+/// Logs how [`recover`] ended. After an error every later open of this card is refused; after a good
+/// one not, though the session needs a stop then as in all of its life.
+fn recovered(pci: *mut c_void, session: &Session, result: Result<(), Error>) -> Result<(), i32> {
+    for (what, error) in lines_recovered(result, session.pmu_runs()).into_iter().flatten() {
+        log(pci, what, error);
+    }
+    if result.is_err() {
+        refuse_if_stopped(pci, session);
+    }
+    result.map_err(Error::errno)
+}
+
+/// What a recovery tells the log. A PMU that it could not stop is tried again by [`check_in_use`].
+fn lines_recovered(result: Result<(), Error>, pmu_runs: bool) -> [Option<Line>; 2] {
+    let what = match result {
+        Ok(()) => c"gp100_signed_gr: the graphics engine was reset and runs again",
+        Err(Error::Voltage) => {
+            c"gp100_signed_gr: a voltage register CHANGED while the graphics engine was reset; the video memory region is still protected: end every program, unload the module and shut the machine down"
+        }
+        Err(Error::Unreadable) => {
+            c"gp100_signed_gr: a voltage register did not read while the graphics engine was reset; the video memory region is still protected: end every program on this card and unload the module"
+        }
+        Err(_) => {
+            c"gp100_signed_gr: the graphics engine does NOT run again after a reset; the video memory region is still protected: end every program on this card and unload the module; see bringup notes 4c47033x and 4c47038x"
+        }
+    };
+    let error = result.map_or_else(Error::errno, |()| 0);
+    [Some((what, error)), (error != 0 && pmu_runs).then_some(PMU_RUNS)]
 }
 
 /// Compares the voltage while the card is in use, with the registers locked for a dozen reads. A

@@ -724,6 +724,12 @@ pub trait Engine {
         false
     }
 
+    /// Returns `true` once a reset of GR0 has failed: nothing runs on `gpu`'s runlist 0 any more
+    /// until its runtime ends.
+    fn graphics_lost(&self, _gpu: u32) -> bool {
+        false
+    }
+
     /// `kgrobjConstruct_IMPL` `_nv041197rm` below `chandesConstruct`, in its call order
     /// (`rmapi-channel-slice-rea-notes.md` Q1.1): `kgrobjSetComputeMmio`,
     /// `kgraphicsInitializeDeferredStaticData`, the global buffers and the group's context
@@ -4781,8 +4787,9 @@ impl<A: RmAlloc> Table<A> {
         let Some(runlist) = self.schedule_runlist(engine, &group) else {
             return status::INVALID_STATE;
         };
-        if runlist == 0 && engine.gr_reset_in_flight(group.gpu) {
-            return status::BUSY_RETRY;
+        let fenced = Self::graphics_fence(engine, group.gpu, runlist);
+        if fenced != status::OK {
+            return fenced;
         }
         if group.compute_preemption_unverified {
             return status::INVALID_STATE;
@@ -5466,8 +5473,9 @@ impl<A: RmAlloc> Table<A> {
             return status::INVALID_STATE;
         };
         if alone || delayed {
-            if runlist == 0 && engine.gr_reset_in_flight(group.gpu) {
-                return status::BUSY_RETRY;
+            let fenced = Self::graphics_fence(engine, group.gpu, runlist);
+            if fenced != status::OK {
+                return fenced;
             }
             let result = self
                 .channel_ref(client, handle)
@@ -6565,6 +6573,19 @@ impl<A: RmAlloc> Table<A> {
         }
     }
 
+    /// What a new group on `runlist` is told: a reset of GR0 goes on, or one has failed.
+    fn graphics_fence(engine: &dyn Engine, gpu: u32, runlist: u32) -> NvStatus {
+        if runlist != 0 {
+            status::OK
+        } else if engine.graphics_lost(gpu) {
+            crate::gpu::stage::GPU_IS_LOST
+        } else if engine.gr_reset_in_flight(gpu) {
+            status::BUSY_RETRY
+        } else {
+            status::OK
+        }
+    }
+
     fn has_other_active_group_on_runlist(
         &self,
         gpu: u32,
@@ -7502,6 +7523,7 @@ mod unit_tests {
         channels_retired: u32,
         fail_first_preempt: bool,
         gr_reset_busy: bool,
+        graphics_lost: bool,
         fail_unbind_channel: Option<u32>,
         preempt_calls: u32,
         observed_allow_gr_reset: Option<bool>,
@@ -7524,6 +7546,7 @@ mod unit_tests {
                 channels_retired: 0,
                 fail_first_preempt: false,
                 gr_reset_busy: false,
+                graphics_lost: false,
                 fail_unbind_channel: None,
                 preempt_calls: 0,
                 observed_allow_gr_reset: None,
@@ -7691,6 +7714,9 @@ mod unit_tests {
         }
         fn gr_reset_in_flight(&self, _: u32) -> bool {
             self.gr_reset_busy
+        }
+        fn graphics_lost(&self, _: u32) -> bool {
+            self.graphics_lost
         }
         fn gr_object_alloc(&mut self, _: u32, _: &GrObject) -> NvStatus {
             status::OK
@@ -9597,6 +9623,36 @@ mod unit_tests {
             table.schedule(&mut eng, &resolver, client, group, &enable_params),
             status::OK
         );
+    }
+
+    /// A new program is refused at once instead of waiting for a runlist that stays paused. The
+    /// copy engines' runlists run on.
+    #[test]
+    fn nothing_is_scheduled_on_a_lost_graphics_engine() {
+        let resolver = DummyResolver;
+        let enable_params = [1u8, 0, 0];
+        let (client, group, ch) = (0xc1d0_0001u32, 0xa06c_0001u32, 0xc56f_0001u32);
+        for (runlist, busy, expected) in [
+            (0, false, crate::gpu::stage::GPU_IS_LOST),
+            (0, true, crate::gpu::stage::GPU_IS_LOST),
+            (6, false, status::OK),
+        ] {
+            for one_channel in [false, true] {
+                let mut table = Table::new();
+                seed_group_and_channel(&mut table, client, group, ch);
+                table.channels.iter_mut().flatten().next().unwrap().runlist = runlist;
+                table.groups.iter_mut().flatten().next().unwrap().runlist = runlist;
+                let mut eng = ScheduleRetryEngine::new(None);
+                (eng.graphics_lost, eng.gr_reset_busy) = (true, busy);
+                let scheduled = if one_channel {
+                    table.channel_schedule(&mut eng, &resolver, client, ch, &enable_params)
+                } else {
+                    table.schedule(&mut eng, &resolver, client, group, &enable_params)
+                };
+                assert_eq!(scheduled, expected, "{runlist} {one_channel}");
+                assert_eq!(eng.enables, u32::from(expected == status::OK));
+            }
+        }
     }
 
     #[test]
