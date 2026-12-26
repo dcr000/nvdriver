@@ -8,7 +8,7 @@
 //! (version 0x10 only) parses; its records are kept raw.
 
 use super::gp100_vbios_tables::{
-    records, table_v10, u16_at, u32_at, Error, Gp100Rom, Result, Table,
+    records, table_v10, u16_at, u32_at, Error, Gp100Rom, Result, Rows, Table,
 };
 
 const MAX_PSTATES: usize = 16;
@@ -34,7 +34,7 @@ pub struct ClockBounds {
 }
 
 /// A P-state 5.x entry; clock bounds follow the clocks-table domain order.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Pstate {
     /// VBIOS level; P-state number is 15 - level as in `gp107_clock_pstate`.
     pub level: u8,
@@ -43,8 +43,9 @@ pub struct Pstate {
     pub clocks: [ClockBounds; PSTATE_CLOCKS],
 }
 
+#[derive(Default)]
 pub struct Pstates {
-    pstates: [Option<Pstate>; MAX_PSTATES],
+    pstates: Rows<Pstate, MAX_PSTATES>,
     rows: u8,
     pub flags0: u8,
     pub initial_level: u8,
@@ -53,6 +54,20 @@ pub struct Pstates {
 
 impl Pstates {
     pub fn from_rom(rom: &Gp100Rom<'_>) -> Result<Self> {
+        let mut tables = Self::default();
+        tables.parse(rom)?;
+        Ok(tables)
+    }
+
+    pub(super) fn clear(&mut self) {
+        self.pstates.clear();
+        self.rows = 0;
+        self.flags0 = 0;
+        self.initial_level = 0;
+        self.cpi = [0; 2];
+    }
+
+    pub(super) fn parse(&mut self, rom: &Gp100Rom<'_>) -> Result<()> {
         let table = Table::Pstates;
         let data = rom.perf_table(table, 0x00)?;
         let &[0x50, 10, 3, count, 6, clocks, flags0, initial, cpi0, cpi1, ..] = data else {
@@ -62,7 +77,6 @@ impl Pstates {
             return Err(Error::Header(table));
         }
         let body = records(table, data, 10, PSTATE_BYTES, usize::from(count))?;
-        let mut pstates = [None; MAX_PSTATES];
         let mut levels = 0u16;
         for (index, record) in body.as_chunks::<PSTATE_BYTES>().0.iter().enumerate() {
             let bad = Error::Record(table, index as u8);
@@ -91,23 +105,22 @@ impl Pstates {
                     return Err(bad);
                 }
             }
-            pstates[index] = Some(Pstate {
+            let pstate = Pstate {
                 level: record[0],
                 flags0: record[1],
                 lpwr_entry: record[2],
                 clocks,
-            });
+            };
+            self.pstates.set(index, pstate);
         }
         if levels & 1u16.checked_shl(u32::from(initial)).unwrap_or(0) == 0 {
             return Err(Error::Header(table));
         }
-        Ok(Self {
-            pstates,
-            rows: count,
-            flags0,
-            initial_level: initial,
-            cpi: [cpi0, cpi1],
-        })
+        self.rows = count;
+        self.flags0 = flags0;
+        self.initial_level = initial;
+        self.cpi = [cpi0, cpi1];
+        Ok(())
     }
 
     pub fn rows(&self) -> u8 {
@@ -115,7 +128,7 @@ impl Pstates {
     }
 
     pub fn enabled(&self) -> impl Iterator<Item = &Pstate> {
-        self.pstates.iter().flatten()
+        self.pstates.iter()
     }
 
     pub fn by_level(&self, level: u8) -> Option<&Pstate> {
@@ -129,6 +142,7 @@ impl Pstates {
 /// equal on both P100 images, so the nouveau v0x10 order would give the
 /// same shape). The header bytes after byte 5 are row indices or 0xff; what
 /// each names is not known.
+#[derive(Default)]
 pub struct BaseClocks<'a> {
     pub header_size: u8,
     header: &'a [u8],
@@ -176,7 +190,7 @@ impl<'a> BaseClocks<'a> {
 
     /// Header bytes 6.., the row indices of unknown meaning.
     pub fn index_bytes(&self) -> &'a [u8] {
-        &self.header[6..]
+        self.header.get(6..).unwrap_or_default()
     }
 
     pub fn rows(&self) -> impl Iterator<Item = &'a [u8; BASE_CLOCK_BYTES]> {
@@ -210,6 +224,7 @@ pub type Variable = [u8; VARIABLE_BYTES];
 pub type Equation = [u8; EQUATION_BYTES];
 
 /// VFE variables and equations with the BIT `V` fuse field tables.
+#[derive(Default)]
 pub struct Vfe<'a> {
     variables: &'a [Variable],
     equations: &'a [Equation],
@@ -280,18 +295,16 @@ impl<'a> Vfe<'a> {
                 return Err(Error::Record(Table::VfieldRegisters, index as u8));
             }
         }
-        let mut ids = [false; 256];
         for (index, field) in self.fields.iter().enumerate() {
             let desc = u16_at(field, 1);
             let (start, stop, register) = (desc & 0x1f, (desc >> 5) & 0x1f, (desc >> 10) & 0xf);
             if desc >> 14 != 0
                 || start > stop
                 || usize::from(register) >= self.field_registers.len()
-                || ids[usize::from(field[0])]
+                || self.fields[..index].iter().any(|f| f[0] == field[0])
             {
                 return Err(Error::Record(Table::VfieldFields, index as u8));
             }
-            ids[usize::from(field[0])] = true;
         }
         Ok(())
     }
@@ -387,20 +400,22 @@ impl<'a> Vfe<'a> {
                 return Err(reference);
             }
         }
-        // No cycles: resolve equations whose successors are resolved.
-        let mut resolved = [false; MAX_EQUATIONS];
+        // No cycles: resolve equations whose successors are resolved. One bit for each, because a
+        // `[bool; MAX_EQUATIONS]` is cleared with `memset`, which a kernel object must not call.
+        let mut resolved = [0u32; MAX_EQUATIONS.div_ceil(32)];
+        let is_set = |bits: &[u32], n: usize| bits[n / 32] & (1 << (n % 32)) != 0;
         loop {
             let mut progress = false;
             let mut pending = false;
             for (index, equation) in self.equations.iter().enumerate() {
-                if equation[0] == EQU_DISABLED || resolved[index] {
+                if equation[0] == EQU_DISABLED || is_set(&resolved, index) {
                     continue;
                 }
                 let ready = Self::successors(equation)
                     .iter()
-                    .all(|&n| n == SKIP || resolved[usize::from(n)]);
+                    .all(|&n| n == SKIP || is_set(&resolved, usize::from(n)));
                 if ready {
-                    resolved[index] = true;
+                    resolved[index / 32] |= 1 << (index % 32);
                     progress = true;
                 } else {
                     pending = true;
@@ -494,6 +509,7 @@ pub const THERM_DEVICE_GPU: u8 = 1;
 pub const THERM_CHANNEL_DEVICE: u8 = 1;
 
 /// The thermal device and channel tables.
+#[derive(Default)]
 pub struct Thermal<'a> {
     devices: &'a [[u8; 3]],
     channels: &'a [[u8; 5]],

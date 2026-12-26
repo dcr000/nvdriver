@@ -186,7 +186,8 @@ fn with_sensors(revision: u8, ids: &[u8]) -> Image {
 
 fn sensors(image: &Image, card: &mut Card) -> Result<Vec<(u8, u32, u32)>, VinError> {
     let rom = Gp100Rom::new(&image.rom).unwrap();
-    let vins = VinTable::from_rom(&rom).unwrap();
+    let mut vins = VinTable::default();
+    vins.parse(&rom).unwrap();
     let mut out = [VinCalibration::default(); VINS];
     VinFuses::read(card)?.calibration(&vins, &mut out)?;
     Ok(out
