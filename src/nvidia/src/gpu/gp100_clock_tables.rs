@@ -364,6 +364,7 @@ pub struct Fll {
     pub index: u8,
     pub domain: u8,
     pub device_id: u8,
+    /// Bits 6 to 15 go into no record. [O] They are 0 in every row of two PCIe 16 GB boards.
     pub lut_params: u16,
     pub vin_logic: u8,
     pub vin_sram: u8,
