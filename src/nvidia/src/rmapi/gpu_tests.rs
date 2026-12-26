@@ -1818,6 +1818,49 @@ fn gp104_engine_queries_match_p4_native_hello() {
     expected[..8].copy_from_slice(&[0xe1, 3, 0xe1, 3, 0xe2, 3, 0xe2, 3]);
     assert_eq!(caps, expected);
     assert!(os.ce_reads.is_empty());
+
+    // CE_GET_CAPS_V2 asks for one engine: one read, whatever the other engines would answer.
+    request[8..12].copy_from_slice(&CMD_CE_CAPS_V2.to_le_bytes());
+    request[24..28].copy_from_slice(&8u32.to_le_bytes());
+    let mut one = |os: &mut super::channel_tests::TestOs, engine: u32| {
+        let mut top = request;
+        let mut params = std::vec![0xa5; 8];
+        params[..4].copy_from_slice(&engine.to_le_bytes());
+        assert!(matches!(
+            node.prepare(&call, &mut top),
+            Step::Copy { len: 8, .. }
+        ));
+        let mut writes = UserWrites::default();
+        let rc = node.execute_with(os, &call, &mut top, &mut params, &mut writes);
+        (rc, word(&top, 28), [params[4], params[5]])
+    };
+    let refused = (0, status::NOT_SUPPORTED.0, [0xa5; 2]);
+    for (config, caps) in [
+        (9, [0xe3, 0xe3, 0xe0, 0xe0]),
+        (0x302, [0xe1, 0xe1, 0xe2, 0xe2]),
+    ] {
+        for (engine, low) in (9..).zip(caps) {
+            // `ce_reads` gives its last word first: the unreadable one is left for a second read.
+            os.ce_reads.extend([(0xb300, u32::MAX), (0xb300, config)]);
+            assert_eq!(one(&mut os, engine), (0, 0, [low, 3]));
+            assert_eq!(os.ce_reads.pop(), Some((0xb300, u32::MAX)));
+            assert!(os.ce_reads.is_empty());
+        }
+    }
+    for engine in 9..13 {
+        assert_eq!(one(&mut os, engine), refused);
+        for unreadable in [u32::MAX, 0xbad0_0009] {
+            os.ce_reads.push((0xb300, unreadable));
+            assert_eq!(one(&mut os, engine), refused);
+            assert!(os.ce_reads.is_empty());
+        }
+    }
+    // An engine that this GPU does not have, or that is no copy engine, costs no read.
+    os.ce_reads.push((0xb300, 9));
+    for engine in [0, 8, 13, 14, 15, 18, 19, u32::MAX] {
+        assert_eq!(one(&mut os, engine), refused);
+    }
+    assert_eq!(os.ce_reads.len(), 1);
 }
 
 #[test]
