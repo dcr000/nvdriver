@@ -5404,12 +5404,18 @@ fn bus_info_lookup(
         | cpu_rm_info::BUS_INFO_INDEX_NONCOHERENT_DMA_FLAGS => {
             return cpu_rm_info::bus_info(idx, cpu_rm_info::LinkCaps::default());
         }
+        0xe => 2,       // GPU_GART_FLAGS: UNIFIED, for every GPU (`getBusInfos` [S])
         0xf => bus,     // BUS_NUMBER
         0x10 => slot,   // DEVICE_NUMBER
         0x2c => domain, // DOMAIN_NUMBER
         0x2d => link_caps
             .and_then(pcie_gen_info_from_caps)
             .unwrap_or(0x0022_2000), // PCIE_GEN_INFO
+        // INTERFACE_TYPE and GPU_INTERFACE_TYPE: the bus type of index 0, because RM supports no AGP bridges any
+        // more (580.178.04 `kern_bus_ctrl.c` `getBusInfos` [S]).
+        0x13 | 0x2e => 3,
+        // SYSMEM_CONNECTION_TYPE: PCIe, the link that `sysmem_link` of the UVM interface reports too.
+        0x33 => 0,
         _ => return cpu_rm_info::bus_gart_info(idx, family),
     })
 }
