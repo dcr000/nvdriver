@@ -3068,6 +3068,22 @@ Existing entries keep their original numbers.
   `0x20803001`/`0x20803002` arms), comments `stock divergence SD-301`.
 - **Status:** open (opt-in, default off). Not run on hardware.
 
+### SD-293: an active NVLink link of a Tesla P100 SXM2 is reported with GV100's clocks and rates
+
+- **Stock:** its answer to `0x20803002` (NVLINK_GET_NVLINK_STATUS) for an active link of a P100 SXM2 (`10de:15f9`) was not
+  recorded. NVLink 1.0 is nominally 20 GB/s per link and direction, NVLink 2.0 is 25 GB/s.
+- **nvdriver:** says version 1.0 for such a link, but the link clock, the reference clock, the line rate and the data rate
+  beside it are NVLink 2.0 numbers (25,781 Mbps, 25,000,000 KiB/s), the same as in GV100's 595 and 620 blocks, and so
+  are the link's capability bits and its width.
+- **Why:** the numbers were there before the version was corrected, and no recording of a P100 SXM2 says what to put there.
+  A number derived from the nominal rate would only look like a measured one.
+- **Stock's likely reason:** guess: it reports what the link was trained to, which on NVLink 1.0 is slower.
+- **Suspect it when:** `nvidia-smi nvlink -s` on a P100 SXM2 shows about 25 GB/s per link, or a program weighs the NVLink
+  paths of P100s by that rate.
+- **Code:** `encode_status_with_pci` in `src/nvidia/src/gpu/nvlink.rs`.
+- **Status:** open. The PCIe boards are not affected: they report no link. For the 16 GB board (`10de:15f8`) that was
+  recorded, for the 12 GB board (`10de:15f7`) it is inferred.
+
 ## Channel preemption
 
 ### SD-3343: GV100 serves only some software methods of the graphics classes, without waiting for the engine

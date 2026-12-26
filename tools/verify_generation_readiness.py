@@ -99,7 +99,11 @@ fn interconnect(ctx: &mut Context) {
     assert_eq!(nvlink_protocol_line_rate_mbps(p.version, 3), 75_000);
     let mut out = [0; CAPS_PARAMS_BYTES];
     assert_eq!(encode_caps(p, 0, 0, &mut out), NvStatus::OK);
-    assert_eq!(&out[8..], &[0; CAPS_PARAMS_BYTES - 8]);
+    // Only the two `lenMasks` words are set: an empty link mask has one mask word.
+    let mut empty = [0; CAPS_PARAMS_BYTES - 8];
+    empty[8] = 1;
+    empty[24] = 1;
+    assert_eq!(out[8..], empty);
     ctx.selected |= 32;
 }
 fn extension(ctx: &mut Context) {

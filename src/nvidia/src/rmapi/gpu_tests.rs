@@ -19487,7 +19487,8 @@ fn nvlink_error_counters_are_cleared_as_in_stock() {
 
 /// `0x20803002` on a Tesla P100 PCIe 16 GB (10de:15f8): stock 580.178.04 answers with no
 /// enabled link; the only non-zero word of the 13,344-byte reply is `enabledLinks.lenMasks`
-/// (+0x08) = 1 [O]. The 12 GB PCIe board (10de:15f7, not observed) gets the same reply.
+/// (+0x08) = 1 [O]. The 12 GB PCIe board (10de:15f7, not observed) gets the same reply. The
+/// P100 SXM2 (10de:15f9) names its four links (mask 0xf).
 #[test]
 fn gp100_pcie_nvlink_status_has_no_enabled_link() {
     let status_of = |sub: &mut Gp100Subdevice| {
@@ -19518,6 +19519,15 @@ fn gp100_nvlink_status_names_the_links_of_the_caps_in_every_layout() {
         (0x1400_00a1, 0x1db5_10de, 0x3f),
     ] {
         let mut sub = Gp100Subdevice::with_chip(boot0, pci);
+        let gv100 = boot0 == 0x1400_00a1;
+        if gv100 {
+            // GV100's caps name the links that the start of the card found, here all six.
+            sub.facts().gv100_nvlink_caps = Some(crate::gpu::nvlink_gv100::Gv100NvlinkCaps {
+                discovered: 0x3f,
+                enabled: 0x3f,
+                ..Default::default()
+            });
+        }
         let mut caps = std::vec![0xa5u8; 48];
         assert_eq!(sub.control(CMD_NVLINK_CAPS, &mut caps), status::OK.0);
         assert_eq!(word(&caps, 0x0c), mask, "{pci:#x}");
@@ -19526,6 +19536,10 @@ fn gp100_nvlink_status_names_the_links_of_the_caps_in_every_layout() {
             (13_864, 0x20, 216, 1),
             (27_704, 0x28, 216, 2),
         ] {
+            // GV100's 580 block: `gv100_nvlink_status_writes_only_enabled_link_fields`.
+            if gv100 && bytes == 13_344 {
+                continue;
+            }
             let mut reply = std::vec![0xa5u8; bytes];
             assert_eq!(sub.control(CMD_NVLINK_STATUS, &mut reply), status::OK.0);
             assert_eq!(word(&reply, 0x00), mask, "{pci:#x} {bytes}");
