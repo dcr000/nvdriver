@@ -5,10 +5,10 @@
 //! The order is that of Linux v6.8 Nouveau for this chip (`nv130_chipset`: `gm200_acr` on
 //! `gm200_pmu`, no SEC2): reset GR and PFIFO, set PGRAPH up, let the high-secure ACR on the PMU
 //! protect the region. Nouveau's ACR also loads the two falcons out of it. The one of 580.178.04
-//! leaves that to the PMU's own firmware, which [`firmware`] starts and asks. [`stop`] puts GR in
-//! reset, runs linux-firmware's unload image, which releases the region, and restores the
-//! registers. NVIDIA's driver binds to the card again after that; it cannot while a region is still
-//! protected.
+//! leaves that to the PMU's own firmware, which [`firmware`] starts and asks. [`recovery`] resets GR
+//! after a program error and starts both again out of the same region. [`stop`] puts GR in reset,
+//! runs linux-firmware's unload image, which releases the region, and restores the registers.
+//! NVIDIA's driver binds to the card again after that; it cannot while a region is still protected.
 use super::{
     acr_wpr_region::INDEXED_REGISTER as WPR_INFO,
     bar0_poll::is_pri_fault_word,
@@ -32,12 +32,14 @@ pub mod firmware;
 pub mod graphics;
 pub mod memory;
 pub mod pmu;
+pub mod recovery;
 pub mod voltage;
 
 use checks::{check_idle, devices, protects, regions, Bounds};
 use firmware::PmuFirmware;
 use graphics::{ContextSizes, MmuBuffers};
 use memory::{AcrImage, Images, Layout};
+use recovery::RecoveryStep;
 use voltage::Voltage;
 
 const PMC_ENABLE_FIFO: u32 = 1 << 8;
@@ -137,6 +139,18 @@ pub mod note {
     pub const PMU_INTERRUPTS: u32 = 0x4c47_0387;
     /// After each request: 0 no reply, 1 a short one, which has no status, 2 a whole one.
     pub const REPLY_COPY: u32 = 0x4c47_0388;
+
+    // [`recover`](super::recovery::recover), with the notes of the steps it repeats in between.
+    /// Head of the PMU's message queue in 31:16 and its tail as it begins: not equal when the
+    /// firmware has sent something unasked.
+    pub const RECOVERY_QUEUE: u32 = 0x4c47_0389;
+    /// 0 or an errno, then the milliseconds it took.
+    pub const RECOVERY_RESULT: u32 = 0x4c47_038a;
+    pub const RECOVERY_MS: u32 = 0x4c47_038b;
+    /// FECS mailbox 1 after the request to halt: 1 done, 2 failed. Anything else is no answer in
+    /// time; the driver leaves all ones there. No note when FECS could not be asked, or when the
+    /// voltage ended the wait.
+    pub const RECOVERY_HALT: u32 = 0x4c47_038c;
 }
 
 /// The steps of [`start`] as `note::STAGE` reports them. `Check` comes first; the gaps are steps of
@@ -168,6 +182,12 @@ pub trait Host: RegisterIo {
     /// Gives the CPU away until the next scheduler tick.
     fn tick(&mut self);
     fn note(&mut self, code: u32, value: u32);
+    /// Whether the time of the whole sequence is up. Every wait then ends with its next look.
+    fn expired(&mut self) -> bool {
+        false
+    }
+    /// A step of [`recovery::recover`] has ended, with 0 or an errno, after that many microseconds.
+    fn recovery_step(&mut self, _step: RecoveryStep, _errno: i32, _microseconds: u64) {}
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -311,11 +331,11 @@ impl Session {
 
     /// Whether the PMU's firmware must not be started again before somebody has looked at the card:
     /// a voltage register changed, the firmware did not answer as expected, a step failed after it
-    /// had started ([`stop_after_failure`] for the steps of the caller), or it could not be
-    /// stopped. The next start would take a changed voltage for the normal one. A card that answers
-    /// nothing at all is not such a case, see [`unreadable`](Self::unreadable). No call takes this
-    /// back, and [`start`] refuses the session. A new session knows nothing of it, so the caller
-    /// remembers it for the card.
+    /// had started ([`stop_after_failure`] for the steps of the caller),
+    /// [`recover`](recovery::recover) failed, or it could not be stopped. The next start would take
+    /// a changed voltage for the normal one. A card that answers nothing at all is not such a case,
+    /// see [`unreadable`](Self::unreadable). No call takes this back, and [`start`] refuses the
+    /// session. A new session knows nothing of it, so the caller remembers it for the card.
     pub fn distrusted(&self) -> bool {
         self.distrusted
     }
@@ -335,6 +355,18 @@ impl Session {
     /// [`start`] refuses the session.
     pub fn unreadable(&self) -> bool {
         self.unreadable
+    }
+
+    /// `error` ended a step while the PMU's firmware ran.
+    fn mark<H: Host>(&mut self, host: &mut H, error: Error) {
+        match error {
+            Error::Voltage => {
+                self.distrusted = true;
+                self.voltage_changed = true;
+            }
+            Error::Unreadable => self.unreadable = true,
+            _ => self.mark_failed(host),
+        }
     }
 
     /// A step failed although the PMU's firmware ran. On a card that is gone every step fails, so
@@ -406,7 +438,7 @@ fn wait<H: Host>(
         if let Some(value) = answer(host)? {
             return Ok(value);
         }
-        if host.monotonic_ns().wrapping_sub(start) >= ANSWER_NS {
+        if host.monotonic_ns().wrapping_sub(start) >= ANSWER_NS || host.expired() {
             return Err(Error::Timeout);
         }
         host.tick();
@@ -483,7 +515,7 @@ fn run<H: Host>(
     step(host, Stage::Reset, |host| {
         let bits = devices(host)?.graphics | PMC_ENABLE_FIFO;
         session.reset_mask = bits;
-        graphics::cycle(host, bits)
+        graphics::cycle(host, bits, 2)
     })?;
     step(host, Stage::Enable, |host| {
         host.write32(PMC_ENABLE, u32::MAX)?;
@@ -508,7 +540,8 @@ fn run<H: Host>(
         firmware::start(host, session, layout, &before, &mut pmu_firmware)
     })?;
     step(host, Stage::Requests, |host| {
-        firmware::request_graphics(host, layout.surface(), &before, pmu_firmware.transport)
+        let transport = pmu_firmware.transport;
+        firmware::request_graphics(host, layout.surface(), &before, transport, false)
     })?;
     step(host, Stage::Falcons, |host| {
         let sizes = graphics::start_falcons(host, &before)?;
@@ -567,14 +600,9 @@ pub fn start<H: Host>(
     };
     let result = run(host, session, layout, images, pmu_firmware, init_graphics);
     if let Err(error) = result {
-        match error {
-            Error::Voltage => {
-                session.distrusted = true;
-                session.voltage_changed = true;
-            }
-            Error::Unreadable => session.unreadable = true,
-            _ if session.pmu_runs || error == Error::PmuFirmware => session.mark_failed(host),
-            _ => {}
+        let of_the_firmware = [Error::Voltage, Error::Unreadable, Error::PmuFirmware];
+        if session.pmu_runs || of_the_firmware.contains(&error) {
+            session.mark(host, error);
         }
         let _ = stop(host, session, Some(images.unload));
     }

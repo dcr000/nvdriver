@@ -41,11 +41,11 @@ fn enable<H: Host>(host: &mut H, bits: u32, value: u32) -> Result<(), Error> {
     Ok(())
 }
 
-/// A reset cycle of the engines with these `NV_PMC_ENABLE` bits.
-pub fn cycle<H: Host>(host: &mut H, bits: u32) -> Result<(), Error> {
+/// A reset cycle of the engines with these `NV_PMC_ENABLE` bits, with a pause after each change.
+pub fn cycle<H: Host>(host: &mut H, bits: u32, pause_us: u32) -> Result<(), Error> {
     for value in [0, bits] {
         enable(host, bits, value)?;
-        host.delay_us(2);
+        host.delay_us(pause_us);
     }
     Ok(())
 }
