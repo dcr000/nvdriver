@@ -247,6 +247,8 @@ static int nv_rs_probe(struct pci_dev *pdev, const struct pci_device_id *id)
         (info.boot0 >> 20) == 0xbadU || (info.boot42 >> 20) == 0xbadU) {
         error = -ENODEV; goto fail_lease;
     }
+    if (nv_rs_pci_keep_state_for_reset(lease))
+        dev_warn(&pdev->dev, "PCI configuration not kept; the GPU will not come back from a PCIe slot reset\n");
     info.vendor = pdev->vendor; info.device = pdev->device;
     info.subvendor = pdev->subsystem_vendor; info.subdevice = pdev->subsystem_device;
     error = nv_rs_gpu_owner_create(lease, &info, &owner);
@@ -1539,6 +1541,9 @@ static pci_ers_result_t nv_rs_aer_error_detected(struct pci_dev *pdev,
      * Bus Master clear afterward in case an in-flight bring-up re-enabled it. */
     pci_clear_master(pdev);
     if (owner) {
+        /* A reset always follows. After any other error slot_reset has only the PCI command register to tell. */
+        if (state == pci_channel_io_frozen)
+            nv_rs_gpu_owner_note_aer_link_reset(owner);
         nv_rs_gpu_owner_set_aer_recovering(owner, true);
         if (nv_rs_gpu_owner_trylock_diagnostic_open(owner)) {
             nv_rs_gpu_owner_unlock_diagnostic_open(owner);
@@ -1570,6 +1575,35 @@ static DECLARE_WAIT_QUEUE_HEAD(nv_rs_aer_boot_wait);
 void nv_rs_pci_notify_boot_ended(void)
 {
     wake_up_all(&nv_rs_aer_boot_wait);
+}
+
+/* stock divergence SD-272. The PCI core resets the link and leaves it to the driver to restore the BARs and the command
+ * register, without which no register can be read. Returns false when the diagnostic open lock was not free in time.
+ *
+ * That lock keeps out a runtime suspend, which uses the same saved state in `pdev` and does not take the device's lock.
+ * Nobody waits for it without a time limit, so holding it here cannot block another task for good. */
+static bool nv_rs_aer_restore_config(struct nv_rs_gpu_owner *owner, u32 gpu_id)
+{
+    void *gpu = nv_rs_gpu_owner_state(owner);
+    bool was_reset;
+
+    if (!nv_rs_gpu_owner_lock_diagnostic_open(owner, 10000))
+        return false;
+    was_reset = nv_rs_gpu_owner_take_aer_link_reset(owner);
+    /* What the suspend of a sleeping GPU saved is for its resume. */
+    if (!nv_rs_gpu_pm_is_suspended(gpu) && !nv_rs_gpu_pm_is_runtime_suspended(gpu) && !nv_rs_ga10x_asleep(gpu_id)) {
+        struct nv_rs_pci *lease = nv_rs_gpu_owner_pci_get(owner);
+
+        if (nv_rs_pci_restore_after_reset(lease))
+            was_reset = true;
+        nv_rs_pci_put(lease);
+        /* A reset ends GSP-RM, and video memory may be lost with it. A session that is still open cannot go on: this
+         * quarantines it, and slot_reset then disconnects. Otherwise the next open zeroes the heap again. */
+        if (was_reset)
+            nv_rs_gpu_pm_mark_suspend_teardown_skipped(gpu_id);
+    }
+    nv_rs_gpu_owner_unlock_diagnostic_open(owner);
+    return true;
 }
 
 static pci_ers_result_t nv_rs_aer_slot_reset(struct pci_dev *pdev)
@@ -1615,7 +1649,7 @@ static pci_ers_result_t nv_rs_aer_slot_reset(struct pci_dev *pdev)
         return PCI_ERS_RESULT_DISCONNECT;
     }
 
-    if (pci_enable_device_mem(pdev)) {
+    if (!nv_rs_aer_restore_config(owner, gpu_id) || pci_enable_device_mem(pdev)) {
         pci_clear_master(pdev);
         return PCI_ERS_RESULT_DISCONNECT;
     }

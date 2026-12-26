@@ -105,6 +105,7 @@ unsigned int bus;
 #endif
 unsigned int slot,function;struct device dev;int references,enables,region,mappings;bool disconnected,master;resource_size_t start,length;unsigned long flags;
 bool pcie, pending_timeout, state_saved, save_corrupts_command;
+bool config_cleared; /* by a reset */
 u32 saved_config_space[16];
 unsigned int saves;
 int command_read_error, device_status_read_error;
@@ -287,6 +288,21 @@ static int pci_save_state(struct pci_dev *p)
     p->saves++;
     return 0;
 }
+struct pci_saved_state { u32 config_space[16]; };
+static struct pci_saved_state *pci_store_saved_state(struct pci_dev *p)
+{
+    struct pci_saved_state *state = p->state_saved ? kzalloc(sizeof(*state), GFP_KERNEL) : NULL;
+
+    if (state)
+        memcpy(state->config_space, p->saved_config_space, sizeof state->config_space);
+    return state;
+}
+static int pci_load_saved_state(struct pci_dev *p, struct pci_saved_state *state)
+{
+    memcpy(p->saved_config_space, state->config_space, sizeof state->config_space);
+    p->state_saved = true;
+    return 0;
+}
 static bool pci_is_pcie(struct pci_dev *p)
 {
     return p->pcie;
@@ -299,7 +315,7 @@ static int pci_read_config_word(struct pci_dev *p, int where, u16 *value)
         return 0;
     }
     assert(where == PCI_COMMAND);
-    *value = p->master ? PCI_COMMAND_MASTER : 0;
+    *value = (p->master ? PCI_COMMAND_MASTER : 0) | (p->enables && !p->config_cleared ? PCI_COMMAND_MEMORY : 0);
     return p->command_read_error;
 }
 #endif
@@ -350,6 +366,7 @@ static void pci_restore_state(struct pci_dev *p)
     assert(p->state_saved);
     p->master = p->saved_config_space[PCI_COMMAND / 4] & PCI_COMMAND_MASTER;
     p->state_saved = false;
+    p->config_cleared = false;
 }
 static int pci_wait_for_pending_transaction(struct pci_dev *p)
 {

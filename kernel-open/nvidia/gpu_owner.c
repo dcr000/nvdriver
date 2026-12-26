@@ -62,6 +62,7 @@ struct nv_rs_gpu_owner {
     bool runtime_stop_req;
     bool runtime_stopping;
     bool aer_recovering;
+    bool aer_link_reset;
     struct mutex runtime_gr_reset_lock;
     spinlock_t runtime_gr_reset_spin; /* also held while either request is posted */
     atomic_t runtime_gr_reset_state; /* 0=idle, 1=pending, 2=in_flight, 3=preparing */
@@ -2112,6 +2113,20 @@ void nv_rs_gpu_owner_set_aer_recovering(struct nv_rs_gpu_owner *owner, bool reco
         return;
     smp_store_release(&owner->aer_recovering, recovering);
 }
+
+void nv_rs_gpu_owner_note_aer_link_reset(struct nv_rs_gpu_owner *owner)
+{
+    owner->aer_link_reset = true;
+}
+
+bool nv_rs_gpu_owner_take_aer_link_reset(struct nv_rs_gpu_owner *owner)
+{
+    bool link_reset = owner->aer_link_reset;
+
+    owner->aer_link_reset = false;
+    return link_reset;
+}
+
 void nv_rs_bringup_note(struct nv_rs_pci *pci, u32 code, u32 value)
 {
     if (!pci)
@@ -2342,13 +2357,18 @@ void nv_rs_gpu_owner_unlock_diagnostic_open(struct nv_rs_gpu_owner *owner)
     wake_up_all(&owner->diagnostic_wait);
 }
 
+bool nv_rs_gpu_owner_lock_diagnostic_open(struct nv_rs_gpu_owner *owner, unsigned int timeout_ms)
+{
+    return !NV_RS_WAIT_TIMEOUT("nvidia_rs",
+                               !wait_event_timeout(owner->diagnostic_wait,
+                                                   nv_rs_gpu_owner_trylock_diagnostic_open(owner),
+                                                   msecs_to_jiffies(timeout_ms)),
+                               timeout_ms, "release of the diagnostic open lock");
+}
+
 bool nv_rs_gpu_owner_wait_diagnostic_open(struct nv_rs_gpu_owner *owner, unsigned int timeout_ms)
 {
-    if (NV_RS_WAIT_TIMEOUT("nvidia_rs",
-                           !wait_event_timeout(owner->diagnostic_wait,
-                                               nv_rs_gpu_owner_trylock_diagnostic_open(owner),
-                                               msecs_to_jiffies(timeout_ms)),
-                           timeout_ms, "release of the diagnostic open lock"))
+    if (!nv_rs_gpu_owner_lock_diagnostic_open(owner, timeout_ms))
         return false;
     nv_rs_gpu_owner_unlock_diagnostic_open(owner);
     return true;
