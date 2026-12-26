@@ -106,8 +106,8 @@ fn signature(falcon: u32) -> Vec<u8> {
 
 /// Every record a start needs. `register` is the only one of PGRAPH's register list.
 fn records(register: u32) -> Vec<(u32, Vec<u8>)> {
-    // Of the region's packed records only the checksums are looked at here. What is in them is
-    // checked when `wpr_blob` makes the region of them, and its tests do that.
+    // Of the region's packed records only the checksums are looked at here, and that they unpack.
+    // What is in them is checked when `wpr_blob` makes the region of them, and its tests do that.
     let region = wpr_blob::GP100_IMAGE_RECORDS.into_iter();
     let mut records: Vec<_> = region
         .map(|descriptor| (descriptor, words(&[descriptor; 48])))
@@ -143,6 +143,9 @@ fn container(header: &[u32], image: usize) -> Vec<u8> {
 }
 
 const REGISTER: u32 = 0x40_4154;
+/// Where a record's header has its size after unpacking and its flags; bit 0 means "packed".
+const DECODED_SIZE: usize = 12;
+const FLAGS: usize = 20;
 
 impl Files {
     pub(crate) fn good() -> Self {
@@ -227,6 +230,21 @@ impl Files {
             let record = records.iter_mut().find(|record| record.0 == descriptor);
             record.unwrap().1 = bytes;
         })
+    }
+
+    /// The same files with another word in the header of a record.
+    fn with_header(mut self, descriptor: u32, field: usize, value: u32) -> Self {
+        let records = records(REGISTER);
+        let index = records.iter().position(|record| record.0 == descriptor);
+        let at = 48 + 64 * index.unwrap() + field;
+        self.pack[at..at + 4].copy_from_slice(&value.to_le_bytes());
+        self
+    }
+
+    /// The start is refused because of this record.
+    fn lacks(&self, descriptor: u32) {
+        let failed = self.failure_naming("gp100.fw lacks a usable record");
+        assert_eq!(failed, Some((Prepare::AcrRecords, -22)), "{descriptor:#x}");
     }
 
     fn without_record(descriptor: u32) -> Self {
@@ -333,21 +351,28 @@ fn a_damaged_record_is_refused_and_the_log_names_the_file() {
 /// The checksums cover neither the header of a record nor whose bytes it holds.
 #[test]
 fn a_stored_record_the_region_cannot_use_is_refused() {
-    let refused = |files: Files, descriptor: u32| {
-        let failed = files.failure_naming("gp100.fw lacks a usable record");
-        assert_eq!(failed, Some((Prepare::AcrRecords, -22)), "{descriptor:#x}");
-    };
-    let good = records(REGISTER);
     for descriptor in stored_records() {
-        // The flag of a packed record.
-        let mut files = Files::good();
-        let index = good.iter().position(|record| record.0 == descriptor);
-        files.pack[48 + 64 * index.unwrap() + 20] |= 1;
-        refused(files, descriptor);
-        refused(Files::with_record(descriptor, vec![0; 28]), descriptor);
+        Files::good().with_header(descriptor, FLAGS, 1).lacks(descriptor);
+        Files::with_record(descriptor, vec![0; 28]).lacks(descriptor);
     }
     let [_, _, fecs, ..] = stored_records();
-    refused(Files::with_record(fecs, signature(wpr_blob::FALCON_GPCCS)), fecs);
+    Files::with_record(fecs, signature(wpr_blob::FALCON_GPCCS)).lacks(fecs);
+}
+
+/// The records of the region that are packed, without the netlist: a header that says "packed" over
+/// bytes that are not, and a size that no record of the region has.
+#[test]
+fn a_packed_record_of_the_region_that_does_not_unpack_is_refused() {
+    let stored = stored_records();
+    let records = wpr_blob::GP100_IMAGE_RECORDS.into_iter().skip(1);
+    let packed: Vec<_> = records.filter(|record| !stored.contains(record)).collect();
+    assert_eq!(packed.len(), 4);
+    for descriptor in packed {
+        let packed = || Files::good().with_header(descriptor, FLAGS, 1);
+        packed().lacks(descriptor);
+        let too_large = REGION_RECORD_BYTES as u32 + 1;
+        packed().with_header(descriptor, DECODED_SIZE, too_large).lacks(descriptor);
+    }
 }
 
 #[test]

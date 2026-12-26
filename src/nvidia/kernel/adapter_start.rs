@@ -4583,25 +4583,30 @@ mod pm_verify_tests {
     /// The two writes are the address of the flush page and the 0 that takes it back.
     #[test]
     fn a_missing_file_of_the_signed_start_leaves_no_flush_page() {
-        use crate::{gp100_signed_gr::tests::Files, gpu_registry};
+        use crate::{
+            gp100_signed_gr::tests::{Files, Restore},
+            gpu_registry,
+        };
         use nv_rs_core::gpu::{
             acr_inputs::FLUSH_ADDRESS_REGISTER, legacy_hal::chip::profile_for_chip,
         };
         let start = |gpu: &GpuFixture| {
             let mut key = gpu_registry::Key::invalid();
-            // SAFETY: the fixture's GPU and PCI token outlive the entry, which ends below.
+            // SAFETY: the fixture's GPU and PCI token outlive the entry, which `_entry` ends.
             let published =
                 unsafe { gpu_registry::nv_rs_gpu_registry_publish(gpu.raw, gpu.pci, &mut key) };
             assert_eq!(published, 0);
+            let _entry = Restore(|| {
+                // SAFETY: the start has given its lease back.
+                let retired = unsafe { gpu_registry::nv_rs_gpu_registry_retire(gpu.raw, &key) };
+                assert!(retired == 0 || std::thread::panicking());
+            });
             let pages = gpu.live_dma();
             let gp100 = profile_for_chip(ChipId::Gp100);
             let result = super::boot_maxwell_pascal_pre_gsp(&gpu.lease(), gp100, 1, true);
             assert_eq!(gpu.live_dma(), pages);
             // SAFETY: the fixture exclusively owns this test register map.
             assert_eq!(unsafe { fixture_mmio_get(FLUSH_ADDRESS_REGISTER.into()) }, 0);
-            // SAFETY: the start has given its lease back.
-            let retired = unsafe { gpu_registry::nv_rs_gpu_registry_retire(gpu.raw, &key) };
-            assert_eq!(retired, 0);
             result
         };
         let missing = Files::without_unload_image();

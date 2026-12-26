@@ -76,6 +76,8 @@ const ACR_RECORDS: [(u32, usize); 6] = [
 const ACR_BYTES: usize = 0x304c;
 /// Room for the decoded netlist.
 const NETLIST_BYTES: usize = 0x2_0000;
+/// Room for a decoded record of the region; the largest is the PMU's image with 0x2d000 bytes.
+const REGION_RECORD_BYTES: usize = 0x4_0000;
 /// The netlist region `sw_non_ctx_load`.
 const REGION_NONCTX: u32 = 6;
 
@@ -142,6 +144,23 @@ impl Records {
         let region = netlist.and_then(|netlist| netlist.get(id));
         region.map_or(&[], |region| region.bytes)
     }
+}
+
+/// Unpacks the records of the region once; the netlist is unpacked already. A checksum covers the
+/// stored bytes, not the header that says how to unpack them.
+#[inline(never)]
+fn unpack_region_records(pack: &Pack<'_>) -> Result<(), i32> {
+    // SAFETY: all-zero is a valid `Workspace`, which says so itself.
+    let mut workspace = unsafe { Heap::<Workspace>::zeroed() }.ok_or(-12)?;
+    let mut scratch = HeapBuf::alloc(REGION_RECORD_BYTES).ok_or(-12)?;
+    let [_netlist, records @ ..] = &wpr_blob::GP100_IMAGE_RECORDS;
+    for &descriptor in records {
+        let record = pack.descriptor(descriptor).ok_or(-2)?;
+        let size = record.header.decoded_size as usize;
+        let output = scratch.as_mut_slice().get_mut(..size).ok_or(-22)?;
+        decode(pack, descriptor, output, workspace.get())?;
+    }
+    Ok(())
 }
 
 /// Decodes a record of exactly the size of `output`.
@@ -311,13 +330,15 @@ unsafe fn collect(pci: *mut c_void, pack: Result<&LoadedPack, i32>) -> Result<Fi
     }
     compare_checksums(&pack)?;
     wpr_blob::check_gp100_stored_records(&pack).map_err(|_| (Prepare::AcrRecords, -22))?;
+    let records = Records::decode(&pack)?;
+    unpack_region_records(&pack).map_err(|error| (Prepare::AcrRecords, error))?;
     let file = |step, name: &CStr| {
         // SAFETY: the caller's contract; the name is NUL-terminated.
         unsafe { FirmwareFile::request(pci, name.as_ptr().cast()) }
             .map_err(|error| (step, error.errno()))
     };
     let firmware = Firmware {
-        records: Records::decode(&pack)?,
+        records,
         bootloader: file(Prepare::BootloaderFile, ACR_BOOTLOADER)?,
         unload: file(Prepare::UnloadFile, ACR_UNLOAD)?,
     };
@@ -329,9 +350,9 @@ unsafe fn collect(pci: *mut c_void, pack: Result<&LoadedPack, i32>) -> Result<Fi
     Ok(firmware)
 }
 
-/// The files are good, and the start goes on as without the parameter.
+/// The files passed the checks, and the start goes on as without the parameter.
 pub(super) fn log_not_started(pci: *mut c_void) {
-    let what = c"gp100_signed_gr: every firmware file is there and usable; this version does not start FECS and GPCCS yet";
+    let what = c"gp100_signed_gr: every firmware file is there and passed its checks; this version does not start FECS and GPCCS yet";
     log(pci, what, -95);
 }
 
