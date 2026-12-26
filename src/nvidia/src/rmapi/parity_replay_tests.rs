@@ -9,9 +9,22 @@
 //! <time> <tid> ctrl obj <hex> cmd <hex> size <n> status <hex> took <s> in <hex bytes> out <hex bytes>
 //! ```
 //!
-//! Other lines are skipped. The objects are made again from the `alloc` lines, with default parameters because the
-//! recording does not hold theirs, and each control is sent with the recorded bytes. The result is a table with one
-//! line per command and one of these letters (the worst one of its calls):
+//! A newer recorder writes one file per process, which starts with a `proc` line, and adds
+//!
+//! ```text
+//! <time> <tid> mark <question of the program>(<its arguments>)
+//! <time> <tid> alloc <as above> psize <n> in <hex bytes> out <hex bytes>
+//! <time> <tid> free root <hex> parent <hex> old <hex> status <hex> took <s>
+//! <time> <tid> ctrl <as above> [ptr <offset> <hex bytes before> <hex bytes after, or '='>]...
+//! ```
+//!
+//! A folder in `NV_RS_STOCK_LOG` stands for all `*.log` files below it. Such a file has the name of its folder, or of
+//! the last mark.
+//!
+//! Other lines are skipped. The objects are made again from the `alloc` lines, with default parameters where the
+//! recording does not hold theirs, and each control is sent with the recorded bytes. The bytes that a `ptr` names are
+//! compared too: they stand behind the parameters. The result is a table with one line per command and one of these
+//! letters (the worst one of its calls):
 //!
 //! * A: stock answers 0, this node an error. A real gap.
 //! * B: both answer 0, and words differ that are not known to change on their own.
@@ -141,6 +154,14 @@ const PDI_ENTRIES: [u32; 2] = [0x23, 0x24];
 fn word(bytes: &[u8], offset: usize) -> u32 {
     u32::from_le_bytes(bytes[offset..offset + 4].try_into().unwrap())
 }
+fn quad(bytes: &[u8], offset: usize) -> u64 {
+    u64::from(word(bytes, offset)) | u64::from(word(bytes, offset + 4)) << 32
+}
+/// Copies as much as both have.
+fn overlay(to: &mut [u8], from: &[u8]) {
+    let len = to.len().min(from.len());
+    to[..len].copy_from_slice(&from[..len]);
+}
 fn put(bytes: &mut [u8], offset: usize, value: u32) {
     bytes[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
 }
@@ -159,6 +180,9 @@ fn hex_word(text: &str) -> Option<u32> {
     u32::from_str_radix(text.trim_start_matches("0x"), 16).ok()
 }
 fn hex_bytes(text: &str) -> Option<Vec<u8>> {
+    if text == "-" {
+        return Some(Vec::new());
+    }
     if !text.is_ascii() || !text.len().is_multiple_of(2) {
         return None;
     }
@@ -176,6 +200,7 @@ enum Event {
         handle: u32,
         class: u32,
         status: u32,
+        params: Option<AllocParams>,
     },
     Control {
         object: u32,
@@ -185,7 +210,42 @@ enum Event {
         /// The parameters before and after, up to the limit of the recorder (60000 bytes).
         input: Vec<u8>,
         output: Vec<u8>,
+        pointers: Vec<Pointer>,
     },
+    Free {
+        client: u32,
+        handle: u32,
+    },
+    /// What the program does from here on.
+    Mark(String),
+}
+
+impl Event {
+    /// The handle that the event names: a client or an object.
+    fn named(&self) -> Option<u32> {
+        match self {
+            Self::Alloc { parent, .. } => Some(*parent),
+            Self::Control { object, .. } => Some(*object),
+            Self::Free { client, .. } => Some(*client),
+            Self::Mark(_) => None,
+        }
+    }
+}
+
+/// The parameters of an allocation. `size` is what the caller said, 0 for nothing.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct AllocParams {
+    size: usize,
+    bytes: Vec<u8>,
+}
+
+/// What the pointer at `at` in the parameters of a control names. The recorder does not know the length, so there may
+/// be more bytes than the command uses.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Pointer {
+    at: usize,
+    before: Vec<u8>,
+    after: Vec<u8>,
 }
 
 /// One recorded process.
@@ -204,6 +264,8 @@ struct Recording {
     events: Vec<(u32, Event)>,
     /// `alloc` and `ctrl` lines that could not be read.
     unreadable: usize,
+    /// From the newer recorder: one process, and the pointers are recorded.
+    whole: bool,
 }
 
 /// `None`: another kind of line. `Some(None)`: a line that should be readable and is not.
@@ -221,8 +283,23 @@ fn parse_line(line: &str) -> Option<Option<(u32, Event)>> {
                 handle: number("new")?,
                 class: number("class")?,
                 status: number("status")?,
+                params: match value("psize") {
+                    Some(size) => Some(AllocParams {
+                        size: size.parse().ok()?,
+                        bytes: hex_bytes(value("in")?)?,
+                    }),
+                    None => None,
+                },
             })
         })(),
+        "free" if number("status") != Some(0) => return None,
+        "free" => number("root")
+            .zip(number("old"))
+            .map(|(client, handle)| Event::Free { client, handle }),
+        "mark" => tokens
+            .get(3)
+            .and_then(|text| text.split('(').next())
+            .map(|text| Event::Mark(text.to_string())),
         "ctrl" => (|| {
             let size: usize = value("size")?.parse().ok()?;
             // Without parameters nothing stands behind `in` and `out`.
@@ -234,6 +311,19 @@ fn parse_line(line: &str) -> Option<Option<(u32, Event)>> {
             if input.len() > size || output.len() != input.len() {
                 return None;
             }
+            let mut pointers = Vec::new();
+            for at in (3..tokens.len()).filter(|at| tokens[*at] == "ptr") {
+                let before = hex_bytes(tokens.get(at + 2)?)?;
+                let after = match *tokens.get(at + 3)? {
+                    "=" => before.clone(),
+                    text => hex_bytes(text)?,
+                };
+                let at = hex_word(tokens[at + 1])? as usize;
+                if at + 8 > input.len() || after.len() != before.len() {
+                    return None;
+                }
+                pointers.push(Pointer { at, before, after });
+            }
             Some(Event::Control {
                 object: number("obj")?,
                 cmd: number("cmd")?,
@@ -241,6 +331,7 @@ fn parse_line(line: &str) -> Option<Option<(u32, Event)>> {
                 size,
                 input,
                 output,
+                pointers,
             })
         })(),
         _ => return None,
@@ -254,6 +345,7 @@ fn parse(name: &str, text: &str) -> Recording {
         ..Recording::default()
     };
     for line in text.lines() {
+        recording.whole |= line.split_whitespace().nth(2) == Some("proc");
         match parse_line(line) {
             Some(Some((thread, event))) => {
                 const COMPUTE: u32 = channel::CLASS_COMPUTE_PASCAL_A;
@@ -300,23 +392,19 @@ fn split(events: Vec<(u32, Event)>) -> Vec<Process> {
                 ..
             } if escape::is_client_class(*class) => {
                 clients.insert(*handle);
-                *handle
+                Some(*handle)
             }
-            Event::Alloc { parent, .. } => *parent,
-            Event::Control { object, .. } => *object,
+            _ => event.named(),
         };
-        if clients.contains(&named) {
+        if let Some(named) = named.filter(|named| clients.contains(named)) {
             with_client.insert(*thread);
             join(*thread, (CLIENT, named));
         }
     }
     let mut givers = BTreeMap::new();
     for (thread, event) in &events {
-        let named = match event {
-            Event::Alloc { parent, .. } => parent,
-            Event::Control { object, .. } => object,
-        };
-        if let Some(giver) = givers.get(named).filter(|_| !with_client.contains(thread)) {
+        let giver = event.named().and_then(|named| givers.get(&named));
+        if let Some(giver) = giver.filter(|_| !with_client.contains(thread)) {
             join(*thread, (THREAD, *giver));
             with_client.insert(*thread);
         }
@@ -371,9 +459,17 @@ fn gpu_ids(events: &[Event]) -> Vec<u32> {
 /// Which GPU the device allocated by event `at` belongs to. Its number is a parameter, which the recording does not
 /// hold, so it is taken from the id that a subdevice of it reports, or else from the last question for an id.
 fn gpu_of_device(events: &[Event], at: usize, ids: &[u32]) -> Option<usize> {
-    let Event::Alloc { handle: device, .. } = events[at] else {
+    let Event::Alloc {
+        handle: device,
+        ref params,
+        ..
+    } = events[at]
+    else {
         return None;
     };
+    if let Some(params) = params.as_ref().filter(|params| params.bytes.len() >= 4) {
+        return Some(word(&params.bytes, 0) as usize).filter(|number| *number < ids.len());
+    }
     let mut subdevices = Vec::new();
     for event in &events[at + 1..] {
         match event {
@@ -383,6 +479,7 @@ fn gpu_of_device(events: &[Event], at: usize, ids: &[u32]) -> Option<usize> {
                 handle,
                 class: gpu::CLASS_SUBDEVICE,
                 status: 0,
+                ..
             } if *parent == device => subdevices.push(*handle),
             Event::Control {
                 object,
@@ -673,6 +770,8 @@ struct Exchange {
     output: Vec<u8>,
     /// The recorder left out the end of the parameters: zeros were sent for it, and it was not compared.
     cut: bool,
+    /// The recorder kept what the pointers name; it stands at the end of `input` and `output`.
+    pointers: bool,
     ours: Ours,
 }
 
@@ -700,7 +799,22 @@ struct Outcome {
     programs: Vec<(String, bool)>,
     exchanges: BTreeMap<u32, Vec<Exchange>>,
     allocations: BTreeMap<u32, Allocations>,
+    /// Per program: classes that were made on one side only, or refused with another status.
+    refusals: BTreeMap<usize, BTreeSet<String>>,
     notes: Vec<String>,
+}
+
+impl Outcome {
+    /// The index of a program; the processes of one share it.
+    fn program(&mut self, name: &str, cuda: bool) -> usize {
+        let at = self.programs.iter().position(|(known, _)| known == name);
+        let at = at.unwrap_or_else(|| {
+            self.programs.push((name.to_string(), false));
+            self.programs.len() - 1
+        });
+        self.programs[at].1 |= cuda;
+        at
+    }
 }
 
 struct Machine {
@@ -713,6 +827,8 @@ struct Machine {
     objects: Vec<Object>,
     /// Controls on a handle that more than one client has: the newest object was taken.
     ambiguous: usize,
+    /// What the last ioctl wrote to addresses of the caller by itself (0x101 and 0x202).
+    written: Vec<(u64, Vec<u8>)>,
 }
 
 impl Machine {
@@ -730,8 +846,8 @@ impl Machine {
             control_node: true,
         };
         let (node, os, engine) = (&mut self.node, &mut self.os, &mut self.engine);
-        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let mut writes = UserWrites::default();
+        let mut writes = UserWrites::default();
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             match node.prepare(&call, top) {
                 Step::Finish(result) => result,
                 Step::Copy { len, .. } => {
@@ -743,7 +859,11 @@ impl Machine {
                 }
             }
         }))
-        .ok()
+        .ok();
+        self.written = (0..writes.count)
+            .map(|index| (writes.writes[index].address, writes.text(index).to_vec()))
+            .collect();
+        result
     }
 
     /// The bytes with this node's client handles in place of the recorded ones. Recorded requests and replies both
@@ -769,8 +889,8 @@ impl Machine {
         Some((at, shared))
     }
 
-    /// Forgets an object and everything below it. The recorder has no line for a free that tells the handle, so this
-    /// happens when the handle is given again.
+    /// Forgets an object and everything below it: at its `free` line, or, with the older recorder that has none, when
+    /// the handle is given again.
     fn drop_object(&mut self, client: u32, handle: u32) {
         let mut gone = BTreeSet::from([handle]);
         loop {
@@ -819,7 +939,7 @@ impl Machine {
         answer_text(result, word(&top, 40))
     }
 
-    /// The parameters of an allocation, which the recording does not hold: zeros, and what the class cannot be made
+    /// The parameters of an allocation when the recording does not hold them: zeros, and what the class cannot be made
     /// without. The address space is the newest one of the client, and the context share the newest one of the group.
     /// `hint` is the GPU number of a device, or the engine of a channel group.
     fn default_parameters(&self, object: &Object, hint: Option<usize>, len: usize) -> Vec<u8> {
@@ -869,7 +989,14 @@ impl Machine {
         params
     }
 
-    fn new_object(&mut self, parent: u32, handle: u32, class: u32, hint: Option<usize>) -> String {
+    /// Makes an object and gives what this node said. `kept`: stock made it. Else it is freed again.
+    fn new_object(
+        &mut self,
+        (parent, handle, class): (u32, u32, u32),
+        hint: Option<usize>,
+        recorded: Option<&AllocParams>,
+        kept: bool,
+    ) -> String {
         let is_client = self.clients.contains_key(&parent);
         let above = self.find(parent).map(|(at, _)| &self.objects[at]);
         let (client, parent_gpu, parent_made) = match above {
@@ -877,7 +1004,9 @@ impl Machine {
             Some(object) => (object.client, object.gpu, object.made),
             None => return "its parent is not in the recording".into(),
         };
-        self.drop_object(client, handle);
+        if kept {
+            self.drop_object(client, handle);
+        }
         let gpu = if class == gpu::CLASS_DEVICE {
             hint
         } else {
@@ -896,15 +1025,36 @@ impl Machine {
         } else {
             let ours = self.clients[&client];
             let len = super::abi::parameter_size(class, true).map_or(0, |len| len as usize);
-            let mut params = self.default_parameters(&object, hint, len);
-            let mut top = [0u8; 0x30];
-            put(&mut top, 0, ours);
-            put(&mut top, 4, if is_client { ours } else { parent });
-            put(&mut top, 8, handle);
-            put(&mut top, 12, class);
-            put(&mut top, 16, if len == 0 { 0 } else { 0x1000 });
-            let result = self.run(escape::RM_ALLOC, &mut top, &mut params, &mut []);
-            object.made = result == Some(0) && word(&top, 40) == 0;
+            let default = self.default_parameters(&object, hint, len);
+            let mut allocate = |size: usize, mut params: Vec<u8>| {
+                let mut top = [0u8; 0x30];
+                put(&mut top, 0, ours);
+                put(&mut top, 4, if is_client { ours } else { parent });
+                put(&mut top, 8, handle);
+                put(&mut top, 12, class);
+                put(&mut top, 16, if params.is_empty() { 0 } else { 0x1000 });
+                put(&mut top, 32, size as u32);
+                let result = self.run(escape::RM_ALLOC, &mut top, &mut params, &mut []);
+                let made = result == Some(0) && word(&top, 40) == 0;
+                (made, answer_text(result, word(&top, 40)))
+            };
+            let first = recorded.map(|recorded| {
+                let mut params = recorded.bytes.clone();
+                if recorded.size == 0 {
+                    params.truncate(len);
+                }
+                allocate(recorded.size, params)
+            });
+            let (made, text) = match first {
+                Some((made, text)) if made || !kept => (made, text),
+                first => {
+                    let (made, text) = allocate(0, default);
+                    let refused =
+                        first.map(|(_, first)| format!("{first}, with default parameters {text}"));
+                    (made, refused.unwrap_or(text))
+                }
+            };
+            object.made = made;
             if object.made && class == vaspace::CLASS_VASPACE {
                 // What the UVM driver does for an address space before a channel uses it.
                 let directory = PageDir {
@@ -917,10 +1067,28 @@ impl Machine {
                     .classes
                     .set_page_directory(ours, handle, Some(directory));
             }
-            answer_text(result, word(&top, 40))
+            text
         };
-        self.objects.push(object);
+        if kept {
+            self.objects.push(object);
+        } else if object.made {
+            let mut top = [0u8; 16];
+            for (offset, value) in [(0, self.clients[&client]), (8, handle)] {
+                put(&mut top, offset, value);
+            }
+            self.run(escape::RM_FREE, &mut top, &mut Vec::new(), &mut []);
+        }
         text
+    }
+
+    /// Recorded parameters with what their pointers name behind them, as this node would have them.
+    fn whole(&self, params: &[u8], behind: impl Iterator<Item = Vec<u8>>) -> Vec<u8> {
+        let mut bytes = params.to_vec();
+        for mut piece in behind {
+            bytes.resize(bytes.len().next_multiple_of(4), 0);
+            bytes.append(&mut piece);
+        }
+        self.translate(&bytes)
     }
 
     fn control(
@@ -929,6 +1097,7 @@ impl Machine {
         cmd: u32,
         input: &[u8],
         size: usize,
+        pointers: &[Pointer],
     ) -> (u32, Option<usize>, Ours) {
         let (ours, target, class, gpu) = if let Some(ours) = self.clients.get(&object).copied() {
             (ours, ours, 0, None)
@@ -961,8 +1130,17 @@ impl Machine {
         put(&mut top, 8, cmd);
         put(&mut top, 16, if size == 0 { 0 } else { 0x1000 });
         put(&mut top, 24, size as u32);
-        let nested = Node::nested_plan(&top, &params).map_or(0, |plan| plan.len);
-        let mut nested = std::vec![0u8; nested];
+        let plan = Node::nested_plan(&top, &params);
+        let mut nested = std::vec![0u8; plan.as_ref().map_or(0, |plan| plan.len)];
+        let address = |pointer: &Pointer| quad(input, pointer.at);
+        for pointer in pointers {
+            if plan
+                .as_ref()
+                .is_some_and(|plan| plan.input == address(pointer))
+            {
+                overlay(&mut nested, &self.translate(&pointer.before));
+            }
+        }
         let result = self.run(escape::RM_CONTROL, &mut top, &mut params, &mut nested);
         let Some(result) = result else {
             return (class, gpu, Ours::Panicked);
@@ -980,6 +1158,24 @@ impl Machine {
             // No RM status has this form.
             0xe000_0000 | result.unsigned_abs()
         };
+        let behind = pointers.iter().map(|pointer| {
+            let mut bytes = pointer.before.clone();
+            if status == 0 {
+                if plan
+                    .as_ref()
+                    .is_some_and(|plan| plan.output == address(pointer))
+                {
+                    overlay(&mut bytes, &nested);
+                }
+                for (to, text) in &self.written {
+                    if *to == address(pointer) {
+                        overlay(&mut bytes, text);
+                    }
+                }
+            }
+            bytes
+        });
+        let output = self.whole(&output, behind);
         (class, gpu, Ours::Answer { status, output })
     }
 }
@@ -994,31 +1190,44 @@ fn answer_text(result: Option<i32>, status: u32) -> String {
 
 fn replay(recording: Recording, board: &Board, admin: bool, outcome: &mut Outcome) {
     let (name, cuda, unreadable) = (recording.name, recording.cuda, recording.unreadable);
-    let (program, count) = (outcome.programs.len(), recording.events.len());
-    let processes = split(recording.events);
+    let count = recording.events.len();
+    let whole = recording.whole;
+    let processes = if whole {
+        let events = recording.events.into_iter().map(|(_, event)| event);
+        std::vec![Process {
+            events: events.collect()
+        }]
+    } else {
+        split(recording.events)
+    };
     let kind = if cuda { "CUDA" } else { "NVML" };
-    outcome.notes.push(format!(
-        "{name}: {kind}, {count} events, {} processes, {unreadable} unreadable lines",
-        processes.len(),
-    ));
-    outcome.programs.push((name, cuda));
+    // The newer recorder makes hundreds of files, so only a bad one is named.
+    if !whole || unreadable != 0 {
+        outcome.notes.push(format!(
+            "{name}: {kind}, {count} events, {} processes, {unreadable} unreadable lines",
+            processes.len(),
+        ));
+    }
+    let program = outcome.program(&name, cuda);
     for process in &processes {
-        replay_process(&process.events, program, board, admin, outcome);
+        replay_process(&process.events, program, whole, board, admin, outcome);
     }
 }
 
 fn replay_process(
     events: &[Event],
-    program: usize,
+    mut program: usize,
+    whole: bool,
     board: &Board,
     admin: bool,
     outcome: &mut Outcome,
 ) {
     let mut ids = gpu_ids(events);
     if ids.is_empty() {
-        outcome
-            .notes
-            .push("    no GPU id in it, 0xb300 taken".into());
+        if !whole {
+            let text = "    no GPU id in it, 0xb300 taken";
+            outcome.notes.push(text.into());
+        }
         ids.push(0xb300);
     }
     let mut machine = Machine {
@@ -1035,6 +1244,7 @@ fn replay_process(
         clients: BTreeMap::new(),
         objects: Vec::new(),
         ambiguous: 0,
+        written: Vec::new(),
     };
     machine.engine.bar0 = board.regs.clone();
     let mut assumed = 0usize;
@@ -1045,20 +1255,22 @@ fn replay_process(
                 handle,
                 class,
                 status,
+                params,
             } => {
                 let tally = outcome.allocations.entry(*class).or_default();
                 tally.programs.insert(program);
-                if *status != 0 {
-                    tally.stock_refused += 1;
+                let kept = *status == 0;
+                tally.stock_made += usize::from(kept);
+                tally.stock_refused += usize::from(!kept);
+                if !kept && (params.is_none() || escape::is_client_class(*class)) {
                     continue;
                 }
-                tally.stock_made += 1;
                 let known = machine.clients.contains_key(parent);
                 if *class == gpu::CLASS_DEVICE && !known {
                     // Its client is older than the recording. Only a client can be above a device.
                     machine.new_client(*parent);
                 }
-                let text = if escape::is_client_class(*class) {
+                let mut text = if escape::is_client_class(*class) {
                     machine.new_client(*handle)
                 } else {
                     let hint = match *class {
@@ -1070,10 +1282,25 @@ fn replay_process(
                         channel::CLASS_GROUP => engine_of_group(events, at),
                         _ => None,
                     };
-                    machine.new_object(*parent, *handle, *class, hint)
+                    machine.new_object((*parent, *handle, *class), hint, params.as_ref(), kept)
                 };
+                let same = text == format!("{status:#x}");
+                if !kept {
+                    text = format!("{text} where stock says {status:#x}");
+                }
+                if whole && !same {
+                    let refusals = outcome.refusals.entry(program).or_default();
+                    refusals.insert(format!("class {class:04x}: {text}"));
+                }
                 *tally.ours.entry(text).or_default() += 1;
             }
+            Event::Free { client, handle } => {
+                machine.drop_object(*client, *handle);
+                if client == handle {
+                    machine.clients.remove(client);
+                }
+            }
+            Event::Mark(name) => program = outcome.program(name, false),
             Event::Control {
                 object,
                 cmd,
@@ -1081,21 +1308,25 @@ fn replay_process(
                 size,
                 input,
                 output,
+                pointers,
             } => {
                 let known = machine.clients.contains_key(object) || machine.find(*object).is_some();
                 if *cmd < 0x1_0000 && !known {
                     // Only a client has these commands, so this is one from before the recording.
                     machine.new_client(*object);
                 }
-                let (class, gpu, ours) = machine.control(*object, *cmd, input, *size);
+                let (class, gpu, ours) = machine.control(*object, *cmd, input, *size, pointers);
+                let before = pointers.iter().map(|pointer| pointer.before.clone());
+                let after = pointers.iter().map(|pointer| pointer.after.clone());
                 outcome.exchanges.entry(*cmd).or_default().push(Exchange {
                     program,
                     class,
                     gpu,
-                    input: machine.translate(input),
+                    input: machine.whole(input, before),
                     status: *status,
-                    output: machine.translate(output),
+                    output: machine.whole(output, after),
                     cut: input.len() < *size,
+                    pointers: whole,
                     ours,
                 });
             }
@@ -1180,7 +1411,7 @@ fn judge(cmd: u32, call: &Exchange, replies: Option<&Replies>) -> (Verdict, Vec<
         Ours::NotSent(_) => return (Verdict::N, none),
         Ours::Panicked => return (Verdict::A, none),
     };
-    let pointer = POINTER_COMMANDS.contains(&cmd);
+    let pointer = POINTER_COMMANDS.contains(&cmd) && !call.pointers;
     match (call.status, status) {
         (0, 0) => {}
         // What the pointer names was sent as zeros, so any refusal but "no such command" may come from that.
@@ -1211,7 +1442,7 @@ fn judge(cmd: u32, call: &Exchange, replies: Option<&Replies>) -> (Verdict, Vec<
     }
     let verdict = if output.len() != call.output.len() || differences.iter().any(|d| !d.live) {
         Verdict::B
-    } else if pointer || call.cut || has_address(&call.input) {
+    } else if pointer || call.cut || !call.pointers && has_address(&call.input) {
         Verdict::P
     } else if !differences.is_empty() {
         Verdict::L
@@ -1243,7 +1474,8 @@ struct Row {
     /// The calls of each program.
     programs: BTreeMap<usize, usize>,
     verdicts: BTreeMap<Verdict, usize>,
-    /// The programs that met the worst verdict.
+    /// The verdicts that each program met, and the programs that met the worst one.
+    met: BTreeSet<(Verdict, usize)>,
     met_worst: BTreeSet<usize>,
     stock: BTreeSet<u32>,
     ours: BTreeSet<String>,
@@ -1256,6 +1488,7 @@ impl Row {
             cmd,
             programs: BTreeMap::new(),
             verdicts: BTreeMap::new(),
+            met: BTreeSet::new(),
             met_worst: BTreeSet::new(),
             stock: BTreeSet::new(),
             ours: BTreeSet::new(),
@@ -1300,8 +1533,9 @@ impl Row {
             }
         }
         let worst = row.worst();
-        let met = met.into_iter().filter(|(verdict, _)| *verdict == worst);
-        row.met_worst = met.map(|(_, program)| program).collect();
+        let at_worst = met.iter().filter(|(verdict, _)| *verdict == worst);
+        row.met_worst = at_worst.map(|(_, program)| *program).collect();
+        row.met = met;
         row
     }
     fn worst(&self) -> Verdict {
@@ -1471,6 +1705,12 @@ impl Report<'_> {
                 .collect(),
         };
         names.extend(nvml);
+        const MOST: usize = 8;
+        if names.len() > MOST {
+            let more = names.len() - MOST;
+            names.truncate(MOST);
+            names.push(format!("and {more} more"));
+        }
         (callers, names.join(" "))
     }
     fn head(&self, outcome: &Outcome, row: &Row) -> String {
@@ -1594,6 +1834,37 @@ impl Report<'_> {
         lines
     }
 
+    /// What each program meets that differs, the commands of the fewest programs first, and the programs without any.
+    fn per_program(&self, outcome: &Outcome, rows: &[Row]) -> Vec<String> {
+        let mut lines = Vec::new();
+        let mut equal = Vec::new();
+        for (at, (name, _)) in outcome.programs.iter().enumerate() {
+            let mut found: Vec<(usize, Verdict, &Row)> = Vec::new();
+            for row in rows {
+                // The verdicts of one program stand in order, the worst one first.
+                let worst = row.met.iter().find(|(_, program)| *program == at);
+                if let Some((verdict, _)) = worst.filter(|(verdict, _)| *verdict <= Verdict::N) {
+                    found.push((row.programs.len(), *verdict, row));
+                }
+            }
+            found.sort_by_key(|(programs, verdict, row)| (*programs, *verdict, row.cmd));
+            let mut items: Vec<String> = found
+                .iter()
+                .map(|(_, verdict, row)| {
+                    format!("{verdict:?} {:08x} {}", row.cmd, self.name(row.cmd))
+                })
+                .collect();
+            items.extend(outcome.refusals.get(&at).into_iter().flatten().cloned());
+            if items.is_empty() {
+                equal.push(name.as_str());
+            } else {
+                lines.push(format!("{name}: {}", items.join("; ")));
+            }
+        }
+        lines.push(format!("nothing differs: {}", equal.join(" ")));
+        lines
+    }
+
     fn text(&self, outcome: &Outcome) -> String {
         let rows: Vec<Row> = outcome
             .exchanges
@@ -1612,9 +1883,7 @@ impl Report<'_> {
             lines.extend(details.iter().map(|line| format!("    {line}")));
         }
         lines.push("\n== Objects ==".into());
-        lines.push(
-            "class, made and refused by stock | programs | this node, default parameters".into(),
-        );
+        lines.push("class, made and refused by stock | programs | this node".into());
         for (class, tally) in &outcome.allocations {
             let (made, refused) = (tally.stock_made, tally.stock_refused);
             let ours = joined(&tally.ours, |(text, count)| format!("{text} ({count})"));
@@ -1648,6 +1917,8 @@ impl Report<'_> {
         });
         section("N, not replayed", &|row| worst(row, Verdict::N));
         section("P, pointers", &|row| worst(row, Verdict::P));
+        lines.push("\n== Per program: A, B, C, E and N, the rarest first ==".into());
+        lines.extend(self.per_program(outcome, &rows));
         lines.push("\n== Commands (calls) per letter ==".into());
         use Verdict::*;
         for verdict in [A, B, C, E, N, P, L, U, D] {
@@ -1667,6 +1938,34 @@ fn with_large_stack(work: impl FnOnce() + Send + 'static) {
         .unwrap()
         .join()
         .unwrap();
+}
+
+/// The recordings that a path stands for, each with the name of its program.
+fn recordings(path: &std::path::Path) -> Vec<(String, std::path::PathBuf)> {
+    let name = |path: &std::path::Path| {
+        let name = path.file_name().unwrap_or_default();
+        name.to_string_lossy().into_owned()
+    };
+    if !path.is_dir() {
+        return std::vec![(name(path), path.to_path_buf())];
+    }
+    let mut paths: Vec<_> = std::fs::read_dir(path)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .collect();
+    paths.sort();
+    let mut found = Vec::new();
+    for below in paths {
+        if below.is_dir() {
+            found.extend(recordings(&below));
+        } else if below
+            .extension()
+            .is_some_and(|extension| extension == "log")
+        {
+            found.push((name(path), below));
+        }
+    }
+    found
 }
 
 /// The comparison with real recordings; see the module comment.
@@ -1700,10 +1999,17 @@ fn parity_replay_stock_recordings() {
             ));
         }
         for path in paths.split(':').filter(|path| !path.is_empty()) {
-            let text = std::fs::read(path).unwrap();
-            let name = path.rsplit('/').next().unwrap();
-            let recording = parse(name, &String::from_utf8_lossy(&text));
-            replay(recording, &board, admin, &mut outcome);
+            let files = recordings(std::path::Path::new(path));
+            if files.len() != 1 {
+                outcome
+                    .notes
+                    .push(format!("{path}: {} recordings", files.len()));
+            }
+            for (name, path) in files {
+                let text = std::fs::read(path).unwrap();
+                let recording = parse(&name, &String::from_utf8_lossy(&text));
+                replay(recording, &board, admin, &mut outcome);
+            }
         }
         let report = Report {
             names: &command_names(),
@@ -1750,6 +2056,7 @@ fn exchange(input: &[u32], stock: &[u32], ours: (u32, &[u32])) -> Exchange {
         status: 0,
         output: bytes(stock),
         cut: false,
+        pointers: false,
         ours: Ours::Answer {
             status: ours.0,
             output: bytes(ours.1),
@@ -1794,7 +2101,8 @@ fn parity_replay_reads_a_recording() {
                 parent: CLIENT,
                 handle: DEVICE,
                 class: 0x80,
-                status: 0
+                status: 0,
+                params: None,
             }
         )
     );
@@ -1807,11 +2115,12 @@ fn parity_replay_reads_a_recording() {
             size: 8,
             input: std::vec![1, 0, 0, 0, 2, 0, 0, 0],
             output: std::vec![1, 0, 0, 0, 3, 0, 0, 0],
+            pointers: Vec::new(),
         }
     );
     let sizes = |at: usize| match &recording.events[at].1 {
         Event::Control { size, input, .. } => (*size, input.len()),
-        Event::Alloc { .. } => panic!("not a control"),
+        _ => panic!("not a control"),
     };
     assert_eq!(sizes(2), (0, 0));
     assert_eq!(sizes(3), (8, 4));
@@ -1824,6 +2133,7 @@ fn parity_replay_splits_processes() {
         handle,
         class,
         status: 0,
+        params: None,
     };
     let control = |object: u32| Event::Control {
         object,
@@ -1832,6 +2142,7 @@ fn parity_replay_splits_processes() {
         size: 0,
         input: Vec::new(),
         output: Vec::new(),
+        pointers: Vec::new(),
     };
     let (first, second) = (CLIENT, CLIENT + 1);
     let events = std::vec![
@@ -2113,5 +2424,127 @@ fn parity_replay_replays_a_recording() {
             text.contains("A 2080ffee ? | made up | stock 0x0 | ours 0x56 | unknown"),
             "{text}"
         );
+    });
+}
+
+/// The lines of the newer recorder: parameters of allocations, frees, marks, and what pointers name.
+#[test]
+fn parity_replay_reads_whole_recordings() {
+    with_large_stack(|| {
+        const LIST: u32 = 0x7f00_1000;
+        let caps = |status: u32, after: &str| {
+            // NV0080_CTRL_CMD_HOST_GET_CAPS: the size of the table and its address.
+            let line = control_line(
+                DEVICE,
+                0x80_1401,
+                status,
+                &[3, 0, LIST, 0],
+                &[3, 0, LIST, 0],
+            );
+            format!("{line} ptr 8 0000000011 {after}")
+        };
+        let device = |handle: u32, number: u32, status: u32| {
+            let mut params = [0; 14];
+            params[0] = number;
+            let line = alloc_line(CLIENT, handle, gpu::CLASS_DEVICE, status);
+            format!("{line} psize 56 in {0} out {0}", hex(&params))
+        };
+        let mut ids = [client::INVALID_ID; 32];
+        let none = hex(&ids);
+        ids[..2].copy_from_slice(&[0x4100, GPU_ID]);
+        let ids = hex(&ids);
+        let free = |handle: u32| {
+            format!("1.7 77 free root {CLIENT:08x} parent {CLIENT:08x} old {handle:08x} status 0 took 0.000001")
+        };
+        let text = [
+            "1 77 proc pid 77 ppid 1 args made up".to_string(),
+            alloc_line(0, CLIENT, 0x41, 0) + " psize 0 in - out -",
+            format!(
+                "1.6 77 ctrl obj {CLIENT:08x} cmd {:08x} size 128 status 0 took 0.000002 in {none} out {ids}",
+                client::CMD_ATTACHED_IDS
+            ),
+            "1.6 77 mark question(1, 2) and more".into(),
+            device(DEVICE, 1, 0),
+            alloc_line(DEVICE, SUBDEVICE, gpu::CLASS_SUBDEVICE, 0) + " psize 4 in 00000000 out 00000000",
+            control_line(SUBDEVICE, gpu::CMD_GPU_GET_ID, 0, &[0], &[GPU_ID]),
+            "1.6 77 mark caps()".into(),
+            caps(0, "ffffff0011"),
+            caps(0, "="),
+            "1.6 77 mark refused()".into(),
+            // A number that no GPU has, and an unknown class: both refused.
+            device(DEVICE + 0x100, 7, 0x1f),
+            alloc_line(SUBDEVICE, 0x5c00_0003, 0xfff0, 0x22) + " psize 0 in - out -",
+            "1.6 77 mark freed()".into(),
+            free(DEVICE),
+            control_line(SUBDEVICE, gpu::CMD_GPU_GET_ID, 0x57, &[0], &[0]),
+        ]
+        .join("\n");
+        let recording = parse("made up", &text);
+        assert!(recording.whole);
+        assert_eq!(recording.unreadable, 0);
+        let mut outcome = Outcome::default();
+        replay(recording, &Board::default(), false, &mut outcome);
+        let names: Vec<&str> = outcome
+            .programs
+            .iter()
+            .map(|(name, _)| name.as_str())
+            .collect();
+        assert_eq!(names, ["made up", "question", "caps", "refused", "freed"]);
+        let calls = &outcome.exchanges[&gpu::CMD_GPU_GET_ID];
+        // The device number came from the recorded parameters: the second GPU answers.
+        assert_eq!(
+            calls[0].ours,
+            Ours::Answer {
+                status: 0,
+                output: GPU_ID.to_le_bytes().to_vec()
+            }
+        );
+        // Freed with its device.
+        assert!(matches!(calls[1].ours, Ours::NotSent(_)));
+        let caps = &outcome.exchanges[&0x80_1401];
+        let Ours::Answer { status: 0, output } = &caps[0].ours else {
+            panic!("{:?}", caps[0].ours);
+        };
+        // The parameters, then the table; the bytes behind the three of the table stay.
+        assert_eq!(output.len(), 21);
+        assert_eq!(output[..16], caps[0].input[..16]);
+        assert_eq!(output[19..], [0, 0x11]);
+        assert_ne!(output[16..19], [0; 3]);
+        let mut same = caps[0].clone();
+        same.output = output.clone();
+        assert_eq!(judge(0x80_1401, &same, None).0, Verdict::D);
+        assert_eq!(judge(0x80_1401, &caps[1], None).0, Verdict::B);
+        let text = report(&outcome, &command_names());
+        assert!(text.contains("\ncaps: B 00801401"), "{text}");
+        assert!(text.contains("nothing differs: made up question"), "{text}");
+    });
+}
+
+/// Temporary: the recorder with a made-up driver, and the replay of what it wrote.
+#[test]
+fn parity_replay_recorder() {
+    let source = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/src/rmapi/parity_rec/test-rec.sh"
+    );
+    let folder = std::env::temp_dir().join(format!("parity-rec-{}", std::process::id()));
+    let run = std::process::Command::new("sh")
+        .arg(source)
+        .arg(&folder)
+        .output()
+        .unwrap();
+    std::println!("{}", String::from_utf8_lossy(&run.stdout));
+    std::println!("{}", String::from_utf8_lossy(&run.stderr));
+    assert!(run.status.success());
+    let files = recordings(&folder.join("rec"));
+    assert_eq!(files.len(), 3);
+    with_large_stack(move || {
+        let mut outcome = Outcome::default();
+        for (name, path) in files {
+            let recording = parse(&name, &std::fs::read_to_string(path).unwrap());
+            assert_eq!(recording.unreadable, 0);
+            replay(recording, &Board::default(), false, &mut outcome);
+        }
+        panic!("{}", report(&outcome, &command_names()));
     });
 }
