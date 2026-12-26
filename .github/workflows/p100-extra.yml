@@ -1,0 +1,38 @@
+name: P100 extra checks
+on:
+  push:
+    branches: ["ci-extra/**"]
+permissions:
+  contents: read
+env:
+  CARGO_INCREMENTAL: "0"
+jobs:
+  kunit:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: packages and kernel headers
+        run: |
+          set -euo pipefail
+          sudo rm -f /etc/apt/sources.list.d/microsoft-prod.list*
+          sudo apt-get update -q
+          sudo apt-get install -y -q --no-install-recommends build-essential binutils bc bison flex libelf-dev dwarves zstd kmod linux-headers-generic 
+          hdr=$(ls -d /usr/src/linux-headers-*-generic | sort -V | tail -1)
+          echo "KERNEL_OUTPUT=$hdr" >> "$GITHUB_ENV"
+          echo "KERNEL_UNAME=${hdr##*/linux-headers-}" >> "$GITHUB_ENV"
+      - name: pinned Rust toolchain
+        run: |
+          set -euo pipefail
+          pin=$(sed -n 's/^channel *= *"\([^"]*\)".*/\1/p' rust-toolchain.toml)
+          rustup toolchain install "$pin" --profile minimal --target x86_64-unknown-none
+          rustc --version | grep "^rustc $pin"
+      - name: kunit
+        run: |
+          set -uo pipefail
+          r=FAIL
+          sh tools/test_kernel_unit.sh 2>&1 | tee "$RUNNER_TEMP/kunit.log" && r=PASS
+          echo "CI-EXTRA kunit $r: $(grep -E '^test result: ' "$RUNNER_TEMP/kunit.log" | sed 's/^test result: //; s/ measured.*//' | tr '\n' ' ')"
+          [ "$r" = PASS ]
