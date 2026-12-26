@@ -2948,7 +2948,34 @@ fn mig_is_on(g: &mut Ga10xGpu) -> bool {
     info_v2(g, 0x2080, client, subdevice, 0x2080_0102, v2) == Ok(0) && matches!(rd(v2, 8), 1 | 4)
 }
 
-/// Executes `0x2080_0170` (`NV2080_CTRL_CMD_GPU_GET_ENGINES_V2`), serving from `g.rm_ctrl_cache`
+/// GSP-RM's answer to the whole-reply control `cmd` of `class` in `block`: the kept one (`g.rm_ctrl_cache`) when warm,
+/// else GSP-RM's, shaped by `view` and kept only after a complete copyback (`Ok((0, true))`). Callers pass a zeroed
+/// scratch block, never a client's: the cache keeps the whole block and gives it back whole, so a client's bytes in
+/// fields GSP-RM does not write would reach every later caller. The result is the staged one of
+/// `rm_control_with_copyback_staged`, so that a client's request can still go to the native handler
+/// (`fw::route_control_copyback`) when GSP-RM never got it or does not support it.
+#[inline(never)]
+fn whole_answer_cached(
+    g: &mut Ga10xGpu,
+    class: u32,
+    client: u32,
+    object: u32,
+    cmd: u32,
+    block: &mut [u8],
+    view: impl FnOnce(&mut Ga10xGpu, &mut [u8]),
+) -> Result<(u32, bool), (i32, bool)> {
+    if g.rm_ctrl_cache.try_get(class, cmd, block) {
+        return Ok((0, true));
+    }
+    let r = g.rm_control_with_copyback_staged(client, object, cmd, block);
+    if r == Ok((0, true)) {
+        view(g, block);
+        g.rm_ctrl_cache.note_answer(class, cmd, None, 0, Some(block));
+    }
+    r
+}
+
+/// Executes `0x2080_0170` (`NV2080_CTRL_CMD_GPU_GET_ENGINES_V2`) into `v2`, serving from `g.rm_ctrl_cache`
 /// when warm and filtering/caching only after a complete copyback (`Ok((0, true))`).
 #[inline(never)]
 fn gpu_engines_v2_cached(
@@ -2956,17 +2983,63 @@ fn gpu_engines_v2_cached(
     client: u32,
     object: u32,
     v2: &mut [u8],
-) -> Result<u32, i32> {
-    if g.rm_ctrl_cache.try_get(0x2080, 0x2080_0170, v2) {
-        return Ok(0);
+) -> Result<(u32, bool), (i32, bool)> {
+    whole_answer_cached(g, 0x2080, client, object, 0x2080_0170, v2, |g, v2| {
+        objs::kernel_view(g, 0x2080_0170, v2)
+    })
+}
+
+/// [`fw::route_control_copyback`] for an answer taken in a scratch block, except that a successful reply that copied
+/// no parameters back is `ST_INVALID_STATE`, as [`require_copyback`] has it: the scratch block holds no answer to
+/// give, and `NOT_SUPPORTED` would not reach the native handler either (`route_control_reply` keeps it as a status).
+fn scratch_copyback(r: Result<(u32, bool), (i32, bool)>, len: usize) -> Option<Result<bool, u32>> {
+    if len != 0 && r == Ok((0, false)) {
+        return Some(Err(ST_INVALID_STATE));
     }
-    let st = require_copyback(g.rm_control_with_copyback(client, object, 0x2080_0170, v2))?;
-    if st == 0 {
-        objs::kernel_view(g, 0x2080_0170, v2);
-        g.rm_ctrl_cache
-            .note_answer(0x2080, 0x2080_0170, None, 0, Some(v2));
+    fw::route_control_copyback(r, len)
+}
+
+/// `NV2080_CTRL_CMD_GPU_GET_ENGINES_V2` (`0x2080_0170`, 340 B: `engineCount`, `engineList[84]`) for a client:
+/// `subdeviceCtrlCmdGpuGetEnginesV2_IMPL` (flags 0x10109, CPU-RM; 620.85.02 `subdevice_ctrl_gpu_kernel.c:1461-1580`,
+/// `kmigmgrFilterEngineList` `kernel_mig_manager.c:3766-3826`, `gpuGetNv2080EngineTypeList` `gpu_engine_type.c:198-212`)
+/// stores the count and the first `engineCount` entries;
+/// stock copies the whole block in and back out, so the entries past them keep the caller's bytes. GSP-RM's answer
+/// ([`gpu_engines_v2_cached`]) is taken in a scratch block and only the count and the listed entries are copied out.
+/// `None` leaves the request to the native handler.
+#[inline(never)]
+fn gpu_engines_v2_gsp(g: &mut Ga10xGpu, client: u32, object: u32, params: &mut [u8]) -> Option<u32> {
+    let v2 = scratch(params.len());
+    let r = gpu_engines_v2_cached(g, client, object, v2);
+    if let Err(st) = scratch_copyback(r, v2.len())? {
+        return Some(st);
     }
-    Ok(st)
+    let listed = 4 + 4 * (rd(v2, 0) as usize).min((params.len() - 4) / 4);
+    fw::copy(&mut params[..listed], &v2[..listed]);
+    Some(0)
+}
+
+/// `NV0080_CTRL_CMD_GPU_GET_VIRTUALIZATION_MODE` (`0x0080_0289`, 8 B) for a client. Stock answers it on the CPU
+/// (`deviceCtrlCmdGpuGetVirtualizationMode_IMPL`, flags 0x10b, 620.85.02 `device_ctrl.c:220-280`): `isGridBuild` (+4) is
+/// `os_is_grid_supported()`, `virtualizationMode` (+0) the mode, and the padding (+5..+8) keeps the caller's bytes.
+/// The mode is GSP-RM's (kept per GPU, [`whole_answer_cached`] in a scratch block). 580 GSP-RM's handler writes only
+/// the mode word (`gsp_ga10x.bin`, method `0x0080_0289` of the Device export table, RISC-V disassembly: one `sw` to
+/// +0), so `isGridBuild` is the host's, as stock's (`SystemProps::grid_supported`). `None` leaves the request to the
+/// native handler.
+#[inline(never)]
+fn virtualization_mode_gsp(
+    g: &mut Ga10xGpu,
+    client: u32,
+    object: u32,
+    grid_supported: bool,
+    params: &mut [u8],
+) -> Option<u32> {
+    let reply = scratch(params.len());
+    let r = whole_answer_cached(g, 0x0080, client, object, 0x0080_0289, reply, |_, _| {});
+    if let Err(st) = scratch_copyback(r, reply.len())? {
+        return Some(st);
+    }
+    nv_rs_core::rmapi::gpu::put_virtualization_mode(params, rd(reply, 0), grid_supported);
+    Some(0)
 }
 
 /// Host-side `KernelWatchdog` controls (`0x2080_2209..=0x2080_220c`, `0x2080_2210`):
@@ -3448,19 +3521,27 @@ fn remapped_banks_r620_on_580(
 }
 
 /// NVIDIA's kernel-side checks for a control before it goes to GSP-RM. `Err(status)` to answer with.
+///
+/// `userspace_major` is the release of the caller's userspace (`Node::negotiated_major_for`); it picks the size of a
+/// control whose size changed with R620 and that no caller outside the kernel may run
+/// (`server::control_size_accepted`, stock divergence SD-191).
 #[inline(never)]
 fn validate(
     cmd: u32,
     params_len: usize,
     kernel_caller: bool,
     allow_nice_boost: bool,
+    userspace_major: Option<u32>,
 ) -> Result<(), u32> {
     let Some(m) = nv_rs_core::rmapi::server::control_info(cmd) else {
         return Err(ST_NOT_SUPPORTED);
     };
-    if m.param_size as usize != params_len
-        && !nv_rs_core::rmapi::server::extra_control_size_matches(cmd, params_len as u32)
-    {
+    if !nv_rs_core::rmapi::server::control_size_accepted(
+        cmd,
+        params_len as u32,
+        kernel_caller,
+        userspace_major,
+    ) {
         return Err(ST_INVALID_ARGUMENT);
     }
     // The prologue's last check, for every caller once the others pass. nvdriver has no `RmEnableRmTestOnlyCode`, so
@@ -3824,7 +3905,13 @@ pub(crate) fn pre_for_file(
                 && params.len() >= 4
                 && rd(params, 0) == 2
                 && crate::rmapi_node::on_can_unpriv_high_interleave(&node.gpu_nice)));
-    if let Err(st) = validate(cmd, params.len(), kernel_caller, allow_nice_boost) {
+    // the caller's release matters only for the controls whose size changed with R620 and that it is refused
+    let userspace_major = if nv_rs_core::rmapi::server::r620_refused_resized_control(cmd).is_some() {
+        node.negotiated_major_for(file_owner, owner)
+    } else {
+        None
+    };
+    if let Err(st) = validate(cmd, params.len(), kernel_caller, allow_nice_boost, userspace_major) {
         if st == ST_NOT_SUPPORTED && nv_rs_core::rmapi::server::control_info(cmd).is_none() {
             trace(
                 b"control unknown to the tables: nvdriver's (object, command)\0",
@@ -4766,6 +4853,17 @@ pub(crate) fn pre_for_file(
         );
         return None; // other controls with user pointers: nvdriver's own
     }
+    // GSP-RM's answers to the engine list and the virtualization mode go through a scratch block: only the fields stock
+    // writes reach the caller, and no caller's bytes reach the cache
+    if cmd == 0x2080_0170 && m.class == 0x2080 && params.len() == 340 {
+        wr(top, 28, gpu_engines_v2_gsp(g, client, object, params)?);
+        return Some(0);
+    }
+    if cmd == 0x0080_0289 && m.is_device() && params.len() == 8 {
+        let grid_supported = node.gpus.props.grid_supported;
+        wr(top, 28, virtualization_mode_gsp(g, client, object, grid_supported, params)?);
+        return Some(0);
+    }
     // the R620 translations target 580 GSP-RM; 615 GSP-RM takes the 615 interface's own sizes
     if !g.gmc() {
         if nv_rs_core::rmapi::r620_translate::is_unsupported_r620_control_on_580(cmd, params.len())
@@ -4781,13 +4879,17 @@ pub(crate) fn pre_for_file(
             );
         }
     }
+    // a kept answer gives `numSm`, `numTpc` and the valid entries only; the rest keeps this caller's bytes
     if cmd == 0x2080_121b
         && m.class == 0x2080
         && tail_route_is_default(params, 20)
         && g.gr_sm_order_cached
         && params.len() == g.gr_sm_order_len as usize
+        && nv_rs_core::rmapi::r620_translate::global_sm_order_copy_answer(
+            &g.gr_sm_order_buf[..params.len()],
+            params,
+        )
     {
-        fw::copy(params, &g.gr_sm_order_buf[..params.len()]);
         wr(top, 28, 0);
         return Some(0);
     }
@@ -5170,6 +5272,9 @@ pub(crate) fn pre_for_file(
         }
     }
     if copied_back {
+        if cmd == nv_rs_core::rmapi::ctrl_ext5::CMD_MC_0808 && m.class == 0x2080 && !g.gmc() {
+            bios_sku_info_r620_on_580(|| node.negotiated_major(file_owner), params);
+        }
         answer_cpu_rm_entries(g, cmd, params);
         answer_cpu_rm_device_dma(node, m_slot, cmd, params);
         g.rm_ctrl_cache
@@ -5247,6 +5352,17 @@ fn rewrite_r620_reply_on_580(
     }
     if r620_caller() {
         r620::zbc_table_size_reply_r620(params);
+    }
+}
+
+/// `NV2080_CTRL_CMD_BIOS_GET_SKU_INFO` as 580 GSP-RM answered it, rewritten for a caller whose release
+/// (`userspace_major`: the issuing file's negotiated version, else the driver's, as `0x101` reports) is R620 or later:
+/// stock 620 copies its zeroed static info, so the padding is 0 (`r620_translate::bios_sku_info_reply_r620`). Every
+/// other caller keeps 580 GSP-RM's answer: stock 580 copies 580 GSP-RM's own static info, whose padding is not known
+/// here.
+fn bios_sku_info_r620_on_580(userspace_major: impl FnOnce() -> Option<u32>, params: &mut [u8]) {
+    if userspace_major().is_some_and(|major| major >= 620) {
+        nv_rs_core::rmapi::r620_translate::bios_sku_info_reply_r620(params);
     }
 }
 
@@ -5786,7 +5902,7 @@ fn gpu_get_engines_v1_gsp(
         return Some(0);
     }
     let v2 = scratch(340);
-    let r = gpu_engines_v2_cached(g, client, object, v2);
+    let r = require_copyback(gpu_engines_v2_cached(g, client, object, v2).map_err(|(e, _)| e));
     if r != Ok(0) {
         wr(top, 28, status(r));
         return Some(0);
@@ -6088,20 +6204,20 @@ fn patch_fb_info_v2_heap(
 
 /// A GA10x GPU's client heap as the stock CPU-RM's PMA reports it, in bytes.
 #[derive(Clone, Copy, Default)]
-struct HeapInfo {
+pub(crate) struct HeapInfo {
     /// `HEAP_SIZE` (`pmaGetTotalMemory`) and RUSD's `totalPmaMemory`.
-    size: u64,
+    pub size: u64,
     /// `HEAP_FREE` (`pmaGetFreeMemory`) and RUSD's `freePmaMemory`; 0 unless asked for.
-    free: u64,
+    pub free: u64,
     /// `LARGEST_FREE_REGION_SIZE_KB`'s bytes; 0 unless `free` is asked for.
-    largest_free: u64,
+    pub largest_free: u64,
 }
 
 /// [`HeapInfo`] from the kernel-side client heap `[client_base, client_last]` and `Node`'s live video-memory
 /// accounting; `with_free` subtracts live allocations from the client heap size. The kernel pool reduces the
 /// space available to clients. The free-memory gap to stock also depends on heap sizes and live usage on both
 /// drivers (stock divergence SD-177).
-fn heap_info(
+pub(crate) fn heap_info(
     g: &Ga10xGpu,
     node: &mut Node,
     gpu_id: u32,
@@ -6247,9 +6363,7 @@ pub(crate) fn post(
                 if fired_any && owner == KERNEL_MODESET_OWNER {
                     schedule_engine_events_now();
                 } else if still_waiting {
-                    unsafe extern "C" {
-                        fn nv_rs_rmapi_engine_events_later();
-                    }
+                    // SAFETY: `nv_rs_rmapi_engine_events_later` is provided by the C shim and safe to call under the RMAPI lock.
                     unsafe { nv_rs_rmapi_engine_events_later() };
                 }
             } else if cmd == 0x00da_0002 && st == 0 && params.len() >= 8 && rd(params, 4) > 0 {
@@ -8111,9 +8225,7 @@ fn handle_mem_mapper_ctrl(
         if fired_any && owner == KERNEL_MODESET_OWNER {
             schedule_engine_events_now();
         } else if still_waiting {
-            unsafe extern "C" {
-                fn nv_rs_rmapi_engine_events_later();
-            }
+            // SAFETY: `nv_rs_rmapi_engine_events_later` is provided by the C shim and safe to call under the RMAPI lock.
             unsafe { nv_rs_rmapi_engine_events_later() };
         }
     }
@@ -13791,6 +13903,7 @@ unsafe fn gpu_events(
     mask: u32,
     remaining: &mut usize,
 ) -> u32 {
+    // SAFETY: Caller (`nv_rs_gpu_events`) holds the RMAPI node lock and passes a valid `Node` pointer (null-checked below); FFI shims are safe under the RMAPI lock.
     unsafe {
         if node.is_null() {
             return 0;
@@ -13802,9 +13915,6 @@ unsafe fn gpu_events(
         #[cfg(not(nv_rs_edu_guest))]
         sync_fast_nonstall_table(node);
         if still_waiting {
-            unsafe extern "C" {
-                fn nv_rs_rmapi_engine_events_later();
-            }
             nv_rs_rmapi_engine_events_later();
         }
         let events = &node.classes.events;
@@ -13970,9 +14080,6 @@ unsafe fn gpu_events(
             }
         }
         if kcb_ring_full {
-            unsafe extern "C" {
-                fn nv_rs_rmapi_engine_events_later();
-            }
             nv_rs_rmapi_engine_events_later();
         }
         registered
@@ -14221,6 +14328,12 @@ pub(crate) fn scrub_retired_clean(gpu: u32) -> bool {
 
 pub(crate) fn scrub_wait(gpu: u32, seq: u32) -> bool {
     ga10x::get(gpu).is_some_and(|g| crate::ga10x_scrub::wait(g, seq).is_ok())
+}
+
+/// [`crate::ga10x_scrub::wait_over`] for scrub `seq` of the channel that the GPU has now; also when the GPU is gone.
+pub(crate) fn scrub_wait_over(gpu: u32, seq: u32) -> impl Fn() -> bool {
+    let channel = ga10x::get(gpu).map_or(0, |g| g.scrub.channel);
+    move || ga10x::get(gpu).is_none_or(|g| crate::ga10x_scrub::wait_over(g, channel, seq))
 }
 
 pub(crate) fn scrub_chunks() -> usize {
@@ -15401,7 +15514,8 @@ fn rusd_control(
     if find_root(gpu, client).is_none_or(|r| r.owner != owner) {
         return None;
     }
-    if let Err(st) = validate(cmd, params.len(), owner == KERNEL_MODESET_OWNER, false) {
+    // `0xde` commands are not among the controls whose size depends on the caller's release
+    if let Err(st) = validate(cmd, params.len(), owner == KERNEL_MODESET_OWNER, false, None) {
         return Some(st);
     }
     let st = if cmd == rusd::CMD_REQUEST_DATA_POLL {
@@ -15648,7 +15762,28 @@ mod tests {
         assert!(!gsp_only(0x2080));
         assert_eq!(control_info(0x208f_1105).unwrap().flags & 0x40, 0x40);
         assert!(!gsp_host_side_control(0x208f_1105));
-        assert!(validate(0x208f_1105, 8, false, false).is_ok());
+        assert!(validate(0x208f_1105, 8, false, false, None).is_ok());
+    }
+
+    /// The display INTERNAL controls (flags 0xc0) from user space: INVALID_ARGUMENT for a size that is not the
+    /// exported one, else NOT_SUPPORTED (`_rmapiRmControl`, then `serverControl_ValidateCookie`), never forwarded.
+    /// An in-kernel caller goes on to GSP-RM (stock divergence SD-245).
+    #[test]
+    fn display_internal_controls_are_refused_to_user_callers() {
+        for (cmd, size) in [(0x2080_0a01, 36), (0x2080_0a4b, 4), (0x2080_0af0, 0)] {
+            assert_eq!(validate(cmd, size, false, false, None), Err(ST_NOT_SUPPORTED), "{cmd:#x}");
+            assert_eq!(validate(cmd, size + 4, false, false, None), Err(ST_INVALID_ARGUMENT), "{cmd:#x}");
+            assert_eq!(validate(cmd, size, true, false, None), Ok(()), "{cmd:#x}");
+        }
+    }
+
+    /// 0x20800a45 (flags 0xc0, no parameters) from user space: NOT_SUPPORTED, INVALID_ARGUMENT with parameters, never
+    /// forwarded. An in-kernel caller goes on to GSP-RM (stock divergence SD-246).
+    #[test]
+    fn pfm_dependency_check_is_refused_to_user_callers() {
+        assert_eq!(validate(0x2080_0a45, 0, false, false, None), Err(ST_NOT_SUPPORTED));
+        assert_eq!(validate(0x2080_0a45, 4, false, false, None), Err(ST_INVALID_ARGUMENT));
+        assert_eq!(validate(0x2080_0a45, 0, true, false, None), Ok(()));
     }
 
     #[test]
@@ -16250,6 +16385,16 @@ mod tests {
         assert_eq!(remaining, MAX_MM_OPS_PER_DRAIN - 1);
         assert_eq!(mm_pool_state().pending, 0);
         mem_mapper_clear(idx);
+    }
+
+    #[test]
+    fn scratch_copyback_rejects_a_short_successful_reply() {
+        assert_eq!(scratch_copyback(Ok((0, false)), 340), Some(Err(ST_INVALID_STATE)));
+        assert_eq!(scratch_copyback(Ok((0, true)), 340), Some(Ok(true)));
+        // a control without parameters needs only the reply header
+        assert_eq!(scratch_copyback(Ok((0, false)), 0), Some(Ok(false)));
+        assert_eq!(scratch_copyback(Ok((ST_NOT_SUPPORTED, false)), 340), None);
+        assert_eq!(scratch_copyback(Ok((ST_INVALID_ARGUMENT, false)), 340), Some(Err(ST_INVALID_ARGUMENT)));
     }
 
     #[test]
@@ -18827,6 +18972,169 @@ mod tests {
 
         drop_client(gpu, client);
         assert_eq!(res, Some(ST_NO_MEMORY));
+    }
+
+    /// GET_ENGINES_V2 for a client: the count and the listed entries from the kept answer, every entry past them the
+    /// caller's (stock `subdevice_ctrl_gpu_kernel.c:1461-1580`); the kept answer is not touched by the caller's bytes.
+    #[test]
+    fn get_engines_v2_writes_only_the_listed_engines() {
+        const ENGINES: [u32; 9] = [0x1, 0x9, 0xa, 0xb, 0xc, 0x13, 0x14, 0x15, 0x26];
+        const GPU: u32 = 1;
+        crate::ga10x_gsp::with_test_running_no_send_transport(|gsp| {
+            ga10x::with_test_control_gpu(GPU, gsp, || {
+                let g = ga10x::get(GPU).unwrap();
+                let mut v2 = [0u8; 340];
+                wr(&mut v2, 0, ENGINES.len() as u32);
+                for (i, engine) in ENGINES.into_iter().enumerate() {
+                    wr(&mut v2, 4 + 4 * i, engine);
+                }
+                g.rm_ctrl_cache.note_answer(0x2080, 0x2080_0170, None, 0, Some(&mut v2));
+                let mut expected = [0xa5u8; 340];
+                expected[..40].copy_from_slice(&v2[..40]);
+                for _ in 0..2 {
+                    let mut params = [0xa5u8; 340];
+                    assert_eq!(gpu_engines_v2_gsp(g, 2, 3, &mut params), Some(0));
+                    assert_eq!(params, expected);
+                }
+                // the kept answer still has zeros past the list
+                let mut kept = [0x5au8; 340];
+                assert!(g.rm_ctrl_cache.try_get(0x2080, 0x2080_0170, &mut kept));
+                assert_eq!(kept, v2);
+            })
+        });
+    }
+
+    /// GET_VIRTUALIZATION_MODE for a client: GSP-RM's mode word, the host's `isGridBuild` (stock `device_ctrl.c:234`),
+    /// and the caller's padding; nothing else of the kept block reaches the caller.
+    #[test]
+    fn virtualization_mode_takes_the_mode_from_gsp_rm_and_keeps_the_padding() {
+        const GPU: u32 = 1;
+        crate::ga10x_gsp::with_test_running_no_send_transport(|gsp| {
+            ga10x::with_test_control_gpu(GPU, gsp, || {
+                let g = ga10x::get(GPU).unwrap();
+                // 580 GSP-RM writes only the mode word: a block it answered keeps whatever was past it
+                let mut reply = [0x5au8; 8];
+                wr(&mut reply, 0, 1);
+                g.rm_ctrl_cache.note_answer(0x0080, 0x0080_0289, None, 0, Some(&mut reply));
+                for grid in [false, true] {
+                    let mut params = [0xa5u8; 8];
+                    assert_eq!(virtualization_mode_gsp(g, 2, 3, grid, &mut params), Some(0));
+                    assert_eq!(params, [1, 0, 0, 0, u8::from(grid), 0xa5, 0xa5, 0xa5]);
+                }
+            })
+        });
+    }
+
+    /// The replies GSP-RM can give to the two controls: a refusal is the caller's status, a successful reply without
+    /// the parameters is `ST_INVALID_STATE` (as `require_copyback` had it before), "not supported" goes to the native
+    /// handler, and none of them reaches the caller's block or is kept.
+    #[test]
+    fn uncached_engines_and_virtualization_mode_keep_the_fallback_of_the_route() {
+        const GPU: u32 = 1;
+        const HDR: usize = nv_rs_core::gpu::gsp_rpc::RM_CONTROL_HEADER_BYTES;
+        let not_supported = nv_rs_core::rmapi::status::NOT_SUPPORTED.0;
+        let busy = nv_rs_core::rmapi::status::BUSY_RETRY.0;
+        let invalid_state = ST_INVALID_STATE;
+        let control = fw::function::GSP_RM_CONTROL;
+        let reply = |st: u32, mode: u32| {
+            let mut b = [0x5au8; HDR + 8];
+            wr(&mut b, 12, st);
+            wr(&mut b, HDR, mode);
+            b
+        };
+        let (refused, unsupported, short, full) = (reply(busy, 1), reply(not_supported, 1), reply(0, 1), reply(0, 1));
+        let replies: [(u32, &[u8]); 7] = [
+            (control, &refused),
+            (control, &unsupported),
+            (control, &short[..HDR]),
+            (control, &refused),
+            (control, &unsupported),
+            (control, &short[..HDR]),
+            (control, &full),
+        ];
+        crate::ga10x_gsp::with_test_rm_replies(&replies, |gsp| {
+            ga10x::with_test_control_gpu(GPU, gsp, || {
+                let g = ga10x::get(GPU).unwrap();
+                for expected in [Some(busy), None, Some(invalid_state)] {
+                    let mut params = [0xa5u8; 340];
+                    assert_eq!(gpu_engines_v2_gsp(g, 2, 3, &mut params), expected);
+                    assert_eq!(params, [0xa5; 340]);
+                }
+                for expected in [Some(busy), None, Some(invalid_state)] {
+                    let mut params = [0xa5u8; 8];
+                    assert_eq!(virtualization_mode_gsp(g, 2, 3, false, &mut params), expected);
+                    assert_eq!(params, [0xa5; 8]);
+                }
+                // The first complete answer is kept: the second call has no reply left to read.
+                for _ in 0..2 {
+                    let mut params = [0xa5u8; 8];
+                    assert_eq!(virtualization_mode_gsp(g, 2, 3, false, &mut params), Some(0));
+                    assert_eq!(params, [1, 0, 0, 0, 0, 0xa5, 0xa5, 0xa5]);
+                }
+            });
+            assert_eq!(gsp.test_cmdq_writes(), 7);
+        });
+    }
+
+    /// Through the route, a client's GET_ENGINES_V2 and GET_VIRTUALIZATION_MODE take from the kept answers only the
+    /// fields stock writes: bytes the kept block carries past them (here 0x5a) never reach a 0xa5-filled caller.
+    #[test]
+    fn the_route_gives_kept_engines_and_virtualization_mode_only_their_fields() {
+        use nv_rs_core::rmapi::channel::NoEngine;
+        let gpu = 1u32;
+        let owner = 0x7789u64;
+        let (client, dev, sub) = (0xc1d0_0098u32, 0x0080_0098u32, 0x2080_0098u32);
+        let mut node = Node::new();
+        crate::ga10x_gsp::with_test_enodev_transport(false, |gsp| {
+            ga10x::with_test_control_gpu(gpu, gsp, || {
+                drop_client(gpu, client);
+                for (parent, object, class) in [(0, client, CLASS_ROOT), (client, dev, 0x80), (dev, sub, 0x2080)] {
+                    assert!(add(Mirror {
+                        gpu,
+                        owner,
+                        client,
+                        parent,
+                        object,
+                        class,
+                        ..EMPTY
+                    }));
+                }
+                let ask = |node: &mut Node, object: u32, cmd: u32, params: &mut [u8]| {
+                    let mut top = [0u8; 32];
+                    wr(&mut top, 0, client);
+                    wr(&mut top, 4, object);
+                    wr(&mut top, 8, cmd);
+                    wr(&mut top, 16, 0x1000);
+                    wr(&mut top, 24, params.len() as u32);
+                    let r = pre(node, &mut NoEngine, owner, true, 0x2a, &mut top, params, &mut []);
+                    (r, rd(&top, 28))
+                };
+                // No cached answer and the transport never posted: leave the request to the native provider.
+                for (object, cmd, len) in [(sub, 0x2080_0170, 340), (dev, 0x0080_0289, 8)] {
+                    let mut params = [0xa5u8; 340];
+                    assert_eq!(ask(&mut node, object, cmd, &mut params[..len]), (None, 0));
+                    assert_eq!(params, [0xa5; 340]);
+                }
+                let g = ga10x::get(gpu).unwrap();
+                let mut engines = [0x5au8; 340];
+                wr(&mut engines, 0, 2);
+                wr(&mut engines, 4, 0x1);
+                wr(&mut engines, 8, 0x13);
+                g.rm_ctrl_cache.note_answer(0x2080, 0x2080_0170, None, 0, Some(&mut engines));
+                let mut mode = [0x5au8; 8];
+                wr(&mut mode, 0, 0);
+                g.rm_ctrl_cache.note_answer(0x0080, 0x0080_0289, None, 0, Some(&mut mode));
+                let mut params = [0xa5u8; 340];
+                assert_eq!(ask(&mut node, sub, 0x2080_0170, &mut params), (Some(0), 0));
+                let mut expected = [0xa5u8; 340];
+                expected[..12].copy_from_slice(&engines[..12]);
+                assert_eq!(params, expected);
+                let mut params = [0xa5u8; 8];
+                assert_eq!(ask(&mut node, dev, 0x0080_0289, &mut params), (Some(0), 0));
+                assert_eq!(params, [0, 0, 0, 0, 0, 0xa5, 0xa5, 0xa5]);
+                drop_client(gpu, client);
+            })
+        });
     }
 
     /// With GSP-RM, GET_ENGINES v1 answers by the rules of stock `_nv057801rm` as well.
@@ -23306,6 +23614,34 @@ mod tests {
         }
     }
 
+    /// BIOS_GET_SKU_INFO from 580 GSP-RM: an R620+ caller gets stock 620's zero padding (bytes 18..20, 42..44) and its
+    /// fields untouched; an R580 caller, or one with no release, keeps 580 GSP-RM's answer with its own padding.
+    #[test]
+    fn bios_sku_info_padding_follows_the_caller_release() {
+        let reply = {
+            let mut p = [0xa5u8; 48];
+            for (i, b) in p.iter_mut().enumerate() {
+                if !(18..20).contains(&i) && !(42..44).contains(&i) {
+                    *b = i as u8;
+                }
+            }
+            p
+        };
+        for major in [Some(620), Some(630)] {
+            let mut p = reply;
+            bios_sku_info_r620_on_580(|| major, &mut p);
+            let mut expected = reply;
+            expected[18..20].fill(0);
+            expected[42..44].fill(0);
+            assert_eq!(p, expected, "{major:?}");
+        }
+        for major in [Some(580), Some(615), None] {
+            let mut p = reply;
+            bios_sku_info_r620_on_580(|| major, &mut p);
+            assert_eq!(p, reply, "{major:?}");
+        }
+    }
+
     /// 580 GSP-RM's `0x9096_0106` answer is rewritten to 620 GSP-RM's only for an R620 caller on the 580 firmware, only
     /// for a successful reply of the ZBC class, and the caller's version is not looked up for any other control.
     #[test]
@@ -24355,10 +24691,10 @@ mod tests {
     /// test-only code is off, for a kernel caller too. `0x2080_01a9` is ROUTE_TO_PHYSICAL and test-only (0x100048).
     #[test]
     fn validate_refuses_test_only_commands() {
-        assert_eq!(validate(0x2080_01a9, 0, false, false), Err(0x7e));
-        assert_eq!(validate(0x2080_01a9, 0, true, false), Err(0x7e));
+        assert_eq!(validate(0x2080_01a9, 0, false, false, None), Err(0x7e));
+        assert_eq!(validate(0x2080_01a9, 0, true, false, None), Err(0x7e));
         // the earlier checks keep their order: a wrong size is still INVALID_ARGUMENT
-        assert_eq!(validate(0x2080_01a9, 4, true, false), Err(ST_INVALID_ARGUMENT));
+        assert_eq!(validate(0x2080_01a9, 4, true, false, None), Err(ST_INVALID_ARGUMENT));
     }
 
     #[test]
@@ -24392,13 +24728,13 @@ mod tests {
             } else {
                 Ok(())
             };
-            assert_eq!(validate(cmd, size as usize, false, false), non_admin);
+            assert_eq!(validate(cmd, size as usize, false, false, None), non_admin);
             assert_eq!(
-                validate(cmd, size as usize + 4, false, false),
+                validate(cmd, size as usize + 4, false, false, None),
                 Err(ST_INVALID_ARGUMENT)
             );
             // Kernel callers (the boot-time offset path has its own clamp) pass the gate.
-            assert_eq!(validate(cmd, size as usize, true, false), Ok(()));
+            assert_eq!(validate(cmd, size as usize, true, false, None), Ok(()));
             assert!(gsp_not_supported_is_final(0x2080, cmd));
             assert!(!gsp_not_supported_is_final(0x0080, cmd));
         }
@@ -24414,6 +24750,31 @@ mod tests {
         // Retired Pages as N/A (stock) instead of the CPU-RM zero fallback (0/0/No).
         assert!(gsp_not_supported_is_final(0x2080, 0x2080_1322));
         assert!(!gsp_not_supported_is_final(0x0080, 0x2080_1322));
+    }
+
+    /// The hardware reply of stock 620.85.02 to a user caller on a GA10x GSP GPU (0xa5-filled buffer): 0x2080_0a01
+    /// (INTERNAL, 36 bytes in 580.178.04, 32 in 620) answers 32 -> NOT_SUPPORTED and 36 -> INVALID_ARGUMENT; 580
+    /// userspace the reverse. The size follows the caller's release; a kernel caller keeps the 580 size, and a
+    /// release between them (or an unknown one) is held to neither.
+    #[test]
+    fn refused_resized_control_size_follows_the_caller_release() {
+        const CMD: u32 = 0x2080_0a01;
+        for major in [620, 621] {
+            assert_eq!(validate(CMD, 32, false, false, Some(major)), Err(ST_NOT_SUPPORTED));
+            assert_eq!(validate(CMD, 36, false, false, Some(major)), Err(ST_INVALID_ARGUMENT));
+        }
+        assert_eq!(validate(CMD, 36, false, false, Some(580)), Err(ST_NOT_SUPPORTED));
+        assert_eq!(validate(CMD, 32, false, false, Some(580)), Err(ST_INVALID_ARGUMENT));
+        for major in [None, Some(610)] {
+            assert_eq!(validate(CMD, 32, false, false, major), Err(ST_NOT_SUPPORTED));
+            assert_eq!(validate(CMD, 36, false, false, major), Err(ST_NOT_SUPPORTED));
+            assert_eq!(validate(CMD, 40, false, false, major), Err(ST_INVALID_ARGUMENT));
+        }
+        assert_eq!(validate(CMD, 36, true, false, Some(620)), Ok(()));
+        assert_eq!(validate(CMD, 32, true, false, Some(620)), Err(ST_INVALID_ARGUMENT));
+        // kernel-only (flags 0x5c040): INSUFFICIENT_PERMISSIONS after the size check
+        assert_eq!(validate(0x2080_1112, 3_468, false, false, Some(620)), Err(ST_INSUFFICIENT_PERMISSIONS));
+        assert_eq!(validate(0x2080_1112, 3_212, false, false, Some(620)), Err(ST_INVALID_ARGUMENT));
     }
 
     #[test]
@@ -24435,8 +24796,8 @@ mod tests {
         use nv_rs_core::rmapi::ctrl_ext::CMD_BIOS_GET_TABLE_880A as CMD;
         // flags 0x48 (NON_PRIVILEGED | ROUTE_TO_PHYSICAL), 624 bytes: an unprivileged caller's
         // request is sent to GSP-RM as stock sends it, and only at the declared size.
-        assert_eq!(validate(CMD, 624, false, false), Ok(()));
-        assert_eq!(validate(CMD, 620, false, false), Err(ST_INVALID_ARGUMENT));
+        assert_eq!(validate(CMD, 624, false, false, None), Ok(()));
+        assert_eq!(validate(CMD, 620, false, false, None), Err(ST_INVALID_ARGUMENT));
         // GSP-RM without an OBJVBIOS answers NOT_SUPPORTED; that is the reply, not the CPU-side record.
         assert!(gsp_not_supported_is_final(0x2080, CMD));
         assert!(!gsp_not_supported_is_final(0x0080, CMD));
@@ -24475,9 +24836,9 @@ mod tests {
             assert!(ga10x_route_forwards_flat(cmd, true));
             assert!(!ga10x_route_forwards_flat(cmd, false));
             // Exact size only; a different size is INVALID_ARGUMENT even for a kernel caller.
-            assert_eq!(validate(cmd, size as usize, true, false), Ok(()));
+            assert_eq!(validate(cmd, size as usize, true, false, None), Ok(()));
             assert_eq!(
-                validate(cmd, size as usize + 4, true, false),
+                validate(cmd, size as usize + 4, true, false, None),
                 Err(ST_INVALID_ARGUMENT)
             );
             // GPU lock (`-lgc`) is root/admin (`RMCTRL_PRIVILEGED`, and GSS-legacy privileged);
@@ -24487,7 +24848,7 @@ mod tests {
             } else {
                 Ok(())
             };
-            assert_eq!(validate(cmd, size as usize, false, false), non_admin);
+            assert_eq!(validate(cmd, size as usize, false, false, None), non_admin);
             // GSP-RM's NOT_SUPPORTED is final for both controls (no CPU-RM fallback).
             assert!(gsp_not_supported_is_final(0x2080, cmd));
             assert!(!gsp_not_supported_is_final(0x0080, cmd));
@@ -24571,9 +24932,9 @@ mod tests {
             }
             assert!(ga10x_route_forwards_flat(cmd, true));
             assert!(!ga10x_route_forwards_flat(cmd, false));
-            assert_eq!(validate(cmd, size as usize, true, false), Ok(()));
+            assert_eq!(validate(cmd, size as usize, true, false, None), Ok(()));
             assert_eq!(
-                validate(cmd, size as usize + 4, true, false),
+                validate(cmd, size as usize + 4, true, false, None),
                 Err(ST_INVALID_ARGUMENT)
             );
             let non_admin = if privileged {
@@ -24581,7 +24942,7 @@ mod tests {
             } else {
                 Ok(())
             };
-            assert_eq!(validate(cmd, size as usize, false, false), non_admin);
+            assert_eq!(validate(cmd, size as usize, false, false, None), non_admin);
             assert!(gsp_not_supported_is_final(0x2080, cmd));
             assert!(!gsp_not_supported_is_final(0x0080, cmd));
         }

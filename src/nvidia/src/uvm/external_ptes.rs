@@ -279,7 +279,7 @@ pub fn build_ptes(
         )?;
         for (index, address) in addresses[..chunk].iter().enumerate() {
             let entry = &mut out[(done as usize + index) * entry_size..][..entry_size];
-            entry.fill(0);
+            crate::le::idx::zero(entry);
             entry[..8].copy_from_slice(&(template | (address >> 12) << 8).to_le_bytes());
         }
         done += chunk as u64;

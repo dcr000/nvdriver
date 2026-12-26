@@ -56,6 +56,8 @@ unsafe extern "C" {
     fn nv_rs_rmapi_engine_events(gpu: u32, mask: u32) -> i32;
     fn nv_rs_rmapi_engine_events_later();
     fn nv_rs_ga10x_events_enabled() -> bool;
+    #[cfg(not(nv_rs_edu_guest))]
+    fn nv_rs_rmapi_fast_post_nonstall(gpu: u32, mask: u32) -> u32;
     #[cfg(not(any(test, feature = "host")))]
     fn nv_rs_kcb_lock_acquire() -> c_ulong;
     #[cfg(not(any(test, feature = "host")))]
@@ -77,9 +79,7 @@ pub(crate) fn spin_then_sleep_pause(spins: &mut u32) {
 
 #[cfg(not(nv_rs_edu_guest))]
 pub(crate) fn fast_post_nonstall(gpu: u32, mask: u32) -> u32 {
-    unsafe extern "C" {
-        fn nv_rs_rmapi_fast_post_nonstall(gpu: u32, mask: u32) -> u32;
-    }
+    // SAFETY: `nv_rs_rmapi_fast_post_nonstall` is provided by the C shim and safe to call from IRQ context.
     unsafe { nv_rs_rmapi_fast_post_nonstall(gpu, mask) }
 }
 

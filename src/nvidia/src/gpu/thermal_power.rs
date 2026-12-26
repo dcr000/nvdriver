@@ -555,7 +555,9 @@ impl PowerPolicyState {
 ///   proportionally to overshoot (`((mw - limit_mw) / 4_000).clamp(2, 24)` NDIV per 200 ms tick)
 ///   so a 95 W overshoot (`280 W -> 185 W`) converges within `<= 2 s`, and steps back up smoothly
 ///   (`((limit_mw - mw) / 15_000).clamp(2, 6)` NDIV) once power sits >= 10 W below the limit.
-/// - When no live power sensor is present (`hw_power_mw: None`, e.g., third-party SXM2-to-PCIe
+/// - A tick without a reading (`hw_power_mw: None`) keeps the last cap once a tick has had one, or goes lower if the
+///   estimate from `limit_mw` below is lower. The kept cap stays stored.
+/// - When no live power sensor is present (no reading yet, e.g., third-party SXM2-to-PCIe
 ///   adapters), proportionally caps GPC NAFLL between boot floor (`74` = 555 MHz) and `target_ndiv`
 ///   according to `limit_mw / max_tdp_mw`.
 /// - A board with limits on single power inputs that has no reading gets the floor
@@ -567,12 +569,20 @@ pub struct PowerCapGovernor {
     closed_loop_cap: u16,
     /// The power limit lowered `closed_loop_cap`, and it has not reached the target again.
     limiting: bool,
-    /// The power of this tick is too close to the limit (or above it) to raise a lowered cap.
+    /// A lowered cap cannot rise in this tick: the power is too close to the limit (or above it), or a reading is
+    /// missing after there was one.
     holding: bool,
     /// Power above the limit or an outside cap has lowered `closed_loop_cap` at least once, also if it climbed back.
     lowered: bool,
     /// The next tick may raise the cap to its target in one step ([`Self::follow_late_raise`]).
     late_raise: bool,
+    /// A [`Self::tick`] has had a power reading.
+    measured: bool,
+    /// The estimate from the limit of the last tick that missed its reading after that, else `u16::MAX`.
+    limit_cap: u16,
+    /// The time of the last tick at which the power cap alone held the clock below the rated
+    /// clock, and the cap of that tick ([`Self::count_capped_ns`]).
+    capped: Option<(u64, u16)>,
 }
 
 /// Bit of the active clock event reasons (`0x2080a081` `+0x4c`) that NVML shows as SW Power Cap.
@@ -593,7 +603,38 @@ impl PowerCapGovernor {
             holding: false,
             lowered: false,
             late_raise: false,
+            measured: false,
+            limit_cap: u16::MAX,
+            capped: None,
         }
+    }
+
+    /// The time to count for SW Power Capping (stock divergence SD-136), in ns, for the interval
+    /// from the last call to `now_ns`. The interval counts only if at its start the power alone
+    /// held the clock (`reasons`, from a power reading) with a cap below `rated_gpc_mhz` (stock's
+    /// reference point; 0 if unknown, then nothing counts), and if at its end the programmed clock
+    /// (`live_ndiv`, `u16::MAX` for a clock that is not active) is still not above that cap, so
+    /// a step that failed adds nothing. One interval adds at most 1 s.
+    pub fn count_capped_ns(
+        &mut self,
+        now_ns: u64,
+        live_ndiv: u16,
+        power_cap: u16,
+        reasons: u32,
+        power_read: bool,
+        rated_gpc_mhz: u32,
+    ) -> u64 {
+        let counted = match self.capped {
+            Some((since, cap)) if live_ndiv <= cap => {
+                now_ns.saturating_sub(since).min(1_000_000_000)
+            }
+            _ => 0,
+        };
+        // An NDIV step is 7.5 MHz.
+        let below_rated = u32::from(power_cap) * 15 < rated_gpc_mhz.saturating_mul(2);
+        self.capped = (reasons == CLOCK_REASON_SW_POWER_CAP && power_read && below_rated)
+            .then_some((now_ns, power_cap));
+        counted
     }
 
     /// The limit on the total power that also keeps one power input within its own limit (stock
@@ -616,6 +657,29 @@ impl PowerCapGovernor {
 
     /// Computes the effective GPC NAFLL NDIV cap for this tick (200 ms at 5 Hz).
     pub fn tick(&mut self, limit_mw: u32, target_ndiv: u16, hw_power_mw: Option<u32>) -> u16 {
+        // A missing answer must not raise the clock of a board that had a reading (SD-186).
+        if hw_power_mw.is_none() && self.measured {
+            self.limit_cap = self
+                .limit_estimate(limit_mw, target_ndiv)
+                .unwrap_or(u16::MAX);
+            let cap = self.ceiling(limit_mw).min(target_ndiv);
+            if self.limit_cap < self.closed_loop_cap {
+                // The estimate is a power cap. It also ends a one-step raise ([`Self::follow_late_raise`]).
+                self.limiting = true;
+                self.lowered = true;
+                self.late_raise = false;
+            }
+            self.limiting &= cap < target_ndiv;
+            // Without a reading the cap does not rise.
+            self.holding = cap < target_ndiv;
+            return cap;
+        }
+        if hw_power_mw.is_some() {
+            self.measured = true;
+            // On from the clock that was last allowed, so that the cap rises in the usual steps.
+            self.closed_loop_cap = self.closed_loop_cap.min(self.limit_cap);
+            self.limit_cap = u16::MAX;
+        }
         let cap = self.next_cap(limit_mw, target_ndiv, hw_power_mw);
         // A thermal clamp also lowers the cap, but only power above the limit starts this state.
         let over_limit = hw_power_mw.is_none_or(|mw| mw > limit_mw);
@@ -688,9 +752,17 @@ impl PowerCapGovernor {
             return self.closed_loop_cap;
         }
         // Open-loop fallback when no live I2C/PMU power sensor is present.
-        if limit_mw >= self.max_tdp_mw {
-            self.closed_loop_cap = target_ndiv;
-            return target_ndiv;
+        self.closed_loop_cap = self
+            .limit_estimate(limit_mw, target_ndiv)
+            .unwrap_or(target_ndiv);
+        self.closed_loop_cap
+    }
+
+    /// The cap that the limit alone gives, without a reading: from the floor to `target_ndiv` as `limit_mw` goes from
+    /// 100 W to `max_tdp_mw`. `None` if the limit lowers nothing.
+    fn limit_estimate(&self, limit_mw: u32, target_ndiv: u16) -> Option<u16> {
+        if target_ndiv <= self.floor_ndiv || limit_mw == 0 || limit_mw >= self.max_tdp_mw {
+            return None;
         }
         const IDLE_BASE_MW: u32 = 100_000;
         let span_mw = u64::from(self.max_tdp_mw.saturating_sub(IDLE_BASE_MW).max(1));
@@ -699,17 +771,31 @@ impl PowerCapGovernor {
         let cap = self
             .floor_ndiv
             .saturating_add(((ndiv_span * avail_mw) / span_mw) as u16);
-        self.closed_loop_cap = cap.clamp(self.floor_ndiv, target_ndiv);
-        self.closed_loop_cap
+        Some(cap.clamp(self.floor_ndiv, target_ndiv))
     }
 
     /// The highest clock that a wake or a thermal restoration may set before the next [`Self::tick`]:
-    /// the cap, or `u16::MAX` without a power limit or before the first cap.
+    /// the cap (or the lower estimate of a tick without a reading), or `u16::MAX` without a power limit or before the
+    /// first cap.
     pub const fn ceiling(&self, limit_mw: u32) -> u16 {
         if limit_mw != 0 && self.closed_loop_cap > 0 {
-            self.closed_loop_cap
+            if self.limit_cap < self.closed_loop_cap {
+                self.limit_cap
+            } else {
+                self.closed_loop_cap
+            }
         } else {
             u16::MAX
+        }
+    }
+
+    /// The cap of a tick that skips its power read. After a failed read it is one more [`Self::tick`] without a
+    /// reading (SD-186), else the cap stays.
+    pub fn skip_read(&mut self, limit_mw: u32, target_ndiv: u16, read_failed: bool) -> u16 {
+        if read_failed && self.measured {
+            self.tick(limit_mw, target_ndiv, None)
+        } else {
+            self.ceiling(limit_mw).min(target_ndiv)
         }
     }
 
@@ -718,6 +804,11 @@ impl PowerCapGovernor {
     /// start with that voltage does. The power must be below the limit as for each raise.
     pub fn follow_late_raise(&mut self, boot_ndiv: u16) {
         self.late_raise = !self.lowered && self.closed_loop_cap >= boot_ndiv;
+    }
+
+    /// `idle_ndiv` within [`Self::ceiling`]. An idle clock at or below the floor stays as it is.
+    pub fn power_capped_idle_ndiv(&self, limit_mw: u32, idle_ndiv: u16) -> u16 {
+        idle_ndiv.min(self.ceiling(limit_mw).max(self.floor_ndiv))
     }
 
     /// Synchronizes `closed_loop_cap` down to an externally applied clock cap (such as a thermal
@@ -923,6 +1014,61 @@ mod tests {
         }
     }
 
+    /// Stock 580.178.04 run offline on the V100-PCIe VBIOS 88.00.48.00.02 (rated clock 1230 MHz): a
+    /// power limit at 1400, 1300, 1240 or 1230 MHz does not run the time of that reference point,
+    /// one at 1200 or 1100 MHz does.
+    #[test]
+    fn capped_time_starts_only_below_the_rated_clock_as_stock_does() {
+        const P: u32 = CLOCK_REASON_SW_POWER_CAP;
+        for (limit_mhz, rated_mhz, runs) in [
+            (1400_u16, 1230, false),
+            (1300, 1230, false),
+            (1240, 1230, false),
+            (1230, 1230, false),
+            (1200, 1230, true),
+            (1100, 1230, true),
+            // A target raised to 1530 MHz: a cap under it and over the rated clock does not count.
+            (1350, 1290, false),
+            // The VBIOS gave no rated clock.
+            (1100, 0, false),
+        ] {
+            let ndiv = limit_mhz * 2 / 15;
+            let mut gov = PowerCapGovernor::new(300_000, 74, 204);
+            assert_eq!(gov.count_capped_ns(0, ndiv, ndiv, P, true, rated_mhz), 0);
+            let got = gov.count_capped_ns(200_000_000, ndiv, ndiv, P, true, rated_mhz);
+            let want = if runs { 200_000_000 } else { 0 };
+            assert_eq!(got, want, "limit {limit_mhz} MHz, rated {rated_mhz} MHz");
+        }
+    }
+
+    #[test]
+    fn capped_time_counts_only_while_the_power_holds_the_clock_down() {
+        const P: u32 = CLOCK_REASON_SW_POWER_CAP;
+        const T: u32 = CLOCK_REASON_SW_THERMAL;
+        const MS: u64 = 1_000_000;
+        let mut gov = PowerCapGovernor::new(300_000, 74, 172);
+        // (time in ms, clock that ran until now, cap, reasons, power read, counted ms)
+        for (at, live, cap, reasons, read, counted) in [
+            (0, 172, 150, P, true, 0),
+            (200, 150, 150, P, true, 200),
+            (400, 140, 150, 0, true, 200),
+            (600, 172, 150, P, true, 0),
+            // The step to the cap failed: the clock stayed at the target.
+            (800, 172, 150, P, true, 0),
+            (1000, 150, 150, P | T, true, 200),
+            (1200, 150, 150, T, true, 0),
+            (1400, 150, 150, P, false, 0),
+            (1600, 150, 150, P, true, 0),
+            // An idle clock.
+            (1800, u16::MAX, u16::MAX, 0, true, 0),
+            (2000, 150, 150, P, true, 0),
+            (9000, 150, 150, P, true, 1000),
+        ] {
+            let got = gov.count_capped_ns(at * MS, live, cap, reasons, read, 1290);
+            assert_eq!(got, counted * MS, "at {at} ms");
+        }
+    }
+
     #[test]
     fn clock_reasons_name_the_limit_that_lowers_the_clock() {
         const POWER: u32 = CLOCK_REASON_SW_POWER_CAP;
@@ -955,8 +1101,11 @@ mod tests {
         // A target below both caps (locked clocks), no limit, and the cap without a power sensor.
         assert_eq!(tick(150_000, 100, 160, Some(100_000)), 0);
         assert_eq!(tick(0, 172, NO_CAP, Some(200_000)), 0);
-        assert_eq!(tick(200_000, 172, NO_CAP, None), POWER);
-        assert_eq!(tick(300_000, 172, NO_CAP, None), 0);
+        let mut sensorless = PowerCapGovernor::new(300_000, 74, 172);
+        for (limit_mw, reason) in [(200_000, POWER), (300_000, 0)] {
+            let power_cap = sensorless.tick(limit_mw, 172, None);
+            assert_eq!(sensorless.clock_reasons(172, power_cap, NO_CAP), reason);
+        }
         // The runtime worker has no power limit: the thermal tier alone counts.
         assert_eq!(gov.clock_reasons(172, NO_CAP, 160), THERMAL);
         assert_eq!(gov.clock_reasons(172, NO_CAP, NO_CAP), 0);
@@ -1219,6 +1368,7 @@ mod tests {
         assert_eq!(gov.tick(200_000, 172, Some(180_000)), 167);
 
         // Open-loop (no INA3221 sensor): 200 W cap lowers 172 NDIV proportionally.
+        let mut gov = PowerCapGovernor::new(300_000, 74, 172);
         let cap_200 = gov.tick(200_000, 172, None);
         assert!(cap_200 > 74 && cap_200 < 172);
         // Full 300 W TDP restores unthrottled target NDIV.
@@ -1416,6 +1566,94 @@ mod tests {
     }
 
     #[test]
+    fn a_tick_without_a_reading_keeps_the_last_cap_once_there_was_one() {
+        let mut gov = PowerCapGovernor::new(250_000, 74, 172);
+        // 50 W over the limit: 12 steps down.
+        assert_eq!(gov.tick(250_000, 172, Some(300_000)), 160);
+        for (limit_mw, target, cap) in [(250_000, 172, 160), (250_000, 90, 90), (250_000, 204, 160)]
+        {
+            assert_eq!(gov.tick(limit_mw, target, None), cap, "{limit_mw} {target}");
+        }
+        // 150 W: the estimate, 74 + 98 * 50 / 150 = 106, is lower. 240 W: it is 165, above the kept cap.
+        for (limit_mw, cap) in [
+            (150_000, 106),
+            (240_000, 160),
+            (150_000, 106),
+            (250_000, 160),
+        ] {
+            assert_eq!(gov.tick(limit_mw, 172, None), cap, "{limit_mw}");
+            assert_eq!(gov.ceiling(limit_mw), cap, "{limit_mw}");
+        }
+        // A cap that nothing had lowered: the estimate is a power cap.
+        let mut gov = PowerCapGovernor::new(250_000, 74, 172);
+        assert_eq!(gov.tick(250_000, 172, Some(100_000)), 172);
+        let cap = gov.tick(150_000, 172, None);
+        assert_eq!(
+            (cap, gov.clock_reasons(172, cap, u16::MAX)),
+            (106, CLOCK_REASON_SW_POWER_CAP)
+        );
+        // The reason stays while the readings that come back raise that cap.
+        let cap = gov.tick(250_000, 172, Some(100_000));
+        assert_eq!(
+            (cap, gov.clock_reasons(172, cap, u16::MAX)),
+            (112, CLOCK_REASON_SW_POWER_CAP)
+        );
+        // A cap kept from a thermal step or a clock lock, which the power limit never lowered: the missing reading
+        // holds it.
+        let mut gov = PowerCapGovernor::new(250_000, 74, 172);
+        assert_eq!(gov.tick(250_000, 172, Some(100_000)), 172);
+        gov.clamp_closed_loop_cap(90);
+        assert_eq!(gov.tick(250_000, 172, None), 90);
+        assert_eq!(
+            gov.clock_reasons(172, 90, u16::MAX),
+            CLOCK_REASON_SW_POWER_CAP
+        );
+        assert_eq!(gov.clock_reasons(172, 90, 90), CLOCK_REASON_SW_THERMAL);
+    }
+
+    #[test]
+    fn a_skipped_read_after_a_failed_one_follows_the_current_limit() {
+        let mut gov = PowerCapGovernor::new(250_000, 74, 172);
+        assert_eq!(gov.tick(250_000, 172, Some(100_000)), 172);
+        // A good last read: a skipped one computes no estimate.
+        assert_eq!(gov.skip_read(150_000, 172, false), 172);
+        // Failed at 150 W, then skipped at 250 W and at 150 W, then a reading.
+        assert_eq!(gov.tick(150_000, 172, None), 106);
+        assert_eq!(gov.skip_read(250_000, 172, true), 172);
+        // The cap is at the target again, so a higher target later has no power reason.
+        let cap = gov.tick(250_000, 204, Some(100_000));
+        assert_eq!(gov.clock_reasons(204, cap, u16::MAX), 0);
+        let cap = gov.skip_read(150_000, 172, true);
+        let held = (gov.ceiling(150_000), gov.clock_reasons(172, cap, u16::MAX));
+        assert_eq!((cap, held), (106, (106, CLOCK_REASON_SW_POWER_CAP)));
+        // The estimate is not kept: the next skipped read follows the limit up and down.
+        assert_eq!(gov.skip_read(250_000, 172, true), 172);
+        assert_eq!(gov.skip_read(150_000, 172, true), 106);
+        assert_eq!(gov.tick(250_000, 172, Some(100_000)), 112);
+        // Without any reading the cap of the start stays.
+        let mut gov = PowerCapGovernor::new(250_000, 74, 124);
+        assert_eq!(gov.skip_read(250_000, 172, true), 124);
+    }
+
+    #[test]
+    fn a_lower_limit_without_a_reading_ends_a_one_step_raise() {
+        // The voltage for more than 124 comes late, before or after a tick without a reading under a lower limit.
+        for raise_first in [true, false] {
+            let mut gov = PowerCapGovernor::new(250_000, 74, 124);
+            assert_eq!(gov.tick(250_000, 124, Some(100_000)), 124);
+            if raise_first {
+                gov.follow_late_raise(124);
+            }
+            assert_eq!(gov.tick(150_000, 172, None), 106);
+            if !raise_first {
+                gov.follow_late_raise(124);
+            }
+            // One usual step, not 172.
+            assert_eq!(gov.tick(250_000, 172, Some(100_000)), 112, "{raise_first}");
+        }
+    }
+
+    #[test]
     fn power_cap_follows_a_voltage_raise_after_the_start_within_the_limit() {
         // Boot rail clock 124, then the rail allows 172.
         let raised = |lowered: Option<u32>, limit_mw, mw| {
@@ -1459,6 +1697,24 @@ mod tests {
         );
         gov.follow_late_raise(148);
         assert_eq!(gov.tick(250_000, 172, Some(100_000)), 154);
+    }
+
+    #[test]
+    fn an_idle_clock_stays_within_the_cap_but_not_below_the_floor() {
+        let mut gov = PowerCapGovernor::new(250_000, 74, 172);
+        for (cap, idle) in [
+            (172, [18, 74, 100, 172]),
+            (100, [18, 74, 100, 100]),
+            (74, [18, 74, 74, 74]),
+            (40, [18, 74, 74, 74]),
+        ] {
+            gov.clamp_closed_loop_cap(cap);
+            assert_eq!(gov.ceiling(250_000), cap);
+            let clamped = [18, 74, 100, 172].map(|n| gov.power_capped_idle_ndiv(250_000, n));
+            assert_eq!(clamped, idle);
+            // Without a power limit there is no cap.
+            assert_eq!(gov.power_capped_idle_ndiv(0, 172), 172);
+        }
     }
 
     #[test]

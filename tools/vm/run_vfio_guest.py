@@ -338,6 +338,20 @@ def check_clean_unload(out: str, driver: str) -> bool:
 # writes) inherits them, so the lock lasts as long as a step stuck in the kernel does.
 HOST_STEP_FDS: List[int] = []
 HOST_STEP_KILL_WAIT_S = 5.0
+HOST_STEP_STDERR_MAX = 500
+
+
+class HostStepError(subprocess.CalledProcessError):
+    """CalledProcessError whose string form keeps a bounded stderr excerpt so reports do not lose it."""
+
+    def __str__(self) -> str:
+        base = super().__str__()
+        err = _as_text(self.stderr).strip()
+        if not err:
+            return base
+        if len(err) > HOST_STEP_STDERR_MAX:
+            err = err[:HOST_STEP_STDERR_MAX] + "..."
+        return f"{base} (stderr: {err})"
 
 
 def sh(cmd: str, check: bool = True, timeout: int = 60, binary: bool = False) -> subprocess.CompletedProcess:
@@ -358,9 +372,13 @@ def sh(cmd: str, check: bool = True, timeout: int = 60, binary: bool = False) ->
         except subprocess.TimeoutExpired:
             raise HostStepStuck(proc.pid, cmd, group_members(proc.pid)) from exc
         raise
+    finally:
+        for stream in (proc.stdout, proc.stderr):
+            if stream is not None:
+                stream.close()
     res = subprocess.CompletedProcess(cmd, proc.returncode, out, err)
-    if check:
-        res.check_returncode()
+    if check and res.returncode:
+        raise HostStepError(res.returncode, res.args, output=res.stdout, stderr=res.stderr)
     return res
 
 
@@ -1175,7 +1193,8 @@ class SignalFlag:
 
     `check()` is the one place the flag is read; callers invoke it at fixed points (between host
     phases, right before Popen, once per poll-loop pass, right before the final publish). The stop
-    path never calls it, so a signal can never abort a reap."""
+    path never calls it, so a signal can never abort a reap. A SIGHUP that was already ignored (nohup)
+    stays ignored, here and in QEMU."""
     SIGNALS = (signal.SIGTERM, signal.SIGINT, signal.SIGHUP)
 
     def __init__(self) -> None:
@@ -1188,6 +1207,8 @@ class SignalFlag:
 
     def install(self) -> "SignalFlag":
         for sig in self.SIGNALS:
+            if sig == signal.SIGHUP and signal.getsignal(sig) == signal.SIG_IGN:
+                continue
             self._old[sig] = signal.signal(sig, self._on)
         return self
 
@@ -1328,6 +1349,16 @@ def _stat_kind(p: Any) -> Optional[int]:
         raise ValueError(f"{p}: cannot look up ({exc.strerror})") from exc
 
 
+def _is_link(p: Any) -> bool:
+    """os.path.islink answers False for a path it cannot read; here that is a ValueError, as in `_stat_kind`."""
+    try:
+        return stat.S_ISLNK(os.lstat(p).st_mode)
+    except (FileNotFoundError, NotADirectoryError):
+        return False
+    except OSError as exc:
+        raise ValueError(f"{p}: cannot look up ({exc.strerror})") from exc
+
+
 def _hash_files(root: Path, names: Sequence[str], _seen: Optional[set] = None) -> str:
     """One digest over `names` (relative to root, sorted): name, kind, exec bit and content. A symlink is hashed
     by its target text AND by what it resolves to (a file's bytes, a directory's whole tree), so retargeting it
@@ -1340,7 +1371,7 @@ def _hash_files(root: Path, names: Sequence[str], _seen: Optional[set] = None) -
         d.update(os.fsencode(name) + b"\0")
         if not _lexists(p):  # a tracked file deleted from the checkout is a defined state, not an unknown
             d.update(b"absent")
-        elif p.is_symlink():
+        elif _is_link(p):
             d.update(b"L" + os.fsencode(os.readlink(p)))
             real = os.path.realpath(p)
             mode = _stat_kind(real)
@@ -1375,7 +1406,7 @@ def _walk_names(top: Path) -> List[str]:
         raise ValueError(f"{exc.filename}: cannot list directory ({exc.strerror})")
     for dp, dns, fs in os.walk(top, onerror=fail):
         out += [os.path.relpath(os.path.join(dp, n), top) for n in fs]
-        out += [os.path.relpath(os.path.join(dp, n), top) for n in dns if os.path.islink(os.path.join(dp, n))]
+        out += [os.path.relpath(os.path.join(dp, n), top) for n in dns if _is_link(os.path.join(dp, n))]
     return out
 
 # `git rev-parse --local-env-vars`: an inherited GIT_DIR (e.g. from a git hook) would make git read another repository.
@@ -1584,7 +1615,14 @@ def publish_json(path: Path, obj: Dict[str, Any]) -> None:
             os.fsync(fh.fileno())
         os.rename(tmp, path.name, src_dir_fd=dfd, dst_dir_fd=dfd)
         tmp = ""
-        os.fsync(dfd)
+        try:
+            os.fsync(dfd)
+        except OSError as exc:
+            detail = exc.strerror or str(exc)
+            raise OSError(
+                exc.errno,
+                f"{path} was already renamed into place (published on disk), but directory fsync failed: {detail}",
+            ) from exc
     finally:
         if tmp:
             try:
@@ -3091,6 +3129,9 @@ def run_qemu_streaming(
                     flag.check()
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
+                    if proc.poll() is not None:  # it finished; only this check came after the deadline
+                        _drain_available(fd, 0.0)
+                        break
                     timed_out = True
                     _stop(proc, drain_output=True)
                     break
@@ -3110,6 +3151,9 @@ def run_qemu_streaming(
                 while rc is None:
                     if flag is not None:
                         flag.check()
+                    rc = proc.poll()
+                    if rc is not None:
+                        break
                     remaining = deadline - time.monotonic()
                     if remaining <= 0:
                         timed_out = True
@@ -3515,6 +3559,8 @@ def _main(flag: SignalFlag, sys_root: Path = Path("/sys"), taint_file: Path = Pa
         help="Host PCI BDF to pass through (may be repeated; default: 0000:b3:00.0)",
     )
     ap.add_argument("--driver", choices=("rust", "stock"), default="rust", help="Driver to load inside the VM")
+    ap.add_argument("--require-stock-version", action="store_true",
+                    help="require a readable staged stock module version before any lock or unbind")
     ap.add_argument("--expect-stock-version", default=None, metavar="VER",
                     help="refuse (before the lock and any unbind) unless the stock nvidia.ko the guest loads has this version")
     ap.add_argument("--out-dir", default=None, metavar="DIR",
@@ -3713,6 +3759,8 @@ def _main(flag: SignalFlag, sys_root: Path = Path("/sys"), taint_file: Path = Pa
     if stock and not stock["uvm_loaded"]:
         print("NOTE: nvidia-uvm.ko is not in the chosen stock module directory; the guest runs WITHOUT UVM "
               "(recorded as stock.uvm_loaded=false in the report)", flush=True)
+    if args.require_stock_version and not stock_version:
+        ap.error("cannot determine stock nvidia.ko version (host phase: nothing was locked or unbound)")
     if args.expect_stock_version and stock_version != args.expect_stock_version:
         ap.error(f"stock nvidia.ko is {stock_version}, expected {args.expect_stock_version} (host phase: nothing was locked or unbound)")
     flag.check()
@@ -3739,9 +3787,11 @@ def _main(flag: SignalFlag, sys_root: Path = Path("/sys"), taint_file: Path = Pa
 
     # The binding plans decide what is passed through, locked and bound: QEMU's companion functions come from
     # the same plans (never a second sysfs read), and ensure_all_vfio_bound re-checks them under the lock.
-    audio_bdfs: Dict[str, str] = {}
-    if args.pass_audio:  # a separately grouped .1 joins the plan (locked, bound, recorded); an in-group one is already in it
-        audio_bdfs = {b: a for b in bdfs if (a := find_audio_sibling_bdf(b, sys_root))}
+    audio_siblings: Dict[str, str] = {}
+    if args.pass_audio or args.with_companions:
+        audio_siblings = {b: a for b in bdfs if (a := find_audio_sibling_bdf(b, sys_root))}
+    # A separately grouped .1 joins the plan only when --pass-audio is given; an in-group one is already in it.
+    audio_bdfs: Dict[str, str] = audio_siblings if args.pass_audio else {}
     plans = validate_vfio_targets(bdfs, force_unbind=args.force_unbind, sys_root=sys_root, audio_bdfs=audio_bdfs or None)
     lock_set = sorted({d for plan in plans for d in plan} | set(bdfs))
     companions: Dict[str, List[str]] = {}
@@ -3753,6 +3803,7 @@ def _main(flag: SignalFlag, sys_root: Path = Path("/sys"), taint_file: Path = Pa
                      "--with-companions; request one function per slot (host phase: nothing was locked or unbound)")
     elif audio_bdfs:  # --pass-audio alone attaches only the HDA function, not the other same-slot functions
         companions = {b: [a] for b, a in audio_bdfs.items()}
+    pass_audio_effective = any(audio_siblings.get(b) in cs for b, cs in companions.items())
     pidfile = run_dir / "qemu.pid"
     rom_copy: Optional[Path] = None
     rom_sha256: Optional[str] = None
@@ -3805,7 +3856,7 @@ def _main(flag: SignalFlag, sys_root: Path = Path("/sys"), taint_file: Path = Pa
             "modparams": args.modparams,
             "acpi_pr3": bool(args.acpi_pr3),
             "with_companions": bool(args.with_companions),
-            "pass_audio": bool(args.pass_audio),
+            "pass_audio": pass_audio_effective,  # what QEMU was actually given
             "rombar_off": bool(args.rombar_off or acpi_rom_copy),  # what QEMU was actually given
             "romfile": bool(args.romfile),  # the path stays out of the compared configuration; the bytes are hashed
             "romfile_sha256": rom_sha256,  # hash of the private copy QEMU was given

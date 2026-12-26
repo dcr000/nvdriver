@@ -371,7 +371,7 @@ fn find_pmu_ucode(
 ) -> Result<Option<(usize, usize, usize)>, Error> {
     let bit_pos = rom
         .windows(6)
-        .position(|w| w == b"\xff\xb8BIT\x00")
+        .position(|w| crate::le::idx::eq(w, b"\xff\xb8BIT\x00"))
         .ok_or(Error::NoBitHeader)?;
     let hdr_sz = *rom.get(bit_pos + 8).ok_or(Error::Truncated)? as usize;
     let tok_sz = *rom.get(bit_pos + 9).ok_or(Error::Truncated)? as usize;
@@ -1215,9 +1215,9 @@ pub fn parse_inforom_header(raw: &[u8]) -> Result<InfoRomObjectHeader, NvStatus>
 /// Parses an InfoROM `ROM` / `RFR` / `ROX` root directory object (`_nv013760rm`).
 pub fn parse_inforom_directory(raw: &[u8]) -> Result<InfoRomDirectory, NvStatus> {
     let header = parse_inforom_header(raw)?;
-    if &header.object_type != b"ROM"
-        && &header.object_type != b"RFR"
-        && &header.object_type != b"ROX"
+    if !crate::le::idx::eq(&header.object_type, b"ROM")
+        && !crate::le::idx::eq(&header.object_type, b"RFR")
+        && !crate::le::idx::eq(&header.object_type, b"ROX")
     {
         return Err(NvStatus(0x25));
     }
@@ -1277,7 +1277,7 @@ pub fn parse_inforom_img(raw: &[u8]) -> Result<InfoRomImg, NvStatus> {
 /// Parses an InfoROM `OBD` board info object (`"3s2bwbd116b"` 128B or `"3s2bwbd111b3d89b"` 224B).
 pub fn parse_inforom_obd(raw: &[u8]) -> Result<InfoRomObd, NvStatus> {
     let header = parse_inforom_header(raw)?;
-    if &header.object_type != b"OBD" || header.size < 128 {
+    if !crate::le::idx::eq(&header.object_type, b"OBD") || header.size < 128 {
         return Err(NvStatus(0x25));
     }
     let build_date = u32::from_le_bytes([raw[8], raw[9], raw[10], raw[11]]);
@@ -1428,7 +1428,7 @@ pub fn parse_inforom_ecc_v41_into(raw: &[u8], out: &mut [[u32; 8]; 16]) -> bool 
 /// Parses an InfoROM `RRL` row-remapper log object (`_nv037182rm` / `_nv037183rm`).
 pub fn parse_inforom_rrl(raw: &[u8]) -> Result<InfoRomRrl, NvStatus> {
     let header = parse_inforom_header(raw)?;
-    if &header.object_type != b"RRL" || header.size < 20 {
+    if !crate::le::idx::eq(&header.object_type, b"RRL") || header.size < 20 {
         return Err(NvStatus(0x25));
     }
     let flags = u32::from_le_bytes([raw[8], raw[9], raw[10], raw[11]]);
@@ -1623,7 +1623,7 @@ pub fn parse_inforom_pbl(raw: &[u8]) -> Result<InfoRomPbl, NvStatus> {
 /// Parses an InfoROM `PWR` power/TGP limits object.
 pub fn parse_inforom_pwr(raw: &[u8]) -> Result<InfoRomPwr, NvStatus> {
     let header = parse_inforom_header(raw)?;
-    if &header.object_type != b"PWR" || header.size < 20 {
+    if !crate::le::idx::eq(&header.object_type, b"PWR") || header.size < 20 {
         return Err(NvStatus(0x25));
     }
     Ok(InfoRomPwr {
@@ -1642,9 +1642,9 @@ pub fn parse_inforom_sen(raw: &[u8]) -> Result<InfoRomSen, NvStatus> {
 /// [`parse_inforom_sen`] with the checksum check optional, as in [`parse_inforom_header_with_checksum`].
 pub fn parse_inforom_sen_with_checksum(raw: &[u8], verify: bool) -> Result<InfoRomSen, NvStatus> {
     let header = parse_inforom_header_with_checksum(raw, verify)?;
-    if (&header.object_type != b"SEN"
-        && &header.object_type != b"EEN"
-        && &header.object_type != b"DEN")
+    if (!crate::le::idx::eq(&header.object_type, b"SEN")
+        && !crate::le::idx::eq(&header.object_type, b"EEN")
+        && !crate::le::idx::eq(&header.object_type, b"DEN"))
         || header.size != 112
     {
         return Err(NvStatus(0x25));
@@ -1669,7 +1669,7 @@ pub fn parse_inforom_sen_with_checksum(raw: &[u8], verify: bool) -> Result<InfoR
 /// Parses an InfoROM `GXI` GSP/InfoROM metadata object (`_nv037249rm`).
 pub fn parse_inforom_gxi(raw: &[u8]) -> Result<InfoRomGxi, NvStatus> {
     let header = parse_inforom_header(raw)?;
-    if &header.object_type != b"GXI" || header.size < 16 {
+    if !crate::le::idx::eq(&header.object_type, b"GXI") || header.size < 16 {
         return Err(NvStatus(0x25));
     }
     let activation_state = raw[8];

@@ -52,12 +52,6 @@ const NOTE_ROM_SOURCE: u32 = 0x4449_0005;
 
 const DMA_BUF_BYTES: usize = 0x8000;
 
-fn pmu_cpuctl_is_halted(read: Result<u32, i32>) -> bool {
-    read.is_ok_and(|word| {
-        word != u32::MAX && word >> 20 != 0xbad && word & flcn::CPUCTL_HALTED != 0
-    })
-}
-
 fn finish_gv100_devinit_dma(
     guard: &mut LockedGpuRegisters,
     dma: LinuxDma,
@@ -70,7 +64,7 @@ fn finish_gv100_devinit_dma(
     if !dma_addresses_published {
         return release_gv100_devinit_dma(dma, code_backing, code_map, data_backing, data_map);
     }
-    let halted = pmu_cpuctl_is_halted(guard.read(acr_load::PMU_BASE + flcn::CPUCTL));
+    let halted = guard.read(acr_load::PMU_BASE + flcn::CPUCTL).is_ok_and(flcn::cpuctl_is_halted);
     if !halted {
         let pci = guard.pci_token();
         guard.retain_devinit_dma(dma);
@@ -914,7 +908,7 @@ fn run_gp104_devinit(
         &inputs,
         descriptor,
     );
-    let halted = pmu_cpuctl_is_halted(io.guard.read(acr_load::PMU_BASE + flcn::CPUCTL));
+    let halted = io.guard.read(acr_load::PMU_BASE + flcn::CPUCTL).is_ok_and(flcn::cpuctl_is_halted);
     let status = result.as_ref().map_or(0x8000_00ff, |status| status.0);
     unsafe { nv_rs_bringup_note(pci, NOTE_STATUS, status) };
     if !halted {
@@ -2059,11 +2053,10 @@ mod tests {
 
     #[test]
     fn pmu_cpuctl_halt_requires_valid_read_and_halted_bit() {
-        assert!(pmu_cpuctl_is_halted(Ok(flcn::CPUCTL_HALTED)));
-        assert!(!pmu_cpuctl_is_halted(Ok(0)));
-        assert!(!pmu_cpuctl_is_halted(Err(-5)));
-        assert!(!pmu_cpuctl_is_halted(Ok(u32::MAX)));
-        assert!(!pmu_cpuctl_is_halted(Ok(0xbad0_0000 | flcn::CPUCTL_HALTED)));
+        assert!(flcn::cpuctl_is_halted(flcn::CPUCTL_HALTED));
+        assert!(!flcn::cpuctl_is_halted(0));
+        assert!(!flcn::cpuctl_is_halted(u32::MAX));
+        assert!(!flcn::cpuctl_is_halted(0xbad0_0000 | flcn::CPUCTL_HALTED));
     }
 
     struct Registers(BTreeMap<u32, u32>);

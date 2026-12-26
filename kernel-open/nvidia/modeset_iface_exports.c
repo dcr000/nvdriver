@@ -21,6 +21,7 @@
 #include <linux/types.h>
 
 #include "../nvidia-modeset/nv_rs_kms_abi.h"
+#include "modeset_iface_exports.h"
 
 #ifdef __KERNEL__
 unsigned int nv_rs_modeset_audio_dynamic_power_get(struct pci_dev *hda_pdev,

@@ -6417,15 +6417,29 @@ pub(crate) fn first_gpu_id() -> Option<u32> {
         .min()
 }
 
-/// The GPU whose slot is `ENDING` while `nv_rs_uvm_vid_area_ending` moves its HMM device pages back (bit 32 set,
-/// its `gpu_id` below), else 0. Written under the RM API node lock, by the teardown that holds it.
+/// The GPU whose end HMM can still reach (bit 32 set, its `gpu_id` below), else 0: set before its slot leaves `ACTIVE`
+/// ([`hmm_end_begins`]) and cleared once `nv_rs_uvm_vid_area_ending` retired its HMM mappings and moved its device
+/// pages back ([`vid_area_ending`]). Written under the RM API node lock, by the teardown that holds it.
 static HMM_AREA_ENDING: AtomicU64 = AtomicU64::new(0);
 
-/// `nv_rs_uvm_vid_area_ending(gpu_id)` for a slot just marked `ENDING`, with [`get_hmm`] still returning its GPU, so
-/// the HMM eviction it runs copies the device pages back and invalidates their translations while the GPU can.
-/// Caller holds the RM API node lock, and the slot still holds its `Ga10xGpu`.
-fn vid_area_ending(gpu_id: u32) {
+/// `gpu_id`'s end is about to mark its slot `ENDING`: [`get_hmm`] keeps returning the GPU across the mark, so an HMM
+/// invalidation never finds it unreachable while it may still hold translations HMM wrote (the callback goes on
+/// trying while it is reachable, `nv_rs_uvm_hmm_gpu_flushable`). The caller holds the RM API node lock, and clears it
+/// with [`vid_area_ending`], or with [`hmm_end_abandoned`] when the slot did not become `ENDING`.
+fn hmm_end_begins(gpu_id: u32) {
     HMM_AREA_ENDING.store((1 << 32) | u64::from(gpu_id), Ordering::Release);
+}
+
+/// [`hmm_end_begins`] for a slot that did not leave `ACTIVE`.
+fn hmm_end_abandoned() {
+    HMM_AREA_ENDING.store(0, Ordering::Release);
+}
+
+/// `nv_rs_uvm_vid_area_ending(gpu_id)` for a slot just marked `ENDING`, with [`get_hmm`] still returning its GPU
+/// ([`hmm_end_begins`]), so the GPU's HMM mappings are retired with a confirmed TLB invalidate and its device pages
+/// copied back while the GPU can; afterwards HMM no longer reaches it. Caller holds the RM API node lock, and the slot
+/// still holds its `Ga10xGpu`.
+fn vid_area_ending(gpu_id: u32) {
     // SAFETY: under the RM API node lock, as the caller holds.
     unsafe { nv_rs_uvm_vid_area_ending(gpu_id) };
     HMM_AREA_ENDING.store(0, Ordering::Release);
@@ -7537,6 +7551,7 @@ fn end_with_restore(
         if s.gpu_id.load(Ordering::Acquire) != gpu_id {
             continue;
         }
+        hmm_end_begins(gpu_id);
         if s.state
             .compare_exchange(ACTIVE, ENDING, Ordering::AcqRel, Ordering::Relaxed)
             .is_ok()
@@ -7628,6 +7643,7 @@ fn end_with_restore(
             crate::uvm_interface_ffi::notify_backing_retirement();
             continue;
         }
+        hmm_end_abandoned();
         if s.state.load(Ordering::Acquire) == QUARANTINED
             && s.pending_hbm_baseline.load(Ordering::Acquire) != 0
             && !s.dma_leaked.load(Ordering::Acquire)
@@ -7662,6 +7678,7 @@ pub(crate) fn mark_suspend_teardown_skipped(gpu_id: u32) {
         if s.gpu_id.load(Ordering::Acquire) != gpu_id {
             continue;
         }
+        hmm_end_begins(gpu_id);
         if s.state
             .compare_exchange(ACTIVE, ENDING, Ordering::AcqRel, Ordering::Acquire)
             .is_ok()
@@ -7685,6 +7702,7 @@ pub(crate) fn mark_suspend_teardown_skipped(gpu_id: u32) {
             crate::gsp_route::forget_gpu(gpu_id, None);
             continue;
         }
+        hmm_end_abandoned();
         let st = s.state.load(Ordering::Acquire);
         if st == BOOTING {
             s.state.store(BOOTING_SUSPEND_LOST, Ordering::Release);

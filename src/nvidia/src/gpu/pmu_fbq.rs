@@ -185,6 +185,8 @@ pub enum FixedSurface {
 }
 
 impl FixedSurface {
+    /// Held until the PMU stops, independent of any command's sequence.
+    const QUARANTINED: u8 = SEQUENCES;
     const RELEASE_BEFORE_RETIRE: [Self; 5] = [
         Self::FanCoolerStatus,
         Self::ThermDeviceSet,
@@ -279,7 +281,7 @@ impl ExecuteOutcome {
 }
 
 /// Fail-closed replacement classification of a `RM_PMU_RPC_ID_FAN_LOAD` or board
-/// object group SET result (stock divergence SD-28: stricter than stock `_nv052461rm`, which maps
+/// object group result (stock divergence SD-28: stricter than stock `_nv052461rm`, which maps
 /// untouched caller `+5` without requiring full copy or clean MSGQ framing).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum PmuFanLoadReply {
@@ -305,7 +307,7 @@ impl PmuFanLoadReply {
     }
 }
 
-/// Classifies one `RM_PMU_RPC_ID_FAN_LOAD` or board object group SET
+/// Classifies one `RM_PMU_RPC_ID_FAN_LOAD` or board object group
 /// [`ExecuteOutcome`] under fail-closed replacement policy (stock divergences
 /// SD-28 and SD-142).
 #[must_use]
@@ -702,7 +704,7 @@ pub struct Transport {
     cancelled_off_lo: [u16; 32],
     /// Cancelled sequence that still owns each [`FixedSurface`] super-surface
     /// region: one byte per [`FixedSurface::index`] (`0..SEQUENCES` = owner,
-    /// `0xff` = unowned). The scalar keeps `Transport::default()` free of
+    /// `SEQUENCES` = quarantined, `0xff` = unowned). The scalar keeps `Transport::default()` free of
     /// aggregate `memcpy`/`memset` lowering in the kernel object.
     fixed_surface_owners: u64,
     /// Sticky same-object latch set when `shut_down` clears an active or
@@ -862,8 +864,12 @@ impl Transport {
         self.last_execute_published
     }
 
+    fn fixed_surface_owner_byte(&self, surface: FixedSurface) -> u8 {
+        (self.fixed_surface_owners >> (surface.index() * 8)) as u8
+    }
+
     fn fixed_surface_owner(&self, surface: FixedSurface) -> Option<u8> {
-        let owner = (self.fixed_surface_owners >> (surface.index() * 8)) as u8;
+        let owner = self.fixed_surface_owner_byte(surface);
         (owner < SEQUENCES).then_some(owner)
     }
 
@@ -873,10 +879,9 @@ impl Transport {
             (self.fixed_surface_owners & !(0xff << shift)) | (u64::from(sequence) << shift);
     }
 
-    /// Returns whether `surface` is still held after cancellation or failed
-    /// retirement and therefore cannot be overwritten yet.
+    /// Returns whether `surface` is held by a request or quarantined until PMU stop.
     pub fn is_fixed_surface_held(&self, surface: FixedSurface) -> bool {
-        self.fixed_surface_owner(surface).is_some()
+        self.fixed_surface_owner_byte(surface) != u8::MAX
     }
 
     /// Returns whether `sequence` currently belongs to a cancelled mutating
@@ -1233,12 +1238,19 @@ impl Transport {
                     Some(pending) => pending.is_mutating_voltage(),
                     None => self.is_cancelled_mutating_voltage_owner(sequence),
                 };
-                let vf_status = match active {
-                    Some(pending) => pending.fixed_surface == Some(FixedSurface::ClkVfPointStatus),
-                    None => {
-                        self.fixed_surface_owner(FixedSurface::ClkVfPointStatus) == Some(sequence)
-                    }
+                let owns_surface = |surface| match active {
+                    Some(pending) => pending.fixed_surface == Some(surface),
+                    None => self.fixed_surface_owner(surface) == Some(sequence),
                 };
+                let vf_status = owns_surface(FixedSurface::ClkVfPointStatus);
+                if owns_surface(FixedSurface::FanCoolerStatus) {
+                    // Stock divergence SD-187: retire the command but keep its output
+                    // unavailable. Reusing this sequence cannot clear the quarantine.
+                    self.set_fixed_surface_owner(
+                        FixedSurface::FanCoolerStatus,
+                        FixedSurface::QUARANTINED,
+                    );
+                }
                 // Only a late reply: an active one completes, and its outcome
                 // says that it was irregular.
                 let late_group_set = active.is_none()
@@ -1984,4 +1996,4 @@ impl Transport {
 
 #[cfg(test)]
 #[path = "pmu_fbq_tests.rs"]
-mod tests;
+pub(super) mod tests;

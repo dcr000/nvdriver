@@ -924,8 +924,8 @@ pub fn wait_open_complete(bytes: &mut [u8]) -> i32 {
     if bytes.len() != 8 {
         return EINVAL;
     }
-    bytes[0..4].copy_from_slice(&0i32.to_le_bytes());
-    bytes[4..8].copy_from_slice(&0u32.to_le_bytes());
+    crate::le::idx::put_u32(bytes, 0, 0);
+    crate::le::idx::put_u32(bytes, 4, 0);
     0
 }
 
@@ -937,17 +937,17 @@ pub fn numa_info(memblock_size: u64, bytes: &mut [u8]) -> i32 {
     if bytes.len() != 0x230 {
         return EINVAL;
     }
-    let num_entries = u32::from_le_bytes(bytes[0x228..0x22c].try_into().unwrap());
+    let num_entries = crate::le::idx::u32(bytes, 0x228);
     if num_entries > 64 {
         return EBUSY;
     }
-    bytes[0x00..0x04].copy_from_slice(&(-1i32).to_le_bytes());
-    bytes[0x04..0x08].copy_from_slice(&0i32.to_le_bytes());
-    bytes[0x08..0x10].copy_from_slice(&memblock_size.to_le_bytes());
-    bytes[0x10..0x18].copy_from_slice(&0u64.to_le_bytes());
-    bytes[0x18..0x20].copy_from_slice(&0u64.to_le_bytes());
+    crate::le::idx::put_u32(bytes, 0x00, (-1i32) as u32);
+    crate::le::idx::put_u32(bytes, 0x04, 0);
+    crate::le::idx::put_u64(bytes, 0x08, memblock_size);
+    crate::le::idx::put_u64(bytes, 0x10, 0);
+    crate::le::idx::put_u64(bytes, 0x18, 0);
     bytes[0x20] = 0;
-    bytes[0x228..0x22c].copy_from_slice(&0u32.to_le_bytes());
+    crate::le::idx::put_u32(bytes, 0x228, 0);
     0
 }
 

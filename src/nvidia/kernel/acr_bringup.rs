@@ -1725,10 +1725,9 @@ fn run_inputs(prepared: &Prepared<'_>) -> acr_load::RunInputs {
 /// Returns whether SEC2 is neither halted nor confirmed stopped.
 #[inline(never)]
 fn stop_running_sec2(io: &mut AcrIo<'_>, prepared: &Prepared<'_>) -> bool {
-    let quiet = |value: u32| value & flcn::CPUCTL_HALTED != 0 || value >> 20 == 0xbad;
     if io
         .register_read(SEC2_CPUCTL)
-        .is_ok_and(|value| value & flcn::CPUCTL_HALTED != 0)
+        .is_ok_and(flcn::cpuctl_is_halted)
     {
         return false;
     }
@@ -1741,7 +1740,9 @@ fn stop_running_sec2(io: &mut AcrIo<'_>, prepared: &Prepared<'_>) -> bool {
     }
     let changed = matches!((before, after), (Ok(before), Ok(after)) if before != after);
     // A disabled engine answers its registers with the PRI error word.
-    let silent = io.register_read(SEC2_CPUCTL).is_ok_and(quiet);
+    let silent = io
+        .register_read(SEC2_CPUCTL)
+        .is_ok_and(|value| flcn::cpuctl_is_halted(value) || value >> 20 == 0xbad);
     io.notes.note(
         NOTE_SEC2_STOP,
         u32::from(stopped) | u32::from(changed) << 1 | u32::from(silent) << 2,
@@ -2027,7 +2028,7 @@ fn cleanup(io: &mut AcrIo<'_>, command: u32, pmu_mappings_retained: bool, preos:
             || preos == Preos::Off
                 && io
                     .register_read(PMU_CPUCTL)
-                    .is_ok_and(|value| value & flcn::CPUCTL_HALTED != 0),
+                    .is_ok_and(flcn::cpuctl_is_halted),
         // No Falcon mapping of the flush page exists.
         unmapped: true,
     };

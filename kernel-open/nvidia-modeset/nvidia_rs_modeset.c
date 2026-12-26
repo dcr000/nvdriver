@@ -113,9 +113,6 @@ extern void nv_rs_modeset_dma_release_client(u32 gpu_id, u32 h_client);
  * the same evidence as a parked buffer's. */
 extern void nv_rs_modeset_sysmem_park(struct nv_rs_modeset_sysmem_park *p, u32 gpu_id,
 				      u32 h_client);
-/* True while the core module still records that the last teardown of this GPU confirmed the
- * firmware stopped and has not yet settled its parked buffers with that verdict. */
-extern bool nv_rs_modeset_dma_gpu_stop_confirmed(u32 gpu_id);
 extern u32 nv_rs_modeset_gsp_register_mem(u32 gpu_id, u32 h_client, u32 h_device,
 					  u32 h_memory, u32 h_class,
 					  u64 phys_addr, u64 size,

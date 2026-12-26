@@ -562,6 +562,13 @@ pub fn copy_configured_driver_version(out: &mut [u8; 64]) -> usize {
     GLOBAL_VERSION_STORE.copy_configured(out)
 }
 
+fn version_matches_major(v: &[u8], major: &[u8]) -> bool {
+    crate::le::idx::eq(v, major)
+        || (v.len() > major.len()
+            && crate::le::idx::eq(&v[..major.len()], major)
+            && v[major.len()] == b'.')
+}
+
 /// Whether `version` names a userspace major this build has an ABI for. Empty and
 /// `auto` are valid; the supported majors are 580 (R580), 615 (GMC profile), 620
 /// (R620) and 621 (the compiled-in 621 profile). Unsupported majors such as 595 are
@@ -573,17 +580,28 @@ pub fn driver_version_major_supported(version: &[u8]) -> bool {
         .position(|&b| b == 0)
         .unwrap_or(version.len());
     let v = &version[..end];
-    if v.is_empty() || v == b"auto" {
+    if v.is_empty() || crate::le::idx::eq(v, b"auto") {
         return true;
     }
-    v == b"580"
-        || v.starts_with(b"580.")
-        || v == b"615"
-        || v.starts_with(b"615.")
-        || v == b"620"
-        || v.starts_with(b"620.")
-        || v == b"621"
-        || v.starts_with(b"621.")
+    version_matches_major(v, b"580")
+        || version_matches_major(v, b"615")
+        || version_matches_major(v, b"620")
+        || version_matches_major(v, b"621")
+}
+
+/// Whether `version` names a userspace release a non-negotiating caller may hint at (a mapped
+/// `libcuda.so.<ver>` in `driver_version=auto`, strict off): [`driver_version_major_supported`] plus
+/// 610. The module serves no 610 interface of its own, but it serves 610.43.03 userspace layouts
+/// (`r620_translate`'s R610 sizes; `INIT_FLAGS_MASK_R610` from 610.43.02), and a 610 libcuda on
+/// the 580 GSP-RM path can open `/dev/nvidia-uvm` before (or without) a `0x101` probe, so its
+/// own release is the only thing that names the open-module UVM it expects.
+pub fn caller_hint_major_supported(version: &[u8]) -> bool {
+    let end = version
+        .iter()
+        .position(|&b| b == 0)
+        .unwrap_or(version.len());
+    let v = &version[..end];
+    driver_version_major_supported(v) || version_matches_major(v, b"610")
 }
 
 /// Sets an optional runtime override for the reported driver version string (e.g.
@@ -3650,6 +3668,13 @@ pub(crate) mod tests {
             b"1620.1",
         ] {
             assert!(!super::driver_version_major_supported(bad), "{bad:?}");
+        }
+        // A caller hint also accepts 610 (R610 layouts via r620_translate), not other majors.
+        for ok in [&b"610"[..], b"610.43.03"] {
+            assert!(super::caller_hint_major_supported(ok), "{ok:?}");
+        }
+        for bad in [&b"595.44.02"[..], b"570.124.06", b"619.0", b"610x"] {
+            assert!(!super::caller_hint_major_supported(bad), "{bad:?}");
         }
     }
 

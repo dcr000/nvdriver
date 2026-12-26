@@ -91,13 +91,24 @@ check:
 	cd $(ROOT) && python3 tools/gen_uvm_push_vectors.py --check
 	cd $(ROOT) && python3 tools/gen_uvm_prefetch_vectors.py --check
 	cd $(ROOT) && python3 tools/generate_class_db_580.py --check
+	cd $(ROOT) && python3 tests/kernel-module-gate/test_embedded_inputs.py
 	cd $(ROOT) && python3 tests/kernel-module-gate/test_gate_cases.py
+	cd $(ROOT) && python3 tests/kernel-module-gate/test_kernel_archive.py
+	cd $(ROOT) && python3 tests/kernel-module-gate/test_llvm_tools.py
 	cd $(ROOT) && python3 tests/kernel-module-gate/test_uvm_node_lock_order.py
 	cd $(ROOT) && python3 tests/kernel-module-gate/test_rmapi_dma_direction.py
 	cd $(ROOT) && python3 tests/kernel-module-gate/test_rmapi_pin_flags.py
 	cd $(ROOT) && python3 tests/kernel-module-gate/test_rmapi_map_video_owner.py
+	cd $(ROOT) && python3 tests/kernel-module-gate/test_security_invariants.py
 	cd $(ROOT) && python3 tests/kernel-module-gate/test_symbol_conformance.py
+	cd $(ROOT) && python3 tests/first-open-verdict/test_runner.py
+	cd $(ROOT) && python3 -m unittest discover -s tests/gp106
+	cd $(ROOT) && python3 -m unittest discover -s tests/ioctl_capture
+	cd $(ROOT) && python3 -m unittest discover -s tests/modeset
+	cd $(ROOT) && python3 -m unittest discover -s tests/parity-ledger
+	cd $(ROOT) && python3 tests/silent-errors/test_check_silent_errors.py
 	cd $(ROOT) && python3 tests/offline/test_ensure_host_rlibs.py
+	cd $(ROOT) && python3 tests/offline/test_validate_all_parallel.py
 	cd $(ROOT) && python3 tests/offline/test_vbios_clock_offset_range.py
 	cd $(ROOT) && python3 tests/vm/test_cc_helper.py
 	cd $(ROOT) && python3 tests/vm/test_connector_edid.py
@@ -113,10 +124,13 @@ check:
 	cd $(ROOT) && python3 tests/vm/test_drm_imported_framebuffer.py
 	cd $(ROOT) && python3 tests/vm/test_drm_wayland_syncobj.py
 	cd $(ROOT) && python3 tests/vm/test_ga10x_core_parity_cleanup.py
+	cd $(ROOT) && python3 tests/vm/test_ga10x_cuda_smoke.py
 	cd $(ROOT) && python3 tests/vm/test_gl_vk_probe_args.py
 	cd $(ROOT) && python3 tests/vm/test_gl_vk_probe_egl_device.py
 	cd $(ROOT) && python3 tests/vm/test_gpu_load_gate.py
 	cd $(ROOT) && python3 tests/vm/test_gsp_620_oracle.py
+	cd $(ROOT) && python3 tests/vm/test_guest_module_build.py
+	cd $(ROOT) && python3 tests/vm/test_initramfs_build.py
 	cd $(ROOT) && python3 tests/vm/test_modeset_0x40_nvos02_flags.py
 	cd $(ROOT) && python3 tests/vm/test_modeset_c67d_bounds.py
 	cd $(ROOT) && python3 tests/vm/test_modeset_dp_aux_lock.py
@@ -135,6 +149,9 @@ check:
 	cd $(ROOT) && python3 tests/vm/test_vram_scatter_granularity.py
 	cd $(ROOT) && python3 tests/vm/test_vulkan_selection.py
 	cd $(ROOT) && python3 tests/test_llama_cpp_load.py
+	cd $(ROOT) && python3 tests/test_native_codegen_report.py
+	cd $(ROOT) && python3 tests/test_native_shader_receipt.py
+	cd $(ROOT) && python3 tests/test_oracle_coverage.py
 	cd $(ROOT) && python3 tests/test_pytorch_training_perf.py
 	cd $(ROOT) && python3 -m unittest discover -s tests/gpu-bench
 	cd $(ROOT) && python3 tests/p106/p106_inventory.py --self-test
@@ -205,6 +222,7 @@ check-maintainer:
 	cd $(ROOT) && NV_RS_PMU_LS_START_ORACLE=$(ROOT)/target/gpu-stage/original-pmu-ls-start.txt NV_RS_B3_BAR0_TRANSCRIPT=$(ROOT)/target/trace/b3-bar0.txt $(CARGO) test -p nv-rs-core --lib pmu_ls_start -- --include-ignored
 	cd $(ROOT) && $(REA_PYTHON) tools/check_gpu_pmu_fbq_binary.py
 	cd $(ROOT) && NV_RS_PMU_FBQ_ORACLE=$(ROOT)/target/gpu-stage/original-pmu-fbq.txt NV_RS_B3_BAR0_TRANSCRIPT=$(ROOT)/target/trace/b3-bar0.txt $(CARGO) test -p nv-rs-core --lib pmu_fbq -- --include-ignored
+	cd $(ROOT) && $(REA_PYTHON) tools/check_gpu_pmu_sample_rings_binary.py --check
 	cd $(ROOT) && $(REA_PYTHON) tools/check_gpu_pmu_service_binary.py
 	cd $(ROOT) && NV_RS_PMU_SERVICE_ORACLE=$(ROOT)/target/gpu-stage/original-pmu-service.txt $(CARGO) test -p nv-rs-core --lib gpu::pmu_events:: -- --include-ignored
 	cd $(ROOT) && NV_RS_PMU_SERVICE_ORACLE=$(ROOT)/target/gpu-stage/original-pmu-service.txt $(CARGO) test -p nv-rs-core --lib gpu::pmu_irq_service:: -- --include-ignored

@@ -26,6 +26,7 @@
 #include "rmapi_node.h"
 #include "hwmon_adapter.h"
 #include "acpi_power_adapter.h"
+#include "modeset_iface_exports.h"
 #include "uvm_node.h"
 extern bool nv_rs_pci_admitted(u8 class, u32 subclass, u16 vendor, u16 device,
                                u16 subvendor, u16 subdevice, bool named);
@@ -34,6 +35,7 @@ extern int nv_rs_gpu_pm_suspend_begin(void *storage, u32 action,
 extern void nv_rs_gpu_pm_suspend_rollback(void *storage);
 extern int nv_rs_gpu_pm_resume_begin(void *storage, u32 *out_flags,
                                      u32 *out_gpu_id);
+extern void nv_rs_gpu_pm_system_slept(void *storage);
 extern void nv_rs_gpu_pm_resume_finish(void *storage);
 extern void nv_rs_gpu_pm_resume_fail(void *storage);
 extern bool nv_rs_gpu_pm_is_suspended(const void *storage);
@@ -62,7 +64,6 @@ extern u32 nv_rs_gpu_pm_quarantine_state(u32 gpu_id);
 extern int nv_rs_gpu_pm_retry_retained_cleanup(u32 gpu_id);
 extern void nv_rs_modeset_notify_suspend(u32 gpu_id);
 extern void nv_rs_modeset_notify_resume(u32 gpu_id);
-extern bool nv_rs_modeset_dma_note_gpu_quiescence(u32 gpu_id, bool quiesced);
 
 #define NV_RS_PM_ACTION_HIBERNATE 0u
 #define NV_RS_PM_ACTION_STANDBY   1u
@@ -1274,6 +1275,8 @@ static int nv_rs_pm_system_resume(struct device *dev)
 
     if (owner && nv_rs_ga10x_asleep(nv_rs_pdev_gpu_id(pdev)))
         return nv_rs_pm_resume_saved(dev, pdev, owner);
+    if (owner)
+        nv_rs_gpu_pm_system_slept(nv_rs_gpu_owner_state(owner));
     error = nv_rs_pm_do_resume(dev);
 
     nv_rs_gate_open(dev);

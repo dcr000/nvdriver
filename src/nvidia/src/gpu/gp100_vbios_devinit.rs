@@ -123,13 +123,15 @@ impl<'a> Map<'a> {
         let mut efi = 0usize;
         let mut count = 0usize;
         loop {
-            if slice(rom, at, 2)? != b"\x55\xaa" {
+            if !crate::le::idx::eq(slice(rom, at, 2)?, b"\x55\xaa") {
                 return Err(Error::BadPcir);
             }
             let pcir = at
                 .checked_add(usize::from(u16_at(rom, at + 0x18)?))
                 .ok_or(Error::Truncated)?;
-            if slice(rom, pcir, 4)? != b"PCIR" || u16_at(rom, pcir + 4)? != 0x10de {
+            if !crate::le::idx::eq(slice(rom, pcir, 4)?, b"PCIR")
+                || u16_at(rom, pcir + 4)? != 0x10de
+            {
                 return Err(Error::BadPcir);
             }
             let device = u16_at(rom, pcir + 6)?;
@@ -300,7 +302,7 @@ pub fn parse_into<'a>(rom: &'a [u8], out: &mut LoadPlan<'a>) -> Result<(), Error
     let legacy = slice(rom, 0, map.legacy)?;
     let mut bit = None;
     for at in 0..legacy.len().saturating_sub(5) {
-        if &legacy[at..at + 6] == b"\xff\xb8BIT\x00" {
+        if crate::le::idx::eq(&legacy[at..at + 6], b"\xff\xb8BIT\x00") {
             if bit.replace(at).is_some() {
                 return Err(Error::BadBit);
             }

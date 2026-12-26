@@ -505,10 +505,11 @@ fn writes_stay_inside_each_region() {
 }
 
 /// Stock's twelve recorded requests (the nine SETs and three PWR_DEVICE copy-outs) have
-/// these non-zero bytes and lengths, nothing else. [O]
+/// these non-zero bytes and lengths, nothing else. [O] The last row, the status request for the VFE
+/// variables, is from `_nv060328rm` and not recorded. [A]
 #[test]
 fn requests_match_the_recorded_stock_requests() {
-    let stock: [(usize, u8, u8, u8); 10] = [
+    let stock: [(usize, u8, u8, u8); 11] = [
         (0x434, 0x13, 0x1c, 0),
         (0x124, 0x13, 0x1b, 0),
         (0x1f4, 0x13, 0x19, 0),
@@ -519,6 +520,7 @@ fn requests_match_the_recorded_stock_requests() {
         (0x164, 0x18, 0x28, 0),
         (0x1f4, 0x18, 0x29, 0),
         (0x74, 0x18, 0x28, 1),
+        (0x44, 0x13, 0x19, 1),
     ];
     for (cmd, &(len, unit, class, copy_out)) in stock.iter().enumerate() {
         assert_eq!(request_len(cmd), Some(len), "cmd {cmd}");
@@ -534,7 +536,52 @@ fn requests_match_the_recorded_stock_requests() {
             assert_eq!(request_byte(cmd, i), want, "cmd {cmd} byte {i:#x}");
         }
     }
-    assert_eq!(request_len(COPY_OUT_CMD + 1), None);
+    assert_eq!(request_len(VFE_VAR_STATUS_CMD + 1), None);
+}
+
+/// The PMU gets the mask of the SET back, and answers in one row for each variable.
+#[test]
+fn vfe_variable_status_asks_for_the_variables_that_were_set() {
+    let set = GROUPS.iter().position(|g| g.class == 0x19).unwrap();
+    assert_eq!(command_group(set), Some(GROUPS[set]));
+    assert_eq!(command_group(COPY_OUT_CMD), None);
+    let group = command_group(VFE_VAR_STATUS_CMD).unwrap();
+    let mut asked = 0;
+    for seed in 1..=400 {
+        let rom = random_rom(seed);
+        let vb = Vbios::new(&rom, 0, rom.len() as u32, 0).expect("token found");
+        let header = |cmd: usize| {
+            let mut bytes = [0u8; 0x30];
+            let mut end = 0;
+            emit(&vb, cmd, &mut |at, byte| {
+                end = end.max(at);
+                if let Some(slot) = bytes.get_mut(at as usize) {
+                    *slot = byte;
+                }
+            })?;
+            Some((bytes, end))
+        };
+        let (status, end) = header(VFE_VAR_STATUS_CMD).unwrap_or(([0; 0x30], 0));
+        assert!(end < 0x28);
+        if let Some((given, _)) = header(set) {
+            assert_eq!(status[..3], [0x02, 0xff, 0x19]);
+            assert_eq!(status[..0x28], given[..0x28]);
+            asked += usize::from(status[4] != 0);
+        }
+    }
+    assert!(asked > 0);
+
+    assert_eq!(vfe_var_status_at(0), Some(group.surface + 0x30));
+    assert_eq!(vfe_var_status_at(254), Some(group.surface + 0x2fd0));
+    assert_eq!(vfe_var_status_at(255), None);
+    let mut row = [0u8; VFE_VAR_STATUS_ROW];
+    row[0x10..0x14].copy_from_slice(&1949u32.to_le_bytes());
+    row[0x18..0x1e].copy_from_slice(&[0x34, 2, 0, 0, 3, 1]);
+    // Not a fuse row, or not written at all.
+    assert_eq!(VfeFuse::from_row(&row), None);
+    row[0] = 7;
+    let fuse = VfeFuse::from_row(&row).unwrap();
+    assert_eq!((fuse.raw, fuse.value, fuse.version), (0x234, 1949, 0x103));
 }
 
 /// Stock's copy-out region on the reference card has exactly nine non-zero bytes. [O]
@@ -1977,20 +2024,23 @@ fn pstate_flag_bits_and_number_limits_follow_the_stock_parser() {
 }
 
 /// Lowest output and linear coefficient sent for the last of `rows` type-1 VFE equations that
-/// all hold `min` and `linear`, on a board with these BIT 'i' names and VBIOS build in a token of
-/// `size` bytes.
+/// all hold `min` and `linear`, on a board with these names in its BIT 'i' tokens. Each token
+/// has a version, a size and a VBIOS build of its own.
 fn vfe_equation_offsets(
     rows: usize,
     (min, linear): (f32, f32),
     names: &[u8; 12],
-    build: u32,
-    size: u8,
+    tokens: &[(u8, u8, u32)],
 ) -> (f32, f32) {
     let mut rom = rom_with_p(0x80);
-    rom[10] = 2;
-    rom[18..24].copy_from_slice(&[b'i', 2, size, 0, 0x00, 0x03]);
-    rom[0x307..0x30b].copy_from_slice(&build.to_le_bytes());
-    rom[0x330..0x33c].copy_from_slice(names);
+    rom[10] = 1 + tokens.len() as u8;
+    for (i, &(version, size, build)) in tokens.iter().enumerate() {
+        let payload = 0x300 + i * 0x60;
+        let [lo, hi] = (payload as u16).to_le_bytes();
+        rom[18 + i * 6..24 + i * 6].copy_from_slice(&[b'i', version, size, 0, lo, hi]);
+        rom[payload + 7..payload + 11].copy_from_slice(&build.to_le_bytes());
+        rom[payload + 0x30..payload + 0x3c].copy_from_slice(names);
+    }
     rom[0x60..0x64].copy_from_slice(&0x100u32.to_le_bytes());
     // VFE table: header 8, no variables, 24-byte equations.
     rom[0x100..0x106].copy_from_slice(&[0x10, 8, 22, 0, 24, rows as u8]);
@@ -2015,11 +2065,26 @@ fn vfe_equation_4_loses_its_offsets_only_where_stock_drops_them() {
     const OFFSETS: (f32, f32) = (-75000.0, -25000.0);
     const TESLA: &[u8; 12] = b"8930G5000200";
     const LIMIT: u32 = 0x0174_93e3;
-    // Stock reads the names only from a token longer than 0x40 bytes.
-    assert_eq!(
-        [0x41, 0x40].map(|size| vfe_equation_offsets(5, OFFSETS, TESLA, LIMIT - 1, size)),
-        [(0.0, 0.0), OFFSETS]
-    );
+    const OLD: u32 = LIMIT - 1;
+    // The last token of version 0 to 2 decides, and only a version 2 one longer than 0x40 bytes
+    // has names.
+    for (tokens, sent) in [
+        (&[(2, 0x41, OLD)][..], (0.0, 0.0)),
+        (&[(2, 0x40, OLD)], OFFSETS),
+        (&[(2, 0x60, LIMIT), (2, 0x60, OLD)], (0.0, 0.0)),
+        (&[(2, 0x60, OLD), (2, 0x60, LIMIT)], OFFSETS),
+        (&[(2, 0x40, OLD), (2, 0x60, OLD)], (0.0, 0.0)),
+        (&[(2, 0x60, OLD), (2, 0x40, OLD)], OFFSETS),
+        (&[(2, 0x60, OLD), (1, 0x60, OLD)], OFFSETS),
+        (&[(2, 0x60, OLD), (0, 0x60, OLD)], OFFSETS),
+        (&[(2, 0x60, OLD), (3, 0x60, OLD)], (0.0, 0.0)),
+    ] {
+        assert_eq!(
+            vfe_equation_offsets(5, OFFSETS, TESLA, tokens),
+            sent,
+            "tokens {tokens:x?}"
+        );
+    }
     for (rows, offsets, names, build, why) in [
         (5, OFFSETS, TESLA, LIMIT, "newer VBIOS"),
         (5, OFFSETS, b"8750G5000500", LIMIT - 1, "Quadro GV100"),
@@ -2032,7 +2097,7 @@ fn vfe_equation_4_loses_its_offsets_only_where_stock_drops_them() {
         (5, (-74999.0, -25000.0), TESLA, LIMIT - 1, "lowest output"),
     ] {
         assert_eq!(
-            vfe_equation_offsets(rows, offsets, names, build, 0x60),
+            vfe_equation_offsets(rows, offsets, names, &[(2, 0x60, build)]),
             offsets,
             "{why}"
         );
@@ -2356,7 +2421,7 @@ fn pwr_policy_input_limits_take_rows_by_class_and_channel() {
         let vb = Vbios::new(&rom, 0, rom.len() as u32, 0).unwrap();
         pwr_policy_input_limits(&vb)
             .into_iter()
-            .filter(|input| input.limit_mw != 0)
+            .filter(PwrInputLimit::is_set)
             .map(|input| (input.channel, input.limit_mw))
             .collect::<Vec<_>>()
     };
@@ -2405,9 +2470,35 @@ fn pwr_policy_input_limits_take_rows_by_class_and_channel() {
         [
             PwrInputLimit {
                 channel: 3,
-                limit_mw: 66_000
+                limit_mw: 66_000,
+                sampled: false,
             },
             Default::default()
+        ]
+    );
+}
+
+/// The poll mask of these eleven channels is 0xff: channel 10 always reads 0, and there is no channel 12.
+#[test]
+fn a_limit_on_a_channel_that_the_pmu_does_not_sample_is_marked() {
+    let mut rom = rom_with_pwr_devices(&[1; 11], &[]);
+    rom[0x40 + 0x2c..0x40 + 0x30].copy_from_slice(&0x300u32.to_le_bytes());
+    rom[0x300..0x304].copy_from_slice(&[0x30, 39, 14, 3]);
+    for (channel, row) in [3, 10, 12]
+        .into_iter()
+        .zip(rom[0x327..].as_chunks_mut::<14>().0)
+    {
+        row.copy_from_slice(&[4, channel, 1, 0, 0, 0, 0xd0, 1, 1, 0, 0xd0, 1, 1, 0]);
+    }
+    let limits = pwr_policy_input_limits(&Vbios::new(&rom, 0, rom.len() as u32, 0).unwrap());
+    let marks = limits.map(|input| (input.channel, input.limit_mw, input.sampled));
+    assert_eq!(
+        marks,
+        [
+            (3, 66_000, true),
+            (10, 66_000, false),
+            (12, 66_000, false),
+            (0, 0, false)
         ]
     );
 }
@@ -2639,6 +2730,20 @@ fn extract_vbios_vf_profile_parses_sxm2_and_pcie_and_clamps_volt_bounds() {
     assert_eq!(prof_pcie.volt_max_uv, 950_000);
 }
 
+/// The rated clock is the entry that header byte `+6` names, not the base entry (byte `+8`). An
+/// index outside the table leaves it unknown.
+#[test]
+fn extract_vbios_vf_profile_reads_the_rated_clock_from_header_byte_6() {
+    let mut rom = vf_profile_rom(1380, 1230, 650_000, 950_000);
+    for (index, rated) in [(0, 1230), (1, 1380), (2, 0), (0xff, 0)] {
+        rom[0x306] = index;
+        let vb = Vbios::new(&rom, 0, rom.len() as u32, 0).unwrap();
+        let profile = extract_vbios_vf_profile(&vb).expect("vf profile");
+        assert_eq!(profile.rated_gpc_mhz, rated, "index {index}");
+        assert_eq!(profile.base_gpc_mhz, 1230, "index {index}");
+    }
+}
+
 #[derive(Clone, Copy)]
 struct VoltDevSpec {
     dev_type: u8,
@@ -2737,6 +2842,39 @@ fn volt_rom_one(dev: VoltDevSpec) -> Vec<u8> {
 
 fn parse_volt(rom: &[u8]) -> Option<VbiosVoltConfig> {
     parse_volt_config(&Vbios::new(rom, 0, rom.len() as u32, 0)?)
+}
+
+/// The row of all three GV100 ROMs at hand, and rows too short for the later fields.
+#[test]
+fn volt_rail_equations_follow_the_stock_parser() {
+    let read = |version: u8, stride: u8, row: &[u8]| {
+        let dev = [0x10, 4, 24, 1];
+        let hdr = [version, 5, stride, 1, 0];
+        let mut rom = volt_rom(0x74, hdr, &[800_000], dev, &[VoltDevSpec::DEFAULT], true);
+        rom[0x109..0x109 + row.len()].copy_from_slice(row);
+        let boot = parse_volt(&rom).map(|config| config.boot_uv);
+        assert_eq!(boot, Some(800_000));
+        volt_rail_equations(&Vbios::new(&rom, 0, rom.len() as u32, 0).unwrap())
+    };
+    let full = VoltRailEquations {
+        reliability: 0,
+        alt_reliability: 0xffff,
+        over_voltage: 2,
+        minimum: 3,
+        margin: 0xffff,
+        leakage: 0,
+        dynamic: 1,
+    };
+    let row = [0, 0xff, 2, 0, 1, 3, 0xff, 1];
+    assert_eq!(read(0x10, 12, &row), Some(full));
+    let short = VoltRailEquations {
+        minimum: 0xffff,
+        leakage: 0xff,
+        dynamic: 0xff,
+        ..full
+    };
+    assert_eq!(read(0x10, 7, &row[..3]), Some(short));
+    assert_eq!(read(0x20, 17, &row), None);
 }
 
 #[test]

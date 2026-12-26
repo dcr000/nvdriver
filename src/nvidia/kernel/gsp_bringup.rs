@@ -147,6 +147,10 @@ unsafe extern "C" {
     fn nv_rs_os_capable_admin() -> bool;
     #[cfg(not(nv_rs_edu_guest))]
     fn nv_rs_os_capable_nice() -> bool;
+    #[cfg(not(test))]
+    fn nv_rs_rmapi_node_lock();
+    #[cfg(not(test))]
+    fn nv_rs_rmapi_node_unlock();
 }
 
 /// Probes the ABI's GSP-RM releases with the configured `driver_version` tried first.
@@ -2331,9 +2335,7 @@ pub(crate) struct NodeLockGuard;
 impl NodeLockGuard {
     #[inline]
     pub(crate) fn acquire() -> Self {
-        unsafe extern "C" {
-            fn nv_rs_rmapi_node_lock();
-        }
+        // SAFETY: `nv_rs_rmapi_node_lock` is provided by the C shim and paired with `Drop::drop`.
         unsafe { nv_rs_rmapi_node_lock() };
         Self
     }
@@ -2343,9 +2345,7 @@ impl NodeLockGuard {
 impl Drop for NodeLockGuard {
     #[inline]
     fn drop(&mut self) {
-        unsafe extern "C" {
-            fn nv_rs_rmapi_node_unlock();
-        }
+        // SAFETY: `self` was returned by `NodeLockGuard::acquire`, which holds the node lock.
         unsafe { nv_rs_rmapi_node_unlock() };
     }
 }

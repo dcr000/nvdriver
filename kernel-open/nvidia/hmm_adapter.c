@@ -90,7 +90,8 @@ static bool nv_rs_hmm_invalidate(struct mmu_interval_notifier *mni, const struct
         return false;
     mutex_lock(&nv_rs_hmm_mutex);
     mmu_interval_set_seq(mni, cur_seq);
-    /* the GPU stops mapping the range before the callback returns (H3c) */
+    /* the GPU stops mapping the range before the callback returns (H3c), except a GPU that stopped confirming TLB
+     * invalidates during its end, whose pages in the range stay held (stock divergence SD-269) */
     nv_rs_uvm_hmm_invalidate(container_of(mni, struct nv_rs_hmm_notifier, mni)->cookie, range->start, range->end);
     mutex_unlock(&nv_rs_hmm_mutex);
     return true;

@@ -134,7 +134,8 @@ def run(*command, json_report=False, timeout=300):
 
 
 def binding(action):
-    return run(sys.executable, str(BINDING), action, bdf, json_report=True)
+    # A restore can wait 10 minutes for the lock of the host.
+    return run(sys.executable, str(BINDING), action, bdf, json_report=True, timeout=900)
 
 
 def driver():
@@ -256,7 +257,10 @@ finally:
     if loaded:
         report["steps"].append(run("rmmod", "nvidia_rs"))
     if released:
-        step = binding("restore")
+        try:
+            step = binding("restore")
+        except subprocess.TimeoutExpired as error:  # the report and an earlier failure must not be lost
+            step = {"command": list(error.cmd), "exit_code": None, "error": str(error)}
         report["steps"].append(step)
         if step["exit_code"] != 0 and failure is None:
             failure = "restore failed"
@@ -978,7 +982,8 @@ PMU_NOTES.update({0x504d0200 + index: f"after_start_{name}"
 PMU_NOTES.update({0x504d0300 + index: f"after_pmu_unload_{name}"
                   for index, name in enumerate(PMU_AFTER_UNLOAD)})
 PMU_LISTS = {0x504d0060: "events", 0x504d0061: "event_lengths_and_numbers",
-             0x504d0063: "dumps_asked_for", 0x504d00d0: "diagnostics"}
+             0x504d0063: "dumps_asked_for", 0x504d0068: "event_counts",
+             0x504d00d0: "diagnostics"}
 PMU_STAGES = {0x00090000: "completed", 0xffff0002: "refused before the ACR load",
               0xffff0003: "not run: a lower level did not complete or the ACR load failed",
               0xffff0004: "failed after the ACR load; the teardown and the ACR unload ran"}

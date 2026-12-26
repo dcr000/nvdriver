@@ -126,6 +126,7 @@ fn copy_gp100_inforom(
         obd_valid,
         een_valid,
         een_on,
+        checksums_ok,
         versions,
         version_count,
     } = source;
@@ -146,6 +147,7 @@ fn copy_gp100_inforom(
     destination.obd_valid = core::hint::black_box(*obd_valid);
     destination.een_valid = core::hint::black_box(*een_valid);
     destination.een_on = *een_on;
+    destination.checksums_ok = *checksums_ok;
     index = 0;
     while index < MAX_OBJECTS {
         let ObjectVersion {
@@ -329,12 +331,13 @@ pub(super) unsafe fn activate_gp100_inforom(
         copy_gp100_inforom(ir, private);
     } else if ir.een_on.is_none() {
         (ir.een_valid, ir.een_on) = (private.een_valid, private.een_on);
+        ir.checksums_ok = private.checksums_ok;
     }
     facts.gp100_inforom = Some(&*ir);
     true
 }
 
-/// Retires a removed GPU's InfoROM slot after the runtime worker has joined.
+/// Retires a removed GPU's InfoROM slot and its live state after the runtime worker has joined.
 ///
 /// # Safety
 /// The caller must hold the RM API node lock, have removed the GPU facts, and stopped/joined
@@ -342,9 +345,7 @@ pub(super) unsafe fn activate_gp100_inforom(
 #[cfg(not(nv_rs_edu_guest))]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nv_rs_rmapi_gpu_inforom_remove(gpu_id: u32, function: u8) {
-    if gpu_id == 0 {
-        return;
-    }
+    super::release_live_state(gpu_id);
     // SAFETY: caller holds the node lock, so owner and function tables remain stable.
     if let Some(slot) = unsafe { gp100_inforom_owned_slot(gpu_id, function) } {
         // SAFETY: facts were unpublished and the runtime worker joined before this entrypoint;

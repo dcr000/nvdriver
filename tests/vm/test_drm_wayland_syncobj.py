@@ -3534,11 +3534,7 @@ int main(void)
 }
 """
         )
-        import shutil as _shutil
-
-        compilers = [[c] for c in ("gcc", "clang") if _shutil.which(c)]
-        self.assertTrue(compilers)
-        for idx, compiler in enumerate(compilers):
+        for idx, compiler in enumerate(available_cc_cmds()):
             with tempfile.TemporaryDirectory() as tmp:
                 exe_path = Path(tmp) / f"fbdev_ttm_{idx}"
                 subprocess.run(
@@ -3558,8 +3554,7 @@ int main(void)
                     text=True,
                     check=True,
                 )
-                proc = subprocess.run([str(exe_path)], timeout=15)
-                self.assertEqual(proc.returncode, 0, f"failed with {compiler} (rc={proc.returncode})")
+                run_probe(exe_path, f"fbdev_ttm_bar1_vmap_and_revocation_safety[{compiler[0]}]", cwd=tmp)
 
 
 if __name__ == "__main__":
