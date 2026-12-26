@@ -264,6 +264,7 @@ struct nv_rs_pci {
     bool relaxed_ordering_was_enabled;
     bool relaxed_ordering_active;
     struct nv_rs_ro_pending *ro_pending_slot;
+    struct pci_saved_state *reset_state; /* nv_rs_pci_keep_state_for_reset() */
 #ifndef NV_RS_PCI_HOST_FIXTURE
     struct list_head live_node;
     struct list_head pm_holds;
@@ -687,6 +688,7 @@ static void nv_rs_pci_release(struct kref *ref)
                  p->devinit_dma_retained ? "Devinit" : "Retained");
     }
     pci_dev_put(p->pdev);
+    kfree(p->reset_state);
     kfree(p);
     if (pinned)
         module_put(THIS_MODULE);
@@ -1794,6 +1796,53 @@ int nv_rs_pci_save_state_master_disabled(struct pci_dev *pdev)
         error = -EIO;
     if (error)
         pdev->state_saved = false;
+    return error;
+}
+
+/* Keeps a copy of the PCI configuration for nv_rs_pci_restore_after_reset(). Probe takes it once the BARs have their
+ * final size and Relaxed Ordering is set. The state in `pdev` itself belongs to suspend and resume, and the PCI core
+ * does not save again while that is marked as saved. Bus Master is off in the copy, whatever the firmware left, so
+ * that a restore never allows DMA. */
+int nv_rs_pci_keep_state_for_reset(struct nv_rs_pci *p)
+{
+    struct pci_dev *pdev = p->pdev;
+    int error = pci_save_state(pdev);
+
+    if (!error) {
+        pdev->saved_config_space[PCI_COMMAND / 4] &= ~(u32)PCI_COMMAND_MASTER;
+        p->reset_state = pci_store_saved_state(pdev);
+        if (!p->reset_state)
+            error = -ENOMEM;
+    }
+    pdev->state_saved = false;
+    return error;
+}
+
+/* Puts the PCI configuration back when a reset cleared it, with Bus Master off. The lease keeps memory decoding on, and
+ * a reset turns it off; when it is still on, nothing is written. Returns 0 when the GPU decodes memory again. After an
+ * error no register may be read: the GPU does not answer, or nothing could be restored. The caller makes sure that the
+ * GPU does not sleep: this replaces the state that a suspend saved in `pdev`. */
+int nv_rs_pci_restore_after_reset(struct nv_rs_pci *p)
+{
+    u16 command;
+    int error = -ENODEV;
+
+    if (!p)
+        return -EINVAL;
+    mutex_lock(&p->access);
+    if (nv_rs_pci_is_removed(p) || pci_read_config_word(p->pdev, PCI_COMMAND, &command) || command == U16_MAX)
+        goto out;
+    error = 0;
+    if (command & PCI_COMMAND_MEMORY)
+        goto out;
+    error = p->reset_state ? pci_load_saved_state(p->pdev, p->reset_state) : -ENOENT;
+    if (error)
+        goto out;
+    pci_restore_state(p->pdev);
+    if (pci_read_config_word(p->pdev, PCI_COMMAND, &command) || command == U16_MAX || !(command & PCI_COMMAND_MEMORY))
+        error = -EIO;
+out:
+    mutex_unlock(&p->access);
     return error;
 }
 

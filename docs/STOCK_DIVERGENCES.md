@@ -1646,6 +1646,29 @@ a new entry starts at SD-26.
   in `src/nvidia/kernel/rmapi_engine.rs`.
 - **Status:** open. The write was not run on a card.
 
+### SD-272: the PCI configuration of a GPU is restored after a PCIe slot reset
+
+- **Stock:** the `pci_driver` in 580.178.04's open `nv-pci.c` has no `err_handler`, so the driver takes no part in the
+  kernel's PCIe error recovery. What stock does with the GPU after such an error was not looked at.
+- **nvdriver:** has the callbacks. After a reset, `slot_reset` writes back the PCI configuration that probe kept, with
+  Bus Master off, reads the GPU's ID, and turns Bus Master on. A GSP-RM session that was still open is quarantined and
+  the GPU is disconnected. Linux v6.8 calls `slot_reset` after a non-fatal error without resetting the link; that
+  counts as a reset too, so an open session is given up there without need. A GPU without GSP-RM is not disconnected:
+  when its teardown was not confirmed, the next start tries that again first. A sleeping GPU is not restored here, and
+  is disconnected as well, also after an error without a reset. The same holds when the configuration cannot be
+  restored: no register is read then. The kernel calls `slot_reset` only when every function below the port has an error
+  handler. `snd_hda_intel` in v6.8 has none, so a GPU with an audio function is not recovered by this. `slot_reset`
+  waits for the RM API lock, so a long call for another GPU delays it.
+- **Why:** without the BARs no register can be read, so no recovery could work. The kernel leaves the restore to the
+  driver. Whether the next open works after the reset was not tried on a card.
+- **Stock's likely reason:** guess: its state in system memory does not match a GPU that was reset.
+- **Suspect it when:** a GPU behaves differently after an AER message in the kernel log, or the log has a line with
+  `AER slot_reset`.
+- **Code:** `kernel-open/nvidia/pci_driver.c` (`nv_rs_aer_slot_reset`, `nv_rs_aer_restore_config`,
+  `nv_rs_aer_recover_gpu`) and `kernel-open/nvidia/pci_adapter.c` (`nv_rs_pci_keep_state_for_reset`,
+  `nv_rs_pci_restore_after_reset`).
+- **Status:** open. Not tested on a card.
+
 ## NVLink
 
 ### SD-154: reading or clearing the error counters of a GV100 link that is not active, or that cannot be read, is an error
