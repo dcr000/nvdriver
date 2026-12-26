@@ -2,8 +2,8 @@
 //!
 //! NVIDIA's signed PMU firmware (580.178.04) can only set a voltage after the driver has described
 //! the board to it: the regulators, the rails, the policy that ties the rails together, and the
-//! temperature channels that the voltage equations read. Each subject is one group of records in the
-//! firmware's memory (a "board object group"), and one request makes the firmware read it.
+//! temperature channels that the voltage equations read. Each subject is one group of records in
+//! the firmware's memory (a "board object group"), and one request makes the firmware read it.
 //!
 //! This builds the bytes of those five groups. It sends nothing and reads and writes no register.
 //! The voltages in them are the limits of the VBIOS, unchanged. A table of another shape gives an
@@ -13,29 +13,30 @@
 //! has one that is set with a PWM. GP107 and GV100 have one PWM rail.
 //!
 //! Where the layout comes from:
-//! - Regions, group headers, the PWM regulator, the first part of a rail and the temperature channel
-//!   are those of `pmu_volt`. GP107 has the same ones in #332, which has tests that compare them with
-//!   NVIDIA's records. The last part of a rail, the ranges of the temperature channels and byte 1 of
-//!   the two temperature headers are from there too.
+//! - Regions, group headers, the PWM regulator, the first part of a rail and the temperature
+//!   channel are those of `pmu_volt`. GP107 has the same ones in #332, which has tests that compare
+//!   them with NVIDIA's records. The last part of a rail, the ranges of the temperature channels
+//!   and byte 1 of the two temperature headers are from there too.
 //! - The fields of a GPIO regulator and of a policy for two rails, in this order, are in nvgpu's
 //!   `gpmuifvolt.h`. The numbers of the two rails are in its `ctrlvolt.h`. nvgpu is here
 //!   OE4T/linux-nvgpu, branch `l4t/l4t-r32.7.4`. All its files that this module names have the MIT
 //!   license.
-//! - [O] NVIDIA's 580 driver sends these five groups to a P100 with these sizes, at these offsets and
-//!   in this order (`gp100_replay` in #2277). The ignored test `gp100_volt_records_match_recording`
-//!   compares them. On two P100s the regulators, the rails, the policy and the temperature channels
-//!   are equal.
+//! - [O] NVIDIA's 580 driver sends these five groups to a P100 with these sizes, at these offsets
+//!   and in this order (`gp100_replay` in #2277). The ignored test
+//!   `gp100_volt_records_match_recording` compares them. On two P100s the regulators, the rails,
+//!   the policy and the temperature channels are equal.
 //! - [O] The type of a GPIO regulator: NVIDIA's driver writes 1 in all eight recorded starts of two
 //!   P100s. We found no public header that names the value: nvgpu has the field
 //!   (`nv_pmu_boardobj.type` in `gpmuifboardobj.h`) and a number for the PWM type only.
 //!
-//! **Known to differ** (stock divergence SD-290): eleven bytes in the row of the temperature sensor.
-//! [O] NVIDIA's driver writes them, not 0 and the same in all eight starts. They are 0 here, because
-//! nothing public says what they mean. In nvgpu's `gpmuifthermsensor.h` the record of a GPU sensor
-//! ends after its type and its index; further fields belong to other types of sensor only.
-//! #332 says that NVIDIA's driver leaves this part of the row uninitialised on GP107. That can be so
-//! here too, because a leftover can repeat, but it is not shown. Nothing may be sent to a card before
-//! this is settled.
+//! **Known to differ** (stock divergence SD-290): eleven bytes in the row of the temperature
+//! sensor. [O] NVIDIA's driver writes them, not 0 and the same in all eight starts. They are 0
+//! here, because nothing public says what they mean. In nvgpu's `gpmuifthermsensor.h` the record of
+//! a GPU sensor ends after its type and its index; further fields belong to other types of sensor
+//! only.
+//! #332 says that NVIDIA's driver leaves this part of the row uninitialised on GP107. That can be
+//! so here too, because a leftover can repeat, but it is not shown. Nothing may be sent to a card
+//! before this is settled.
 
 use super::{
     gp100_clock_tables::FIXED,
@@ -74,7 +75,8 @@ pub enum Refused {
     PowerEquations(Error),
     /// The policy lacks one of its two equations.
     Policy,
-    /// This row of the temperature device table is not the plain GPU sensor, or there is not just one.
+    /// This row of the temperature device table is not the plain GPU sensor, or there is not just
+    /// one.
     ThermDevice(u8),
     /// This row of the temperature channel table has a provider, type or flags that are not known.
     ThermChannel(u8),
@@ -153,8 +155,8 @@ impl Group {
     }
 }
 
-/// The checked tables of one card. All checks are in `from_tables`, so there are records for all five
-/// groups or for none.
+/// The checked tables of one card. All checks are in `from_tables`, so there are records for all
+/// five groups or for none.
 pub struct VoltRecords<'t, 'rom> {
     tables: &'t Gp100Tables<'rom>,
     logic: &'t VoltageDevice,
@@ -185,9 +187,12 @@ impl<'t, 'rom> VoltRecords<'t, 'rom> {
         if logic.vid_mask() != Some(mask) || lines == 0 || lines != mask.count_ones() {
             return Err(Refused::VidLines);
         }
-        // Code 0 gives the highest voltage, and each code after it a step less.
+        // Code 0 gives the highest voltage, and each code after it a step less. The last codes may
+        // be below the minimum: the firmware gets the minimum as well.
         if logic.scale_uv >= 0
+            || logic.base_uv < logic.min_uv
             || logic.base_uv > logic.max_uv
+            || logic.max_uv > volt::PWM_RAIL_MAX_UV
             || logic.gpio_vid_uv(mask).is_none_or(|lowest| lowest <= 0)
         {
             return Err(Refused::Regulator(DOMAIN_LOGIC));
@@ -195,6 +200,9 @@ impl<'t, 'rom> VoltRecords<'t, 'rom> {
 
         // The parser has checked that the full scale stays within the device's maximum.
         let sram = regulator(DOMAIN_SRAM, DEVICE_PSV)?;
+        if sram.max_uv > volt::PWM_RAIL_MAX_UV {
+            return Err(Refused::Regulator(DOMAIN_SRAM));
+        }
         let (pwm_period, pwm_step_uv) = sram
             .pwm_period()
             .zip(u32::try_from(sram.scale_uv).ok())
@@ -320,9 +328,9 @@ impl<'t, 'rom> VoltRecords<'t, 'rom> {
         volt::write_volt_policy_grp_hdr(header, 1, voltage.perf_core_policy);
 
         // A policy for one rail has the type of its VBIOS row, and its rail at +6 (GP107, GV100).
-        // For two rails nvgpu's `nv_pmu_volt_volt_policy_srms_boardobj_set` has the second rail, the
-        // two equations, two offsets that stay 0, and the time between the steps of the two rails.
-        // [O] The equations have 16 bits here, 8 in nvgpu.
+        // For two rails nvgpu's `nv_pmu_volt_volt_policy_srms_boardobj_set` has the second rail,
+        // the two equations, two offsets that stay 0, and the time between the steps of the two
+        // rails. [O] The equations have 16 bits here, 8 in nvgpu.
         let policy = &voltage.policy;
         let row: &mut [u8; volt::VOLT_POLICY_ENTRY_BYTES] = slot(rows, 0)?;
         row[0x00] = policy.kind;

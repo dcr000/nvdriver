@@ -217,6 +217,23 @@ fn gp100_volt_records_stay_below_the_vbios_maximum() {
     // The first code would give 6.25 mV more than the maximum.
     let too_high = |t: &mut [u8]| t[4 + 16..4 + 19].copy_from_slice(&[0xea, 0x67, 0x12]);
     assert_eq!(refused(DEVICES, too_high), Some(Refused::Regulator(0)));
+    // The first code 6.25 mV below the minimum: no code would be allowed.
+    let too_low = |t: &mut [u8]| {
+        t[4 + 8..4 + 11].copy_from_slice(&[0x80, 0x4f, 0x12]);
+        t[4 + 16..4 + 19].copy_from_slice(&[0x16, 0x37, 0x12]);
+    };
+    assert_eq!(refused(DEVICES, too_low), Some(Refused::Regulator(0)));
+}
+
+/// A maximum above 1.5 V is not a P100's, whatever the VBIOS says (`pmu_volt::PWM_RAIL_MAX_UV`).
+#[test]
+fn gp100_volt_records_refuse_a_maximum_no_rail_has() {
+    for (domain, row) in [(0, 4), (1, 28)] {
+        for (low, answer) in [(0x60, None), (0x61, Some(Refused::Regulator(domain)))] {
+            let maximum = |t: &mut [u8]| t[row + 12..row + 15].copy_from_slice(&[low, 0xe3, 0x16]);
+            assert_eq!(refused(DEVICES, maximum), answer, "{domain}");
+        }
+    }
 }
 
 #[test]
@@ -246,6 +263,13 @@ fn gp100_volt_records_refuse_other_vid_lines() {
     table_at(&mut image, DEVICES)[4 + 4] = 0x3f;
     let devices = &build(&image.rom).unwrap()[0];
     assert_eq!(devices[0x34 + 6..0x3d], [0xff, 0xff, 0x3f]);
+    // Three lines with a gap, in both tables.
+    let rows = [(10, 0x04), (11, 0x05), (12, 0x1a)].map(|(line, f)| [line, f, 0, 0, 0x4f]);
+    let rows: Vec<&[u8]> = rows.iter().map(|row| &row[..]).collect();
+    let at = image.put(&table(&[0x41, 6, 3, 5, 0, 0], &rows));
+    image.gpio(at);
+    table_at(&mut image, DEVICES)[4 + 4] = 0b1011;
+    assert_eq!(build(&image.rom).err(), Some(Refused::VidLines));
     // None at all.
     vid_lines(&mut image, 0);
     table_at(&mut image, DEVICES)[4 + 4] = 0;
@@ -380,8 +404,8 @@ fn gp100_volt_records_recording_reader() {
     assert_eq!(differences(&member, &recorded(&file, group)), [7]);
 }
 
-/// The bytes in which a card's own records differ from its recording, for two cards: the offset, and
-/// whether the two recordings have the same byte there.
+/// The bytes in which a card's own records differ from its recording, for two cards: the offset,
+/// and whether the two recordings have the same byte there.
 fn unexplained(built: [&[u8]; 2], stock: [&[u8]; 2]) -> Vec<(usize, bool)> {
     let mut offsets = differences(built[0], stock[0]);
     offsets.extend(differences(built[1], stock[1]));
@@ -411,8 +435,8 @@ fn private_file(name: &str) -> Vec<u8> {
 /// they do not agree on is no constant. One that they agree on can be a value that is missing here.
 ///
 /// The files are those of `gp100_volt_records_match_recording`, for the second recording with `_2`
-/// after the name. It can be of another card, or of the same card after another boot. The output has
-/// no value.
+/// after the name. It can be of another card, or of the same card after another boot. The output
+/// has no value.
 #[test]
 #[ignore = "needs two recordings of real cards and their VBIOS images"]
 fn gp100_volt_records_compare_two_recordings() {
@@ -452,10 +476,11 @@ const SENSOR_BYTES_NOT_COMPARED: [usize; 11] = [
 ];
 
 /// Compares the groups with what NVIDIA's driver sent to the same card: every byte, but for
-/// `SENSOR_BYTES_NOT_COMPARED`. Both files stay private: the output has group, offset and "equal" or
-/// "not equal", and no value.
+/// `SENSOR_BYTES_NOT_COMPARED`. Both files stay private: the output has group, offset and "equal"
+/// or "not equal", and no value.
 ///
-/// `GP100_BOARD_ROM`: the VBIOS image of the card. `GP100_STOCK_IMAGE`: its recording, see `recorded`.
+/// `GP100_BOARD_ROM`: the VBIOS image of the card. `GP100_STOCK_IMAGE`: its recording, see
+/// `recorded`.
 #[test]
 #[ignore = "needs the VBIOS and a recording of a real card"]
 fn gp100_volt_records_match_recording() {
