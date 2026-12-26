@@ -21,7 +21,7 @@ pub const CMD_DEV_GR_1110: u32 = 0x0080_1110;
 pub const CMD_DEV_CIPHER_1204: u32 = 0x0080_1204;
 /// `_nv022177rm`: device framebuffer capabilities returned through a nested table.
 pub const CMD_DEV_FB_1301: u32 = 0x0080_1301;
-/// `_nv022230rm` (16 B): GV100 REA-verified (`st0=0x1f`, `stA=0x1f`).
+/// `_nv022230rm`: device host capabilities returned through a nested table.
 pub const CMD_DEV_HOST_1401: u32 = 0x0080_1401;
 /// `_nv022182rm`: device FIFO capabilities returned through a nested table.
 pub const CMD_DEV_FIFO_1701: u32 = 0x0080_1701;
@@ -55,8 +55,6 @@ pub const CMD_GPU_0164: u32 = 0x2080_0164;
 pub const CMD_GPU_016E: u32 = 0x2080_016e;
 /// `_nv057829rm` (13316 B): GV100 REA-verified (`st0=0x0`, `stA=0x0`).
 pub const CMD_GPU_017C: u32 = 0x2080_017c;
-/// `_nv057787rm` (564 B): GV100 REA-verified (`st0=0x1f`, `stA=0x1f`).
-pub const CMD_GPU_0182: u32 = 0x2080_0182;
 /// `_nv057775rm` (5768 B): GV100 REA-verified (`st0=0x56`, `stA=0x56`).
 pub const CMD_GPU_0185: u32 = 0x2080_0185;
 /// `_nv057778rm` (132 B): GV100 REA-verified (`st0=0x56`, `stA=0x56`).
@@ -658,25 +656,6 @@ fn gpu_016e_ms(params: &mut [u8]) -> NvStatus {
     }
 }
 
-/// `0x20800182` (`_nv057787rm`): `count = u32@0`: `1..=32` -> zeroes `u32@(8 + i*16)`, `OK`;
-/// else `INVALID_ARGUMENT`.
-#[inline(never)]
-fn gpu_0182_ms(params: &mut [u8]) -> NvStatus {
-    if params.len() < 564 {
-        return status::INVALID_PARAM_STRUCT;
-    }
-    let count = get_u32(params, 0) as usize;
-    if count == 0 || count > 32 {
-        return status::INVALID_ARGUMENT;
-    }
-    let mut i = 0;
-    while i < count {
-        put_u32(params, 8 + i * 16, 0);
-        i += 1;
-    }
-    status::OK
-}
-
 /// `0x2080018e` (`_nv057837rm`): `count = u32@0`: `1..=200` -> marks each entry status `0x1f`
 /// and tail `0xffffffff, 0xffffffff`, returns `OK`; else `INVALID_ARGUMENT`.
 #[inline(never)]
@@ -867,7 +846,6 @@ pub fn dispatch(cmd: u32, params: &mut [u8]) -> Option<NvStatus> {
         CMD_GPU_014D => gpu_014d(params),
         CMD_GPU_0162 => gpu_0162(params),
         CMD_GPU_016E => gpu_016e_ms(params),
-        CMD_GPU_0182 => gpu_0182_ms(params),
         CMD_GPU_018C => gpu_018c(params),
         CMD_GPU_018E => gpu_018e_ms(params),
         CMD_GPU_0194 => gpu_0194_ms(params),
@@ -941,11 +919,9 @@ pub fn dispatch(cmd: u32, params: &mut [u8]) -> Option<NvStatus> {
                 status::INVALID_ARGUMENT
             }
         }
-        CMD_DEV_GR_1102 | CMD_DEV_HOST_1401 | CMD_GPU_013D | CMD_GPIO_0620 | CMD_INTERNAL_0A1D
-        | CMD_INTERNAL_0A4E | CMD_INTERNAL_0A64 | CMD_INTERNAL_0ACD | CMD_INTERNAL_0AD9
-        | CMD_RC_2204 | CMD_CE_2A07 | CMD_CE_2A0C | CMD_FIFO_3101 | CMD_FIFO_3118 => {
-            status::INVALID_ARGUMENT
-        }
+        CMD_DEV_GR_1102 | CMD_GPU_013D | CMD_GPIO_0620 | CMD_INTERNAL_0A1D | CMD_INTERNAL_0A4E
+        | CMD_INTERNAL_0A64 | CMD_INTERNAL_0ACD | CMD_INTERNAL_0AD9 | CMD_RC_2204 | CMD_CE_2A07
+        | CMD_CE_2A0C | CMD_FIFO_3101 | CMD_FIFO_3118 => status::INVALID_ARGUMENT,
         CMD_GR_1124 => status::INVALID_PARAMETER,
         CMD_INTERNAL_0ACE | CMD_INTERNAL_0ACF => status::INVALID_POINTER,
         CMD_INTERNAL_0A1B | CMD_INTERNAL_0A79 | CMD_INTERNAL_0A88 | CMD_INTERNAL_0A8A

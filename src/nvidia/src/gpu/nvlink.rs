@@ -25,7 +25,7 @@ pub enum NvlinkVersion {
 
 /// `NV2080_CTRL_NVLINK_CAPS_SLI_BRIDGE_SENSABLE` (byte 0 of `capsTbl`): a property of the
 /// board's links, not of the protocol version.
-const CAPS_SLI_BRIDGE_SENSABLE: u32 = 0x80;
+pub const CAPS_SLI_BRIDGE_SENSABLE: u32 = 0x80;
 
 /// Hardware NVLink profile for one GPU architecture family.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -151,14 +151,11 @@ pub fn encode_caps(
     put32(out, 0x04, ver_word);
     put32(out, 0x08, discovered_mask as u32);
     put32(out, 0x0c, enabled_mask as u32);
-    if discovered_mask != 0 {
-        put32(out, 0x10, 1);
-        put64(out, 0x18, discovered_mask);
-    }
-    if enabled_mask != 0 {
-        put32(out, 0x20, 1);
-        put64(out, 0x28, enabled_mask);
-    }
+    // `convertBitVectorToLinkMasks` (580.178.04 `common_nvlinkapi.c`) gives `lenMasks` 1 for an empty mask too.
+    put32(out, 0x10, 1);
+    put64(out, 0x18, discovered_mask);
+    put32(out, 0x20, 1);
+    put64(out, 0x28, enabled_mask);
     NvStatus::OK
 }
 
@@ -807,7 +804,11 @@ mod tests {
         assert!(NvlinkProfile::for_protocol(V::V5_0, 64, true).is_none());
         let mut out = [0; CAPS_PARAMS_BYTES];
         assert_eq!(encode_caps(profile, 0, 0, &mut out), NvStatus::OK);
-        assert_eq!(&out[8..], &[0; CAPS_PARAMS_BYTES - 8]);
+        // No link in any mask; `lenMasks` of both is 1.
+        let mut empty = [0; CAPS_PARAMS_BYTES - 8];
+        empty[0x08] = 1;
+        empty[0x18] = 1;
+        assert_eq!(out[8..], empty);
     }
 
     #[test]

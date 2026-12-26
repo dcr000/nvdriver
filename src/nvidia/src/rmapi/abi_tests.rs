@@ -243,6 +243,7 @@ fn native_bodies_only_on_unchanged_blocks() {
     // shrunk (132 -> 68) or grown (564 -> 580): never handed to a 580 body
     assert!(!abi::native_body_applies(Abi::Gmc, 0x2080_0110, 68));
     assert!(!abi::native_body_applies(Abi::Gmc, 0x2080_0102, 580));
+    assert!(!abi::native_body_applies(Abi::Gmc, 0x2080_0182, 580));
     // new in 615
     assert!(!abi::native_body_applies(Abi::Gmc, 0x2080_01fa, 1));
     // BUS_GET_PCI_INFO_V2: not in the 580.178.04 table, but nvdriver's synthetic 28-byte body is the 615 layout
@@ -527,9 +528,10 @@ fn profile_620_and_621_control_diffs_and_guards() {
             );
         }
 
-        // Resized GSP-forwarded controls never fall back to smaller 580 native bodies.
+        // Resized controls never fall back to smaller 580 native bodies.
         for (cmd, flags, size) in [
             (0x2080_012f, 0x50158, 1824),
+            (0x2080_0182, 0x10b, 588),
             (0x2080_1112, 0x5c040, 3468),
             (0x2080_3001, 0x10118, 64),
             (0x2080_3002, 0x10108, 27704),
