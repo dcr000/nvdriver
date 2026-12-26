@@ -3714,7 +3714,7 @@ pub struct Object {
     pub size: u64,
     pub backing: Backing,
     /// The ThirdPartyP2P object the video memory is registered with (0x503c0104), 0 for none. A copy of the object
-    /// starts without a registration.
+    /// starts without a registration. The registered address is not kept (stock divergence SD-273).
     pub p2p: u32,
     /// True when allocated with `NVOS32_ATTR2_PROTECTION_DEVICE_READ_ONLY`.
     pub device_read_only: bool,

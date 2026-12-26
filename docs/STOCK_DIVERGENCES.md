@@ -2346,6 +2346,28 @@ a new entry starts at SD-26.
   (`dup_object`, `import_slot`, the import batch).
 - **Status:** open.
 
+### SD-273: a ThirdPartyP2P object does not check the address range or the device of the memory registered with it
+- **Stock:** by the open source (580.178.04, `third_party_p2p_ctrl.c`, `third_party_p2p.c`), `0x503c0104` finds the
+  memory with `memGetByHandleAndDevice`: memory of another device object than the ThirdPartyP2P object's own is
+  OBJECT_NOT_FOUND. The object keeps its registrations by memory handle and in a tree of their address ranges
+  (`btreeInsert`): a range that overlaps another one is INSERT_DUPLICATE_NAME.
+- **nvdriver:** the memory object keeps the handle of the one ThirdPartyP2P object it is registered with, and no
+  address. An overlapping range and memory of another device of the client are accepted. A second ThirdPartyP2P object
+  gets NOT_SUPPORTED for memory that is registered with the first, not OBJECT_NOT_FOUND. The numbers of the request are
+  hardly checked either: a size of 0, a range that is not on 64 KiB and an address range that wraps are accepted (stock:
+  INVALID_ARGUMENT). An unknown memory handle, a range behind the end of the memory and a second registration with the
+  same object get NOT_SUPPORTED (stock: OBJECT_NOT_FOUND, INVALID_ARGUMENT and INSERT_DUPLICATE_NAME).
+- **Why:** nothing in nvdriver reads the range: `nv_rs_p2p_get_pages` takes a BAR1 offset. One registration for each
+  memory object is enough, because stock has no second one either: a memory object has one device, and a subdevice has
+  at most one ThirdPartyP2P object.
+- **Stock's likely reason:** `nvidia_p2p_get_pages` finds the memory by its address in that tree, so an address must
+  lead to one object.
+- **Suspect it when:** a program that registers a wrong range, or memory of another GPU, gets an error with stock and
+  none here.
+- **Code:** `src/nvidia/src/rmapi/gpu.rs` (`p2p_video_memory`), `src/nvidia/src/rmapi/memory.rs` (`Object::p2p`,
+  comment `stock divergence SD-273`).
+- **Status:** open.
+
 ### SD-121: a scheduled channel stays on the runlist while its timeslice is written
 - **Stock:** `0x0080170f` disables and preempts a scheduled channel, takes it off the runlist and unbinds it. Then it
   writes the word and does all of this in reverse (`_nv027720rm`). It stores the value in its software scheduler too.
