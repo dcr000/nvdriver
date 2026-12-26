@@ -158,11 +158,59 @@ impl<'a> Gp100Rom<'a> {
     }
 }
 
+/// Up to 32 table rows, some of them unused. All-zero is empty. Emptying it is one store; for an
+/// array of `Option` it can become a `memset`, which a kernel object must not call.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Rows<T, const N: usize> {
+    rows: [T; N],
+    /// Bit n: row n is used.
+    used: u32,
+}
+
+impl<T: Copy + Default, const N: usize> Default for Rows<T, N> {
+    fn default() -> Self {
+        Self {
+            rows: [T::default(); N],
+            used: 0,
+        }
+    }
+}
+
+impl<T, const N: usize> Rows<T, N> {
+    pub fn clear(&mut self) {
+        self.used = 0;
+    }
+
+    pub fn set(&mut self, index: usize, row: T) {
+        self.rows[index] = row;
+        self.used |= 1 << index;
+    }
+
+    pub fn get(&self, index: u8) -> Option<&T> {
+        let row = self.rows.get(usize::from(index))?;
+        (self.used & (1 << index) != 0).then_some(row)
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = &T> {
+        (0..N as u8).filter_map(move |index| self.get(index))
+    }
+
+    pub fn count(&self) -> u8 {
+        self.used.count_ones() as u8
+    }
+}
+
 /// Every table the GP100 clock and voltage flow reads, checked against each
 /// other: clock domains own the programs, FLLs and controllers; P-states
 /// have one clock entry per domain; VFE equation indices named by the
 /// voltage rails, policy, programs and FLLs exist; VFE temperature
 /// variables name a thermal channel.
+///
+/// About 6 KB, too large for the stack of a kernel function: a kernel caller needs a place on the
+/// heap and [`Self::read`]. In zeroed memory the three fields that borrow the ROM are not valid:
+/// their `default()` has to be written there first. The other fields are, with the layout that
+/// today's compiler gives `Option`.
+#[derive(Default)]
 pub struct Gp100Tables<'a> {
     pub gpio: super::gp100_voltage::GpioVoltage,
     pub voltage: super::gp100_voltage::VoltageTables,
@@ -175,29 +223,47 @@ pub struct Gp100Tables<'a> {
 
 impl<'a> Gp100Tables<'a> {
     pub fn from_rom(rom: &Gp100Rom<'a>) -> Result<Self> {
-        use super::{
-            gp100_clock_tables as clock, gp100_perf_tables as perf, gp100_voltage as volt,
-        };
-        let gpio = volt::gpio_voltage(rom)?;
-        let voltage = volt::VoltageTables::from_rom(rom)?;
-        let clocks = clock::ClockTables::from_rom(rom)?;
-        let pstates = perf::Pstates::from_rom(rom)?;
-        let base_clocks = perf::BaseClocks::from_rom(rom, &pstates)?;
-        let thermal = perf::Thermal::from_rom(rom)?;
-        let vfe = perf::Vfe::from_rom(rom, &thermal)?;
+        let mut tables = Self::default();
+        tables.read(rom)?;
+        Ok(tables)
+    }
+
+    /// Read every table into `self`. After an error `self` is empty: it has nothing of this ROM and
+    /// nothing of one read before.
+    pub fn read(&mut self, rom: &Gp100Rom<'a>) -> Result<()> {
+        self.clear();
+        let result = self.parse(rom);
+        if result.is_err() {
+            self.clear();
+        }
+        result
+    }
+
+    fn clear(&mut self) {
+        self.gpio = Default::default();
+        self.voltage.clear();
+        self.clocks.clear();
+        self.pstates.clear();
+        self.base_clocks = Default::default();
+        self.thermal = Default::default();
+        self.vfe = Default::default();
+    }
+
+    /// Needs an empty place, as the `parse` of each table does. After an error it is half full.
+    fn parse(&mut self, rom: &Gp100Rom<'a>) -> Result<()> {
+        use super::{gp100_perf_tables as perf, gp100_voltage as volt};
+        self.gpio = volt::gpio_voltage(rom)?;
+        self.voltage.parse(rom)?;
+        self.clocks.parse(rom)?;
+        self.pstates.parse(rom)?;
+        self.base_clocks = perf::BaseClocks::from_rom(rom, &self.pstates)?;
+        self.thermal = perf::Thermal::from_rom(rom)?;
+        self.vfe = perf::Vfe::from_rom(rom, &self.thermal)?;
+        let (vfe, voltage, clocks) = (&self.vfe, &self.voltage, &self.clocks);
         vfe.check_references(Table::VoltRail, voltage.rail_vfe_equations())?;
         vfe.check_references(Table::VoltPolicy, voltage.policy_vfe_equations())?;
         vfe.check_references(Table::ClockPrograms, clocks.programs.vfe_equations())?;
-        vfe.check_references(Table::Fll, clocks.flls.vfe_equations())?;
-        Ok(Self {
-            gpio,
-            voltage,
-            clocks,
-            pstates,
-            base_clocks,
-            thermal,
-            vfe,
-        })
+        vfe.check_references(Table::Fll, clocks.flls.vfe_equations())
     }
 }
 
@@ -329,7 +395,121 @@ pub(super) mod fixture {
 
 #[cfg(test)]
 mod tests {
+    extern crate std;
+    use super::super::{gp100_clock_tables, gp100_perf_tables, gp100_voltage};
     use super::{fixture::Image, *};
+    use std::{format, string::String, vec::Vec};
+
+    /// An image with every table.
+    fn board(controller_stride: u8, base_header: u8) -> Image {
+        let mut image = Image::new();
+        gp100_voltage::tests::install(&mut image);
+        gp100_clock_tables::tests::install(&mut image, controller_stride);
+        gp100_perf_tables::tests::install(&mut image, base_header);
+        image
+    }
+
+    /// What a caller can read from the tables.
+    fn shown(tables: &Gp100Tables<'_>) -> String {
+        let v = &tables.voltage;
+        let devices: Vec<_> = v.devices_iter().collect();
+        let header = (v.domain_hal, v.perf_core_policy);
+        let volt = (tables.gpio, devices, v.rails(), v.policy, header);
+        let c = &tables.clocks;
+        let flls: Vec<_> = c.flls.flls().collect();
+        let vins: Vec<_> = c.vins.vins().collect();
+        let controllers: Vec<_> = c.controllers.controllers().collect();
+        let clocks = (&c.domains, c.programs.programs(), flls, vins);
+        let headers = (
+            c.flls.max_min_freq_mhz,
+            (c.vins.flags0, c.vins.vin_cal),
+            (c.controllers.stride, c.controllers.sampling_period_ms),
+        );
+        let p = &tables.pstates;
+        let levels: Vec<_> = p.enabled().collect();
+        let pstates = (levels, p.rows(), p.flags0, p.initial_level, p.cpi);
+        let b = &tables.base_clocks;
+        let rows: Vec<_> = b.rows().collect();
+        let base = (b.header_size, b.index_bytes(), rows);
+        let t = &tables.thermal;
+        let thermal = (t.channel_header, t.device_rows(), t.channel_rows());
+        let e = &tables.vfe;
+        let vfe = (e.polling_period_ms, e.variable_types(), e.equation_types());
+        let fields = (e.field_count(), e.field_register_count());
+        format!(
+            "{volt:?} {clocks:?} {controllers:?} {headers:?} {pstates:?} {base:?} {thermal:?} \
+             {vfe:?} {fields:?}"
+        )
+    }
+
+    /// Clock programs, VINs and P-states.
+    fn counts(tables: &Gp100Tables<'_>) -> (usize, u8, usize) {
+        let programs = tables.clocks.programs.programs().len();
+        let pstates = tables.pstates.enabled().count();
+        (programs, tables.clocks.vins.count(), pstates)
+    }
+
+    #[test]
+    fn gp100_tables_read_into_a_used_place() {
+        // The first board has a VIN and a P-state more: VIN 4, and level 14 in row 1.
+        let mut first = board(42, 0x12);
+        let vins = u32_at(&first.rom, fixture::CLOCK + 0x14) as usize;
+        first.rom[vins + 9 + 4 * 3..][..3].copy_from_slice(&[1, 0, 5]);
+        let pstates = u32_at(&first.rom, fixture::PERF) as usize;
+        first.rom[pstates + 10 + 63] = 14;
+        // The second one has no unused programs after its nine.
+        let mut second = board(34, 0x10);
+        let programs = u32_at(&second.rom, fixture::CLOCK + 0x0c) as usize;
+        second.rom[programs + 3] = 9;
+
+        let first = Gp100Rom::new(&first.rom).unwrap();
+        let second = Gp100Rom::new(&second.rom).unwrap();
+        let mut place = Gp100Tables::from_rom(&first).unwrap();
+        assert_eq!(counts(&place), (11, 5, 2));
+        place.read(&second).unwrap();
+        assert_eq!(counts(&place), (9, 4, 1));
+        assert!(place.clocks.vins.get(4).is_none());
+        assert!(place.pstates.by_level(14).is_none());
+        let fresh = Gp100Tables::from_rom(&second).unwrap();
+        assert_eq!(shown(&place), shown(&fresh));
+    }
+
+    #[test]
+    fn gp100_tables_are_empty_after_an_error() {
+        let cases: [(fn(&mut Image), Error); 3] = [
+            // The first table.
+            (|image| image.gpio(0), Error::NullPointer(Table::Gpio)),
+            // The last one of the clock tables.
+            (
+                |image| image.clock_pointer(0x10, 0),
+                Error::NullPointer(Table::Fll),
+            ),
+            // The last check, with every table read: FLL 0 names the disabled equation 4.
+            (
+                |image| {
+                    let flls = u32_at(&image.rom, fixture::CLOCK + 0x10) as usize;
+                    image.rom[flls + 6 + 9] = 4;
+                },
+                Error::Reference(Table::Fll, 4),
+            ),
+        ];
+        let good = board(34, 0x10);
+        let good = Gp100Rom::new(&good.rom).unwrap();
+        let empty = shown(&Gp100Tables::default());
+        for (edit, error) in cases {
+            let mut image = board(34, 0x10);
+            edit(&mut image);
+            let bad = Gp100Rom::new(&image.rom).unwrap();
+            let mut place = Gp100Tables::from_rom(&good).unwrap();
+            let read = shown(&place);
+            assert_ne!(read, empty);
+            assert_eq!(place.read(&bad).err(), Some(error));
+            assert_eq!(shown(&place), empty);
+            // The place can be used again.
+            place.read(&good).unwrap();
+            assert_eq!(shown(&place), read);
+        }
+    }
 
     #[test]
     fn gp100_rom_tokens_need_their_versions() {
