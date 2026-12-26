@@ -779,31 +779,38 @@ fn gp100_clk_records_leave_the_output_alone_on_an_error() {
     });
 }
 
-/// The CLK groups in a recording of what NVIDIA's driver sent to a card's PMU: the replay image of
-/// #2277 (`gp100_replay.rs`). A 16-byte header (`GP1RPLY1` or `GP1RPLY2`, number of records,
-/// length), then for each record 20 bytes (kind at 1, unit at 2, class at 3, offset at 4, size at
-/// 8, number of bytes that follow at 16) and its bytes up to the last one that is not zero.
-fn recorded(recording: &[u8], group: ClkGroup) -> Option<Vec<u8>> {
-    let window = group.set_window();
+/// Offset and bytes of a request (kind, unit, class or function) in a recording of what NVIDIA's
+/// driver sent to a card's PMU: the replay image of #2277 (`gp100_replay.rs`). A 16-byte header
+/// (`GP1RPLY1` or `GP1RPLY2`, number of records, length), then for each record 20 bytes (kind at 1,
+/// unit at 2, class or function at 3, offset at 4, size at 8, number of bytes that follow at 16)
+/// and its bytes up to the last one that is not zero.
+pub fn recorded_request(recording: &[u8], request: [u8; 3]) -> Option<(usize, Vec<u8>)> {
     assert!(recording.starts_with(b"GP1RPLY"), "not a replay image");
     let mut at = 16;
     for _ in 0..word(recording, 8) {
         let (header, rest) = recording[at..].split_at(20);
         let used = word(header, 16) as usize;
-        if header[1..4] == [1, super::super::pmu_clk_groups::UNIT_CLK, group as u8] {
-            let place = (word(header, 4) as usize, word(header, 8) as usize);
-            assert_eq!(
-                place,
-                (window.offset, window.len),
-                "{group:?}: other window"
-            );
+        if header[1..4] == request {
             let mut record = rest[..used].to_vec();
-            record.resize(window.len, 0);
-            return Some(record);
+            record.resize(word(header, 8) as usize, 0);
+            return Some((word(header, 4) as usize, record));
         }
         at += 20 + used;
     }
     None
+}
+
+fn recorded(recording: &[u8], group: ClkGroup) -> Option<Vec<u8>> {
+    let window = group.set_window();
+    let request = [1, super::super::pmu_clk_groups::UNIT_CLK, group as u8];
+    let (offset, record) = recorded_request(recording, request)?;
+    let place = (offset, record.len());
+    assert_eq!(
+        place,
+        (window.offset, window.len),
+        "{group:?}: other window"
+    );
+    Some(record)
 }
 
 /// Whether byte `at` of a program's row of type `kind` is padding. NVIDIA's driver does not clear

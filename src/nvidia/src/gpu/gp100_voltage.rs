@@ -106,21 +106,27 @@ impl GpioVoltage {
     }
 }
 
-/// Read the DCB GPIO table: version 0x41, six-byte header, five-byte
-/// entries. Accept only boards without a VID PWM entry and with each VID
-/// function on at most one line, as on both P100 images. Each VID entry
-/// must be what both images have: a plain GPIO (select 0, byte 3 zero)
-/// on a distinct line below 32, driven low for 0 and high for 1.
-pub fn gpio_voltage(rom: &Gp100Rom<'_>) -> Result<GpioVoltage> {
+/// The rows of the DCB GPIO table: version 0x41, six-byte header, five-byte
+/// entries.
+pub(super) fn gpio_rows<'a>(rom: &Gp100Rom<'a>) -> Result<&'a [[u8; 5]]> {
     let table = rom.gpio_table()?;
     let &[0x41, 6, count, 5, ..] = table else {
         return Err(Error::Header(Table::Gpio));
     };
     let rows = records(Table::Gpio, table, 6, 5, usize::from(count))?;
+    Ok(rows.as_chunks::<5>().0)
+}
+
+/// Read the DCB GPIO table. Accept only boards without a VID PWM entry and with each VID
+/// function on at most one line, as on both P100 images. Each VID entry
+/// must be what both images have: a plain GPIO (select 0, byte 3 zero)
+/// on a distinct line below 32, driven low for 0 and high for 1.
+pub fn gpio_voltage(rom: &Gp100Rom<'_>) -> Result<GpioVoltage> {
+    let rows = gpio_rows(rom)?;
     let mut vid_mask = 0u8;
     let mut vids = [None; 8];
     let mut lines = 0u32;
-    for (index, row) in rows.as_chunks::<5>().0.iter().enumerate() {
+    for (index, row) in rows.iter().enumerate() {
         let bad = Error::Record(Table::Gpio, index as u8);
         if row[1] == GPIO_VID_PWM {
             return Err(bad);

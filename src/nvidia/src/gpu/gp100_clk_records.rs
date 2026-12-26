@@ -153,7 +153,7 @@ pub enum Refused {
 /// The calibration of a VIN, as the firmware takes it (nvgpu `vin_device_v10`): not the fuse words,
 /// but the slope and intercept that nvgpu calculates from them for GP106
 /// (`gp106_fuse_read_vin_cal_slope_intercept_fuse` in `common/fuse/fuse_gp106.c`).
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Default)]
 pub struct VinCalibration {
     /// `Vin::device_id`.
     pub id: u8,
@@ -508,4 +508,4 @@ fn window(group: ClkGroup, out: &mut [u8]) -> Result<&mut [u8], Refused> {
 
 #[cfg(test)]
 #[path = "gp100_clk_records_tests.rs"]
-mod tests;
+pub(super) mod tests;
