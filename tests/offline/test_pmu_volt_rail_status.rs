@@ -3936,7 +3936,8 @@ const WRITERS: [Writer; 8] = [
         for celsius in [82, 50] {
             io.registers.clocks.insert(gv100_p0_boost::THERM_TEMP_C, celsius);
             let st = run.p0_state.restore.as_mut().unwrap();
-            (st.max_gpc_ndiv, st.cur_gpc_ndiv) = (204, st.cur_gpc_ndiv.min(100));
+            (st.max_gpc_ndiv, st.cur_gpc_ndiv) = (204, 100);
+            io.registers.clocks.insert(GPC_REQUEST, 100 << 4);
             seconds(io, run, 2);
         }
     }),

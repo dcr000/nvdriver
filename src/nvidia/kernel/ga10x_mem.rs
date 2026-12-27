@@ -103,6 +103,8 @@ pub(crate) struct PoolFootprint {
     pub gr_global_max_align: u64,
     pub gr_ctx_bytes: u64,
     pub has_display: bool,
+    /// [`fw::InternalVramSpec::stock_reserved_heap`].
+    pub stock_reserved_heap: u64,
 }
 /// `SPLIT_VAS_SERVER_RM_MANAGED_VA_START` / `_SIZE`: GSP-RM's range in a kernel-managed VA space.
 pub(crate) const SPLIT_VAS_START: u64 = 0x1_0000_0000;
@@ -641,6 +643,7 @@ impl Ga10xMem {
             gr_ctx_bytes: pool.gr_ctx_bytes,
             bar1_pt_bytes,
             has_display: pool.has_display,
+            stock_reserved_heap: pool.stock_reserved_heap,
         }) else {
             return Err(ENOSPC);
         };

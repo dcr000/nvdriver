@@ -76,6 +76,7 @@ mod gpu_registry;
 mod gp102_events;
 mod gr_bringup;
 mod gsp_bringup;
+mod gsp_quarantine;
 #[cfg(not(nv_rs_edu_guest))]
 mod gsp_route;
 #[allow(dead_code)]

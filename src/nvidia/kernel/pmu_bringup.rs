@@ -5714,34 +5714,43 @@ fn runtime_hbm_startup(
     use nv_rs_core::gpu::hbm_clock::{HbmSession, HbmUnlockStatus};
 
     let init_hbm_snap = effective_v100_hbm_ndiv(registers.pci_token());
+    let device_id = registers.device_id().ok();
     // SAFETY: the locked GPU registers provide the live PCI token.
     let gpu_id = unsafe { nv_rs_pci_gpu_id(registers.pci_token()) };
     let retained = registers.retained_gv100_hbm();
-    let target = if goes_on && precharged { init_hbm_snap.ndiv } else { 0 };
+    let may_change_clock = goes_on && precharged;
+    let requested = if may_change_clock { init_hbm_snap.ndiv } else { 0 };
+    let needs_slot = requested != 0 || (may_change_clock && retained.is_some());
+    let have_slot = !needs_slot || crate::rmapi_node::reserve_hbm_instability_slot(gpu_id);
+    let target = if have_slot { requested } else { 0 };
     // SAFETY: this callback runs in the runtime worker and only busy-waits.
     let delay = |us| unsafe { nv_rs_os_busy_us(us) };
     let first_target = if retained.is_some() { 0 } else { target };
     let (mut hbm_session, mut init_hbm_st) = HbmSession::begin(registers, first_target, delay);
-    if let (true, Some(base)) = (precharged, retained) {
+    if let (true, Some(base)) = (may_change_clock, retained) {
         hbm_session.baseline = Some(base);
-        // Precharge is only confirmed on starts that go on; restore the original
-        // coefficient before applying any new request.
-        if goes_on {
-            if hbm_session.restore(registers, delay) {
-                registers.set_retained_gv100_hbm(None);
-                // The restore read the original clock back. If the next survey fails, it changed nothing.
-                crate::rmapi_node::set_hbm_clock_unknown(gpu_id, false);
-                let partitions = hbm_session.enabled_fbpa_mask;
-                (hbm_session, init_hbm_st) = HbmSession::begin(registers, target, delay);
-                hbm_session.baseline = Some(base);
-                // The teardown restores the clock on these partitions if it cannot read the fuses.
-                hbm_session.enabled_fbpa_mask = hbm_session.enabled_fbpa_mask.or(partitions);
-            } else {
-                init_hbm_st = HbmUnlockStatus::FailedUnverified { from: base };
+        // Restore the original coefficient before applying a new request.
+        if have_slot && hbm_session.restore(registers, delay) {
+            registers.set_retained_gv100_hbm(None);
+            // The restore read the original clock back. If the next survey fails, it changed nothing.
+            crate::rmapi_node::set_hbm_clock_unknown(gpu_id, false);
+            let partitions = hbm_session.enabled_fbpa_mask;
+            (hbm_session, init_hbm_st) = HbmSession::begin(registers, target, delay);
+            hbm_session.baseline = Some(base);
+            // The teardown restores the clock on these partitions if it cannot read the fuses.
+            hbm_session.enabled_fbpa_mask = hbm_session.enabled_fbpa_mask.or(partitions);
+        } else {
+            if !have_slot {
+                hbm_session.state = nv_rs_core::gpu::hbm_clock::HbmSessionState::ClockUnknown;
+                hbm_session.current_khz = 0;
             }
+            init_hbm_st = HbmUnlockStatus::FailedUnverified { from: base };
         }
     }
-    if !precharged {
+    hbm_session.set_backoff_device_id(device_id);
+    if !may_change_clock {
+        // Stock divergence SD-193. A refused start must not leave a baseline for
+        // teardown to write through a slot already held by an earlier session.
         hbm_session.refuse_unconfirmed_precharge();
     }
     if let HbmUnlockStatus::Unlocked {
@@ -5767,11 +5776,6 @@ fn runtime_hbm_startup(
             init_hbm_snap.ndiv,
         );
     }
-    if !goes_on && retained.is_none() && !crate::rmapi_node::hbm_clock_unknown(gpu_id) {
-        // This open wrote no memory clock, so its teardown must not write one either. If an
-        // earlier runtime left the clock unknown, the teardown still restores and checks it.
-        hbm_session.baseline = None;
-    }
     let hbm_write_tracker = nv_rs_core::gpu::hbm_clock::HbmWriteTracker::new(init_hbm_snap);
     (hbm_session, hbm_write_tracker)
 }
@@ -5784,7 +5788,10 @@ fn runtime_hbm_teardown(
 ) {
     let teardown_gpu_id = unsafe { nv_rs_pci_gpu_id(registers.pci_token()) };
     let inherited_clock_unknown = crate::rmapi_node::hbm_clock_unknown(teardown_gpu_id);
-    let hbm_verified = if let Some(base) = hbm_session.baseline {
+    // With no slot, startup and live reclocking left the coefficient alone.
+    let restore = hbm_session.baseline
+        .filter(|_| crate::rmapi_node::has_hbm_instability_slot(teardown_gpu_id));
+    let hbm_verified = if let Some(base) = restore {
         let restored = hbm_session.restore(registers, |us| unsafe { nv_rs_os_busy_us(us) });
         registers.set_retained_gv100_hbm((!restored).then_some(base));
         if !restored {

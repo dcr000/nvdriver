@@ -3427,6 +3427,16 @@ impl Ga10xGsp {
     /// A request went unanswered (`_kgspRpcRecvPoll`; `kgspRecvPoll_IMPL` in 615.71.09+): the third one gives GSP-RM
     /// up. An answer in between does not restart the count: stock's `timeoutCount = 0` stands behind a loop that is
     /// left only by `goto done`, in 580.178.04, 615.71.09 and 620.85.02 alike. Stock divergence SD-40.
+    /// Unanswered requests so far ([`Self::rpc_timed_out`]); the [`RPC_TIMEOUT_RESET_THRESHOLD`]th gives GSP-RM up.
+    pub(crate) fn rpc_timeouts(&self) -> u8 {
+        self.rpc_timeouts
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_rpc_timeouts_for_test(&mut self, n: u8) {
+        self.rpc_timeouts = n;
+    }
+
     fn rpc_timed_out(&mut self) {
         self.rpc_timeouts = self.rpc_timeouts.saturating_add(1);
         if self.rpc_timeouts == RPC_TIMEOUT_RESET_THRESHOLD {
@@ -8251,7 +8261,7 @@ pub(crate) fn boot(
         error(pci, b"boot failed\0", e as u64, 0, 0, 0);
         let launch_reached = g.launch_reached;
         #[cfg(not(test))]
-        let _node_guard = crate::gsp_bringup::NodeLockGuard::acquire();
+        let _node_guard = crate::gsp_quarantine::NodeLockGuard::acquire();
         let fini = g.fini();
         let dma_leaked = !fini.dma_closed;
         let retained = (dma_leaked && !g.abandon_dma_pci()).then_some(h);

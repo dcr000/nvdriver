@@ -242,9 +242,11 @@ driver_health_ok() {
 
 run_vaapi_probe() {
     local render_node="$1" out
-    out="$(LIBVA_DRIVER_NAME=nvidia NVD_BACKEND=direct timeout -k 2 15 vainfo --display drm --device "${render_node}" 2>&1)" || return $?
+    out="$(LIBVA_DRIVER_NAME=nvidia NVD_BACKEND=direct timeout -k 2 15 vainfo --display drm --device "${render_node}")" || return $?
     printf '%s\n' "${out}" >&2
-    grep -qE 'VAProfileH264|VAProfileHEVC|VAProfileAV1' <<<"${out}"
+    # vainfo lists one profile/entrypoint pair per row. An encoder alone
+    # cannot establish decode support, nor can a VLD row for another codec.
+    grep -qxE '[[:space:]]*VAProfile(H264|HEVC|AV1Profile)[[:alnum:]_]+[[:space:]]*:[[:space:]]*VAEntrypointVLD[[:space:]]*' <<<"${out}"
 }
 
 run_hda_eld_probe() {
@@ -333,6 +335,18 @@ if [ -x "${PROBE}" ]; then
     check --gpu "gl_egl_gbm_probe" run_gl_egl_gbm_probe
 else
     echo "SKIP: ${PROBE} not built (mkdir -p target && gcc -O2 -Wall -Wextra -o target/desktop-gl-vk-probe tools/ioctl_capture/desktop_gl_vk_probe.c -ldl)"
+fi
+
+# Opt in from the logged-in session with CHECK_GLX=1. A working EGL
+# render node and an Xwayland process do not establish direct GLX.
+run_glx_probe() {
+    local renderer
+    renderer="$(timeout -k 2 15 python3 "$REPO_ROOT/tools/probe_desktop_glx.py")" || return $?
+    printf 'GLX renderer=%s\n' "$renderer" >&2
+    grep -qE -- "$EXPECTED_GPU_PATTERN" <<<"$renderer"
+}
+if [ "${CHECK_GLX:-0}" = 1 ]; then
+    check_one_card --gpu "glx_render" run_glx_probe
 fi
 
 echo "=== 4b. OpenGL ES depth+stencil (S8Z24) clear & readback ==="

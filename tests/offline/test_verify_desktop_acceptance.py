@@ -305,6 +305,43 @@ cat() {
             self.assertIn("PASS: x_probe", p.stdout, p.stderr)
             self.assertIn("n=1 fail=0 pass=1", p.stdout)
 
+    def test_vaapi_probe_requires_a_decode_entrypoint_on_the_same_profile(self) -> None:
+        probe = _source_helpers_snippet() + r"""
+profiles=$1
+diagnostics=$2
+rc=$3
+timeout() {
+    [[ "$LIBVA_DRIVER_NAME:$NVD_BACKEND" == nvidia:direct ]] || return 9
+    [[ "$*" == "-k 2 15 vainfo --display drm --device /dev/dri/renderD129" ]] || return 9
+    printf '%s\n' "$profiles"
+    printf '%s\n' "$diagnostics" >&2
+    return "$rc"
+}
+run_vaapi_probe /dev/dri/renderD129
+"""
+        h264 = "      VAProfileH264High               :\tVAEntrypointVLD"
+        encode = "VAProfileHEVCMain10 : VAEntrypointEncSliceLP"
+        for profiles, diagnostics, status, expected in (
+            (h264, "", 0, 0),
+            (encode + "\nVAProfileHEVCMain444_10: VAEntrypointVLD", "", 0, 0),
+            ("VAProfileAV1Profile0 : VAEntrypointVLD  ", "", 0, 0),
+            (encode, "", 0, 1),
+            (encode + "\nVAProfileVP9Profile0 : VAEntrypointVLD", "", 0, 1),
+            ("warning: unsupported " + h264, "", 0, 1),
+            (h264 + "Extra", "", 0, 1),
+            ("", h264, 0, 1),
+            (h264, "", 124, 124),
+            (h264, "", 137, 137),
+        ):
+            with self.subTest(profiles=profiles, diagnostics=diagnostics, status=status):
+                proc = subprocess.run(
+                    ["bash", "-c", probe, "test", profiles, diagnostics, str(status)],
+                    text=True, capture_output=True, check=False,
+                )
+                self.assertEqual(proc.returncode, expected, proc.stderr)
+                if diagnostics:
+                    self.assertIn(diagnostics, proc.stderr)
+
     def test_gpu_probes_use_kill_after_timeout(self) -> None:
         text = SCRIPT.read_text(encoding="utf-8")
         self.assertNotIn("timeout 15 ", text)

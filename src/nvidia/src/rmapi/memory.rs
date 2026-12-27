@@ -70,6 +70,11 @@ pub const CMD_P2P_UNREGISTER_VIDMEM: u32 = 0x503c_0105;
 pub const CMD_MEM_SURFACE_INFO: u32 = 0x0041_0110;
 /// 0x410118 `NV0041_CTRL_CMD_GET_MEM_PAGE_SIZE` (8 bytes; `_nv043651rm`).
 pub const CMD_MEM_PAGE_SIZE: u32 = 0x0041_0118;
+/// 0x410103 `NV0041_CTRL_CMD_GET_SURFACE_PHYS_ATTR` (48 bytes; `memCtrlCmdGetSurfacePhysAttrLvm`). Exported by the
+/// GMCAPI releases' tables, not by 580.178.04's; nvidia-modeset's EVO4 (Blackwell display) surface descriptors use it.
+pub const CMD_MEM_SURFACE_PHYS_ATTR: u32 = 0x0041_0103;
+/// Its parameter block's size (`NV0041_CTRL_GET_SURFACE_PHYS_ATTR_PARAMS`).
+pub const SURFACE_PHYS_ATTR_PARAMS: u32 = 48;
 pub const ADDR_SPACE_SYSMEM: u32 = 1;
 pub const ADDR_SPACE_FBMEM: u32 = 2;
 pub const ADDR_SPACE_REGMEM: u32 = 3;
@@ -5116,6 +5121,16 @@ impl<A: RmAlloc> Table<A> {
         }
         self.video_use[slot] = 1;
         self.touch_video(slot);
+    }
+
+    /// The memory of `backing` stays where it is from now on: page table entries point to it that have no record.
+    /// `pin_export` has already ended its return to video memory.
+    pub(super) fn keep_in_place(&mut self, gpu: u32, backing: Backing) {
+        for (object, stamp) in self.objects.iter().zip(self.video_use.iter_mut()) {
+            if object.is_some_and(|o| backing_shares_resource(o.gpu, o.backing, gpu, backing)) {
+                *stamp = 0;
+            }
+        }
     }
 
     fn forget_promotion(&mut self, matches: impl Fn(usize, OsToken) -> bool) {

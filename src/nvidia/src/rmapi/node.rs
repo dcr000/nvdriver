@@ -1775,11 +1775,60 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             rollback(self);
             return st;
         }
+        if src_entry.kind == Kind::ChannelGroup {
+            let st = self.copy_channel_group(src_client, src_handle, &obj, same_device);
+            if st != status::OK {
+                rollback(self);
+                return st;
+            }
+        }
         if src_entry.kind == Kind::SemaphoreSurface && src_entry.instance != 0 {
             self.classes.inc_semsurf_ref(src_entry.instance);
         }
         self.record_client_object_gpus(obj.client, obj.handle);
         set_word(top, 8, dst_handle);
+        status::OK
+    }
+
+    /// `kchangrpapiCopyConstruct_IMPL` (`_nv039886rm`): `copy` refers to the same group, with its own
+    /// internal children. After a failure the caller frees `copy`, and with it what is made here.
+    #[inline(never)]
+    fn copy_channel_group(
+        &mut self,
+        client: u32,
+        handle: u32,
+        copy: &server::ObjectRef,
+        same_device: bool,
+    ) -> NvStatus {
+        let Some(source) = self.classes.channels.group(client, handle) else {
+            return status::INVALID_STATE;
+        };
+        // stock divergence SD-3312: only in the same client and below a device of the group's GPU.
+        if copy.client != client || !same_device {
+            return status::NOT_SUPPORTED;
+        }
+        let mut children = [0; 2];
+        let classes = [
+            channel::CLASS_GROUP_CONTEXT,
+            channel::CLASS_GRAPHICS_CONTEXT,
+        ];
+        for (child, class) in children.iter_mut().zip(classes) {
+            let server = &mut self.server;
+            if let Err(st) = server.alloc_internal_resource(client, copy.handle, child, class) {
+                return st;
+            }
+        }
+        let group = channel::Group {
+            handle: copy.handle,
+            copy_of: source.copy_of.or(Some(handle)),
+            error_notifier: 0,
+            context: children[0],
+            graphics_context: children[1],
+            ..source
+        };
+        if self.classes.channels.groups.insert(group).is_none() {
+            return status::INSUFFICIENT_RESOURCES;
+        }
         status::OK
     }
 
@@ -3142,6 +3191,11 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         if let Err((_, touched, false)) = outcome {
             self.record_unconfirmed_dma_map(os, engine, pin, touched, dma_sparse);
         } else {
+            if outcome.is_ok() {
+                // Neither a pin nor a record tells eviction of these entries (stock divergence SD-243).
+                let (gpu, backing) = self.classes.unconfirmed_dma_map_backing(pin.slot);
+                self.classes.memory.keep_in_place(gpu, backing);
+            }
             self.release_mem_mapper_map_pin(os, engine, pin);
         }
         super::mem_mapper::classify_mm_map_result(

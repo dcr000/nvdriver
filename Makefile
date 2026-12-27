@@ -96,6 +96,8 @@ check:
 	cd $(ROOT) && python3 tests/kernel-module-gate/test_kernel_archive.py
 	cd $(ROOT) && python3 tests/kernel-module-gate/test_llvm_tools.py
 	cd $(ROOT) && python3 tests/kernel-module-gate/test_uvm_node_lock_order.py
+	cd $(ROOT) && python3 tests/kernel-module-gate/test_hmm_adapter_copy_failure.py
+	cd $(ROOT) && python3 tests/kernel-module-gate/test_uvm_hmm_migrate_gpu.py
 	cd $(ROOT) && python3 tests/kernel-module-gate/test_rmapi_dma_direction.py
 	cd $(ROOT) && python3 tests/kernel-module-gate/test_rmapi_pin_flags.py
 	cd $(ROOT) && python3 tests/kernel-module-gate/test_rmapi_map_video_owner.py

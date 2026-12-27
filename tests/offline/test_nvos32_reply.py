@@ -13,6 +13,7 @@ from cc_helper import cc_cmd, run_probe  # noqa: E402
 
 
 SOURCE = Path(__file__).resolve().parents[2] / "kernel-open/nvidia/rmapi_node.c"
+COMPILE_TIMEOUT = 60
 
 
 class DescriptorReply(unittest.TestCase):
@@ -25,6 +26,7 @@ class DescriptorReply(unittest.TestCase):
             subprocess.run(
                 [*cc_cmd(), "-Wall", "-Werror", "-x", "c", "-", "-o", str(exe)],
                 check=True, text=True, input=ADMISSION.replace("ADMIT", text[begin:end]),
+                timeout=COMPILE_TIMEOUT,
             )
             run_probe(exe, "nvos32_reply_admission")
 
@@ -37,6 +39,7 @@ class DescriptorReply(unittest.TestCase):
             subprocess.run(
                 [*cc_cmd(), "-Wall", "-Werror", "-x", "c", "-", "-o", str(exe)],
                 check=True, text=True, input=FIXTURE.replace("HELPERS", text[begin:end]),
+                timeout=COMPILE_TIMEOUT,
             )
             run_probe(exe, "nvos32_reply_copy")
 
