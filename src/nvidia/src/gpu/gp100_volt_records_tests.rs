@@ -21,7 +21,7 @@ const SENSORS: usize = 0x14;
 const CHANNELS: usize = 0x48;
 
 /// A board with the shape of a P100, seven VID lines, and other numbers.
-fn board() -> Image {
+pub fn board() -> Image {
     let mut image = Image::new();
     gp100_voltage::tests::install(&mut image);
     gp100_clock_tables::tests::install(&mut image, 34);

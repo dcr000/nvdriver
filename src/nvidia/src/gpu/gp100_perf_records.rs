@@ -213,4 +213,4 @@ impl<'a> PerfRecords<'a> {
 
 #[cfg(test)]
 #[path = "gp100_perf_records_tests.rs"]
-mod tests;
+pub(super) mod tests;

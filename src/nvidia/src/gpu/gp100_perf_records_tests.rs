@@ -25,7 +25,7 @@ fn address(image: &Image, pointer: usize) -> usize {
 
 /// Virtual P-states with one row for each of `levels`. Header bytes 6, 7, 8 and 11 are `named`. Word `d`
 /// of row `r` has the clocks `clocks(r, d)`.
-fn install_virtual_pstates(image: &mut Image, named: [u8; 4], levels: &[u8]) {
+pub fn install_virtual_pstates(image: &mut Image, named: [u8; 4], levels: &[u8]) {
     let mut header = vec![0x20, 0x10, 1, levels.len() as u8, 4, DOMAIN_COUNT as u8];
     header.resize(0x10, 0xff);
     for (at, row) in NAMED.into_iter().zip(named) {

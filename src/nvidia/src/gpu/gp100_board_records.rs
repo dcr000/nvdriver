@@ -220,4 +220,4 @@ impl VinFuses {
 
 #[cfg(test)]
 #[path = "gp100_board_records_tests.rs"]
-mod tests;
+pub(super) mod tests;

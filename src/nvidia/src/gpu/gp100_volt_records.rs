@@ -462,4 +462,4 @@ fn slot<const ROW: usize>(rows: &mut [[u8; ROW]], index: u8) -> Result<&mut [u8;
 
 #[cfg(test)]
 #[path = "gp100_volt_records_tests.rs"]
-mod tests;
+pub(super) mod tests;

@@ -10,7 +10,7 @@ use super::*;
 use std::{format, string::String, vec, vec::Vec};
 
 /// Nominal, lowest and highest MHz of each domain in P0. The fixed ones are those of the fixture.
-const P0: [(u16, u16, u16); DOMAIN_COUNT] = [
+pub const P0: [(u16, u16, u16); DOMAIN_COUNT] = [
     (810, 405, 2657),
     (1544, 1544, 2657),
     (1544, 1544, 2657),
@@ -107,10 +107,17 @@ fn image(level: u8, p0: &[(u16, u16, u16); DOMAIN_COUNT]) -> Image {
     voltage_fixture::install(&mut image);
     perf_fixture::install(&mut image, 0x10);
     clock_fixture::install(&mut image, 34);
-    install_flls(&mut image, 34);
     // The two base clocks name the P-state by its level.
     let base = idx::u32(&image.rom, fixture::PERF + 0x38) as usize + 0x10;
     (image.rom[base], image.rom[base + 41]) = (level, level);
+    install(&mut image, level, p0);
+    image
+}
+
+/// The tables that no other test has: FLLs with their VINs and controllers, and P-states with one
+/// row.
+pub fn install(image: &mut Image, level: u8, p0: &[(u16, u16, u16); DOMAIN_COUNT]) {
+    install_flls(image, 34);
     let mut row = vec![level, 0, 0];
     for (nominal, min, max) in p0 {
         row.extend_from_slice(&nominal.to_le_bytes());
@@ -119,7 +126,6 @@ fn image(level: u8, p0: &[(u16, u16, u16); DOMAIN_COUNT]) -> Image {
     let header = [0x50, 10, 3, 1, 6, 10, 0, level, 0, 1];
     let at = image.put(&table(&header, &[&row]));
     image.perf_pointer(0, at);
-    image
 }
 
 fn p100() -> Image {

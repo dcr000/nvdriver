@@ -52,7 +52,7 @@ use crate::{
     le::idx,
 };
 
-const UNIT_PERF: u8 = 0x13;
+pub const UNIT_PERF: u8 = 0x13;
 const UNIT_PMGR: u8 = 0x18;
 /// LOGIC and SRAM.
 pub const RAILS: usize = 2;

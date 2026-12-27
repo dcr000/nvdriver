@@ -125,7 +125,7 @@ const REGISTERS: [u32; 9] = [
 ];
 
 /// Every register is read twice, and nothing else.
-struct Card {
+pub struct Card {
     words: [Result<u32, NvStatus>; REGISTERS.len()],
     /// What this register has at its second read.
     again: Option<(usize, u32)>,
@@ -150,7 +150,7 @@ impl RegisterIo for Card {
 
 /// Made-up words. GPC0 has 1537 / 1024 mV and 400 mV, the others have one field each, one has none,
 /// and the SRAM rail's has all.
-fn card() -> Card {
+pub fn card() -> Card {
     let words = [
         2,
         1600 << 14 | 1537,
@@ -167,6 +167,12 @@ fn card() -> Card {
         again: None,
         reads: 0,
     }
+}
+
+pub fn card_of_revision(revision: u32) -> Card {
+    let mut card = card();
+    card.words[0] = Ok(revision);
+    card
 }
 
 /// The eight sensors in the order of the table.
