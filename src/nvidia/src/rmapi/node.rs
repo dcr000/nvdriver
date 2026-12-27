@@ -11,7 +11,7 @@ use crate::inventory;
 use crate::mmu::ramin::Aperture;
 use crate::resources;
 use crate::rmapi::cache::{self, ControlCache, SYSTEM_INSTANCE};
-use crate::rmapi::channel::{self, Engine, NoEngine};
+use crate::rmapi::channel::{self, Engine, NoEngine, PageDir};
 use crate::rmapi::client::{self, AttachedGpu, ProbedGpu, SystemView, UserWrites};
 use crate::rmapi::control_table::ControlMethod;
 use crate::rmapi::escape::{self, Route};
@@ -1775,11 +1775,60 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             rollback(self);
             return st;
         }
+        if src_entry.kind == Kind::ChannelGroup {
+            let st = self.copy_channel_group(src_client, src_handle, &obj, same_device);
+            if st != status::OK {
+                rollback(self);
+                return st;
+            }
+        }
         if src_entry.kind == Kind::SemaphoreSurface && src_entry.instance != 0 {
             self.classes.inc_semsurf_ref(src_entry.instance);
         }
         self.record_client_object_gpus(obj.client, obj.handle);
         set_word(top, 8, dst_handle);
+        status::OK
+    }
+
+    /// `kchangrpapiCopyConstruct_IMPL` (`_nv039886rm`): `copy` refers to the same group, with its own
+    /// internal children. After a failure the caller frees `copy`, and with it what is made here.
+    #[inline(never)]
+    fn copy_channel_group(
+        &mut self,
+        client: u32,
+        handle: u32,
+        copy: &server::ObjectRef,
+        same_device: bool,
+    ) -> NvStatus {
+        let Some(source) = self.classes.channels.group(client, handle) else {
+            return status::INVALID_STATE;
+        };
+        // stock divergence SD-3312: only in the same client and below a device of the group's GPU.
+        if copy.client != client || !same_device {
+            return status::NOT_SUPPORTED;
+        }
+        let mut children = [0; 2];
+        let classes = [
+            channel::CLASS_GROUP_CONTEXT,
+            channel::CLASS_GRAPHICS_CONTEXT,
+        ];
+        for (child, class) in children.iter_mut().zip(classes) {
+            let server = &mut self.server;
+            if let Err(st) = server.alloc_internal_resource(client, copy.handle, child, class) {
+                return st;
+            }
+        }
+        let group = channel::Group {
+            handle: copy.handle,
+            copy_of: source.copy_of.or(Some(handle)),
+            error_notifier: 0,
+            context: children[0],
+            graphics_context: children[1],
+            ..source
+        };
+        if self.classes.channels.groups.insert(group).is_none() {
+            return status::INSUFFICIENT_RESOURCES;
+        }
         status::OK
     }
 
@@ -2314,6 +2363,67 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         }
     }
 
+    /// Resolves the per-space native root for an explicit `native_default_root` VA space after
+    /// the request was validated; records the root on the space so sparse cleanup and teardown
+    /// find it, and replaces `*space_pdb` with it. `client_handle` packs
+    /// `client << 32 | va_space_handle`, and the status is returned by value rather than in a
+    /// `Result`, so the call from `map_memory_dma` uses only registers and its frame stays
+    /// bounded (`tools/check_kernel_module.py`).
+    #[inline(never)]
+    fn reserve_native_space_pdb(
+        &mut self,
+        client_handle: u64,
+        space_pdb: &mut u64,
+        gpu: u32,
+        engine: &mut dyn Engine,
+    ) -> NvStatus {
+        let client = (client_handle >> 32) as u32;
+        let va_space_handle = client_handle as u32;
+        if *space_pdb != 0
+            || va_space_handle == 0
+            || !self
+                .classes
+                .space(client, va_space_handle)
+                .is_some_and(|s| s.native_default_root)
+        {
+            return status::OK;
+        }
+        let space_gpu = self
+            .classes
+            .find(client, va_space_handle)
+            .map(|e| e.gpu_id)
+            .or_else(|| {
+                self.classes
+                    .ancestor_device(client, va_space_handle)
+                    .map(|d| d.gpu_id)
+            })
+            .unwrap_or(0);
+        if space_gpu != 0 && space_gpu != gpu {
+            return status::INVALID_ARGUMENT;
+        }
+        // An explicit space entry always has its own `space_id`, so the device-default
+        // fallback of `resolve_space_id` cannot apply here.
+        let space_id = self.classes.space_id_of(client, va_space_handle);
+        match engine.native_space_pdb(space_gpu, space_id) {
+            Ok(Some(pdb)) => {
+                let _ = self.classes.set_split_vas_directory(
+                    client,
+                    va_space_handle,
+                    Some(PageDir {
+                        address: pdb,
+                        entries: 0,
+                        sysmem: false,
+                    }),
+                );
+                *space_pdb = pdb;
+                status::OK
+            }
+            // `Ok(None)`: the engine has no per-space native root; keep the shared root.
+            Ok(None) => status::OK,
+            Err(st) => st,
+        }
+    }
+
     /// `NV_ESC_RM_MAP_MEMORY_DMA` (`_nv000659rm`, NVOS46_PARAMETERS, 64 bytes, [`nvos46`]).
     fn map_memory_dma(
         &mut self,
@@ -2382,12 +2492,10 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 }) => (space, range, pte_kind, sparse),
                 _ => (0, None, 0, false),
             };
-        let (space_dir_gpu, space_pdb) = match self.classes.resolve_space_page_dir_checked_with_gpu(
-            client,
-            va_space_handle,
-            dev_handle,
-            dma,
-        ) {
+        let (space_dir_gpu, mut space_pdb) = match self
+            .classes
+            .resolve_space_page_dir_checked_with_gpu(client, va_space_handle, dev_handle, dma)
+        {
             Ok(Some((_, dir))) if dir.sysmem => return status::NOT_SUPPORTED,
             Ok(Some((dir_gpu, dir))) => (dir_gpu, dir.address),
             Ok(None) => (0, 0),
@@ -2499,6 +2607,19 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             )
         {
             return status::INVALID_ARGUMENT;
+        }
+        // P0-3: on a pre-GSP GPU an explicit native space (`native_default_root`) gets its own
+        // root page directory in VRAM instead of sharing the GPU default root, so two clients
+        // cannot collide at the same VA (0x51 NO_MEMORY in the shared default root). This runs
+        // before any VA accounting so records key `(gpu, space_pdb)` per space.
+        let st = self.reserve_native_space_pdb(
+            ((client as u64) << 32) | va_space_handle as u64,
+            &mut space_pdb,
+            gpu,
+            engine,
+        );
+        if st != status::OK {
+            return st;
         }
         // Without GSP-RM, scope cross-client overlap checks to the target hardware page
         // directory: `(gpu, 0)` is the shared default directory, while `(gpu, space_pdb)`
@@ -2985,6 +3106,8 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 self.classes
                     .unpin_and_release_backing(os, engine, rec.phys_gpu, rec.phys_size, b);
             }
+            // The consumed DMA record can be the last reference to a deferred native root.
+            self.classes.retry_pending_native_root_releases(engine);
             return;
         }
         let existing_live = self
@@ -3111,6 +3234,8 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             .ok_or(status::NO_MEMORY)?;
         if !self.classes.memory.pin_export(phys_gpu, phys_backing) {
             self.classes.discard_unconfirmed_dma_map(slot);
+            // The discarded cleanup record can be the last reference to a deferred native root.
+            self.classes.retry_pending_native_root_releases(engine);
             return Err(status::NO_MEMORY);
         }
         Ok(MemMapperMapPin { slot, phys_size })
@@ -3127,6 +3252,8 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         self.classes.discard_unconfirmed_dma_map(pin.slot);
         self.classes
             .unpin_and_release_backing(os, engine, gpu, pin.phys_size, backing);
+        // The discarded cleanup record can be the last reference to a deferred native root.
+        self.classes.retry_pending_native_root_releases(engine);
     }
 
     /// Completes a checked MAP and transfers the pin if rollback remains unconfirmed.
@@ -3142,6 +3269,11 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         if let Err((_, touched, false)) = outcome {
             self.record_unconfirmed_dma_map(os, engine, pin, touched, dma_sparse);
         } else {
+            if outcome.is_ok() {
+                // Neither a pin nor a record tells eviction of these entries (stock divergence SD-243).
+                let (gpu, backing) = self.classes.unconfirmed_dma_map_backing(pin.slot);
+                self.classes.memory.keep_in_place(gpu, backing);
+            }
             self.release_mem_mapper_map_pin(os, engine, pin);
         }
         super::mem_mapper::classify_mm_map_result(
@@ -3362,6 +3494,8 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 plan.size,
                 plan.mem.backing,
             );
+            // The consumed DMA record can be the last reference to a deferred native root.
+            self.classes.retry_pending_native_root_releases(engine);
             return map_status;
         }
         // Full-span retirement failed. Because `!failed_unconfirmed` already confirmed the new
@@ -3525,6 +3659,9 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                             plan.size,
                             plan.mem.backing,
                         );
+                        // The consumed DMA record can be the last reference to a deferred
+                        // native root.
+                        self.classes.retry_pending_native_root_releases(engine);
                         return Err(st);
                     }
                     let pending_rec =
@@ -3944,6 +4081,9 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                     );
                 }
             }
+            // The last DMA record of a removed VA space retired: retry releasing its cached
+            // native root now that neither channels nor DMA records hold it.
+            self.classes.retry_pending_native_root_releases(engine);
         }
         status::OK
     }
@@ -4845,7 +4985,8 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             Ok(lock) => lock,
             Err(status::INVALID_ADDRESS) => {
                 // Not pageable memory: an I/O mapping of the process, which this driver
-                // does not turn into an object.
+                // does not turn into an object (stock divergence SD-323); anything else is
+                // stock's INVALID_ADDRESS.
                 let result = os.lookup_user_io(address, request.pages);
                 return if result == status::OK {
                     status::NOT_SUPPORTED

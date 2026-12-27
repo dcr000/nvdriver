@@ -79,7 +79,7 @@ use crate::rmapi::providers::kernel_ce::{self, CeMapping};
 use crate::rmapi::providers::kernel_rc::{self, Requests, Watchdog};
 use crate::rmapi::providers::tmr;
 use crate::rmapi::rusd;
-use crate::rmapi::server::{ObjectRef, Objects, Scope};
+use crate::rmapi::server::{Caller, ObjectRef, Objects, Scope};
 use crate::rmapi::slab::{DefaultAlloc, DynVec, HandleIndex, RmAlloc, Slab};
 use crate::rmapi::status;
 use crate::rmapi::system::GpuTable;
@@ -3229,6 +3229,9 @@ pub struct GpuFacts {
     /// Time for which the power limit held the GPC clock below the rated clock, in ns, since the
     /// runtime worker started.
     pub power_cap_time_ns: u64,
+    /// Cumulative board energy in millijoules integrated from the runtime worker's power readings
+    /// since the current worker started (`stock divergence SD-3278`).
+    pub live_energy_mj: u64,
     pub live_power_mw: u32,
     pub power_limit_mw: u32,
     /// Accepted operator power-limit request in mW; 0 means no override (including RMAPI
@@ -3630,6 +3633,7 @@ impl GpuFacts {
             live_pstate_low_power: false,
             clock_reasons: 0,
             power_cap_time_ns: 0,
+            live_energy_mj: 0,
             live_power_mw: 0, // 0 = no live PMGR/INA3221 telemetry yet
             power_limit_mw: default_pwr_mw,
             power_limit_request_mw: 0,
@@ -3988,7 +3992,7 @@ impl GpuFacts {
         (!physical || (on && self.vbios_ecc_capable != Some(false))).then_some(on)
     }
     /// Neither a virtual nor a simulated GPU.
-    fn is_physical(&self) -> bool {
+    pub fn is_physical(&self) -> bool {
         !self.props.is_virtual && !self.props.simulation[3] && !self.props.simulation[4]
     }
     /// 0x20801109 `NV2080_CTRL_CMD_FIFO_GET_INFO` (`_nv057711rm`) on a chip without GSP-RM.
@@ -4330,6 +4334,45 @@ impl GpuFacts {
         self.fb_geo = Some(geometry);
         self.props.l2_cache.total_l2_bytes = geometry.l2_cache_bytes;
     }
+    /// Publishes GP104 framebuffer geometry decoded from [`crate::gpu::rom_bit::gp104_ram_type`]
+    /// and [`crate::gpu::gp104_framebuffer::Gp104FramebufferGeometry::read`], preserving any
+    /// `partition_mask` and `active_subp_mask` already decoded by [`Self::publish_fb_geo`] or
+    /// verified fuse-only ECC state (`ecc_active_subp_mask`).
+    pub fn publish_gp104_fb_geometry(
+        &mut self,
+        ram_type: u32,
+        geometry: crate::gpu::gp104_framebuffer::Gp104FramebufferGeometry,
+    ) {
+        let active_subp_mask = self
+            .fb_geo
+            .map(|geo| geo.active_subp_mask)
+            .filter(|&m| m != 0)
+            .or_else(|| self.ecc_active_subp_mask.filter(|&m| m != 0))
+            .unwrap_or(0);
+        let partition_mask = self
+            .fb_geo
+            .map(|geo| geo.partition_mask)
+            .filter(|&m| m != 0)
+            .or_else(|| {
+                (active_subp_mask != 0)
+                    .then(|| u32::from(Self::subp_mask_to_fbpa_mask(active_subp_mask)))
+            })
+            .unwrap_or(0);
+        self.publish_fb_geo(
+            FbGeometry {
+                bus_width: geometry.bus_width_bits,
+                ram_type,
+                fbp_count: geometry.fbp_count,
+                fbp_mask: geometry.fbp_mask,
+                partition_mask,
+                l2_cache_bytes: geometry.l2_bytes,
+                ltc_count: geometry.ltc_count,
+                lts_count: geometry.lts_count,
+                active_subp_mask,
+            },
+            self.fb_words,
+        );
+    }
     /// Reads `vbios_nvenc_flags` from the PROM. A failed read keeps what an earlier one gave.
     pub fn read_vbios_nvenc_flags(&mut self, rd32: impl FnMut(u64) -> Option<u32>) {
         match crate::rmapi::nvml_ctrl::read_prom_nvenc_flags(rd32) {
@@ -4629,15 +4672,21 @@ const POWERGATING_PARAMETER_BYTES: u32 = 12;
 ///   A NULL list or a zero count is then INVALID_ARGUMENT (`0x1f`).
 /// - A list that passes reaches `_nv043115rm` / `_nv043147rm` (Lpwr slots `+0x1b8` / `+0x1c0`, monolithic RM only),
 ///   which answer from the power-gating controller at `Lpwr+0x11c0`: stock divergence SD-166.
-fn powergating_parameter_list(architecture: u32, params: &[u8]) -> NvStatus {
+fn powergating_parameter_list(architecture: u32, params: &[u8], kernel: bool) -> NvStatus {
     if !matches!(architecture, 0x110 | 0x120 | 0x130 | 0x140) {
         return status::NOT_SUPPORTED;
     }
     let count = get(params, 0);
     let list = quad(params, 8);
-    // The copy refuses a count without a list and the reverse; the handler then refuses the empty list.
-    if crate::rmapi::abi::embedded_entries_refused(count, list, POWERGATING_PARAMETER_BYTES)
-        || count == 0
+    // The handler requires both fields; only the userspace copy limits the list size.
+    if count == 0
+        || list == 0
+        || (!kernel
+            && crate::rmapi::abi::embedded_entries_refused(
+                count,
+                list,
+                POWERGATING_PARAMETER_BYTES,
+            ))
     {
         return status::INVALID_ARGUMENT;
     }
@@ -4655,6 +4704,38 @@ fn quad(params: &[u8], offset: usize) -> u64 {
 fn copy_block(target: &mut [u8], source: &[u8]) {
     for (to, from) in target.iter_mut().zip(source) {
         *to = core::hint::black_box(*from);
+    }
+}
+
+/// 0x2080200a `NV2080_CTRL_CMD_PERF_BOOST` (`_nv058209rm` -> `_nv042113rm` -> `_nv058095rm`, 8 B).
+///
+/// `_nv042113rm` packs `flags & 0xff` and `duration` into `0x20800a9a` (`_nv058095rm`), which
+/// dispatches on `cmd = flags & 3`:
+/// - `0` (`CLEAR`): stock clears any active boost via `_nv000124rm` before checking `duration`.
+/// - `2` (`BOOST_TO_MAX`): rejects `duration > 3600 && duration != u32::MAX` with
+///   `INVALID_ARGUMENT` (`0x1f`).
+/// - `1` (`BOOST_1LEVEL_UP`) or `3`: returns `INVALID_ARGUMENT` (`0x1f`).
+///
+/// This only validates: it neither sets nor clears a boost here (stock divergence SD-3265).
+/// GSP-RM GPUs take the control in `kernel/gsp_route.rs` instead.
+pub(super) fn perf_boost(params: &[u8]) -> NvStatus {
+    if params.len() < 8 {
+        return status::INVALID_PARAM_STRUCT;
+    }
+    let flags = get(params, 0) & 0xff;
+    let duration = get(params, 4);
+    match flags & 0x3 {
+        0 => status::OK,
+        2 => {
+            if duration != crate::gpu::ga10x_gsp::PERF_BOOST_DURATION_INFINITE
+                && duration > crate::gpu::ga10x_gsp::PERF_BOOST_DURATION_MAX
+            {
+                status::INVALID_ARGUMENT
+            } else {
+                status::OK
+            }
+        }
+        _ => status::INVALID_ARGUMENT,
     }
 }
 
@@ -7444,6 +7525,19 @@ struct CapSession {
     token: u64,
 }
 
+/// Collects the native root directory of the last removed alias of a VA space, keeping a
+/// recorded directory if an earlier alias of the same `space_id` already carried one.
+fn incoming_space_root(old: SpaceEntry, removed: &mut Option<(u64, Option<PageDir>)>) {
+    match removed {
+        Some((sid, directory)) if *sid == old.space_id => {
+            if directory.is_none() {
+                *directory = old.directory;
+            }
+        }
+        _ => *removed = Some((old.space_id, old.directory)),
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DmaMapRecord {
     pub client: u32,
@@ -8019,6 +8113,9 @@ pub struct GpuClasses<const N: usize, A: RmAlloc = DefaultAlloc> {
     pending_evictions: Slab<(memory::Object, Backing), 0, A>,
     /// GPU, RM VA space and seconds since: channels that should run but could not be started ([`Self::start_stopped_spaces`]).
     stopped_spaces: Slab<(u32, u64, u32), 0, A>,
+    /// Deferred native per-space root releases `(gpu, space_id)` blocked by a live channel or
+    /// DMA mapping at alias-removal time; retried after channel retirement and DMA unmap.
+    pending_native_root_releases: DynVec<(u32, u64), A>,
     /// A video memory request that does not fit fails and is noted in `shortfall`, instead of getting system memory.
     pub hold_spill: bool,
     pub shortfall: Option<Shortfall>,
@@ -8191,6 +8288,7 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
         Self {
             pending_evictions: Slab::new(),
             stopped_spaces: Slab::new(),
+            pending_native_root_releases: DynVec::new(),
             hold_spill: false,
             shortfall: None,
             scrub_wait: ScrubWait::Inside,
@@ -9114,6 +9212,138 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
         }
         let of_client = |w: &SemSurfWaiter| w.client == client && w.semsurf_id == semsurf_id;
         self.remove_semsurf_waiters(&of_client, os);
+    }
+
+    /// Removes one deferred native-root release identity from the retry list.
+    fn clear_pending_native_root_release(&mut self, gpu: u32, space_id: u64) {
+        let len = self.pending_native_root_releases.len();
+        let Some(pos) = self
+            .pending_native_root_releases
+            .as_slice()
+            .iter()
+            .position(|&(g, s)| g == gpu && s == space_id)
+        else {
+            return;
+        };
+        let last = len - 1;
+        if pos != last {
+            let tail = self.pending_native_root_releases.as_slice()[last];
+            self.pending_native_root_releases.as_mut_slice()[pos] = tail;
+        }
+        let _ = self.pending_native_root_releases.pop();
+    }
+
+    /// Records `(gpu, space_id)` for a later release retry (idempotent; a failed push only
+    /// loses the retry, keeping the root owned until engine deactivation).
+    fn defer_native_root_release(&mut self, gpu: u32, space_id: u64) {
+        if space_id == 0
+            || self
+                .pending_native_root_releases
+                .as_slice()
+                .contains(&(gpu, space_id))
+        {
+            return;
+        }
+        let _ = self.pending_native_root_releases.try_push((gpu, space_id));
+    }
+
+    /// Releases the cached native root of a removed VA space once its last alias is gone and
+    /// no live channel or DMA mapping still uses the root. When a channel or DMA record still
+    /// references the root the identity is kept in `pending_native_root_releases` and retried
+    /// after channel retirement or DMA record removal.
+    #[inline(always)]
+    fn release_native_space_root(
+        &mut self,
+        space_id: u64,
+        directory: Option<PageDir>,
+        gpu: u32,
+        engine: &mut dyn Engine,
+    ) {
+        self.try_release_native_space_root(space_id, directory, gpu, engine);
+    }
+
+    #[inline(never)]
+    fn try_release_native_space_root(
+        &mut self,
+        space_id: u64,
+        directory: Option<PageDir>,
+        gpu: u32,
+        engine: &mut dyn Engine,
+    ) {
+        if space_id == 0 {
+            return;
+        }
+        if self.space_handle_with(space_id, |_, _| true).is_some() {
+            // A live alias still (or again) names this space; its own removal retries.
+            self.clear_pending_native_root_release(gpu, space_id);
+            return;
+        }
+        if let Some(dir) = directory {
+            if dir.sysmem {
+                self.clear_pending_native_root_release(gpu, space_id);
+                return;
+            }
+        }
+        let root = directory
+            .map(|dir| dir.address)
+            .or_else(|| engine.native_space_pdb_cached(gpu, space_id));
+        let Some(root) = root else {
+            // No cached root for this identity (never mapped, or already released). An
+            // engine without a native root cache (for example a quiesced teardown) cannot
+            // prove the root is gone, so the retry entry is kept for a real engine.
+            if engine.has_engine() {
+                self.clear_pending_native_root_release(gpu, space_id);
+            }
+            return;
+        };
+        if self.channels.root_in_use(gpu, root, false) {
+            self.defer_native_root_release(gpu, space_id);
+            return;
+        }
+        // Any live DMA record in this address space (live map, pending cleanup, or
+        // mem-mapper recovery) still passes the saved root to the page-table walker on
+        // unmap, so the root must stay cached until every matching record retires.
+        if self
+            .dma_maps
+            .iter()
+            .flatten()
+            .any(|rec| dma_record_matches_space(rec, gpu, root, space_id))
+        {
+            self.defer_native_root_release(gpu, space_id);
+            return;
+        }
+        engine.release_native_space_pdb(gpu, space_id);
+        if engine.native_space_pdb_cached(gpu, space_id).is_some() {
+            // The engine kept the root (for example an unconfirmed page-table tree
+            // retirement); retry again after the next retire event.
+            self.defer_native_root_release(gpu, space_id);
+        } else {
+            self.clear_pending_native_root_release(gpu, space_id);
+        }
+    }
+
+    /// Retries deferred native-root releases after a channel retirement or DMA record
+    /// removal. Entries that are still referenced stay queued; entries whose root is gone
+    /// are dropped without calling the engine.
+    #[inline(never)]
+    pub fn retry_pending_native_root_releases(&mut self, engine: &mut dyn Engine) {
+        if self.pending_native_root_releases.is_empty() {
+            return;
+        }
+        let mut idx = 0usize;
+        while idx < self.pending_native_root_releases.len() {
+            let before = self.pending_native_root_releases.len();
+            let Some(&(gpu, space_id)) = self.pending_native_root_releases.as_slice().get(idx)
+            else {
+                break;
+            };
+            self.try_release_native_space_root(space_id, None, gpu, engine);
+            if self.pending_native_root_releases.len() == before {
+                idx += 1;
+            }
+            // A removal swap-moves the tail entry into `idx`; revisit it instead of
+            // skipping it.
+        }
     }
 
     fn space_slot(&self, client: u32, handle: u32) -> Option<usize> {
@@ -10563,8 +10793,18 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
                         return Err(status::INVALID_ARGUMENT);
                     }
                 }
-                Some((_, Constructed::New(_))) => {
-                    return Err(status::OBJECT_NOT_FOUND);
+                Some((_, Constructed::New(space))) => {
+                    // Pre-GSP bare-metal RM manages one native page directory per VA space
+                    // (`LiveEngine::ensure_native_space_pdb`, P0-3). libEGL_nvidia allocates
+                    // an internally owned GPU_NEW FERMI_VASPACE_A (0x90f1) and binds
+                    // 0x70/0x50a0 handles to it without a SplitVAS PDB; `Bound::va_space`
+                    // marks it `native_default_root` so first use allocates and records that
+                    // per-space root instead of sharing the GPU default root. GSP-RM
+                    // (Turing+) spaces keep the flag false and still require a registered
+                    // directory.
+                    if !space.native_default_root {
+                        return Err(status::OBJECT_NOT_FOUND);
+                    }
                 }
                 None => return Err(status::OBJECT_NOT_FOUND),
             }
@@ -11857,13 +12097,46 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
                 .any(|(source, _)| source.client == client && source.gpu == gpu_id)
     }
     pub fn remove_client(&mut self, os: &mut dyn OsMemory, client: u32) {
+        self.remove_client_inner(os, client, None);
+    }
+
+    pub fn remove_client_with_engine(
+        &mut self,
+        os: &mut dyn OsMemory,
+        client: u32,
+        engine: &mut dyn Engine,
+    ) {
+        self.remove_client_inner(os, client, Some(engine));
+    }
+
+    fn remove_client_inner(
+        &mut self,
+        os: &mut dyn OsMemory,
+        client: u32,
+        mut engine: Option<&mut dyn Engine>,
+    ) {
         if client == 0 {
             return;
         }
         if self.spaces_live > 0 {
             for idx in 0..self.spaces.len() {
                 if self.spaces[idx].is_some_and(|entry| entry.client == client) {
-                    let _ = self.clear_space_slot(idx);
+                    let removed = self.clear_space_slot(idx);
+                    if let Some(old) = removed {
+                        let gpu = self
+                            .find(client, old.handle)
+                            .map(|e| e.gpu_id)
+                            .or_else(|| self.ancestor_device(client, old.handle).map(|d| d.gpu_id))
+                            .unwrap_or(0);
+                        if let Some(engine) = engine.as_mut() {
+                            self.release_native_space_root(
+                                old.space_id,
+                                old.directory,
+                                gpu,
+                                &mut **engine,
+                            );
+                        }
+                    }
                 }
             }
         }
@@ -11930,6 +12203,24 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
         }
     }
     fn remove(&mut self, client: u32, handle: u32) -> Option<Entry> {
+        self.remove_inner(client, handle, None)
+    }
+
+    pub fn remove_with_engine(
+        &mut self,
+        client: u32,
+        handle: u32,
+        engine: &mut dyn Engine,
+    ) -> Option<Entry> {
+        self.remove_inner(client, handle, Some(engine))
+    }
+
+    fn remove_inner(
+        &mut self,
+        client: u32,
+        handle: u32,
+        mut engine: Option<&mut dyn Engine>,
+    ) -> Option<Entry> {
         let entry = self.entry_slot(client, handle).and_then(|slot| {
             let entry = self.entries.clear_slot(slot)?;
             self.unindex_entry(slot, &entry);
@@ -11937,14 +12228,21 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
         });
         if entry.is_none_or(|e| e.kind != Kind::Memory) {
             let mut removed_sid = 0u64;
+            let mut removed_native = None;
             while let Some(s_slot) = self.space_slot(client, handle) {
                 if let Some(old) = self.clear_space_slot(s_slot) {
                     removed_sid = old.space_id;
+                    incoming_space_root(old, &mut removed_native);
                 }
             }
             if removed_sid != 0 {
                 let gpu = entry.map_or(0, |e| e.gpu_id);
                 self.refresh_virtual_roots_for_space(gpu, removed_sid);
+                if let Some((sid, directory)) = removed_native {
+                    if let Some(engine) = engine.as_mut() {
+                        self.release_native_space_root(sid, directory, gpu, &mut **engine);
+                    }
+                }
             }
             if let Some(dev) = entry.filter(|e| e.kind == Kind::Device) {
                 if dev.default_space_id != 0 {
@@ -12006,6 +12304,7 @@ impl<A: RmAlloc> Resolver for View<'_, A> {
                     // writes `vaspaceGetVaLimit` of it at 0x208, so on a version 1 chip the
                     // limit is 40 bits for both selectors.
                     space: device_default_space(self.gpus, &device),
+                    space_id: device.default_space_id,
                     directory: None,
                 }),
                 _ => Err(status::INVALID_STATE),
@@ -12047,6 +12346,7 @@ impl<A: RmAlloc> Resolver for View<'_, A> {
             space: match entry.space {
                 Constructed::New(space) | Constructed::DeviceDefault(space) => space,
             },
+            space_id: entry.space_id,
             directory: entry.directory,
         })
     }
@@ -12375,11 +12675,17 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
         else {
             return status::INVALID_OBJECT_PARENT;
         };
-        let Some((format, default_space)) = self
+        let Some((format, default_space, native_gpu)) = self
             .gpus
             .facts_mut(device.gpu_id)
             .filter(|facts| facts.boot0 != 0)
-            .map(|facts| (facts.mmu_format(), facts.default_space()))
+            .map(|facts| {
+                (
+                    facts.mmu_format(),
+                    facts.default_space(),
+                    !facts.uses_gsp_rm(),
+                )
+            })
         else {
             return status::NOT_SUPPORTED;
         };
@@ -12396,6 +12702,17 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
         ) {
             Ok(space) => space,
             Err(status) => return status,
+        };
+        let space = match space {
+            Constructed::New(mut s) => {
+                // Per-space native roots are MMU v2 `PDE3` roots (Pascal/Volta): Maxwell's MMU v1
+                // has no 0x56 map path here and stays on its own refusal ("these functions refuse
+                // every GPU with the older page tables", @h4rm0n1c GM107 offline run).
+                s.native_default_root =
+                    native_gpu && !s.externally_owned && format == MmuFormat::Ver2;
+                Constructed::New(s)
+            }
+            Constructed::DeviceDefault(s) => Constructed::DeviceDefault(s),
         };
         let space_id = if matches!(space, Constructed::DeviceDefault(_)) {
             device.default_space_id
@@ -13346,6 +13663,102 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
         }
     }
 
+    /// `memCtrlCmdGetSurfacePhysAttrLvm_IMPL` -> `memdescFillMemdescForPhysAttr` (620.85.02 `mem_ctrl.c:278`,
+    /// `mem_desc.c`): `memOffset` (+0) in, the GPU's (`AT_GPU`) address of that byte out: a video memory offset, or
+    /// the DMA address the GPU uses for system memory. Then the PTE kind (+8), compression offset and format (+12,
+    /// +16; no comptags here: 0), aperture (+20), GPU and P2P cache attributes (+24, +28) and the bytes contiguous
+    /// from `memOffset` (+40), which stock caps at the end of the 4 KiB page for a discontiguous descriptor.
+    /// `mmuContext` (+32) is not read, as in stock.
+    fn surface_phys_attr(&mut self, object: &ObjectRef, params: &mut [u8]) -> NvStatus {
+        let Some(mem) = self.classes.memory.find(object.client, object.handle) else {
+            return status::NOT_SUPPORTED;
+        };
+        let offset = quad(params, 0);
+        // stock divergence SD-287: stock reads past the descriptor for such an offset.
+        if offset >= mem.size {
+            return status::INVALID_OFFSET;
+        }
+        // (base, address, aperture, kind, GPU cache attribute, contiguous)
+        let (base, address, aperture, kind, cache, contiguous) = match mem.backing {
+            // vidmem is always GPU-cached (`vidmemConstruct_IMPL`)
+            Backing::Video {
+                pte_kind,
+                scatter_id,
+                ..
+            } => {
+                let (Some((base, _)), Some((address, _))) = (
+                    self.classes.memory.video_phys_at(&mem, 0),
+                    self.classes.memory.video_phys_at(&mem, offset),
+                ) else {
+                    return status::INVALID_OFFSET;
+                };
+                (base, address, 0, u32::from(pte_kind), 1, scatter_id == 0)
+            }
+            Backing::System {
+                pages,
+                contiguous,
+                gpu_cacheable,
+                pte_kind,
+                ..
+            } => match self.system_page_dma_at(mem.gpu, pages, offset) {
+                Ok((base, address)) => (
+                    base,
+                    address,
+                    1,
+                    u32::from(pte_kind),
+                    if gpu_cacheable { 1 } else { 2 },
+                    contiguous,
+                ),
+                Err(error) => return error,
+            },
+            Backing::UserPages {
+                pages,
+                gpu_cacheable,
+                ..
+            } => match self.system_page_dma_at(mem.gpu, pages, offset) {
+                Ok((base, address)) => (
+                    base,
+                    address,
+                    1,
+                    0,
+                    if gpu_cacheable { 1 } else { 2 },
+                    false,
+                ),
+                Err(error) => return error,
+            },
+            Backing::Virtual { .. } | Backing::QuarantinedVirtual { .. } => {
+                return status::NOT_SUPPORTED;
+            }
+            _ => return status::GENERIC,
+        };
+        let mut segment = mem.size - offset;
+        if !contiguous {
+            segment = segment.min(0x1000 - (base.wrapping_add(offset) & 0xfff));
+        }
+        crate::le::idx::put_u64(params, 0, address);
+        put(params, 8, kind);
+        put(params, 12, 0);
+        put(params, 16, 0);
+        put(params, 20, aperture);
+        put(params, 24, cache);
+        // `_gpuP2PCacheAttrib` stays NV_MEMORY_UNCACHED from `memdescCreate`
+        put(params, 28, 2);
+        crate::le::idx::put_u64(params, 40, segment);
+        status::OK
+    }
+
+    /// The GPU's DMA addresses of byte 0 and of byte `offset` of system memory `pages`.
+    fn system_page_dma_at(
+        &mut self,
+        gpu: u32,
+        pages: memory::OsToken,
+        offset: u64,
+    ) -> Result<(u64, u64), NvStatus> {
+        let base = self.os.page_dma(gpu, pages, 0)?;
+        let page = self.os.page_dma(gpu, pages, offset >> 12)?;
+        Ok((base, page.wrapping_add(offset & 0xfff)))
+    }
+
     /// 0x503c0104 and 0x503c0105 on a ThirdPartyP2P object: the registration of a video
     /// memory object. Only the workload's form is established: a video memory object of
     /// the client, registered once, then unregistered.
@@ -13541,6 +13954,8 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
         classes
             .channels
             .drain_retired_userds(&mut classes.memory, self.os, self.engine);
+        self.classes
+            .retry_pending_native_root_releases(&mut *self.engine);
         if result != status::OK {
             return result;
         }
@@ -13553,6 +13968,8 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
                 object.client,
                 object.handle,
             );
+            self.classes
+                .retry_pending_native_root_releases(&mut *self.engine);
         }
         result
     }
@@ -13735,7 +14152,12 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
         cmd: u32,
         params: &mut [u8],
     ) -> NvStatus {
-        let device = self.classes.ancestor_device(object.client, object.handle);
+        // A command to a copy of a group works on the group.
+        let (client, mut handle) = (object.client, object.handle);
+        if entry.kind == Kind::ChannelGroup {
+            handle = self.classes.channels.group_key(client, handle);
+        }
+        let device = self.classes.ancestor_device(client, handle);
         let classes = &mut *self.classes;
         let view = View {
             entries: &classes.entries,
@@ -13744,7 +14166,6 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
             gpus: &*self.gpus,
             device,
         };
-        let (client, handle) = (object.client, object.handle);
         let st =
             match (entry.kind, cmd) {
                 (Kind::ChannelGroup, channel::CMD_SCHEDULE) => {
@@ -13831,6 +14252,10 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
         classes
             .channels
             .drain_retired_userds(&mut classes.memory, self.os, self.engine);
+        // A retirement drained above can release the last hardware reference to a deferred
+        // native space root.
+        self.classes
+            .retry_pending_native_root_releases(&mut *self.engine);
         st
     }
 
@@ -13916,6 +14341,10 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
                 backing,
             );
         }
+        // The last pending cleanup for a removed space's native root has retired; retry
+        // releasing the cached root now that neither channels nor deferred unmaps hold it.
+        self.classes
+            .release_native_space_root(rec.space_id, None, rec.gpu, &mut *self.engine);
     }
 
     #[inline(never)]
@@ -13935,17 +14364,20 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
                 }
             }
         }
+        self.classes
+            .retry_pending_native_root_releases(&mut *self.engine);
     }
 
     #[inline(never)]
     pub fn drain_pending_unmap_cleanups(&mut self) {
-        if self.classes.dma_maps_pending == 0 {
-            return;
+        if self.classes.dma_maps_pending != 0 {
+            let dtotal = self.classes.dma_maps.len();
+            for idx in 0..dtotal {
+                self.drain_pending_unmap_cleanup_at(idx);
+            }
         }
-        let dtotal = self.classes.dma_maps.len();
-        for idx in 0..dtotal {
-            self.drain_pending_unmap_cleanup_at(idx);
-        }
+        self.classes
+            .retry_pending_native_root_releases(&mut *self.engine);
     }
 
     /// The DMA mappings of `object`, which [`Objects::destruct`] frees. `other_sparse_ref` is another
@@ -14027,6 +14459,9 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
                 }
             }
         }
+        // A DMA record removed above can be the last reference to a deferred native space root.
+        self.classes
+            .retry_pending_native_root_releases(&mut *self.engine);
     }
 
     /// The memory object `object`, which [`Objects::destruct`] frees: its CPU mappings and its
@@ -14145,6 +14580,8 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
                 self.drain_pending_unmap_cleanup_at(idx);
             }
         }
+        self.classes
+            .retry_pending_native_root_releases(&mut *self.engine);
     }
 
     #[inline(never)]
@@ -15170,6 +15607,10 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                     object.client,
                     object.handle,
                 );
+                // The freed channel can be the last hardware reference to a deferred native
+                // space root.
+                self.classes
+                    .retry_pending_native_root_releases(&mut *self.engine);
                 // The channel held a reference on the descriptor of its USERD memory: an
                 // object that was freed meanwhile gives its frames back with the last
                 // such channel.
@@ -15252,6 +15693,10 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
         } else {
             false
         };
+        // A channel or USERD freed above can be the last hardware reference to a deferred
+        // native space root.
+        self.classes
+            .retry_pending_native_root_releases(&mut *self.engine);
         // Check upfront whether `object` is a `FLAG_SPARSE` virtual reservation and whether any
         // other live memory handle (e.g. from `RM_DUP_OBJECT`) still shares that reservation.
         let sparse_cleanup_target = if entry_kind.is_none_or(|k| k == Kind::Memory) {
@@ -15281,7 +15726,25 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                     let space_pdb_opt = match resolved_dir {
                         Ok(Some((_, dir))) if dir.sysmem => None,
                         Ok(Some((_, dir))) => Some(dir.address),
-                        Ok(None) => Some(0),
+                        // A native `GPU_NEW` space without a recorded directory never acquired
+                        // a per-space root; never substitute the shared default root (0), which
+                        // would clear unrelated default-space mappings at the same VA.
+                        Ok(None) => {
+                            let native_new = self
+                                .classes
+                                .find_space_entry(object.client, space)
+                                .is_some_and(|entry| {
+                                    matches!(
+                                        entry.space,
+                                        Constructed::New(space) if space.native_default_root
+                                    )
+                                });
+                            if native_new {
+                                None
+                            } else {
+                                Some(0)
+                            }
+                        }
                         Err(_) => None,
                     };
                     let space_id = self.classes.resolve_space_id(
@@ -15429,10 +15892,18 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
         }
         self.release_freed_memory(object, held_by_channel, keep_sparse_orphan);
         if object.client == object.handle {
-            self.classes.remove_client(self.os, object.client);
+            self.classes
+                .remove_client_with_engine(self.os, object.client, &mut *self.engine);
+            self.classes
+                .retry_pending_native_root_releases(&mut *self.engine);
             return;
         }
-        let Some(entry) = self.classes.remove(object.client, object.handle) else {
+        let Some(entry) =
+            self.classes
+                .remove_with_engine(object.client, object.handle, &mut *self.engine)
+        else {
+            self.classes
+                .retry_pending_native_root_releases(&mut *self.engine);
             return;
         };
         if entry.kind == Kind::SemaphoreSurface && entry.instance != 0 {
@@ -15676,6 +16147,7 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
 
     fn control(
         &mut self,
+        caller: &Caller,
         object: &ObjectRef,
         method: &ControlMethod,
         params: &mut [u8],
@@ -15779,6 +16251,9 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             ctrl_ext10::CMD_CLS_003E_0102 | ctrl_ext10::CMD_CLS_003E_0103
         ) {
             return self.surface_phys_pages(object, method.id, params);
+        }
+        if method.id == memory::CMD_MEM_SURFACE_PHYS_ATTR {
+            return self.surface_phys_attr(object, params);
         }
         if method.id == ctrl_ext6::CMD_NVLINK_3088 {
             return self.nvlink_local_device_info(entry.gpu_id, params);
@@ -16122,6 +16597,17 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                     }
                 }
             }
+            ctrl_ext4::CMD_PMGR_A60B if gpu.is_physical() => {
+                // stock divergence SD-282: legacy non-GV100 physical boards return NOT_SUPPORTED
+                // until the runtime tick records a valid board-power sample (stock returns an
+                // empty OK reply on boards whose PMGR power policy is initialized).
+                let is_gv100 = gpu.is_gv100();
+                match self.gpus.power_log(entry.gpu_id) {
+                    Some(log) if is_gv100 || !log.is_empty() => log.reply(params),
+                    Some(_) => status::NOT_SUPPORTED,
+                    None => status::INVALID_STATE,
+                }
+            }
             CMD_NVLINK_GET_PLATFORM_INFO => {
                 clear(params);
                 status::OK
@@ -16328,6 +16814,13 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 nvml::with_max_clocks(st, gpu.vbios_max_clocks, 0x750, params)
             }
             CMD_PMGR_PWR_MONITOR_GET_INFO => crate::rmapi::nvml_ctrl::pmgr_pwr_monitor_info(params),
+            CMD_PMGR_PWR_MONITOR_GET_STATUS if gpu.is_gv100() => {
+                crate::rmapi::nvml_ctrl::pmgr_pwr_monitor_status_with_energy(
+                    gpu.live_power_mw,
+                    gpu.live_energy_mj,
+                    params,
+                )
+            }
             CMD_PMGR_PWR_MONITOR_GET_STATUS => {
                 crate::rmapi::nvml_ctrl::pmgr_pwr_monitor_status_with_mw(gpu.live_power_mw, params)
             }
@@ -16465,7 +16958,8 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 }
                 status::OK
             }
-            CMD_PERF_BOOST => status::OK,
+            // 0x2080200a `_nv058209rm` -> `_nv042113rm` -> `_nv058095rm` (8 B).
+            CMD_PERF_BOOST => perf_boost(params),
             CMD_DEBUG_SET_EXCEPTION_MASK => {
                 gpu.props.hwpm.sm_debugger_attached = true;
                 status::OK
@@ -16705,6 +17199,16 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             CMD_NVLINK_CAPS if gpu.is_gv100() && gpu.is_physical() => {
                 crate::gpu::nvlink::encode_caps_gv100(gpu.gv100_nvlink_caps, params)
             }
+            CMD_NVLINK_STATUS
+                if gpu.is_gv100()
+                    && gpu.is_physical()
+                    && gpu
+                        .gv100_nvlink_caps
+                        .is_none_or(|caps| caps.discovered == 0)
+                    && params.len() == crate::gpu::nvlink::STATUS_PARAMS_BYTES_580 =>
+            {
+                crate::gpu::nvlink::encode_status_without_kernel_nvlink(params)
+            }
             CMD_NVLINK_CAPS => {
                 use crate::gpu::chip_arch::ArchFamily;
                 let profile = crate::gpu::nvlink::NvlinkProfile::for_family(if is_tu102(gpu) {
@@ -16717,6 +17221,9 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             }
             CMD_NVLINK_STATUS => {
                 let local_pci = gpu.pci_device_id;
+                let caps = gpu.gv100_nvlink_caps.filter(|_| {
+                    gpu.is_physical() && params.len() == crate::gpu::nvlink::STATUS_PARAMS_BYTES_580
+                });
                 let links = gpu.nvlink_links;
                 let mut remote_pcis = [local_pci; 6];
                 for (i, link) in links.iter().enumerate() {
@@ -16733,6 +17240,7 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                     local_pci,
                     &links,
                     &remote_pcis,
+                    caps,
                     params,
                 );
                 if st == status::OK
@@ -17145,7 +17653,7 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             }
             // NV2080_CTRL_CMD_EVENT_SET_NOTIFICATION for NV2080_NOTIFIERS_FIFO_EVENT_MTHD, in the
             // order of stock's `_nv057625rm`: no event on the subdevice, then the action. No state
-            // is kept, and the interrupt that posts this event is not serviced (SD-221).
+            // is kept, and only a GV100 services the interrupt that posts this event (SD-221).
             ctrl_ext7::CMD_SUBDEV_0301
                 if gpu.is_pre_gsp()
                     && !gpu.is_gv11b()
@@ -17347,6 +17855,11 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 gpu.live_fan_pmu_status,
                 params,
             ),
+            // 0x20808530 `_nv057637rm`: NV2080_CTRL_CMD_FAN_COOLER_GET_CONTROL (912 B).
+            ctrl_ext4::CMD_THERM_8530 => crate::rmapi::nvml_ctrl::fan_cooler_get_control(
+                gpu.live_fan_cooler_identity,
+                params,
+            ),
             // The four forms of GR_GET_INFO, of the device and of the subdevice, have one table.
             CMD_GR_INFO
             | ctrl_ext6::CMD_GR_1228
@@ -17471,7 +17984,7 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             // 0x20801341 `_nv057683rm` [A]: sets MemorySystem+0x8c49 byte and returns NV_OK.
             CMD_FB_SET_MEMSYS_8C49 => status::OK,
             CMD_MC_QUERY_POWERGATING_PARAMETER | CMD_MC_SET_POWERGATING_PARAMETER => {
-                powergating_parameter_list(gpu.arch()[0], params)
+                powergating_parameter_list(gpu.arch()[0], params, caller.is_kernel())
             }
             // 0x2080170c `_nv058217rm` [A]: calls OBJGMMU+0x200 and returns NV_OK.
             CMD_MC_SET_GMMU_200 => status::OK,
