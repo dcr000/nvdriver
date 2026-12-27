@@ -750,8 +750,7 @@ impl StagedPreos {
     /// stopped: a PROM read halts a running one. Err: an errno, -2 for a ROM without the image.
     #[inline(never)]
     pub(crate) fn read(guard: &mut LockedGpuRegisters) -> Result<Self, i32> {
-        let first = guard.read(rom::PROM_BASE)?;
-        let rom = read_prom_image(first, &mut |at| guard.read(at), &mut HeapBuf::alloc)?;
+        let rom = read_prom(&mut |at| guard.read(at))?;
         let image = vbios_devinit::parse_preos_from_rom(rom.as_slice())
             .map_err(|_| -22)?
             .ok_or(-2)?;
@@ -1007,6 +1006,13 @@ fn read_prom_image(
         len: GV100_DEVINIT_PROM_BYTES,
         from_acpi: false,
     })
+}
+
+/// The first `GV100_DEVINIT_PROM_BYTES` of the PROM. The PMU has to be stopped: a PROM read halts a
+/// running one.
+pub(crate) fn read_prom(read: &mut impl FnMut(u32) -> Result<u32, i32>) -> Result<HeapBuf, i32> {
+    let first = read(rom::PROM_BASE)?;
+    read_prom_image(first, read, &mut HeapBuf::alloc).map(|rom| rom.buf)
 }
 
 #[inline(never)]

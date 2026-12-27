@@ -14,6 +14,7 @@ use crate::{
     devinit_bringup::HeapBuf,
     firmware_pack::{FirmwareFile, LoadedPack},
     ga10x_gsp::Heap,
+    gp100_clocks,
     gpu::{GpuLease, LockedGpuRegisters},
     gpu_registry::MAX_GPUS,
     pmu_bringup::RegsGoldenIo,
@@ -316,7 +317,7 @@ impl Firmware {
     }
 }
 
-fn log(pci: *mut c_void, what: &CStr, error: i32) {
+pub(super) fn log(pci: *mut c_void, what: &CStr, error: i32) {
     // SAFETY: a NUL-terminated string and the token of the adapter the caller holds.
     unsafe { nv_rs_legacy_fw_log(pci, what.as_ptr().cast(), error) };
 }
@@ -785,11 +786,6 @@ pub(super) fn start(
     let no_memory = || failed((Prepare::PmuFirmware, -12));
     let mut transport = on_heap::<Transport>().ok_or_else(no_memory)?;
     let mut session = on_heap::<Session>().ok_or_else(no_memory)?;
-    let pmu = PmuFirmware {
-        boot_vector,
-        transport: transport.get(),
-        start_list: None,
-    };
     let images = Images {
         region: buffers.region.as_slice(),
         tables: buffers.tables.as_slice(),
@@ -802,10 +798,17 @@ pub(super) fn start(
             firmware: &unload,
         },
     };
-    let started = secure_boot::start(guard, session.get(), layout, &images, pmu, |guard| {
-        // The topology it read is for the golden context, which nothing makes yet.
-        gp100_gr_init::init(&mut RegsGoldenIo(guard), firmware.sw_nonctx())?;
-        Ok(())
+    let started = gp100_clocks::with_list(guard, pci, |guard, start_list| {
+        let pmu = PmuFirmware {
+            boot_vector,
+            transport: transport.get(),
+            start_list,
+        };
+        secure_boot::start(guard, session.get(), layout, &images, pmu, |guard| {
+            // The topology it read is for the golden context, which nothing makes yet.
+            gp100_gr_init::init(&mut RegsGoldenIo(guard), firmware.sw_nonctx())?;
+            Ok(())
+        })
     });
     let unload = images.unload;
     let sizes = started.map_err(|error| start_failed(guard, session.get(), unload, error))?;

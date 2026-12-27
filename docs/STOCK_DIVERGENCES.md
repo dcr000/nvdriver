@@ -353,8 +353,8 @@ Existing entries keep their original numbers.
   records of the board can have `start_list` send 28 more. They describe the board and read back the voltage of both
   rails, their limits and the card's voltage curve. None asks for a voltage or a clock. Two temperature requests of
   stock's list (24 and 27) are left out because no public source says what is in them. They may set a thermal limit, so
-  no clock may be raised after this list before that is known. This list was not tested on a card, and no caller has
-  such records yet. Then the firmware runs on without another request until `stop` resets the
+  no clock may be raised after this list before that is known. This list was not tested on a card, and only
+  `gp100_voltage_curve=1` sends it. Then the firmware runs on without another request until `stop` resets the
   PMU. No register of the board's two voltage regulators is written.
   Both are read before the ACR runs and compared after every step and during every wait for the firmware or FECS; the
   caller does it with `check_in_use` every 200 ms while the card is in use. On a change the PMU is reset, the voltage
