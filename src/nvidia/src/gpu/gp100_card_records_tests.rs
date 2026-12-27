@@ -12,7 +12,8 @@ use super::super::{
     gp100_volt_records::tests as volt_fixture,
 };
 use super::*;
-use crate::le::idx;
+use crate::{gpu::rom_validate, le::idx};
+use nv_rs_abi::NvStatus;
 use std::{vec, vec::Vec};
 
 /// BIT `P`'s pointer to the VFE tables, and the output type of an equation behind the four variables.
@@ -180,4 +181,29 @@ fn gp100_card_records_say_which_part_is_refused() {
         with(&p100(), &mut card, |records| records.err()),
         Some(Refused::Fuses(VinError::Revision))
     );
+}
+
+/// One real card gets its list: its VBIOS has the checksum that the driver asks for, and all groups
+/// have records. The files belong to that card and stay private: `GP100_BOARD_ROM` is its raw PROM
+/// image, `GP100_FUSES` its fuse registers. A failed test prints no value.
+#[test]
+#[ignore = "needs the private VBIOS image and fuse words of one Tesla P100"]
+fn gp100_card_records_take_a_real_card() {
+    let image = board_fixture::private_file("GP100_BOARD_ROM");
+    let checked = rom_validate::validate(&image, 0, 1, false, [0; 0x58]);
+    assert!(checked.is_ok_and(|checked| checked.status == NvStatus::OK && checked.consumed != 0));
+
+    let rom = Gp100Rom::new(&image).unwrap();
+    let tables = Gp100Tables::from_rom(&rom).unwrap();
+    let fuses = board_fixture::private_fuses("GP100_FUSES");
+    let mut board = BoardParts::EMPTY;
+    let records = CardRecords::new(&rom, &tables, &fuses, &mut board);
+    let records = records.unwrap_or_else(|refused| panic!("{refused:?}"));
+    let (mut buffer, mut answers) = (vec![0; BUFFER_BYTES], None);
+    let mut list = StartList {
+        records: &records,
+        buffer: (&mut buffer[..]).try_into().unwrap(),
+        answers: &mut answers,
+    };
+    assert_eq!(try_records(&mut list), Ok(()));
 }

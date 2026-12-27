@@ -316,6 +316,26 @@ fn crc32(bytes: &[u8]) -> u32 {
     })
 }
 
+/// A private file of one card, named by an environment variable.
+pub(in crate::gpu) fn private_file(name: &str) -> Vec<u8> {
+    let path = std::env::var_os(name).unwrap_or_else(|| panic!("{name} is not set"));
+    std::fs::read(path).unwrap_or_else(|error| panic!("{name}: {error}"))
+}
+
+/// The fuses of a file with a register and its word in each line, both hexadecimal.
+pub(in crate::gpu) fn private_fuses(name: &str) -> VinFuses {
+    let hex = |text: &str| u32::from_str_radix(text.trim_start_matches("0x"), 16).ok();
+    let text = std::string::String::from_utf8(private_file(name)).unwrap();
+    let words = text.lines().filter_map(|line| {
+        let mut words = line.split_whitespace();
+        Some((
+            hex(words.next()?.trim_end_matches(':'))?,
+            hex(words.next()?)?,
+        ))
+    });
+    VinFuses::read(&mut File(words.collect())).unwrap()
+}
+
 /// Compares the three with the ones that NVIDIA's driver sent to one card. The files belong to that
 /// card and stay private: `GP100_BOARD_ROM` is its raw PROM image, `GP100_STOCK_IMAGE` its replay
 /// image, `GP100_FUSES` its fuse registers. A failed test prints no value.
@@ -323,20 +343,9 @@ fn crc32(bytes: &[u8]) -> u32 {
 #[ignore = "needs the private VBIOS image, recording and fuse words of one Tesla P100"]
 fn gp100_board_records_equal_the_recorded_ones() {
     assert_eq!(crc32(b"123456789"), 0xcbf4_3926);
-    let read = |name: &str| {
-        let path = std::env::var_os(name).unwrap_or_else(|| panic!("{name} is not set"));
-        std::fs::read(path).unwrap_or_else(|error| panic!("{name}: {error}"))
-    };
-    let (image, recording) = (read("GP100_BOARD_ROM"), read("GP100_STOCK_IMAGE"));
-    let fuses = std::string::String::from_utf8(read("GP100_FUSES")).unwrap();
-    let hex = |text: &str| u32::from_str_radix(text.trim_start_matches("0x"), 16).ok();
-    let fuses = fuses.lines().filter_map(|line| {
-        let mut words = line.split_whitespace();
-        Some((
-            hex(words.next()?.trim_end_matches(':'))?,
-            hex(words.next()?)?,
-        ))
-    });
+    let image = private_file("GP100_BOARD_ROM");
+    let recording = private_file("GP100_STOCK_IMAGE");
+    let fuses = private_fuses("GP100_FUSES");
     let rom = Gp100Rom::new(&image).unwrap();
     let tables = Gp100Tables::from_rom(&rom).unwrap();
 
@@ -351,7 +360,6 @@ fn gp100_board_records_equal_the_recorded_ones() {
     let limits_equal = record == own;
 
     let mut out = [VinCalibration::default(); VINS];
-    let fuses = VinFuses::read(&mut File(fuses.collect())).unwrap();
     fuses.calibration(&tables.clocks.vins, &mut out).unwrap();
     let (_, record) = recorded_request(&recording, [1, 0xd, 3]).unwrap();
     let window = ClkGroup::Adc.set_window();
