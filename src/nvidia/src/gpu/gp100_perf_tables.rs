@@ -430,13 +430,16 @@ impl<'a> Vfe<'a> {
     }
 
     /// Check that every equation index another table names is enabled.
-    pub fn check_references(&self, table: Table, indices: impl Iterator<Item = u8>) -> Result<()> {
-        for index in indices {
-            if !self.equation_enabled(index) {
-                return Err(Error::Reference(table, index));
-            }
+    pub fn check_references(
+        &self,
+        table: Table,
+        mut indices: impl Iterator<Item = u8>,
+    ) -> Result<()> {
+        // Not a `for` loop: that moves the iterator, and moving a large one calls `memcpy`.
+        match indices.find(|index| !self.equation_enabled(*index)) {
+            Some(index) => Err(Error::Reference(table, index)),
+            None => Ok(()),
         }
-        Ok(())
     }
 
     /// A raw VFE 3.x variable record (nvgpu `vbios_vfe_3x_var_entry_struct`).
