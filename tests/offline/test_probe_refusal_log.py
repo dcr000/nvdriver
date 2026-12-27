@@ -56,6 +56,7 @@ static int nv_rs_pci_read32(struct nv_rs_pci *lease, u32 offset, u32 *value) {
 static void nv_rs_pci_mark_removed(struct nv_rs_pci *lease) { (void)lease; }
 static void nv_rs_pci_put(struct nv_rs_pci *lease) { (void)lease; released++; }
 static bool nv_rs_pci_get(struct nv_rs_pci *lease) { (void)lease; return false; }
+static int nv_rs_pci_keep_state_for_reset(struct nv_rs_pci *lease) { (void)lease; return 0; }
 static struct nv_rs_gpu_owner gpu;
 static int nv_rs_gpu_owner_create(struct nv_rs_pci *lease, struct nv_rs_probe_info *info, struct nv_rs_gpu_owner **owner) {
     (void)lease; (void)info; *owner = &gpu; return create_error;
