@@ -2,11 +2,16 @@
 extern crate std;
 use super::{
     super::{
-        card::{with_start_and_list, Card, Wrong, CURVE_POINTS, FECS, VRAM},
+        card::{with_start_and_list, with_transport, Card, Wrong, CURVE_POINTS, FECS, VRAM},
+        check_in_use,
         memory::{Layout, SURFACE_BYTES},
-        stop, AcrImage, ContextSizes, Session, Stage,
+        stop, take_messages, AcrImage, ContextSizes, Session, Stage,
     },
     *,
+};
+use crate::gpu::{
+    pmu_fbq::{MSGQ_HEAD, MSGQ_TAIL},
+    registers::RegisterIo,
 };
 use std::{boxed::Box, cell::Cell, vec, vec::Vec};
 
@@ -399,6 +404,72 @@ fn an_event_before_the_list_ends_the_start() {
             let failed = card.note_values(note::FAILED_STAGE);
             assert_eq!(failed, [Stage::Requests as u32]);
             assert!(session.distrusted() && !card.pmu_live);
+        });
+    }
+}
+
+/// Runs a good start with the list, then `then` on the card in use.
+fn in_use(card: &mut Card, then: impl FnOnce(&mut Card, &mut Session, &mut Transport)) {
+    let board = Board::new();
+    let mut buffer: Box<[u8; BUFFER_BYTES]> = vec![0xee; BUFFER_BYTES].try_into().unwrap();
+    let mut answers = None;
+    let list = StartList {
+        records: &board,
+        buffer: &mut buffer,
+        answers: &mut answers,
+    };
+    let mut session = Session::default();
+    let init = |_: &mut Card| Ok(());
+    with_transport(
+        card,
+        &mut session,
+        Some(list),
+        init,
+        |card, session, transport, _, result| {
+            assert!(result.is_ok());
+            then(card, session, transport);
+        },
+    );
+}
+
+#[test]
+fn the_event_of_the_equations_is_taken_while_the_card_is_in_use() {
+    let mut card = Card::new();
+    in_use(&mut card, |card, session, transport| {
+        let noted = card.note_values(note::PMU_EVENT).len();
+        // One pass with nothing there, then more than the queue holds, a full queue at a time.
+        for waiting in [0, 1, 15, 15, 0, 14, 2] {
+            for _ in 0..waiting {
+                card.post_event(0x1301);
+            }
+            assert_eq!(check_in_use(card, session), Ok(()));
+            assert_eq!(take_messages(card, session, transport), Ok(()));
+            assert_eq!(card.read32(MSGQ_TAIL), card.read32(MSGQ_HEAD));
+        }
+        // It would fill the notes.
+        assert_eq!(card.note_values(note::PMU_EVENT).len(), noted);
+        assert!(session.pmu_runs() && !session.distrusted() && card.pmu_live);
+    });
+}
+
+#[test]
+fn any_other_event_stops_the_pmu_while_the_card_is_in_use() {
+    for kind in [0x0a03, 0x1300, 0x1302] {
+        let mut card = Card::new();
+        in_use(&mut card, |card, session, transport| {
+            card.post_event(0x1301);
+            card.post_event(kind);
+            assert_eq!(
+                take_messages(card, session, transport),
+                Err(Error::PmuFirmware)
+            );
+            assert_eq!(card.note_values(note::PMU_EVENT).last(), Some(&kind));
+            assert!(session.distrusted() && !session.voltage_changed());
+            assert!(!session.pmu_runs() && !card.pmu_live);
+            // The queue is left alone from then on.
+            card.post_event(0x1301);
+            assert_eq!(take_messages(card, session, transport), Ok(()));
+            assert_ne!(card.read32(MSGQ_TAIL), card.read32(MSGQ_HEAD));
         });
     }
 }

@@ -390,7 +390,7 @@ impl Card {
         self.set(IRQSTAT, BIT_MESSAGE);
     }
 
-    fn post_event(&mut self, kind: u32) {
+    pub fn post_event(&mut self, kind: u32) {
         let [kind, unit, ..] = kind.to_le_bytes();
         let number = self.messages as u16;
         let event = message_element(unit, 0x18, 0x14, unit, kind, 0, 0, number, 0);
@@ -766,6 +766,32 @@ pub fn with_start_and_list(
     init: impl FnOnce(&mut Card) -> Result<(), Error>,
     then: impl FnOnce(&mut Card, &mut Session, AcrImage<'_>, Result<ContextSizes, Error>),
 ) {
+    with_transport(
+        card,
+        session,
+        start_list,
+        init,
+        |card, session, _, unload, result| {
+            then(card, session, unload, result);
+        },
+    );
+}
+
+/// The same, and `then` also gets what takes the firmware's messages.
+pub fn with_transport(
+    card: &mut Card,
+    session: &mut Session,
+    start_list: Option<StartList<'_>>,
+    init: impl FnOnce(&mut Card) -> Result<(), Error>,
+    then: impl FnOnce(
+        &mut Card,
+        &mut Session,
+        &mut Transport,
+        AcrImage<'_>,
+        Result<ContextSizes, Error>,
+    ),
+) {
+    let listed = start_list.is_some();
     with_images(|layout, images| {
         let mut transport = Transport::default();
         let firmware = PmuFirmware {
@@ -774,8 +800,9 @@ pub fn with_start_and_list(
             start_list,
         };
         let result = start(card, session, layout, images, firmware, init);
-        assert!(!transport.is_ready());
-        then(card, session, images.unload, result);
+        // It stays only for the messages that a list makes the firmware send.
+        assert_eq!(transport.is_ready(), listed && result.is_ok());
+        then(card, session, &mut transport, images.unload, result);
     });
 }
 

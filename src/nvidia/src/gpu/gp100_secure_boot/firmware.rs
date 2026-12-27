@@ -375,6 +375,30 @@ pub(super) fn exchange<H: Host>(
     Ok(outcome.reply_copy)
 }
 
+/// Takes what the firmware has sent by itself since the list. Two register reads when that is
+/// nothing.
+#[inline(never)]
+pub(super) fn take_messages<H: Host>(
+    host: &mut H,
+    surface: u64,
+    before: &Voltage,
+    transport: &mut Transport,
+) -> Result<(), Error> {
+    let mut queues = Queues::new(host, surface, before);
+    queues.equations_run = true;
+    queues.in_use = true;
+    let taken = transport.receive(&mut queues, &mut []);
+    if let Some(error) = queues.error {
+        return Err(error);
+    }
+    taken.map_err(|_| Error::PmuFirmware)?;
+    if transport.irregular_messages != 0 || transport.rejected_messages != 0 {
+        note_queue(host, transport);
+        return Err(Error::PmuFirmware);
+    }
+    Ok(())
+}
+
 /// The queues of the surface. An event message is refused, but for [`EQUATIONS_EVENT`] at its time.
 pub(super) struct Queues<'a, H> {
     host: &'a mut H,
@@ -382,6 +406,8 @@ pub(super) struct Queues<'a, H> {
     voltage: &'a Voltage,
     /// The firmware has the request that starts the board's equations.
     pub equations_run: bool,
+    /// Nobody waits for an answer. [`EQUATIONS_EVENT`] is not noted then, because it does not end.
+    in_use: bool,
     /// The first error of `host`, which an `NvStatus` cannot name.
     error: Option<Error>,
 }
@@ -393,6 +419,7 @@ impl<'a, H: Host> Queues<'a, H> {
             surface,
             voltage,
             equations_run: false,
+            in_use: false,
             error: None,
         }
     }
@@ -530,8 +557,11 @@ impl<H: Host> pmu_fbq::Io for Queues<'_, H> {
         message: &[u8; MESSAGE_ELEMENT as usize],
     ) -> Result<NvStatus, NvStatus> {
         let kind = u32::from(message[5]) << 8 | u32::from(message[6]);
-        self.host.note(note::PMU_EVENT, kind);
-        if self.equations_run && kind == EQUATIONS_EVENT {
+        let expected = self.equations_run && kind == EQUATIONS_EVENT;
+        if !(expected && self.in_use) {
+            self.host.note(note::PMU_EVENT, kind);
+        }
+        if expected {
             return Ok(NvStatus::OK);
         }
         self.keep(Err(Error::PmuFirmware))

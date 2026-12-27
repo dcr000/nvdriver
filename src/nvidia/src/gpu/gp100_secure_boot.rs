@@ -21,6 +21,7 @@ use super::{
         NV_PMC_ENABLE as PMC_ENABLE,
     },
     ofa_nvjpg::FALCON_SCTL_OFF as FALCON_SCTL,
+    pmu_fbq::Transport,
     pmu_ls_start::{BOOT0, CPUCTL, DMACTL, MAILBOX0},
     registers::RegisterIo,
 };
@@ -599,7 +600,10 @@ pub fn start<H: Host>(
         &mut pmu_firmware,
         init_graphics,
     );
-    pmu_firmware.transport.shut_down();
+    // After a list the firmware sends messages by itself: the caller keeps the transport for them.
+    if result.is_err() || pmu_firmware.start_list.is_none() {
+        pmu_firmware.transport.shut_down();
+    }
     if let Err(error) = result {
         match error {
             Error::Voltage => {
@@ -646,6 +650,34 @@ pub fn check_in_use<H: Host>(host: &mut H, session: &mut Session) -> Result<(), 
         session.voltage_changed |= error == Error::Voltage;
     }
     Err(error)
+}
+
+/// Takes what the PMU's firmware has sent by itself since a [`start`] with a list, with the
+/// `transport` of that start. Nothing else empties its queue, which holds 15 messages. The caller asks
+/// [`check_in_use`] first.
+///
+/// Every message but the one that the list makes the firmware send stops the PMU for good, as a
+/// changed voltage does.
+#[inline(never)]
+pub fn take_messages<H: Host>(
+    host: &mut H,
+    session: &mut Session,
+    transport: &mut Transport,
+) -> Result<(), Error> {
+    let (Some(layout), Some(before)) = (&session.layout, &session.voltage) else {
+        return Ok(());
+    };
+    if !session.pmu_runs || session.distrusted || session.unreadable {
+        return Ok(());
+    }
+    let taken = firmware::take_messages(host, layout.surface(), before, transport);
+    if let Err(error) = taken {
+        let stopped = pmu::stop_firmware(host);
+        session.pmu_runs = stopped.is_err();
+        session.unreadable = [taken, stopped].contains(&Err(Error::Unreadable));
+        session.distrusted = error != Error::Unreadable;
+    }
+    taken
 }
 
 /// `Error::Protected` also when the bounds cannot be read.

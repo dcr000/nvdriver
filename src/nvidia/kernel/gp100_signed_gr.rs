@@ -594,6 +594,8 @@ pub(super) struct SignedGr {
     firmware: Firmware,
     unload_image: HeapBuf,
     session: Heap<Session>,
+    /// For what the PMU's firmware sends by itself, which it does after a start with a list.
+    messages: Option<Heap<Transport>>,
 }
 
 impl SignedGr {
@@ -798,7 +800,9 @@ pub(super) fn start(
             firmware: &unload,
         },
     };
+    let mut listed = false;
     let started = gp100_clocks::with_list(guard, pci, |guard, start_list| {
+        listed = start_list.is_some();
         let pmu = PmuFirmware {
             boot_vector,
             transport: transport.get(),
@@ -818,6 +822,7 @@ pub(super) fn start(
         firmware,
         unload_image: buffers.unload,
         session,
+        messages: listed.then_some(transport),
     })
 }
 
@@ -856,8 +861,9 @@ fn start_failed(
     error.errno()
 }
 
-/// Compares the voltage while the card is in use, with the registers locked for a dozen reads. A
-/// change, or a register that does not read, stops the PMU's firmware and refuses every later open.
+/// Compares the voltage while the card is in use, with the registers locked for a dozen reads, and
+/// takes what the PMU's firmware sent by itself. A change, an unknown message, or a register that
+/// does not read, stops the PMU's firmware and refuses every later open.
 /// What is open runs on, so that a program can end and the card can be released. A PMU that could
 /// not be stopped is tried again at each call, and the log says so once.
 /// # Safety
@@ -871,7 +877,10 @@ pub(super) unsafe fn check_in_use(lease: &GpuLease, gr: &mut SignedGr) {
     };
     let session = gr.session.get();
     let again = session.pmu_runs() && (session.distrusted() || session.unreadable());
-    let result = secure_boot::check_in_use(&mut guard, session);
+    let mut result = secure_boot::check_in_use(&mut guard, session);
+    if let (Ok(()), Some(transport)) = (result, &mut gr.messages) {
+        result = secure_boot::take_messages(&mut guard, session, transport.get());
+    }
     let pci = guard.pci_token();
     for (what, error) in lines_in_use(again, result, session.pmu_runs()).into_iter().flatten() {
         log(pci, what, error);
@@ -889,10 +898,16 @@ fn lines_in_use(again: bool, result: Result<(), Error>, pmu_runs: bool) -> [Opti
         Err(error) if !again => error,
         _ => return [None, None],
     };
-    let what = if error == Error::Voltage {
-        c"gp100_signed_gr: a voltage register CHANGED while the card was in use; end every program and shut the machine down"
-    } else {
-        c"gp100_signed_gr: a voltage register does not read any more; end every program on this card"
+    let what = match error {
+        Error::Voltage => {
+            c"gp100_signed_gr: a voltage register CHANGED while the card was in use; end every program and shut the machine down"
+        }
+        Error::PmuFirmware => {
+            c"gp100_signed_gr: the PMU's firmware sent an unknown message; end every program on this card"
+        }
+        _ => {
+            c"gp100_signed_gr: a voltage register does not read any more; end every program on this card"
+        }
     };
     [Some((what, error.errno())), pmu_runs.then_some(PMU_RUNS)]
 }

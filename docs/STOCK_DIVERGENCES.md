@@ -370,8 +370,9 @@ Existing entries keep their original numbers.
   1) from the list's request 38 on, which makes the firmware evaluate the board's equations: it is noted and dropped.
   Two Tesla P100s sent it, 1 to about 95 seconds apart while programs ran, to a branch that sends more of stock's
   requests (see #2277). Stock has a function for it (`pmu_events.rs`); what that does and what the event means is not
-  known. After the start nothing empties the firmware's queue of 15 messages. At this rate it is full after 15 seconds
-  to 24 minutes, and what the firmware does then is not known.
+  known. The firmware's queue holds 15 messages. After a start with the list the driver empties it at each voltage
+  check, every 200 ms, and drops this event without a note. Any other message stops the PMU's firmware, and the card is
+  refused until the module is loaded again. No card has run this.
 - **Why:** nothing here can check yet what this firmware does with a clock or voltage request, and a wrong voltage can
   damage the card. No unload image for GP100 is known in 580.178.04. No channel was tried behind this start, nor another
   memory clock. The firmware may use the sensor's I2C bus. The region has one place here, at the end of the video

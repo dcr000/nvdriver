@@ -63,6 +63,7 @@ pub(super) fn running(firmware: Firmware) -> SignedGr {
         firmware,
         unload_image: HeapBuf::alloc(4).unwrap(),
         session: on_heap().unwrap(),
+        messages: None,
     }
 }
 
@@ -554,6 +555,8 @@ fn the_log_says_once_that_the_pmu_was_not_stopped() {
         assert!(second.contains("NOT STOPPED"));
         assert_eq!(lines(true, Err(error), true), [""; 2]);
     }
+    let [message, second] = lines(false, Err(Error::PmuFirmware), false);
+    assert!(message.contains("unknown message") && second.is_empty());
     assert!(lines(true, Ok(()), false)[0].contains("stopped now"));
     assert_eq!(lines(false, Ok(()), true), [""; 2]);
 }

@@ -420,9 +420,9 @@ impl<H: Host> Link<'_, H> {
     }
 }
 
-/// Sends the list. The firmware runs on afterwards, and the voltage and the clocks stay. What it
-/// sends by itself then stays in its queue, which holds 15 messages. With one event every 1 to 95
-/// seconds that is full after 15 seconds to 24 minutes. What the firmware does then is not known.
+/// Sends the list. The firmware runs on afterwards, and the voltage and the clocks stay. From then
+/// on it sends events by itself, one every 1 to 95 seconds, to a queue that holds 15 messages:
+/// `take_messages` has to empty it.
 #[inline(never)]
 pub fn send<H: Host>(
     host: &mut H,
