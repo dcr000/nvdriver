@@ -417,7 +417,7 @@ pub fn encode_status_gv100(
 /// at `+0x98` (matching 580.178.04 ABI and fixing `#165` dual-NV6 LCE4 selection).
 ///
 /// `profile` gives the number of links and their version: GV100's, or GP100's four NVLink 1.0 links.
-/// The clocks and rates of an active link are GV100's for both; no GP100 link was recorded (SD-293).
+/// The clocks and rates of an active link are GV100's for both; no GP100 link was recorded (SD-3170).
 pub fn encode_status_with_pci(
     profile: NvlinkProfile,
     local_gpu_id: u32,
@@ -490,7 +490,7 @@ pub fn encode_status_with_pci(
         if info.active {
             if caps.is_none() {
                 // Retain the existing clock fields in the fallback layouts. A P100 SXM2 gets GV100's
-                // numbers beside its version 1.0: stock divergence SD-293.
+                // numbers beside its version 1.0: stock divergence SD-3170.
                 idx::put_u32(out, base + 0x14, 25_781_000); // nvlinkLinkClockKHz
                 idx::put_u32(out, base + 0x18, 156_250); // nvlinkCommonClockSpeedKHz
                 idx::put_u32(out, base + 0x1c, 156_250); // nvlinkRefClkSpeedKHz

@@ -3068,7 +3068,7 @@ Existing entries keep their original numbers.
   `0x20803001`/`0x20803002` arms), comments `stock divergence SD-301`.
 - **Status:** open (opt-in, default off). Not run on hardware.
 
-### SD-293: an active NVLink link of a Tesla P100 SXM2 is reported with GV100's clocks and rates
+### SD-3170: an active NVLink link of a Tesla P100 SXM2 is reported with GV100's clocks and rates
 
 - **Stock:** its answer to `0x20803002` (NVLINK_GET_NVLINK_STATUS) for an active link of a P100 SXM2 (`10de:15f9`) was not
   recorded. NVLink 1.0 is nominally 20 GB/s per link and direction, NVLink 2.0 is 25 GB/s.
