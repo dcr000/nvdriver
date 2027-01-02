@@ -21135,15 +21135,21 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             CMD_NVLINK_CAPS if gpu.is_gv100() && gpu.is_physical() => {
                 crate::gpu::nvlink::encode_caps_gv100(gpu.gv100_nvlink_caps, params)
             }
+            // A GV100 whose start found no link. The 595 and 620 blocks get the 580 reply as `r620_translate` would
+            // turn it into theirs, from a zeroed block: no link, `lenMasks` 0.
             CMD_NVLINK_STATUS
                 if gpu.is_gv100()
                     && gpu.is_physical()
                     && gpu
                         .gv100_nvlink_caps
                         .is_none_or(|caps| caps.discovered == 0)
-                    && params.len() == crate::gpu::nvlink::STATUS_PARAMS_BYTES_580 =>
+                    && crate::gpu::nvlink::is_status_layout(params.len()) =>
             {
-                crate::gpu::nvlink::encode_status_without_kernel_nvlink(params)
+                if params.len() == crate::gpu::nvlink::STATUS_PARAMS_BYTES_580 {
+                    crate::gpu::nvlink::encode_status_without_kernel_nvlink(params)
+                } else {
+                    crate::gpu::nvlink::encode_status(0, params)
+                }
             }
             CMD_NVLINK_CAPS => {
                 let mut profile = if is_tu102(gpu) {
@@ -21163,9 +21169,15 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             CMD_NVLINK_STATUS => {
                 let profile = gp100_or_gv100_links(gpu);
                 let local_pci = gpu.pci_device_id;
+                // The links the start of a GV100 found give the reply in each of the three layouts. The 580 reply
+                // writes only the fields of enabled links; the 595 and 620 blocks start zeroed, as the block
+                // `r620_translate` turns into theirs.
                 let caps = gpu.gv100_nvlink_caps.filter(|_| {
-                    gpu.is_physical() && params.len() == crate::gpu::nvlink::STATUS_PARAMS_BYTES_580
+                    gpu.is_physical() && crate::gpu::nvlink::is_status_layout(params.len())
                 });
+                if caps.is_some() && params.len() != crate::gpu::nvlink::STATUS_PARAMS_BYTES_580 {
+                    crate::le::idx::zero(params);
+                }
                 let links = gpu.nvlink_links;
                 let mut remote_pcis = [local_pci; 6];
                 for (i, link) in links.iter().enumerate() {

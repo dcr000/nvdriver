@@ -265,6 +265,16 @@ pub fn encode_status_no_enabled_links(out: &mut [u8]) -> NvStatus {
     NvStatus::OK
 }
 
+/// Whether `len` is one of the three sizes of the `GET_NVLINK_STATUS` block: 580, 595 or 620.
+pub const fn is_status_layout(len: usize) -> bool {
+    matches!(
+        len,
+        STATUS_PARAMS_BYTES_580
+            | r620_translate::SIZE_595_NVLINK_STATUS
+            | r620_translate::SIZE_620_NVLINK_STATUS
+    )
+}
+
 /// Offset and stride of `linkInfo[]` in the 580 status layout.
 const LINK_INFO_OFFSET_580: usize = 0x20;
 const LINK_INFO_BYTES_580: usize = 0xd0;

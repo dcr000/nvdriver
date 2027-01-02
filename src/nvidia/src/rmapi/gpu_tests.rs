@@ -19508,8 +19508,9 @@ fn gp100_pcie_nvlink_status_has_no_enabled_link() {
 
 /// `0x20803002` and `0x20803001` on GP100 name the same links with the same version, in each of the three sizes of
 /// the status block (580, 595, 620): none on the PCIe boards, four NVLink 1.0 links on the SXM2 module (not observed).
-/// GV100 has its six NVLink 2.0 links in each size. `lenMasks` is 1, and 2 in the 620 block, whose mask is twice as
-/// long; the records are where `r620_translate` has them.
+/// A virtual GV100, which has no discovered links, has its six NVLink 2.0 links in each size. `lenMasks` is 1, and 2
+/// in the 620 block, whose mask is twice as long; the records are where `r620_translate` has them. A physical GV100:
+/// `gv100_nvlink_status_in_the_larger_blocks_is_the_translated_580_reply`.
 #[test]
 fn gp100_nvlink_status_names_the_links_of_the_caps_in_every_layout() {
     for (boot0, pci, mask) in [
@@ -19521,12 +19522,7 @@ fn gp100_nvlink_status_names_the_links_of_the_caps_in_every_layout() {
         let mut sub = Gp100Subdevice::with_chip(boot0, pci);
         let gv100 = boot0 == 0x1400_00a1;
         if gv100 {
-            // GV100's caps name the links that the start of the card found, here all six.
-            sub.facts().gv100_nvlink_caps = Some(crate::gpu::nvlink_gv100::Gv100NvlinkCaps {
-                discovered: 0x3f,
-                enabled: 0x3f,
-                ..Default::default()
-            });
+            sub.facts().props.is_virtual = true;
         }
         let mut caps = std::vec![0xa5u8; 48];
         assert_eq!(sub.control(CMD_NVLINK_CAPS, &mut caps), status::OK.0);
@@ -19561,6 +19557,52 @@ fn gp100_nvlink_status_names_the_links_of_the_caps_in_every_layout() {
             // Nothing else is in the reply.
             reply[..0x18].fill(0);
             assert!(reply.iter().all(|&b| b == 0), "{pci:#x} {bytes}");
+        }
+    }
+}
+
+/// `0x20803002` on a physical GV100 in the 595 and 620 blocks: the links its start found, as in the 580 reply. Each
+/// larger reply is the 580 reply to a zeroed block, turned into that layout by `r620_translate::decode_single_reply`,
+/// whatever the caller's block held. Cases: nothing probed, no link discovered, four discovered with two enabled and
+/// one of them active, all six.
+#[test]
+fn gv100_nvlink_status_in_the_larger_blocks_is_the_translated_580_reply() {
+    use crate::gpu::nvlink_gv100::Gv100NvlinkCaps;
+    use crate::rmapi::r620_translate::{
+        decode_single_reply, SIZE_595_NVLINK_STATUS, SIZE_620_NVLINK_STATUS,
+    };
+    let four = Gv100NvlinkCaps {
+        discovered: 0xf,
+        enabled: 3,
+        bridge_sensable: 3,
+        bridged: 1,
+    };
+    let six = Gv100NvlinkCaps {
+        discovered: 0x3f,
+        enabled: 0x3f,
+        ..Default::default()
+    };
+    let none = Gv100NvlinkCaps::default();
+    for caps in [None, Some(none), Some(four), Some(six)] {
+        let mut sub = Gp100Subdevice::with_chip(0x1400_00a1, 0x1db1_10de);
+        sub.facts().gv100_nvlink_caps = caps;
+        sub.facts().nvlink_links[0] = crate::gpu::nvlink::NvlinkLiveLinkInfo {
+            active: true,
+            remote_gpu_id: 0xb301,
+            remote_link: 4,
+        };
+        let mut v580 = std::vec![0u8; crate::gpu::nvlink::STATUS_PARAMS_BYTES_580];
+        assert_eq!(sub.control(CMD_NVLINK_STATUS, &mut v580), status::OK.0);
+        let enabled = caps.map_or(0, |caps| u32::from(caps.enabled));
+        assert_eq!(word(&v580, 0), enabled, "{caps:?}");
+        for bytes in [SIZE_595_NVLINK_STATUS, SIZE_620_NVLINK_STATUS] {
+            let mut want = std::vec![0u8; bytes];
+            decode_single_reply(CMD_NVLINK_STATUS, &v580, &mut want).unwrap();
+            for fill in [0u8, 0xa5] {
+                let mut reply = std::vec![fill; bytes];
+                assert_eq!(sub.control(CMD_NVLINK_STATUS, &mut reply), status::OK.0);
+                assert!(reply == want, "{caps:?} {bytes} {fill:#x}");
+            }
         }
     }
 }
