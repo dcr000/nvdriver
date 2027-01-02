@@ -16,13 +16,12 @@
 //!   `gpu::gp100_cold_post::P100_PCI_ID`. The 15f7 and 15f9 boards keep the
 //!   merge-base/generic answers.
 //! - [`Board::nvlink_present`] and [`Board::sxm2`] are true only for the SXM2
-//!   module (15f9), the GP100 board with NVLink. This flag is board capability,
-//!   not the current master link reply: `rmapi::gpu_tests` (`#286`) records
-//!   15f8 as having no enabled link and leaves the generic six-link reply for
-//!   15f7 (not observed) as well as 15f9. `rmapi::gpu` also records 15f8 as the
-//!   board where stock enables no NVLink link, and
-//!   `docs/FIELD-REPORT-tesla-p100-stock-baseline.md` separates "P100 SXM2 with
-//!   NVLink" from the 12 GB PCIe board.
+//!   module (15f9), the GP100 board with NVLink. `rmapi::gpu`
+//!   (`is_gp100_board_without_links`) gives the two PCIe boards no link in
+//!   `GET_NVLINK_CAPS` and `GET_NVLINK_STATUS` by this flag: recorded on 15f8
+//!   (`#286`), inferred for 15f7 (not observed). The SXM2 module gets its four
+//!   NVLink 1.0 links. `docs/FIELD-REPORT-tesla-p100-stock-baseline.md`
+//!   separates "P100 SXM2 with NVLink" from the 12 GB PCIe board.
 //! - [`Board::pcie_12gb`] is true only for the 12 GB PCIe board (15f7), as its
 //!   record name states.
 
@@ -80,10 +79,8 @@ impl Board {
         matches!(self, Self::Pcie16Gb)
     }
 
-    /// True only for the SXM2 module (15f9), the GP100 board with NVLink.
-    ///
-    /// This is board capability, not the current master link reply: master also
-    /// answers six links for the unobserved 15f7 (`rmapi/gpu_tests.rs`, `#286`).
+    /// True only for the SXM2 module (15f9), the GP100 board with NVLink. The
+    /// NVLink replies of `rmapi::gpu` name no link on the other two boards.
     pub const fn nvlink_present(self) -> bool {
         self.sxm2()
     }

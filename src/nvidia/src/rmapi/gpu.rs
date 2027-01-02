@@ -5338,9 +5338,12 @@ pub(crate) fn is_gp100_recorded_board(gpu: &GpuFacts) -> bool {
 }
 
 /// A Tesla P100 on a PCIe board, which has no NVLink link. Stock 580.178.04 enables none on the 16 GB board (10de:15f8)
-/// [O]. The 12 GB board (10de:15f7) was not recorded; that it has none either is inferred [I].
+/// [O]. The 12 GB board (10de:15f7) was not recorded; that it has none either is inferred [I]. Which board has NVLink is
+/// `gp100_board_ids::Board::nvlink_present`.
 fn is_gp100_board_without_links(gpu: &GpuFacts) -> bool {
-    gpu.is_gp100() && matches!(gpu.pci_device_id >> 16, 0x15f7 | 0x15f8)
+    gpu.is_gp100()
+        && crate::gpu::gp100_board_ids::classify_pci_id(gpu.pci_device_id)
+            .is_some_and(|board| !board.nvlink_present())
 }
 
 /// The NVLink profile that the caps and the status reply share: NVLink 1.0 with four links on GP100, GV100's on

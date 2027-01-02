@@ -19592,6 +19592,26 @@ fn gp100_nvlink_caps_are_nvlink_1_without_a_link_on_the_pcie_boards() {
     );
 }
 
+/// The boards whose NVLink replies name no link are the ones `gp100_board_ids` says have no NVLink, and a GP100 that
+/// is none of the three Tesla boards (the Quadro GP100, 10de:15f0) keeps the four links of the profile.
+#[test]
+fn gp100_nvlink_caps_follow_the_board_table() {
+    use crate::gpu::gp100_board_ids::Board;
+    let enabled_of = |pci: u32| {
+        let mut params = std::vec![0u8; 48];
+        let mut sub = Gp100Subdevice::with_chip(0x1300_00a1, pci);
+        assert_eq!(sub.control(CMD_NVLINK_CAPS, &mut params), status::OK.0);
+        let mut status = std::vec![0u8; 13_344];
+        assert_eq!(sub.control(CMD_NVLINK_STATUS, &mut status), status::OK.0);
+        (word(&params, 0x0c), word(&status, 0x00))
+    };
+    for board in Board::ALL {
+        let want = if board.nvlink_present() { 0xf } else { 0 };
+        assert_eq!(enabled_of(board.pci_id()), (want, want), "{board:?}");
+    }
+    assert_eq!(enabled_of(0x15f0_10de), (0xf, 0xf));
+}
+
 #[test]
 fn gv11b_clock_defaults_follow_bpmp_dvfs_policy() {
     use crate::gpu::gv11b_dvfs::{max_gpcclk_for_power_mw, GV11B_GPCCLK_OPP_KHZ};
